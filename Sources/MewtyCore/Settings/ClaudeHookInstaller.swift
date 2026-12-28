@@ -62,61 +62,9 @@ public enum ClaudeHookInstaller {
             .appendingPathComponent(".claude/settings.json")
     }
 
-    /// Resolves the first existing executable `mewty-hook` binary across app bundle helpers,
-    /// adjacent dev build outputs, `/Applications/Mewty.app`, and `PATH`. Returns `nil` when
-    /// no executable helper exists on disk.
+    /// Resolves the first existing executable `mewty-hook` binary via `HookBinaryLocator`.
     public static func resolvedHookBinaryPath() -> String? {
-        let fm = FileManager.default
-        var candidates: [String] = []
-
-        if let bundleExec = Bundle.main.executableURL {
-            candidates.append(
-                bundleExec
-                    .deletingLastPathComponent()
-                    .deletingLastPathComponent()
-                    .appendingPathComponent("Helpers/mewty-hook")
-                    .path
-            )
-            candidates.append(
-                bundleExec
-                    .deletingLastPathComponent()
-                    .appendingPathComponent("mewty-hook")
-                    .path
-            )
-        }
-
-        let bundleHelper = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/Helpers/mewty-hook")
-            .path
-        candidates.append(bundleHelper)
-
-        let cwd = fm.currentDirectoryPath
-        candidates.append(cwd + "/build/Mewty.app/Contents/Helpers/mewty-hook")
-        candidates.append(cwd + "/.build/release/mewty-hook")
-        candidates.append(cwd + "/.build/debug/mewty-hook")
-
-        candidates.append("/Applications/Mewty.app/Contents/Helpers/mewty-hook")
-        candidates.append(
-            fm.homeDirectoryForCurrentUser
-                .appendingPathComponent("Applications/Mewty.app/Contents/Helpers/mewty-hook")
-                .path
-        )
-
-        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
-            for dir in pathEnv.split(separator: ":") where !dir.isEmpty {
-                candidates.append(String(dir) + "/mewty-hook")
-            }
-        }
-
-        var seen = Set<String>()
-        for candidate in candidates {
-            let normalized = PathUtils.normalize(candidate)
-            guard !normalized.isEmpty, seen.insert(normalized).inserted else { continue }
-            if fm.isExecutableFile(atPath: normalized) {
-                return normalized
-            }
-        }
-        return nil
+        HookBinaryLocator.locateHookBinary(includeDevAndSystemFallbacks: true)
     }
 
     public static func isInstalled(settingsURL: URL = defaultSettingsURL) -> Bool {

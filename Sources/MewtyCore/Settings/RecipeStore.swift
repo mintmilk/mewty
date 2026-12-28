@@ -57,6 +57,17 @@ public struct MewtyRecipe: Codable, Equatable, Identifiable, Sendable {
         let suffix = agents.isEmpty ? "shell" : Array(Set(agents)).sorted().joined(separator: ", ")
         return "\(count) \(count == 1 ? "tab" : "tabs") · \(suffix)"
     }
+
+    /// Canonical 2-tab starter recipe launching a coding agent alongside a companion shell tab.
+    public static func agentShellStarter(agent: AgentKind, workingDirectory: String) -> MewtyRecipe {
+        MewtyRecipe(
+            name: "Agent + Shell",
+            tabs: [
+                RecipeTabItem(workingDirectory: workingDirectory, agentKind: agent),
+                RecipeTabItem(workingDirectory: workingDirectory, agentKind: .shell),
+            ]
+        )
+    }
 }
 
 /// Manages Workspace Recipes persisted at `~/.config/mewty/recipes/*.json`.

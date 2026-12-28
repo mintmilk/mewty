@@ -47,20 +47,7 @@ public enum TerminalLaunchConfiguration {
     /// Resolves `mewty-hook` inside `Mewty.app/Contents/Helpers/mewty-hook` (or adjacent
     /// to the executable in SwiftPM dev builds) if present.
     public static func bundledHookBinaryPath() -> String? {
-        let fm = FileManager.default
-        let bundleHelper = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/Helpers/mewty-hook")
-            .path
-        if fm.isExecutableFile(atPath: bundleHelper) {
-            return bundleHelper
-        }
-        if let execDir = Bundle.main.executableURL?.deletingLastPathComponent() {
-            let sibling = execDir.appendingPathComponent("mewty-hook").path
-            if fm.isExecutableFile(atPath: sibling) {
-                return sibling
-            }
-        }
-        return nil
+        HookBinaryLocator.locateHookBinary(includeDevAndSystemFallbacks: false)
     }
 
     /// Builds environment variables injected into each Ghostty terminal surface.
