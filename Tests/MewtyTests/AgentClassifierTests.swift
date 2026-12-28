@@ -134,7 +134,7 @@ struct AgentClassifierTests {
     @Test("Derives project name from Git root, home tilde, or directory basename")
     func derivesProjectName() {
         let gitMarkers: Set<String> = [
-            "/Users/dev/Developer/sandbox/Mewty/.git",
+            "/Users/dev/Developer/sandbox/mewty/.git",
             "/Users/dev/.git",
         ]
         let resolver: (String) -> String? = { dir in
@@ -144,10 +144,10 @@ struct AgentClassifierTests {
         // Subdirectory inside git repo -> repo root basename.
         #expect(
             AgentClassifier.projectName(
-                for: "/Users/dev/Developer/sandbox/Mewty/Sources/MewtyCore/",
+                for: "/Users/dev/Developer/sandbox/mewty/Sources/MewtyCore/",
                 homeDirectory: "/Users/dev",
                 gitRootResolver: resolver
-            ) == "Mewty"
+            ) == "mewty"
         )
 
         // Unrelated directory under $HOME should not collapse to `~` even if `~/.git` exists.

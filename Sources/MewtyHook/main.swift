@@ -60,7 +60,7 @@ private func printUsage() {
     let usage = """
     Usage: mewty-hook [options] [json-payload]
 
-    Reads an optional JSON hook payload from stdin (Mewty v1, Claude Code, or Codex)
+    Reads an optional JSON hook payload from stdin (Mewty v1, Claude Code, Agy, or Codex)
     and forwards it to Mewty's local Unix socket ($MEWTY_SOCKET or /tmp/mewty-<uid>.sock).
 
     Options:
@@ -80,30 +80,95 @@ private func printUsage() {
     }
 }
 
-private func readBoundedStdin(maxBytes: Int = 256 * 1024, nonBlockingTimeoutMs: Int32? = nil) -> Data {
+private func monotonicMillis() -> Int64 {
+    var ts = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &ts)
+    return Int64(ts.tv_sec) * 1000 + Int64(ts.tv_nsec) / 1_000_000
+}
+
+/// Reads up to `maxBytes` from stdin using `O_NONBLOCK` + per-iteration `poll` bounded by
+/// an overall monotonic deadline so a parent keeping stdin open without EOF can never hang.
+private func readBoundedStdin(
+    maxBytes: Int = 256 * 1024,
+    nonBlockingTimeoutMs: Int32? = nil,
+    overallTimeoutMs: Int32 = 50
+) -> Data {
     guard isatty(STDIN_FILENO) == 0 else { return Data() }
-    if let timeoutMs = nonBlockingTimeoutMs {
-        var pfd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
-        let ready = Darwin.poll(&pfd, 1, timeoutMs)
-        guard ready > 0, (pfd.revents & Int16(POLLIN)) != 0 else {
-            return Data()
+
+    let originalFlags = Darwin.fcntl(STDIN_FILENO, F_GETFL, 0)
+    let addedNonBlock = originalFlags >= 0 && (originalFlags & O_NONBLOCK) == 0
+    if addedNonBlock {
+        _ = Darwin.fcntl(STDIN_FILENO, F_SETFL, originalFlags | O_NONBLOCK)
+    }
+    defer {
+        if addedNonBlock {
+            _ = Darwin.fcntl(STDIN_FILENO, F_SETFL, originalFlags)
         }
     }
+
+    let startMs = monotonicMillis()
+    let totalBudgetMs = Int64(max(overallTimeoutMs, nonBlockingTimeoutMs ?? 0))
+    let deadlineMs = startMs + totalBudgetMs
+
     var data = Data()
     var chunk = [UInt8](repeating: 0, count: 4096)
+
     while data.count < maxBytes {
-        let remaining = min(chunk.count, maxBytes - data.count)
-        let count = Darwin.read(STDIN_FILENO, &chunk, remaining)
-        if count > 0 {
-            data.append(contentsOf: chunk[0 ..< count])
-        } else if count == 0 {
+        let remainingTotalMs = deadlineMs - monotonicMillis()
+        if remainingTotalMs <= 0 {
             break
-        } else if errno == EINTR {
-            continue
+        }
+
+        let waitMs: Int32
+        if data.isEmpty, let initialTimeout = nonBlockingTimeoutMs {
+            waitMs = Int32(min(Int64(max(0, initialTimeout)), remainingTotalMs))
         } else {
+            waitMs = Int32(min(remainingTotalMs, Int64(Int32.max)))
+        }
+
+        var pfd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+        let ready = Darwin.poll(&pfd, 1, waitMs)
+        if ready == 0 {
+            break
+        }
+        if ready < 0 {
+            if errno == EINTR {
+                continue
+            }
+            break
+        }
+
+        if (pfd.revents & Int16(POLLERR | POLLNVAL)) != 0 {
+            break
+        }
+
+        var reachedEOF = false
+        while data.count < maxBytes {
+            let remaining = min(chunk.count, maxBytes - data.count)
+            let count = Darwin.read(STDIN_FILENO, &chunk, remaining)
+            if count > 0 {
+                data.append(contentsOf: chunk[0 ..< count])
+            } else if count == 0 {
+                reachedEOF = true
+                break
+            } else if errno == EINTR {
+                continue
+            } else if errno == EAGAIN || errno == EWOULDBLOCK {
+                break
+            } else {
+                reachedEOF = true
+                break
+            }
+        }
+
+        if reachedEOF {
+            break
+        }
+        if (pfd.revents & Int16(POLLHUP)) != 0 && (pfd.revents & Int16(POLLIN)) == 0 {
             break
         }
     }
+
     return data
 }
 
@@ -138,11 +203,10 @@ private func buildPayload(options: CLIOptions, stdinData: Data, environment: [St
     if let agent = options.agent, !agent.isEmpty {
         payload["agent"] = agent
     }
-    if let tabID = options.tabID ?? environment["MEWTY_TAB_ID"], !tabID.isEmpty, payload["tab_id"] == nil {
-        payload["tab_id"] = tabID
-    }
     if let explicitTabID = options.tabID, !explicitTabID.isEmpty {
         payload["tab_id"] = explicitTabID
+    } else if payload["tab_id"] == nil, let envTabID = environment["MEWTY_TAB_ID"], !envTabID.isEmpty {
+        payload["tab_id"] = envTabID
     }
     if let cwd = options.cwd, !cwd.isEmpty {
         payload["cwd"] = cwd
@@ -170,6 +234,7 @@ private func buildPayload(options: CLIOptions, stdinData: Data, environment: [St
     // Must contain a recognizable event discriminator to bother opening the socket.
     let hasDiscriminator = payload["event"] != nil
         || payload["hook_event_name"] != nil
+        || payload["hookEventName"] != nil
         || payload["type"] != nil
     guard hasDiscriminator else {
         return nil
@@ -182,11 +247,25 @@ private func buildPayload(options: CLIOptions, stdinData: Data, environment: [St
     return serialized
 }
 
-private func sendToUnixSocket(path: String, data: Data) {
+private func makeUnixAddress(path: String) -> sockaddr_un? {
     var addr = sockaddr_un()
     let maxPathLen = MemoryLayout.size(ofValue: addr.sun_path)
     let pathUTF8 = Array(path.utf8)
-    guard pathUTF8.count < maxPathLen else { return }
+    guard !pathUTF8.isEmpty, pathUTF8.count < maxPathLen else { return nil }
+
+    addr.sun_family = sa_family_t(AF_UNIX)
+    addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+    withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+        raw.initializeMemory(as: UInt8.self, repeating: 0)
+        for (index, byte) in pathUTF8.enumerated() {
+            raw[index] = byte
+        }
+    }
+    return addr
+}
+
+private func sendToUnixSocket(path: String, data: Data) {
+    guard var addr = makeUnixAddress(path: path) else { return }
 
     let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
     guard fd >= 0 else { return }
@@ -197,15 +276,6 @@ private func sendToUnixSocket(path: String, data: Data) {
 
     var timeout = timeval(tv_sec: 0, tv_usec: 200_000) // 200ms safety cap
     _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-
-    addr.sun_family = sa_family_t(AF_UNIX)
-    addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
-    withUnsafeMutableBytes(of: &addr.sun_path) { raw in
-        raw.initializeMemory(as: UInt8.self, repeating: 0)
-        for (index, byte) in pathUTF8.enumerated() {
-            raw[index] = byte
-        }
-    }
 
     let connected = withUnsafePointer(to: &addr) { ptr in
         ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in

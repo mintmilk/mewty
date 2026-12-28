@@ -59,6 +59,7 @@ if [[ "$UNINSTALL" -eq 0 && -z "$HOOK_BIN" ]]; then
     "$ROOT_DIR/build/Mewty.app/Contents/Helpers/mewty-hook" \
     "$ROOT_DIR/.build/release/mewty-hook" \
     "$ROOT_DIR/.build/debug/mewty-hook" \
+    "/Applications/Mewty.app/Contents/Helpers/mewty-hook" \
     "$(command -v mewty-hook 2>/dev/null || true)"; do
     if [[ -n "$candidate" && -x "$candidate" ]]; then
       HOOK_BIN="$candidate"
@@ -75,7 +76,9 @@ fi
 python3 - "$SETTINGS_FILE" "$HOOK_BIN" "$DRY_RUN" "$UNINSTALL" <<'PY'
 import json
 import os
+import shlex
 import sys
+import tempfile
 
 settings_path, hook_bin, dry_run_raw, uninstall_raw = sys.argv[1:5]
 dry_run = dry_run_raw == "1"
@@ -88,6 +91,7 @@ claude_events = [
     "PostToolUse",
     "PostToolUseFailure",
     "PermissionRequest",
+    "Elicitation",
     "Notification",
     "Stop",
     "SubagentStart",
@@ -109,10 +113,14 @@ if hooks is None:
 if not isinstance(hooks, dict):
     raise SystemExit(f"error: 'hooks' in {settings_path} is not a JSON object")
 
-def is_mewty_command(cmd: str) -> bool:
-    if not isinstance(cmd, str):
+def is_mewty_command(cmd) -> bool:
+    if not isinstance(cmd, str) or not cmd.strip():
         return False
-    return os.path.basename(cmd.strip().split()[0]) == "mewty-hook" or "mewty-hook" in cmd
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        tokens = cmd.strip().split()
+    return any(os.path.basename(tok) == "mewty-hook" for tok in tokens)
 
 def prune_mewty_entries(entries):
     cleaned = []
@@ -131,37 +139,54 @@ def prune_mewty_entries(entries):
             cleaned.append(new_entry)
     return cleaned
 
-for event_name in claude_events:
-    existing = hooks.get(event_name, [])
-    if not isinstance(existing, list):
-        existing = []
-    updated = prune_mewty_entries(existing)
-    if not uninstall:
+if uninstall:
+    for event_name in list(hooks.keys()):
+        existing = hooks.get(event_name)
+        if not isinstance(existing, list):
+            continue
+        updated = prune_mewty_entries(existing)
+        if updated:
+            hooks[event_name] = updated
+        else:
+            del hooks[event_name]
+else:
+    quoted_bin = f'"{hook_bin}"' if " " in hook_bin else hook_bin
+    hook_command = f"{quoted_bin} --agent claude"
+    for event_name in claude_events:
+        existing = hooks.get(event_name, [])
+        if not isinstance(existing, list):
+            existing = []
+        updated = prune_mewty_entries(existing)
         updated.append({
             "hooks": [
                 {
                     "type": "command",
-                    "command": hook_bin,
+                    "command": hook_command,
                 }
             ]
         })
-    if updated:
         hooks[event_name] = updated
-    elif event_name in hooks:
-        del hooks[event_name]
 
 if hooks:
     data["hooks"] = hooks
 elif "hooks" in data:
     del data["hooks"]
 
-rendered = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+rendered = json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
 if dry_run:
     sys.stdout.write(rendered)
 else:
-    os.makedirs(os.path.dirname(os.path.abspath(settings_path)), exist_ok=True)
-    with open(settings_path, "w", encoding="utf-8") as f:
-        f.write(rendered)
+    parent_dir = os.path.dirname(os.path.abspath(settings_path))
+    os.makedirs(parent_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".settings.", suffix=".tmp", dir=parent_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(rendered)
+        os.replace(tmp_path, settings_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
     action = "Removed Mewty hooks from" if uninstall else f"Installed Mewty hooks ({hook_bin}) into"
     print(f"==> {action} {settings_path}")
 PY

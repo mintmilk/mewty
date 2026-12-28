@@ -1,32 +1,58 @@
-import Darwin
-import Dispatch
 import Foundation
 
-/// Pure JSONL prompt extractor supporting Claude Code, Pi, Codex, and Agy session transcripts,
-/// paired with a zero-polling `kqueue` (`EVFILT_VNODE`) incremental file tailer.
+/// Pure JSONL prompt extractor supporting Claude Code, Pi, Codex, and Agy session transcripts.
+///
+/// Provides both `extractPrompt(fromObject:agentKind:)` (for single-pass parsing inside
+/// `AgentSessionParser` without double `JSONSerialization`) and `extractPrompt(fromJSONLLine:agentKind:)`
+/// (with a fast substring pre-filter for standalone callers).
 public enum PromptTranscriptReader {
     private static let ignoredClaudePrefixes: [String] = [
         "<local-command-caveat>",
         "<command-name>",
+        "<command-message>",
+        "<command-args>",
         "<local-command-stdout>",
+        "<local-command-stderr>",
+        "<bash-input>",
+        "<bash-stdout>",
+        "<bash-stderr>",
         "<system-reminder>",
         "<task-notification>",
+        "[Request interrupted by user",
     ]
 
-    /// Extracts a real human user prompt from a single JSONL line, or returns `nil` for
-    /// assistant messages, tool results, metadata, or internal system wrappers.
+    private static let ignoredCodexPrefixes: [String] = [
+        "<environment_context>",
+        "<user_instructions>",
+        "<permissions instructions>",
+        "<collaboration_mode>",
+        "<instructions>",
+        "<turn_aborted>",
+        "<subagent_notification>",
+        "# agents.md",
+    ]
+
+    private static let ignoredContentBlockTypes: Set<String> = [
+        "tool_result",
+        "tool_use",
+        "image",
+        "thinking",
+        "redacted_thinking",
+    ]
+
+    private static let ignoredAgyTypes: Set<String> = [
+        "PLANNER_RESPONSE",
+        "GENERIC",
+        "SYSTEM_MESSAGE",
+        "TOOL_RESPONSE",
+    ]
+
+    /// Extracts a real human user prompt from an already-parsed JSON dictionary (zero extra
+    /// `JSONSerialization` work; used by `AgentSessionParser` for single-pass JSONL streaming).
     public static func extractPrompt(
-        fromJSONLLine line: String,
+        fromObject obj: [String: Any],
         agentKind: AgentKind
     ) -> PromptHistoryEntry? {
-        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let data = trimmed.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else {
-            return nil
-        }
-
         switch agentKind {
         case .claude:
             return extractClaudePrompt(from: obj)
@@ -42,6 +68,27 @@ public enum PromptTranscriptReader {
                 ?? extractCodexPrompt(from: obj)
                 ?? extractAgyPrompt(from: obj)
         }
+    }
+
+    /// Extracts a real human user prompt from a single JSONL line, or returns `nil` for
+    /// assistant messages, tool results, metadata, or internal system wrappers.
+    public static func extractPrompt(
+        fromJSONLLine line: String,
+        agentKind: AgentKind
+    ) -> PromptHistoryEntry? {
+        guard passesFastPreFilter(line: line, agentKind: agentKind) else {
+            return nil
+        }
+
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.first == "{",
+              let data = trimmed.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return nil
+        }
+
+        return extractPrompt(fromObject: obj, agentKind: agentKind)
     }
 
     /// Parses all prompts from a multi-line JSONL chunk (used for initial load & unit tests).
@@ -65,64 +112,47 @@ public enum PromptTranscriptReader {
         workingDirectory: String,
         claudeConfigDir: String? = nil,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
-        maxAgeSeconds: TimeInterval = 60 * 60 * 24 * 7
+        maxAgeSeconds: TimeInterval = 60 * 60 * 24 * 7,
+        excludedTranscriptPaths: Set<String> = [],
+        minimumModificationDate: Date? = nil,
+        minimumCreationDate: Date? = nil
     ) -> URL? {
-        let fm = FileManager.default
-        let searchDir: URL?
+        let candidateCWDs = uniqueCandidateWorkingDirectories(workingDirectory)
+        let defaultCutoff = Date().addingTimeInterval(-maxAgeSeconds)
+        let effectiveCutoff: Date
+        if let minimumModificationDate {
+            effectiveCutoff = max(defaultCutoff, minimumModificationDate)
+        } else {
+            effectiveCutoff = defaultCutoff
+        }
+        let excludedCanonical = Set(
+            excludedTranscriptPaths.map { PathUtils.canonicalPath($0) }.filter { !$0.isEmpty }
+        )
 
-        switch agentKind {
-        case .claude:
-            let encoded = encodeClaudeProjectDir(workingDirectory)
-            let trimmedClaudeDir = claudeConfigDir?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !trimmedClaudeDir.isEmpty {
-                let expanded = (trimmedClaudeDir as NSString).expandingTildeInPath
-                searchDir = URL(fileURLWithPath: expanded, isDirectory: true)
-                    .appendingPathComponent("projects/\(encoded)", isDirectory: true)
-            } else {
-                searchDir = homeDirectory.appendingPathComponent(".claude/projects/\(encoded)", isDirectory: true)
+        for cwd in candidateCWDs {
+            guard let searchDir = projectTranscriptDirectory(
+                agentKind: agentKind,
+                workingDirectory: cwd,
+                claudeConfigDir: claudeConfigDir,
+                homeDirectory: homeDirectory
+            ) else {
+                continue
             }
-        case .pi:
-            let encoded = encodePiProjectDir(workingDirectory)
-            searchDir = homeDirectory.appendingPathComponent(".pi/agent/sessions/\(encoded)", isDirectory: true)
-        case .codex, .agy, .shell:
-            searchDir = nil
-        }
 
-        guard let dir = searchDir,
-              let entries = try? fm.contentsOfDirectory(
-                  at: dir,
-                  includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
-                  options: [.skipsHiddenFiles]
-              )
-        else {
-            return nil
-        }
-
-        let cutoff = Date().addingTimeInterval(-maxAgeSeconds)
-        var newest: (url: URL, date: Date)?
-
-        for url in entries where url.pathExtension == "jsonl" {
-            let name = url.lastPathComponent
-            if name.hasPrefix("agent-") { continue } // skip Claude subagent files
-            guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey]),
-                  values.isRegularFile == true,
-                  let modified = values.contentModificationDate,
-                  modified >= cutoff
-            else { continue }
-
-            if newest == nil || modified > newest!.date {
-                newest = (url, modified)
+            if let found = newestTranscript(
+                in: searchDir,
+                cutoff: effectiveCutoff,
+                excludedCanonicalPaths: excludedCanonical,
+                minimumCreationDate: minimumCreationDate
+            ) {
+                return found
             }
         }
-
-        return newest?.url
+        return nil
     }
 
     public static func encodeClaudeProjectDir(_ workingDirectory: String) -> String {
-        var cleaned = workingDirectory
-        while cleaned.count > 1 && cleaned.hasSuffix("/") {
-            cleaned.removeLast()
-        }
+        let cleaned = PathUtils.normalize(workingDirectory)
         // Claude Code replaces `/`, `_`, `.`, and spaces with `-`.
         return cleaned.map { ch -> Character in
             (ch.isASCII && (ch.isLetter || ch.isNumber || ch == "-")) ? ch : "-"
@@ -130,10 +160,7 @@ public enum PromptTranscriptReader {
     }
 
     public static func encodePiProjectDir(_ workingDirectory: String) -> String {
-        var cleaned = workingDirectory
-        while cleaned.count > 1 && cleaned.hasSuffix("/") {
-            cleaned.removeLast()
-        }
+        var cleaned = PathUtils.normalize(workingDirectory)
         if cleaned.hasPrefix("/") {
             cleaned.removeFirst()
         }
@@ -143,31 +170,62 @@ public enum PromptTranscriptReader {
 
     // MARK: - Per-Agent Parsers
 
+    private static func passesFastPreFilter(line: String, agentKind: AgentKind) -> Bool {
+        switch agentKind {
+        case .claude:
+            return line.contains("\"user\"")
+        case .pi:
+            return line.contains("\"message\"") && line.contains("\"user\"")
+        case .codex:
+            return line.contains("\"user_message\"") || line.contains("\"user\"")
+        case .agy:
+            return line.contains("user") || line.contains("USER")
+        case .shell:
+            return line.contains("user") || line.contains("USER")
+        }
+    }
+
+    /// Returns `true` when `raw` is an internal harness/system wrapper rather than a real user prompt.
+    public static func isInternalNoisePrompt(_ raw: String, agentKind: AgentKind) -> Bool {
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return true }
+        let lower = cleaned.lowercased()
+
+        switch agentKind {
+        case .claude:
+            return ignoredClaudePrefixes.contains { cleaned.hasPrefix($0) || lower.hasPrefix($0.lowercased()) }
+        case .codex:
+            return ignoredCodexPrefixes.contains { lower.hasPrefix($0) }
+        case .agy:
+            return cleaned.contains("<SYSTEM_MESSAGE>")
+                || cleaned.hasPrefix("[Message]")
+                || cleaned.hasPrefix("Created the following subagent:")
+        case .pi, .shell:
+            return false
+        }
+    }
+
     private static func extractClaudePrompt(from obj: [String: Any]) -> PromptHistoryEntry? {
         guard (obj["type"] as? String) == "user" else { return nil }
-        if (obj["isSidechain"] as? Bool) == true { return nil }
-        if (obj["isMeta"] as? Bool) == true { return nil }
+        if isTrueBool(obj["isSidechain"]) { return nil }
+        if isTrueBool(obj["isMeta"]) { return nil }
         guard let message = obj["message"] as? [String: Any],
               (message["role"] as? String) == "user"
         else { return nil }
 
         guard let rawText = extractTextContent(from: message["content"]) else { return nil }
         let cleaned = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return nil }
+        guard !cleaned.isEmpty, !isInternalNoisePrompt(cleaned, agentKind: .claude) else { return nil }
 
-        for prefix in ignoredClaudePrefixes where cleaned.hasPrefix(prefix) {
-            return nil
-        }
-
-        let id = (obj["uuid"] as? String)
-            ?? (obj["promptId"] as? String)
-            ?? UUID().uuidString
-        let timestamp = parseTimestamp(obj["timestamp"]) ?? Date()
+        let parsedTimestamp = DateParsing.parseTimestamp(obj["timestamp"])
+        let id = nonEmptyString(obj["uuid"])
+            ?? nonEmptyString(obj["promptId"])
+            ?? deterministicPromptID(agentKind: .claude, text: cleaned, timestamp: parsedTimestamp)
 
         return PromptHistoryEntry(
             id: id,
             text: cleaned,
-            timestamp: timestamp,
+            timestamp: parsedTimestamp ?? Date(),
             source: .transcript,
             anchorRow: nil,
             agentKind: .claude
@@ -184,13 +242,15 @@ public enum PromptTranscriptReader {
         let cleaned = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return nil }
 
-        let id = (obj["id"] as? String) ?? UUID().uuidString
-        let timestamp = parseTimestamp(obj["timestamp"]) ?? parseTimestamp(message["timestamp"]) ?? Date()
+        let parsedTimestamp = DateParsing.parseTimestamp(obj["timestamp"])
+            ?? DateParsing.parseTimestamp(message["timestamp"])
+        let id = nonEmptyString(obj["id"])
+            ?? deterministicPromptID(agentKind: .pi, text: cleaned, timestamp: parsedTimestamp)
 
         return PromptHistoryEntry(
             id: id,
             text: cleaned,
-            timestamp: timestamp,
+            timestamp: parsedTimestamp ?? Date(),
             source: .transcript,
             anchorRow: nil,
             agentKind: .pi
@@ -202,13 +262,17 @@ public enum PromptTranscriptReader {
         if type == "event_msg",
            let payload = obj["payload"] as? [String: Any],
            (payload["type"] as? String) == "user_message",
-           let text = payload["message"] as? String {
+           let text = payload["message"] as? String
+        {
             let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleaned.isEmpty else { return nil }
+            guard !cleaned.isEmpty, !isInternalNoisePrompt(cleaned, agentKind: .codex) else { return nil }
+            let parsedTimestamp = DateParsing.parseTimestamp(obj["timestamp"])
+            let id = nonEmptyString(obj["id"])
+                ?? deterministicPromptID(agentKind: .codex, text: cleaned, timestamp: parsedTimestamp)
             return PromptHistoryEntry(
-                id: (obj["id"] as? String) ?? UUID().uuidString,
+                id: id,
                 text: cleaned,
-                timestamp: parseTimestamp(obj["timestamp"]) ?? Date(),
+                timestamp: parsedTimestamp ?? Date(),
                 source: .transcript,
                 anchorRow: nil,
                 agentKind: .codex
@@ -218,13 +282,18 @@ public enum PromptTranscriptReader {
         if type == "response_item",
            let payload = obj["payload"] as? [String: Any],
            (payload["role"] as? String) == "user",
-           let rawText = extractTextContent(from: payload["content"]) {
+           let rawText = extractTextContent(from: payload["content"])
+        {
             let cleaned = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleaned.isEmpty else { return nil }
+            guard !cleaned.isEmpty, !isInternalNoisePrompt(cleaned, agentKind: .codex) else { return nil }
+            let parsedTimestamp = DateParsing.parseTimestamp(obj["timestamp"])
+            let id = nonEmptyString(payload["id"])
+                ?? nonEmptyString(obj["id"])
+                ?? deterministicPromptID(agentKind: .codex, text: cleaned, timestamp: parsedTimestamp)
             return PromptHistoryEntry(
-                id: (payload["id"] as? String) ?? (obj["id"] as? String) ?? UUID().uuidString,
+                id: id,
                 text: cleaned,
-                timestamp: parseTimestamp(obj["timestamp"]) ?? Date(),
+                timestamp: parsedTimestamp ?? Date(),
                 source: .transcript,
                 anchorRow: nil,
                 agentKind: .codex
@@ -235,25 +304,51 @@ public enum PromptTranscriptReader {
     }
 
     private static func extractAgyPrompt(from obj: [String: Any]) -> PromptHistoryEntry? {
-        guard let role = (obj["role"] as? String) ?? ((obj["message"] as? [String: Any])?["role"] as? String),
-              role.lowercased() == "user"
-        else { return nil }
+        let topType = obj["type"] as? String
+        if let topType, ignoredAgyTypes.contains(topType) {
+            return nil
+        }
+
+        let isUserInputEvent = (topType == "USER_INPUT")
+        let role = (obj["role"] as? String) ?? ((obj["message"] as? [String: Any])?["role"] as? String)
+        let isUserRole = (role?.lowercased() == "user")
+        guard isUserInputEvent || isUserRole else { return nil }
 
         let rawContent = obj["content"] ?? (obj["message"] as? [String: Any])?["content"] ?? obj["text"]
         guard let extracted = extractTextContent(from: rawContent) else { return nil }
-        let cleaned = stripTagWrapper(extracted, tag: "USER_REQUEST")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let cleaned: String
+        if let unwrapped = StringSanitizers.extractXMLTag("USER_REQUEST", from: extracted) {
+            cleaned = unwrapped
+        } else {
+            let trimmed = extracted.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Reject internal system/subagent notification envelopes when no <USER_REQUEST> is present.
+            if trimmed.contains("<SYSTEM_MESSAGE>")
+                || trimmed.hasPrefix("[Message]")
+                || trimmed.hasPrefix("Created the following subagent:")
+            {
+                return nil
+            }
+            cleaned = trimmed
+        }
         guard !cleaned.isEmpty else { return nil }
 
+        let parsedTimestamp = DateParsing.parseTimestamp(obj["created_at"] ?? obj["timestamp"])
+        let id = nonEmptyString(obj["id"])
+            ?? nonEmptyString(obj["uuid"])
+            ?? deterministicPromptID(agentKind: .agy, text: cleaned, timestamp: parsedTimestamp)
+
         return PromptHistoryEntry(
-            id: (obj["id"] as? String) ?? (obj["uuid"] as? String) ?? UUID().uuidString,
+            id: id,
             text: cleaned,
-            timestamp: parseTimestamp(obj["timestamp"]) ?? Date(),
+            timestamp: parsedTimestamp ?? Date(),
             source: .transcript,
             anchorRow: nil,
             agentKind: .agy
         )
     }
+
+    // MARK: - Helpers
 
     private static func extractTextContent(from raw: Any?) -> String? {
         if let str = raw as? String {
@@ -262,9 +357,9 @@ public enum PromptTranscriptReader {
         if let blocks = raw as? [[String: Any]] {
             var parts: [String] = []
             for block in blocks {
-                let blockType = (block["type"] as? String)?.lowercased()
-                // Ignore tool_result blocks so tool outputs never pollute user prompt history.
-                if blockType == "tool_result" || blockType == "tool_use" || blockType == "image" {
+                if let blockType = (block["type"] as? String)?.lowercased(),
+                   ignoredContentBlockTypes.contains(blockType)
+                {
                     continue
                 }
                 if let text = block["text"] as? String, !text.isEmpty {
@@ -276,44 +371,137 @@ public enum PromptTranscriptReader {
         return nil
     }
 
-    private static func stripTagWrapper(_ text: String, tag: String) -> String {
-        let open = "<\(tag)>"
-        let close = "</\(tag)>"
-        guard let startRange = text.range(of: open),
-              let endRange = text.range(of: close, range: startRange.upperBound ..< text.endIndex)
-        else {
-            return text
+    private static func uniqueCandidateWorkingDirectories(_ workingDirectory: String) -> [String] {
+        let normalized = PathUtils.normalize(workingDirectory)
+        let canonical = PathUtils.canonicalPath(workingDirectory)
+        if canonical.isEmpty || canonical == normalized {
+            return normalized.isEmpty ? [] : [normalized]
         }
-        return String(text[startRange.upperBound ..< endRange.lowerBound])
+        return [canonical, normalized]
     }
 
-    private static func parseTimestamp(_ raw: Any?) -> Date? {
-        if let str = raw as? String {
-            let formatter = ISO8601DateFormatter()
-            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            if let date = formatter.date(from: str) { return date }
-            formatter.formatOptions = [.withInternetDateTime]
-            return formatter.date(from: str)
+    private static func projectTranscriptDirectory(
+        agentKind: AgentKind,
+        workingDirectory: String,
+        claudeConfigDir: String?,
+        homeDirectory: URL
+    ) -> URL? {
+        switch agentKind {
+        case .claude:
+            let encoded = encodeClaudeProjectDir(workingDirectory)
+            let trimmedClaudeDir = claudeConfigDir?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !trimmedClaudeDir.isEmpty {
+                let expanded = PathUtils.expandTilde(trimmedClaudeDir, homeDirectory: homeDirectory)
+                return URL(fileURLWithPath: expanded, isDirectory: true)
+                    .appendingPathComponent("projects/\(encoded)", isDirectory: true)
+            }
+            return homeDirectory.appendingPathComponent(".claude/projects/\(encoded)", isDirectory: true)
+        case .pi:
+            let encoded = encodePiProjectDir(workingDirectory)
+            return homeDirectory.appendingPathComponent(".pi/agent/sessions/\(encoded)", isDirectory: true)
+        case .codex, .agy, .shell:
+            return nil
         }
-        if let ms = raw as? Int64, ms > 1_000_000_000_000 {
-            return Date(timeIntervalSince1970: Double(ms) / 1000.0)
+    }
+
+    private static func newestTranscript(
+        in dir: URL,
+        cutoff: Date,
+        excludedCanonicalPaths: Set<String>,
+        minimumCreationDate: Date?
+    ) -> URL? {
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return nil
         }
-        if let secs = raw as? Double, secs > 1_000_000_000 {
-            return secs > 1_000_000_000_000
-                ? Date(timeIntervalSince1970: secs / 1000.0)
-                : Date(timeIntervalSince1970: secs)
+
+        var newest: (url: URL, date: Date)?
+        for url in entries where url.pathExtension == "jsonl" {
+            let name = url.lastPathComponent
+            if name.hasPrefix("agent-") { continue } // skip Claude subagent files
+            if !excludedCanonicalPaths.isEmpty {
+                let canonical = PathUtils.canonicalPath(url.path)
+                if excludedCanonicalPaths.contains(canonical) {
+                    continue
+                }
+            }
+            guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey, .isRegularFileKey]),
+                  values.isRegularFile == true,
+                  let modified = values.contentModificationDate,
+                  modified >= cutoff
+            else { continue }
+            if let minimumCreationDate,
+               let created = values.creationDate,
+               created < minimumCreationDate
+            {
+                continue
+            }
+
+            if let current = newest {
+                if modified > current.date {
+                    newest = (url, modified)
+                }
+            } else {
+                newest = (url, modified)
+            }
         }
-        return nil
+        return newest?.url
+    }
+
+    private static func nonEmptyString(_ raw: Any?) -> String? {
+        guard let str = raw as? String else { return nil }
+        let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func isTrueBool(_ raw: Any?) -> Bool {
+        guard let num = raw as? NSNumber,
+              CFGetTypeID(num) == CFBooleanGetTypeID()
+        else { return false }
+        return num.boolValue
+    }
+
+    /// Generates a stable, deterministic fallback ID (FNV-1a 64-bit) from normalized prompt text
+    /// and optional timestamp so re-reads deduplicate cleanly instead of generating random UUIDs.
+    private static func deterministicPromptID(
+        agentKind: AgentKind,
+        text: String,
+        timestamp: Date?
+    ) -> String {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        let prime: UInt64 = 0x0000_0100_0000_01b3
+
+        func mix(_ value: String) {
+            for byte in value.utf8 {
+                hash ^= UInt64(byte)
+                hash &*= prime
+            }
+            hash ^= 0xFF
+            hash &*= prime
+        }
+
+        mix(agentKind.rawValue)
+        mix(text)
+        if let timestamp {
+            let millis = Int64((timestamp.timeIntervalSince1970 * 1000.0).rounded())
+            mix(String(millis))
+        }
+        return String(format: "prompt-%@-%016llx", agentKind.rawValue, hash)
     }
 }
 
 /// Zero-polling incremental JSONL prompt watcher backed by `LogTailWatcher` (`kqueue EVFILT_VNODE`).
-/// Maintains only a `UInt64` byte offset and partial-line buffer; releases fd deterministically on stop.
+/// Thin wrapper maintained for standalone prompt tailing and tests; releases fds cleanly on stop.
 @MainActor
 public final class TranscriptPromptWatcher {
     public private(set) var watchedPath: String?
 
     private var tailWatcher: LogTailWatcher?
+    private var onPromptsHandler: (@MainActor ([PromptHistoryEntry]) -> Void)?
+    private var watchGeneration: UInt64 = 0
 
     public init() {}
 
@@ -326,19 +514,30 @@ public final class TranscriptPromptWatcher {
         agentKind: AgentKind,
         onPrompts: @escaping @MainActor ([PromptHistoryEntry]) -> Void
     ) {
-        if watchedPath == path, tailWatcher != nil {
+        let canonical = PathUtils.canonicalPath(path)
+        guard !canonical.isEmpty else {
+            stop()
             return
         }
-        stop()
-        watchedPath = path
+        if watchedPath == canonical, tailWatcher != nil {
+            onPromptsHandler = onPrompts
+            return
+        }
 
-        let watcher = LogTailWatcher(path: path) { batch in
+        stop()
+        watchGeneration &+= 1
+        let expectedGeneration = watchGeneration
+        watchedPath = canonical
+        onPromptsHandler = onPrompts
+
+        let watcher = LogTailWatcher(path: canonical) { [weak self] batch in
             let entries = batch.lines.compactMap {
                 PromptTranscriptReader.extractPrompt(fromJSONLLine: $0, agentKind: agentKind)
             }
             guard !entries.isEmpty else { return }
-            Task { @MainActor in
-                onPrompts(entries)
+            Task { @MainActor [weak self] in
+                guard let self, self.watchGeneration == expectedGeneration else { return }
+                self.onPromptsHandler?(entries)
             }
         }
         self.tailWatcher = watcher
@@ -346,8 +545,22 @@ public final class TranscriptPromptWatcher {
     }
 
     public func stop() {
+        watchGeneration &+= 1
         watchedPath = nil
+        onPromptsHandler = nil
         tailWatcher?.stop()
         tailWatcher = nil
+    }
+
+    public func stopAsync(completion: (@Sendable () -> Void)? = nil) {
+        watchGeneration &+= 1
+        watchedPath = nil
+        onPromptsHandler = nil
+        if let watcher = tailWatcher {
+            tailWatcher = nil
+            watcher.stopAsync(completion: completion)
+        } else {
+            completion?()
+        }
     }
 }

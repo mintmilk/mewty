@@ -9,6 +9,7 @@ public final class ProcessExitWatcher {
     public private(set) var watchedPID: pid_t?
 
     private var source: (any DispatchSourceProcess)?
+    private var onExitHandler: (@MainActor (pid_t) -> Void)?
     private var generation: UInt64 = 0
 
     public init() {}
@@ -17,13 +18,15 @@ public final class ProcessExitWatcher {
         source?.cancel()
     }
 
-    /// Starts watching `pid` for exit. Watching the same already-monitored PID is a no-op.
+    /// Starts watching `pid` for exit. Re-watching the same already-monitored PID updates
+    /// the callback handler without recreating the kernel `kqueue` source.
     public func watch(pid: pid_t, onExit: @escaping @MainActor (pid_t) -> Void) {
         guard pid > 1 else {
             stop()
             return
         }
         if watchedPID == pid, source != nil {
+            onExitHandler = onExit
             return
         }
 
@@ -31,6 +34,7 @@ public final class ProcessExitWatcher {
         generation &+= 1
         let expectedGeneration = generation
         watchedPID = pid
+        onExitHandler = onExit
 
         let processSource = DispatchSource.makeProcessSource(
             identifier: pid,
@@ -41,20 +45,27 @@ public final class ProcessExitWatcher {
             MainActor.assumeIsolated {
                 guard let self, self.generation == expectedGeneration else { return }
                 let exitedPID = pid
+                let handler = self.onExitHandler
                 self.stop()
-                onExit(exitedPID)
+                handler?(exitedPID)
             }
         }
         source = processSource
         processSource.resume()
 
-        // Guard against the race where `pid` already exited right before kqueue attached.
+        // Guard against the race where `pid` already exited right before kqueue attached:
+        // cancel the dead source immediately while delivering `onExit` asynchronously on MainActor.
         if !ProcessInspector.isProcessAlive(pid: pid) {
-            DispatchQueue.main.async { [weak self] in
+            if let active = source {
+                source = nil
+                active.cancel()
+            }
+            Task { @MainActor [weak self] in
                 guard let self, self.generation == expectedGeneration else { return }
                 let exitedPID = pid
+                let handler = self.onExitHandler
                 self.stop()
-                onExit(exitedPID)
+                handler?(exitedPID)
             }
         }
     }
@@ -62,6 +73,7 @@ public final class ProcessExitWatcher {
     public func stop() {
         generation &+= 1
         watchedPID = nil
+        onExitHandler = nil
         if let active = source {
             source = nil
             active.cancel()

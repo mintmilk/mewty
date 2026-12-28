@@ -10,29 +10,162 @@ import GhosttyTerminal
 public enum AgentStatusTelemetry {
     /// Braille and Unicode spinner glyphs emitted by coding agents while actively working.
     private static let spinnerScalars: Set<Unicode.Scalar> = {
-        let glyphs = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠁⠂⠄⡀⢀⠠⠐⠈⣾⣽⣻⢿⡿⣟⣯⣷◐◓◑◒◴◷◶◵◰◳◲◱⠋⠙⠚⠞⠖⠦⠴⠲⠳⠓⏳🔄"
+        let glyphs = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠁⠂⠄⡀⢀⠠⠐⠈⣾⣽⣻⢿⡿⣟⣯⣷◐◓◑◒◴◷◶◵◰◳◲◱⠚⠞⠖⠲⠳⠓⏳🔄"
         return Set(glyphs.unicodeScalars)
     }()
 
     /// Explicit ready/idle leading markers (e.g. Claude Code's `✳` title marker).
     private static let idleTitleLeadingScalars: Set<Unicode.Scalar> = {
-        let glyphs = "✳✦✓✔●○"
-        return Set(glyphs.unicodeScalars)
+        Set("✳✦✓✔●○".unicodeScalars)
     }()
 
     /// Attention / waiting-for-input leading markers in OSC titles.
     private static let attentionTitleScalars: Set<Unicode.Scalar> = {
-        let glyphs = "🔔❓✋⚠⏸"
-        return Set(glyphs.unicodeScalars)
+        Set("🔔❓✋⚠⏸".unicodeScalars)
     }()
 
+    /// Combined prefix scalars stripped from sanitized OSC window titles.
+    private static let titleStripScalars: Set<Unicode.Scalar> = {
+        spinnerScalars
+            .union(idleTitleLeadingScalars)
+            .union(attentionTitleScalars)
+    }()
+
+    /// Activity pulse glyphs used by Claude Code / Agy animated status lines (`✻ Crafting…`).
+    private static let activityPulseScalars: Set<Unicode.Scalar> = {
+        Set("✢✶✻✽✳·".unicodeScalars)
+    }()
+
+    /// Box-drawing vertical bars and spaces trimmed when inspecting leading spinner glyphs.
+    private static let boxBorderTrimSet = CharacterSet(charactersIn: "│┃ \t")
+
     /// Generic placeholder titles emitted before a coding agent generates a task/conversation title.
-    private static let genericAgentTitles: Set<String> = [
-        "claude", "claude code", "claude-code",
-        "codex", "codex cli", "codex-cli",
-        "pi", "pi-coding-agent",
-        "agy", "antigravity", "antigravity cli", "antigravity-cli",
-        "zsh", "-zsh", "bash", "-bash", "fish", "-fish", "sh", "login",
+    private static let genericAgentTitles: Set<String> = {
+        var titles: Set<String> = [
+            "claude", "claude code", "claude-code",
+            "codex", "codex cli", "codex-cli",
+            "pi", "pi-coding-agent",
+            "agy", "antigravity", "antigravity cli", "antigravity-cli",
+            "login",
+        ]
+        for shell in AgentClassifier.knownShells {
+            titles.insert(shell)
+            titles.insert("-\(shell)")
+        }
+        return titles
+    }()
+
+    private static let attentionTitlePhrases: [String] = [
+        "needs input",
+        "waiting for input",
+        "waiting for approval",
+        "approval required",
+        "permission required",
+    ]
+
+    /// Explicit bracketed / separator status markers in window titles (never generic prose prefixes).
+    private static let workingTitleMarkers: [String] = [
+        "[working]",
+        "[thinking]",
+        "[running]",
+        "· working",
+        "· thinking",
+        "· running",
+    ]
+
+    /// Unambiguous permission / approval / interactive input notification phrases.
+    private static let strongWaitingNotificationPhrases: [String] = [
+        "permission", "approve", "approval", "allow", "confirm", "confirmation",
+        "waiting for", "needs input", "need your input", "input required",
+        "elicitation", "action required", "paused", "blocked",
+    ]
+
+    /// Explicit completion / idle notification phrases (evaluated BEFORE broad words like
+    /// `"prompt"`, `"select"`, or `"error"` so e.g. `"Completed fixing prompt error"` -> `.idle`).
+    private static let idleNotificationPhrases: [String] = [
+        "turn complete", "turn ended", "task complete", "task finished",
+        "completed", "complete", "finished", "done", "ready", "idle",
+    ]
+
+    private static let broadWaitingNotificationPhrases: [String] = [
+        "waiting", "question", "choose", "select", "prompt", "error", "failed",
+    ]
+
+    private static let strongWaitingScreenPhrases: [String] = [
+        "do you want to proceed",
+        "do you want to allow",
+        "do you want to run",
+        "do you want to make this edit",
+        "do you want to create",
+        "do you want to delete",
+        "do you trust the files in this folder",
+        "trust this folder",
+        "yes, allow",
+        "allow once",
+        "allow for this session",
+        "allow always",
+        "always allow",
+        "approve this",
+        "approve command",
+        "approve tool",
+        "requires approval",
+        "permission requested",
+        "waiting for confirmation",
+        "waiting for your input",
+        "waiting for input",
+        "esc to cancel",
+        "enter to confirm",
+        "enter to select",
+        "press y to",
+        "[y/n]",
+        "(y/n)",
+        "[yes/no]",
+    ]
+
+    private static let yesOptionWords: [String] = ["yes", "allow", "approve", "accept"]
+    private static let noOptionWords: [String] = ["no", "deny", "reject", "cancel"]
+
+    private static let workingFooterPhrases: [String] = [
+        "esc to interrupt",
+        "escape to interrupt",
+        "ctrl+c to interrupt",
+        "ctrl+c to cancel",
+        "ctrl-c to interrupt",
+        "ctrl-c to cancel",
+        "press esc to stop",
+        "press esc to cancel",
+        "working...",
+        "working…",
+        "thinking...",
+        "thinking…",
+        "generating...",
+        "generating…",
+        "streaming...",
+        "streaming…",
+        "compacting...",
+        "compacting…",
+        "planning...",
+        "planning…",
+        "running tool",
+        "executing tool",
+        "tool running",
+    ]
+
+    private static let idleFooterHints: [String] = [
+        "? for shortcuts",
+        "for shortcuts",
+        "send a message",
+        "ask anything",
+        "type a message",
+        "type your message",
+        "try \"",
+        "shift+tab to cycle",
+        "ctrl+c to exit",
+        "ctrl+d to exit",
+    ]
+
+    private static let exitCommands: Set<String> = [
+        "/exit", "/quit", "exit", "quit", ":q",
     ]
 
     /// Strips leading spinner/status/ready glyphs from an agent-emitted OSC 0/2 title
@@ -43,13 +176,12 @@ public enum AgentStatusTelemetry {
         var cleaned = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return nil }
 
-        // Strip leading spinner, ready, attention glyphs, variation selectors, and whitespace.
-        let stripSet = spinnerScalars
-            .union(idleTitleLeadingScalars)
-            .union(attentionTitleScalars)
         var scalars = cleaned.unicodeScalars[...]
         while let first = scalars.first {
-            if stripSet.contains(first) || first.value == 0xFE0F || CharacterSet.whitespacesAndNewlines.contains(first) {
+            if titleStripScalars.contains(first)
+                || first.value == 0xFE0F
+                || CharacterSet.whitespacesAndNewlines.contains(first)
+            {
                 scalars = scalars.dropFirst()
             } else {
                 break
@@ -98,9 +230,9 @@ public enum AgentStatusTelemetry {
     }
 
     /// Inspects an OSC 0/2 terminal title update while an agent is active.
-    /// Returns `.running` for spinner titles, `.waitingInput` for attention titles,
-    /// `.idle` when transitioning off an active spinner or receiving an explicit ready marker (`✳`),
-    /// or `nil` if the title carries no status information (e.g. static `pi - Mewty`).
+    /// Returns `.running` for spinner glyphs or explicit status markers, `.waitingInput` for
+    /// attention titles, `.idle` when transitioning off an active spinner or receiving an
+    /// explicit ready marker (`✳`), or `nil` if the title carries no status information.
     public static func classifyTitle(
         _ rawTitle: String,
         previouslyHadSpinner: Bool
@@ -112,23 +244,14 @@ public enum AgentStatusTelemetry {
 
         let lower = trimmed.lowercased()
 
-        // Leading spinner glyph (e.g. `⠋ Claude Code`, `⠂ Thinking...`, `⏳ Working`).
-        if let firstScalar = trimmed.unicodeScalars.first, spinnerScalars.contains(firstScalar) {
-            return TitleSignal(status: .running, hasActiveSpinner: true)
-        }
-
-        // Check first 4 scalars for a spinner glyph (handles e.g. `[⠋]` or `claude ⠋`).
+        // Spinner glyph in leading or first 4 scalars (e.g. `⠋ Claude Code`, `[⠋]`).
         if trimmed.unicodeScalars.prefix(4).contains(where: { spinnerScalars.contains($0) }) {
             return TitleSignal(status: .running, hasActiveSpinner: true)
         }
 
         // Explicit attention / waiting-for-input glyph or phrase in title.
         if trimmed.unicodeScalars.prefix(4).contains(where: { attentionTitleScalars.contains($0) })
-            || lower.contains("needs input")
-            || lower.contains("waiting for input")
-            || lower.contains("waiting for approval")
-            || lower.contains("approval required")
-            || lower.contains("permission required")
+            || attentionTitlePhrases.contains(where: { lower.contains($0) })
         {
             return TitleSignal(status: .waitingInput, hasActiveSpinner: false)
         }
@@ -138,17 +261,13 @@ public enum AgentStatusTelemetry {
             return TitleSignal(status: .idle, hasActiveSpinner: false)
         }
 
-        // Explicit working keywords in status titles.
-        if lower.hasPrefix("working")
-            || lower.hasPrefix("thinking")
-            || lower.hasPrefix("running ")
-            || lower.contains("· working")
-            || lower.contains("· thinking")
-        {
+        // Explicit bracketed / separator status markers only (do not treat generic prose titles
+        // like `"Working with Swift 6"` or `"Running benchmarks"` as an active spinner).
+        if workingTitleMarkers.contains(where: { lower.contains($0) }) {
             return TitleSignal(status: .running, hasActiveSpinner: true)
         }
 
-        // Transitioning from an active spinner title back to a plain static title means idle!
+        // Transitioning from an active spinner title back to a plain static title means idle.
         if previouslyHadSpinner {
             return TitleSignal(status: .idle, hasActiveSpinner: false)
         }
@@ -161,22 +280,16 @@ public enum AgentStatusTelemetry {
     public static func classifyNotification(title: String, body: String) -> AgentStatus {
         let combined = "\(title) \(body)".lowercased()
 
-        let waitingKeywords = [
-            "permission", "approve", "approval", "allow", "confirm", "confirmation",
-            "waiting", "needs input", "need your input", "input required",
-            "question", "elicitation", "choose", "select", "prompt", "action required",
-            "paused", "blocked", "error", "failed",
-        ]
-        if waitingKeywords.contains(where: { combined.contains($0) }) {
+        if strongWaitingNotificationPhrases.contains(where: { combined.contains($0) }) {
             return .waitingInput
         }
 
-        let idleKeywords = [
-            "completed", "complete", "finished", "done", "ready", "idle",
-            "turn ended", "turn complete", "task complete",
-        ]
-        if idleKeywords.contains(where: { combined.contains($0) }) {
+        if idleNotificationPhrases.contains(where: { containsWord($0, in: combined) || ($0.contains(" ") && combined.contains($0)) }) {
             return .idle
+        }
+
+        if broadWaitingNotificationPhrases.contains(where: { combined.contains($0) }) {
+            return .waitingInput
         }
 
         // Uncategorized desktop notification from an agent defaults to needing attention.
@@ -185,40 +298,37 @@ public enum AgentStatusTelemetry {
 
     // MARK: - 4. Visible Terminal Screen Tail Classification (Fallback without Hooks / OSC 9;4)
 
-    /// Classifies the bottom lines of an active Coding Agent's visible terminal screen
-    /// when neither Hooks nor OSC 9;4 own the session state.
+    /// Classifies the bottom TUI prompt/footer zone of an active Coding Agent's visible terminal
+    /// screen when neither Hooks nor OSC 9;4 own the session state.
     ///
-    /// Priority order:
-    /// 1. Explicit permission / approval / trust / interactive choice prompts -> `.waitingInput`
-    /// 2. Explicit active working / thinking / interruptible turn cues -> `.running`
-    /// 3. Clean idle prompt without working cues -> `.idle`
-    /// 4. Ambiguous screen -> `nil` (preserve current status)
+    /// Anchors tightly to the bottom 6 meaningful (non-border) lines so assistant prose,
+    /// code blocks, or stale output higher up on screen cannot trigger false transitions.
     public static func classifyScreenTail(_ screenTail: String, agentKind: AgentKind) -> AgentStatus? {
         guard agentKind != .shell else { return nil }
 
-        let lines = screenTail
+        let meaningfulLines = screenTail
             .replacingOccurrences(of: "\r\n", with: "\n")
             .split(whereSeparator: \.isNewline)
             .map { String($0).trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
+            .filter { !$0.trimmingCharacters(in: StringSanitizers.boxDrawingAndWhitespace).isEmpty }
 
-        guard !lines.isEmpty else { return nil }
+        guard !meaningfulLines.isEmpty else { return nil }
 
-        let recentLines = Array(lines.suffix(16))
-        let joinedLower = recentLines.joined(separator: "\n").lowercased()
+        let bottomZone = Array(meaningfulLines.suffix(6))
+        let bottomZoneLower = bottomZone.joined(separator: "\n").lowercased()
 
         // 1. Waiting for user approval / permission / folder trust / interactive choice.
-        if matchesWaitingForInputPrompt(recentLines: recentLines, joinedLower: joinedLower) {
+        if matchesWaitingForInputPrompt(bottomZone: bottomZone, bottomZoneLower: bottomZoneLower) {
             return .waitingInput
         }
 
         // 2. Actively working / thinking / executing tools.
-        if matchesWorkingCue(recentLines: recentLines, joinedLower: joinedLower) {
+        if matchesWorkingCue(bottomZone: bottomZone, bottomZoneLower: bottomZoneLower) {
             return .running
         }
 
         // 3. Clean idle prompt visible at bottom of TUI.
-        if matchesIdlePrompt(recentLines: recentLines, joinedLower: joinedLower) {
+        if matchesIdlePrompt(bottomZone: bottomZone, bottomZoneLower: bottomZoneLower) {
             return .idle
         }
 
@@ -228,104 +338,58 @@ public enum AgentStatusTelemetry {
     /// Returns `true` if the user's submitted command inside an agent TUI exits the agent
     /// (e.g. `/exit`, `/quit`, `exit`, `quit`) rather than starting a model turn.
     public static func isExitCommand(_ input: String) -> Bool {
-        let normalized = input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return normalized == "/exit"
-            || normalized == "/quit"
-            || normalized == "exit"
-            || normalized == "quit"
-            || normalized == ":q"
+        exitCommands.contains(input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }
 
     // MARK: - Private Screen Heuristics
 
-    private static func matchesWaitingForInputPrompt(recentLines: [String], joinedLower: String) -> Bool {
-        let strongWaitingPhrases = [
-            "do you want to proceed",
-            "do you want to allow",
-            "do you want to run",
-            "do you want to make this edit",
-            "do you want to create",
-            "do you want to delete",
-            "do you trust the files in this folder",
-            "trust this folder",
-            "yes, allow",
-            "allow once",
-            "allow for this session",
-            "allow always",
-            "always allow",
-            "approve this",
-            "approve command",
-            "approve tool",
-            "requires approval",
-            "permission requested",
-            "waiting for confirmation",
-            "waiting for your input",
-            "waiting for input",
-            "esc to cancel",
-            "enter to confirm",
-            "enter to select",
-            "press y to",
-            "[y/n]",
-            "(y/n)",
-            "[yes/no]",
-        ]
-        if strongWaitingPhrases.contains(where: { joinedLower.contains($0) }) {
+    private static func matchesWaitingForInputPrompt(
+        bottomZone: [String],
+        bottomZoneLower: String
+    ) -> Bool {
+        if strongWaitingScreenPhrases.contains(where: { bottomZoneLower.contains($0) }) {
             return true
         }
 
-        // Numbered interactive selector list (e.g. `❯ 1. Yes` / `1. Allow` + `2. No` / `Deny`).
-        let hasYesOption = recentLines.contains { line in
-            let l = line.lowercased()
-            return (l.contains("1.") || l.hasPrefix("❯") || l.hasPrefix("›"))
-                && (l.contains("yes") || l.contains("allow") || l.contains("approve") || l.contains("accept"))
-        }
-        let hasNoOption = recentLines.contains { line in
-            let l = line.lowercased()
-            return (l.contains("2.") || l.contains("3."))
-                && (l.contains("no") || l.contains("deny") || l.contains("reject") || l.contains("cancel"))
+        // Numbered interactive selector list anchored in the bottom TUI zone
+        // (e.g. `❯ 1. Yes` / `1. Allow` + `2. No` / `3. Deny`), using strict word-boundary
+        // matching so words like `"node"`, `"not"`, `"none"`, or `"cannot"` never false-match `"no"`.
+        var hasYesOption = false
+        var hasNoOption = false
+
+        for line in bottomZone {
+            let trimmed = stripSelectorLead(line).lowercased()
+            if trimmed.hasPrefix("1.") || trimmed.hasPrefix("1)") {
+                if yesOptionWords.contains(where: { containsWord($0, in: trimmed) }) {
+                    hasYesOption = true
+                }
+            } else if trimmed.hasPrefix("2.") || trimmed.hasPrefix("3.")
+                || trimmed.hasPrefix("2)") || trimmed.hasPrefix("3)")
+            {
+                if noOptionWords.contains(where: { containsWord($0, in: trimmed) }) {
+                    hasNoOption = true
+                }
+            }
         }
         return hasYesOption && hasNoOption
     }
 
-    private static func matchesWorkingCue(recentLines: [String], joinedLower: String) -> Bool {
-        let workingFooterPhrases = [
-            "esc to interrupt",
-            "escape to interrupt",
-            "ctrl+c to interrupt",
-            "ctrl+c to cancel",
-            "ctrl-c to interrupt",
-            "ctrl-c to cancel",
-            "press esc to stop",
-            "press esc to cancel",
-            "working...",
-            "working…",
-            "thinking...",
-            "thinking…",
-            "generating...",
-            "generating…",
-            "streaming...",
-            "streaming…",
-            "compacting...",
-            "compacting…",
-            "planning...",
-            "planning…",
-            "running tool",
-            "executing tool",
-            "tool running",
-        ]
-        if workingFooterPhrases.contains(where: { joinedLower.contains($0) }) {
+    private static func matchesWorkingCue(
+        bottomZone: [String],
+        bottomZoneLower: String
+    ) -> Bool {
+        if workingFooterPhrases.contains(where: { bottomZoneLower.contains($0) }) {
             return true
         }
 
-        // Active braille/unicode spinner glyph at start of any of the bottom 8 lines.
-        for line in recentLines.suffix(8) {
-            let trimmed = line.trimmingCharacters(in: CharacterSet(charactersIn: "│┃ "))
+        for line in bottomZone {
+            let trimmed = line.trimmingCharacters(in: boxBorderTrimSet)
             if let first = trimmed.unicodeScalars.first, spinnerScalars.contains(first) {
                 return true
             }
-            // Claude Code / Agy animated activity lines with elapsed timer, e.g. `✻ Crafting… (12s · ...)`
+            // Claude Code / Agy animated activity lines with ellipsis, e.g. `✻ Crafting… (12s · ...)`
             if let first = trimmed.unicodeScalars.first,
-               "✢✶✻✽✳·".unicodeScalars.contains(first),
+               activityPulseScalars.contains(first),
                (trimmed.contains("…") || trimmed.contains("..."))
             {
                 return true
@@ -334,27 +398,17 @@ public enum AgentStatusTelemetry {
         return false
     }
 
-    private static func matchesIdlePrompt(recentLines: [String], joinedLower: String) -> Bool {
-        // Explicit idle hint lines rendered by Claude / Agy / Pi / Codex input bars.
-        let idleFooterHints = [
-            "? for shortcuts",
-            "for shortcuts",
-            "send a message",
-            "ask anything",
-            "type a message",
-            "type your message",
-            "try \"",
-            "shift+tab to cycle",
-            "ctrl+c to exit",
-            "ctrl+d to exit",
-        ]
-        if idleFooterHints.contains(where: { joinedLower.contains($0) }) {
+    private static func matchesIdlePrompt(
+        bottomZone: [String],
+        bottomZoneLower: String
+    ) -> Bool {
+        if idleFooterHints.contains(where: { bottomZoneLower.contains($0) }) {
             return true
         }
 
-        // Visible prompt chevron near the bottom of the screen (`❯`, `›`, `> `).
-        for line in recentLines.suffix(6) {
-            let stripped = line.trimmingCharacters(in: CharacterSet(charactersIn: "─━═┄┈┌┐└┘├┤┬┴┼╭╮╰╯│┃ "))
+        // Visible prompt chevron in the very bottom 4 meaningful lines (`❯`, `›`, `> `).
+        for line in bottomZone.suffix(4) {
+            let stripped = line.trimmingCharacters(in: StringSanitizers.boxDrawingAndWhitespace)
             if stripped == "❯" || stripped == "›" || stripped == ">"
                 || stripped.hasPrefix("❯ ")
                 || stripped.hasPrefix("› ")
@@ -362,6 +416,41 @@ public enum AgentStatusTelemetry {
             {
                 return true
             }
+        }
+        return false
+    }
+
+    private static func stripSelectorLead(_ line: String) -> String {
+        var stripped = line.trimmingCharacters(in: StringSanitizers.boxDrawingAndWhitespace)
+        if stripped.hasPrefix("❯") || stripped.hasPrefix("›") || stripped.hasPrefix(">") {
+            stripped = String(stripped.dropFirst()).trimmingCharacters(in: .whitespaces)
+        }
+        return stripped
+    }
+
+    private static func containsWord(_ word: String, in lowercasedText: String) -> Bool {
+        var searchStart = lowercasedText.startIndex
+        while let range = lowercasedText.range(of: word, range: searchStart ..< lowercasedText.endIndex) {
+            let beforeOK: Bool
+            if range.lowerBound == lowercasedText.startIndex {
+                beforeOK = true
+            } else {
+                let prev = lowercasedText[lowercasedText.index(before: range.lowerBound)]
+                beforeOK = !prev.isLetter && !prev.isNumber && prev != "_"
+            }
+
+            let afterOK: Bool
+            if range.upperBound == lowercasedText.endIndex {
+                afterOK = true
+            } else {
+                let next = lowercasedText[range.upperBound]
+                afterOK = !next.isLetter && !next.isNumber && next != "_"
+            }
+
+            if beforeOK && afterOK {
+                return true
+            }
+            searchStart = range.upperBound
         }
         return false
     }

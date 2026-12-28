@@ -129,13 +129,13 @@ public struct HookEvent: Equatable, Sendable {
             ?? stringValue(dict["transcriptPath"])
         let cwd = stringValue(dict["cwd"])
             ?? (dict["workspacePaths"] as? [String])?.first.flatMap { stringValue($0) }
-        let pid = intValue(dict["pid"]).flatMap { $0 > 0 ? pid_t($0) : nil }
+        let pid = intValue(dict["pid"]).flatMap { $0 > 0 ? pid_t(exactly: $0) : nil }
         let prompt = stringValue(dict["prompt"])
             ?? stringValue(dict["lastUserInput"])
         let notificationTitle = stringValue(dict["title"])
         let notificationMessage = stringValue(dict["message"])
 
-        var agent = stringValue(dict["agent"]).flatMap(parseAgentKind)
+        var agent = stringValue(dict["agent"]).flatMap(AgentClassifier.parseAgentAlias)
 
         // Resolve event kind with priority:
         // 1. Explicit Mewty `event` field
@@ -188,17 +188,6 @@ public struct HookEvent: Equatable, Sendable {
     }
 
     // MARK: - Mapping Helpers
-
-    private static func parseAgentKind(_ raw: String) -> AgentKind? {
-        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "shell": .shell
-        case "claude", "claude-code", "claude_code": .claude
-        case "codex", "codex-cli": .codex
-        case "pi", "pi-coding-agent": .pi
-        case "agy", "antigravity", "antigravity-cli": .agy
-        default: nil
-        }
-    }
 
     private static func mapMewtyEvent(_ raw: String) -> HookEventKind? {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
@@ -307,9 +296,18 @@ public struct HookEvent: Equatable, Sendable {
     }
 
     private static func intValue(_ raw: Any?) -> Int? {
+        guard let raw else { return nil }
+        if let num = raw as? NSNumber {
+            // Guard against CFBoolean bridged as NSNumber so JSON true/false never decode as 1/0.
+            if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                return nil
+            }
+            return num.intValue
+        }
         if let num = raw as? Int { return num }
-        if let num = raw as? NSNumber { return num.intValue }
-        if let str = raw as? String { return Int(str) }
+        if let str = raw as? String {
+            return Int(str.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
         return nil
     }
 }
