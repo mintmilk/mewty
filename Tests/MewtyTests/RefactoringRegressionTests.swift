@@ -722,4 +722,329 @@ struct RefactoringRegressionTests {
         )
         #expect(discovered == nil)
     }
+
+    // MARK: - 6. Status Semaphore (Yellow Breathing / Green Done / Red Intervention) & Agents Settings Redesign
+
+    @Test("Status dots use yellow slow breathing for running, green for completed, and red for intervention")
+    @MainActor
+    func statusSemaphoreColorsAndBreathingAnimation() {
+        let theme = ThemeManager.fallbackOneDark
+
+        // 1. Theme semantic mapping
+        #expect(theme.statusRunning == theme.warning)
+        #expect(theme.statusIdle == theme.success)
+        #expect(theme.statusWaiting == theme.danger)
+
+        #expect(theme.dotColor(for: .running).hexRGB == theme.warning.hexRGB)
+        #expect(theme.dotColor(for: .idle).hexRGB == theme.success.hexRGB)
+        #expect(theme.dotColor(for: .waitingInput).hexRGB == theme.danger.hexRGB)
+
+        // Plain idle shell stays quiet neutral gray while completed coding agents render green.
+        #expect(theme.dotColor(for: .idle, agentKind: .shell).hexRGB == theme.tertiary.hexRGB)
+        #expect(theme.dotColor(for: .idle, agentKind: .claude).hexRGB == theme.success.hexRGB)
+
+        // Subagent dot colors: working = yellow, completed = green, waiting/error = red.
+        let runningSub = SubagentNode(id: "s1", name: "Explore", status: .running, isFinished: false)
+        let doneSub = SubagentNode(id: "s2", name: "Explore", status: .idle, isFinished: true)
+        let waitingSub = SubagentNode(id: "s3", name: "Explore", status: .waitingInput, isFinished: false)
+        let errorSub = SubagentNode(id: "s4", name: "Explore", status: .idle, isFinished: true, isError: true)
+        #expect(theme.subagentDotColor(for: runningSub).hexRGB == theme.warning.hexRGB)
+        #expect(theme.subagentDotColor(for: doneSub).hexRGB == theme.success.hexRGB)
+        #expect(theme.subagentDotColor(for: waitingSub).hexRGB == theme.danger.hexRGB)
+        #expect(theme.subagentDotColor(for: errorSub).hexRGB == theme.danger.hexRGB)
+
+        // 2. StatusDotView slow breathing lifecycle
+        let dot = StatusDotView(diameter: 6)
+        dot.configure(status: .running, theme: theme, indicatorStyle: .glowDot, agentKind: .claude)
+        #expect(dot.isBreathing == true)
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let anim = dot.layer?.animation(forKey: StatusDotView.breathingAnimationKey)
+            #expect(anim != nil)
+            #expect(anim?.duration == StatusDotView.breathingHalfCycleDuration)
+            #expect(anim?.autoreverses == true)
+        }
+
+        // Transitioning to completed (.idle) stops breathing and removes animation cleanly.
+        dot.configure(status: .idle, theme: theme, indicatorStyle: .glowDot, agentKind: .claude)
+        #expect(dot.isBreathing == false)
+        #expect(dot.layer?.animation(forKey: StatusDotView.breathingAnimationKey) == nil)
+
+        // Transitioning to intervention (.waitingInput) stays crisp static red (non-breathing).
+        dot.configure(status: .waitingInput, theme: theme, indicatorStyle: .glowDot, agentKind: .claude)
+        #expect(dot.isBreathing == false)
+        #expect(dot.layer?.animation(forKey: StatusDotView.breathingAnimationKey) == nil)
+
+        // Subagent active running breathes; finished subagent stops breathing.
+        dot.configure(subagent: runningSub, theme: theme, indicatorStyle: .glowDot)
+        #expect(dot.isBreathing == true)
+        dot.configure(subagent: doneSub, theme: theme, indicatorStyle: .glowDot)
+        #expect(dot.isBreathing == false)
+        #expect(dot.layer?.animation(forKey: StatusDotView.breathingAnimationKey) == nil)
+    }
+
+    @Test("Agents Settings page unifies all 4 coding agents without duplicate metric cards, and General omits duplicate editor setting")
+    @MainActor
+    func agentsSettingsRedesignAndDeduplication() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mewty-agents-ui-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let fakeBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeBin, withIntermediateDirectories: true)
+        let fakeCodex = fakeBin.appendingPathComponent("codex")
+        try "#!/bin/sh\nexit 0\n".write(to: fakeCodex, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCodex.path)
+
+        let located = HookBinaryLocator.locateCLI(
+            named: "codex",
+            environment: ["PATH": fakeBin.path],
+            homeDirectory: tempDir
+        )
+        #expect(located == fakeCodex.path)
+
+        var vals = MewtySettingsValues()
+        vals.claudeConfigDir = tempDir.appendingPathComponent("custom-claude").path
+        vals.codexHomeDir = tempDir.appendingPathComponent("custom-codex").path
+        let snapshots = AgentIntegrationDescriptor.inspectAll(
+            settings: vals,
+            homeDirectory: tempDir,
+            hookBinaryPath: "/usr/local/bin/mewty-hook",
+            cliLocator: { $0 == "codex" ? fakeCodex.path : nil }
+        )
+        #expect(snapshots.map(\.agentKind) == [.claude, .codex, .pi, .agy])
+        #expect(snapshots.first(where: { $0.agentKind == .codex })?.isCLIInstalled == true)
+        #expect(snapshots.first(where: { $0.agentKind == .codex })?.statusBadgeText == "Auto")
+        #expect(snapshots.first(where: { $0.agentKind == .claude })?.configDirectoryPath == PathUtils.normalize(vals.claudeConfigDir))
+
+        let settingsFile = tempDir.appendingPathComponent("settings.json")
+        let settingsStore = MewtySettings(configFileURL: settingsFile)
+        let controller = SettingsWindowController(tabStore: nil, settings: settingsStore)
+
+        func collectLabels(_ view: NSView) -> [String] {
+            var res: [String] = []
+            if let tf = view as? NSTextField { res.append(tf.stringValue) }
+            for child in view.subviews { res.append(contentsOf: collectLabels(child)) }
+            return res
+        }
+
+        // Agents page: shows all 4 agents cleanly under Integrations, no raw env-var titles or duplicate metric card.
+        controller.selectSection(.agents)
+        let agentsLabels = collectLabels(try #require(controller.window?.contentView))
+        #expect(agentsLabels.contains("Claude Code"))
+        #expect(agentsLabels.contains("Codex"))
+        #expect(agentsLabels.contains("Pi"))
+        #expect(agentsLabels.contains("Agy"))
+        #expect(agentsLabels.contains("Claude Config Directory"))
+        #expect(agentsLabels.contains("Codex Home Directory"))
+        #expect(!agentsLabels.contains("CLAUDE_CONFIG_DIR"))
+        #expect(!agentsLabels.contains("CODEX_HOME"))
+        #expect(!agentsLabels.contains("Local Event Socket"))
+
+        // General page: no longer duplicates "Open With App" (owned by Editor -> Preferred Editor).
+        controller.selectSection(.general)
+        let generalLabels = collectLabels(try #require(controller.window?.contentView))
+        #expect(!generalLabels.contains("Open With App"))
+
+        // Starter recipe helper creates a canonical 2-tab Agent + Shell workspace.
+        let starter = MewtyRecipe.agentShellStarter(agent: .codex, workingDirectory: "/tmp/proj")
+        #expect(starter.tabs.count == 2)
+        #expect(starter.tabs[0].resolvedAgentKind == .codex)
+        #expect(starter.tabs[1].resolvedAgentKind == .shell)
+    }
+
+    @Test("Clicking a CapsuleButton resigns active TextInputView focus so pending edits commit before action runs")
+    @MainActor
+    func hoverTrackingButtonCommitsActiveTextInputBeforeAction() throws {
+        let palette = SurfacePalette(theme: ThemeManager.fallbackOneDark)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 180),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 180))
+        window.contentView = content
+
+        var committedValue = "initial"
+        let input = TextInputView(value: "initial", placeholder: "path", palette: palette) { value in
+            committedValue = value
+        }
+        input.frame = NSRect(x: 20, y: 80, width: 180, height: 30)
+        content.addSubview(input)
+
+        var valueObservedInClick: String?
+        let button = CapsuleButton(title: "Apply", palette: palette, style: .accent)
+        button.frame = NSRect(x: 220, y: 80, width: 100, height: 30)
+        button.onClick = {
+            valueObservedInClick = committedValue
+        }
+        content.addSubview(button)
+
+        // Focus the inner NSTextField and simulate typing a new value without pressing Return.
+        let textField = try #require(input.subviews.compactMap { $0 as? NSTextField }.first)
+        window.makeFirstResponder(textField)
+        if let editor = window.firstResponder as? NSTextView {
+            editor.string = "/custom/claude"
+        } else {
+            textField.stringValue = "/custom/claude"
+        }
+
+        // Click the CapsuleButton directly; mouseDown must resign the field editor first!
+        let clickPoint = button.convert(NSPoint(x: 50, y: 15), to: nil)
+        let downEvent = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: clickPoint,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        ))
+        let upEvent = try #require(NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: clickPoint,
+            modifierFlags: [],
+            timestamp: 0.05,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 2,
+            clickCount: 1,
+            pressure: 0
+        ))
+
+        button.mouseDown(with: downEvent)
+        button.mouseUp(with: upEvent)
+
+        #expect(committedValue == "/custom/claude")
+        #expect(valueObservedInClick == "/custom/claude")
+    }
+
+    @Test("Settings Agents edits update in place without detaching buttons, TextInputView dirty-checks & reverts on Esc, and windowWillClose commits")
+    @MainActor
+    func settingsInteractionHardeningEndToEnd() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mewty-settings-ux-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let customClaudeDir = tempDir.appendingPathComponent("claude-custom", isDirectory: true)
+        try FileManager.default.createDirectory(at: customClaudeDir, withIntermediateDirectories: true)
+
+        let settingsFile = tempDir.appendingPathComponent("settings.json")
+        let settingsStore = MewtySettings(configFileURL: settingsFile)
+        let controller = SettingsWindowController(tabStore: nil, settings: settingsStore)
+        controller.selectSection(.agents)
+        let win = try #require(controller.window)
+        let contentView = try #require(win.contentView)
+        win.layoutIfNeeded()
+
+        // 1. Clicking the already-selected sidebar section preserves mounted views (no teardown/scroll loss).
+        let firstBinder = try #require(controller.agentsSectionBinder)
+        controller.selectSection(.agents)
+        #expect(controller.agentsSectionBinder === firstBinder)
+
+        // 2. Editing Claude Config Directory updates the Claude row IN PLACE without detaching the Install Hooks button!
+        func findViews<T: NSView>(of type: T.Type, in root: NSView) -> [T] {
+            var out: [T] = []
+            if let match = root as? T { out.append(match) }
+            for child in root.subviews { out.append(contentsOf: findViews(of: type, in: child)) }
+            return out
+        }
+
+        let inputs = findViews(of: TextInputView.self, in: contentView)
+        let claudeInput = try #require(inputs.first { $0.textField.accessibilityLabel() == "Claude Config Directory" })
+        let hookButton = try #require(findViews(of: CapsuleButton.self, in: contentView).first)
+
+        // Focus Claude Config Directory and edit WITHOUT pressing Return.
+        win.makeFirstResponder(claudeInput.textField)
+        if let editor = win.firstResponder as? NSTextView {
+            editor.string = customClaudeDir.path
+        } else {
+            claudeInput.textField.stringValue = customClaudeDir.path
+        }
+
+        // Pressing mouseDown on Install Hooks must commit Claude Config Directory IN PLACE
+        // while keeping `hookButton` attached to the window so mouseUp executes on the FIRST click!
+        let buttonPoint = hookButton.convert(NSPoint(x: 10, y: 10), to: nil)
+        let downEvent = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: buttonPoint,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: win.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        ))
+        hookButton.mouseDown(with: downEvent)
+
+        #expect(settingsStore.values.claudeConfigDir == customClaudeDir.path)
+        #expect(hookButton.superview != nil)
+        #expect(hookButton.window === win)
+        #expect(controller.agentsSectionBinder === firstBinder)
+
+        // 3. TextInputView dirty-check + Escape revert + windowWillClose commit
+        var commitCount = 0
+        let standaloneWin = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 100),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        standaloneWin.isReleasedWhenClosed = false
+        defer { standaloneWin.close() }
+
+        let input = TextInputView(value: "initial", placeholder: "p", palette: SurfacePalette(theme: ThemeManager.fallbackOneDark)) { _ in
+            commitCount += 1
+        }
+        input.frame = NSRect(x: 10, y: 30, width: 200, height: 30)
+        standaloneWin.contentView?.addSubview(input)
+
+        // Focus & blur with unchanged value -> 0 commits
+        standaloneWin.makeFirstResponder(input.textField)
+        standaloneWin.makeFirstResponder(nil)
+        #expect(commitCount == 0)
+
+        // Edit & press Escape (`cancelOperation:`) -> reverts to "initial", 0 commits
+        standaloneWin.makeFirstResponder(input.textField)
+        if let editor = standaloneWin.firstResponder as? NSTextView {
+            editor.string = "discard-me"
+            _ = input.control(input.textField, textView: editor, doCommandBy: #selector(NSResponder.cancelOperation(_:)))
+        }
+        #expect(input.stringValue == "initial")
+        #expect(commitCount == 0)
+
+        // Edit Codex Home Directory and simulate closing Settings window -> windowWillClose commits it!
+        let codexInput = try #require(inputs.first { $0.textField.accessibilityLabel() == "Codex Home Directory" })
+        let customCodexPath = tempDir.appendingPathComponent("codex-custom").path
+        win.makeFirstResponder(codexInput.textField)
+        if let editor = win.firstResponder as? NSTextView {
+            editor.string = customCodexPath
+        } else {
+            codexInput.textField.stringValue = customCodexPath
+        }
+        controller.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: win))
+        #expect(settingsStore.values.codexHomeDir == customCodexPath)
+
+        // 4. SegmentedPillControl skips redundant notifications when re-selecting the active index
+        var segmentCallbacks = 0
+        let seg = SegmentedPillControl(
+            titles: ["One", "Two"],
+            selectedIndex: 0,
+            palette: SurfacePalette(theme: ThemeManager.fallbackOneDark)
+        ) { _ in
+            segmentCallbacks += 1
+        }
+        seg.select(index: 0, notify: true)
+        #expect(segmentCallbacks == 0)
+        seg.select(index: 1, notify: true)
+        #expect(segmentCallbacks == 1)
+    }
 }

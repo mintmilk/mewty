@@ -120,14 +120,17 @@ mewty/
 │   ├── MewtyHook/                     # mewty-hook，向本地 Unix Socket 转发 Agent 事件
 │   └── MewtyCore/
 │       ├── Autocomplete/              # 补全、路径匹配与命令历史
+│       ├── Commands/                  # QuickSwitcherEngine 命令面板引擎
 │       ├── Discovery/                 # 进程检测、Agent 状态与对话记录
 │       ├── Ghostty/                   # 共享终端控制器、配置和 MewtyTerminalView
-│       ├── Hooks/                     # HookEvent、HookSocketServer
-│       ├── Settings/                  # MewtySettings、配方与 Claude Hook 安装
-│       ├── Subagents/                 # 日志增量监听、适配器与任务树
-│       ├── Tabs/                      # TabStore、TerminalSession、TabModels
-│       ├── Theme/                     # MewtyTheme、主题解析和切换
-│       └── UI/                        # 主窗口、侧栏、设置与命令面板
+│       ├── Hooks/                     # HookEvent、HookSocketServer、HookBinaryLocator
+│       ├── IO/                        # kqueue 文件/目录增量监听原语（VnodeMonitor、LogTailWatcher）
+│       ├── Settings/                  # MewtySettings、AgentIntegrationDescriptor、配方与 Claude Hook 安装
+│       ├── Subagents/                 # 各 Agent 日志适配器与 Subagent 任务树
+│       ├── Support/                   # 日期解析、键码、路径与文本清洗公共工具
+│       ├── Tabs/                      # TabStore、TerminalSession、状态机与子控制器
+│       ├── Theme/                     # MewtyTheme、TOML/主题解析和切换
+│       └── UI/                        # 主窗口、侧栏、DesignSystem、Details 与 Settings
 └── Tests/
     └── MewtyTests/
 ```
@@ -178,9 +181,9 @@ flowchart LR
 ### 4.2 核心领域模型（精简）
 
 - **`AgentStatus`（3 态指示点）**：
-  - `.idle`：静默灰点（Shell 空闲 / Agent 回合结束）
-  - `.running`：柔和绿点（Agent 思考或工具执行中）
-  - `.waitingInput`：琥珀点（权限确认 / 等待用户输入）
+  - `.running`：黄色缓慢呼吸（Agent / Subagent 正在工作）
+  - `.idle`：绿色（Agent / Subagent 已完成；纯 Shell 空闲保持静默灰点）
+  - `.waitingInput`：红色（需要用户干预 / 权限确认 / Subagent 出错）
 - **状态融合优先级（避免抖动与冲突）**：
   1. **强信号（Hook Socket）**：直接驱动 `.running` / `.waitingInput` / `.idle` 与 Subagent 增删，并直接提供 `session_id` / `transcript_path`。
   2. **中信号（JSONL 增量 Tail）**：当 Agent 未配置 Hook（或需补充 Subagent 实时任务描述）时，解析增量日志中的工具调用 / Subagent 派生 / 回合结束。
