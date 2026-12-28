@@ -307,19 +307,18 @@ public enum PromptTranscriptReader {
     }
 }
 
-/// Zero-polling incremental JSONL watcher using `DispatchSourceFileSystemObject` (`kqueue EVFILT_VNODE`).
-/// Maintains only a `UInt64` byte offset and partial-line buffer; releases fd immediately on stop.
+/// Zero-polling incremental JSONL prompt watcher backed by `LogTailWatcher` (`kqueue EVFILT_VNODE`).
+/// Maintains only a `UInt64` byte offset and partial-line buffer; releases fd deterministically on stop.
 @MainActor
 public final class TranscriptPromptWatcher {
     public private(set) var watchedPath: String?
 
-    private let ioQueue = DispatchQueue(label: "dev.wisp.transcript.watcher", qos: .utility)
-    private var transport: WatcherTransport?
+    private var tailWatcher: LogTailWatcher?
 
     public init() {}
 
     deinit {
-        transport?.stop()
+        tailWatcher?.stop()
     }
 
     public func watch(
@@ -327,167 +326,28 @@ public final class TranscriptPromptWatcher {
         agentKind: AgentKind,
         onPrompts: @escaping @MainActor ([PromptHistoryEntry]) -> Void
     ) {
-        if watchedPath == path, transport != nil {
+        if watchedPath == path, tailWatcher != nil {
             return
         }
         stop()
         watchedPath = path
 
-        let transport = WatcherTransport(
-            path: path,
-            agentKind: agentKind,
-            ioQueue: ioQueue
-        ) { entries in
+        let watcher = LogTailWatcher(path: path) { batch in
+            let entries = batch.lines.compactMap {
+                PromptTranscriptReader.extractPrompt(fromJSONLLine: $0, agentKind: agentKind)
+            }
+            guard !entries.isEmpty else { return }
             Task { @MainActor in
                 onPrompts(entries)
             }
         }
-        self.transport = transport
-        transport.start()
+        self.tailWatcher = watcher
+        watcher.start()
     }
 
     public func stop() {
         watchedPath = nil
-        transport?.stop()
-        transport = nil
-    }
-}
-
-private final class WatcherTransport: @unchecked Sendable {
-    private static let initialTailMaxBytes: UInt64 = 2 * 1024 * 1024
-
-    private let path: String
-    private let agentKind: AgentKind
-    private let ioQueue: DispatchQueue
-    private let onEntries: @Sendable ([PromptHistoryEntry]) -> Void
-
-    private var source: (any DispatchSourceFileSystemObject)?
-    private var offset: UInt64 = 0
-    private var partialLineBuffer = Data()
-    private var stopped = false
-
-    init(
-        path: String,
-        agentKind: AgentKind,
-        ioQueue: DispatchQueue,
-        onEntries: @escaping @Sendable ([PromptHistoryEntry]) -> Void
-    ) {
-        self.path = path
-        self.agentKind = agentKind
-        self.ioQueue = ioQueue
-        self.onEntries = onEntries
-    }
-
-    func start() {
-        ioQueue.async { [weak self] in
-            self?.attachAndReadInitial()
-        }
-    }
-
-    func stop() {
-        ioQueue.sync {
-            guard !self.stopped else { return }
-            self.stopped = true
-            if let src = self.source {
-                self.source = nil
-                src.cancel()
-            }
-        }
-    }
-
-    private func attachAndReadInitial() {
-        guard !stopped else { return }
-        let fd = Darwin.open(path, O_EVTONLY)
-        guard fd >= 0 else { return }
-
-        // Read existing prompts bounded to the tail window so huge historical transcripts stay fast.
-        readIncremental(initial: true)
-
-        let vnodeSource = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd,
-            eventMask: [.extend, .write, .delete, .rename],
-            queue: ioQueue
-        )
-        vnodeSource.setEventHandler { [weak self, weak vnodeSource] in
-            guard let self, !self.stopped else { return }
-            let flags = vnodeSource?.data ?? []
-            self.readIncremental(initial: false)
-            if flags.contains(.delete) || flags.contains(.rename) {
-                self.reattachAfterRotation()
-            }
-        }
-        vnodeSource.setCancelHandler {
-            Darwin.close(fd)
-        }
-        source = vnodeSource
-        vnodeSource.resume()
-    }
-
-    private func reattachAfterRotation() {
-        if let src = source {
-            source = nil
-            src.cancel()
-        }
-        offset = 0
-        partialLineBuffer.removeAll(keepingCapacity: false)
-        ioQueue.asyncAfter(deadline: .now() + .milliseconds(150)) { [weak self] in
-            self?.attachAndReadInitial()
-        }
-    }
-
-    private func readIncremental(initial: Bool) {
-        guard !stopped else { return }
-        guard let handle = FileHandle(forReadingAtPath: path) else { return }
-        defer { try? handle.close() }
-
-        let fileSize = (try? handle.seekToEnd()) ?? 0
-        if fileSize < offset {
-            // File was truncated/rewritten.
-            offset = 0
-            partialLineBuffer.removeAll(keepingCapacity: false)
-        }
-
-        if initial && fileSize > Self.initialTailMaxBytes {
-            offset = fileSize - Self.initialTailMaxBytes
-        }
-
-        guard fileSize > offset else { return }
-        do {
-            try handle.seek(toOffset: offset)
-            guard let chunk = try handle.readToEnd(), !chunk.isEmpty else { return }
-            offset += UInt64(chunk.count)
-
-            var combined = partialLineBuffer
-            if initial && offset > UInt64(chunk.count) {
-                // Skip partial first line when seeking into the middle of a large file.
-                if let firstNL = chunk.firstIndex(of: 0x0A) {
-                    combined.append(chunk[chunk.index(after: firstNL)...])
-                } else {
-                    return
-                }
-            } else {
-                combined.append(chunk)
-            }
-
-            var entries: [PromptHistoryEntry] = []
-            let newline: UInt8 = 0x0A
-            var start = combined.startIndex
-            while let nlIndex = combined[start...].firstIndex(of: newline) {
-                let lineData = combined[start ..< nlIndex]
-                start = combined.index(after: nlIndex)
-                if !lineData.isEmpty,
-                   let lineStr = String(data: Data(lineData), encoding: .utf8),
-                   let entry = PromptTranscriptReader.extractPrompt(fromJSONLLine: lineStr, agentKind: agentKind) {
-                    entries.append(entry)
-                }
-            }
-            partialLineBuffer = start < combined.endIndex ? Data(combined[start...]) : Data()
-
-            if !entries.isEmpty {
-                onEntries(entries)
-            }
-        } catch {
-            return
-        }
+        tailWatcher?.stop()
+        tailWatcher = nil
     }
 }

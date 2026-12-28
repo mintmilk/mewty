@@ -48,7 +48,7 @@ public enum AgentClassifier {
     ]
 
     private static let ignoredHelpers: Set<String> = [
-        "wisp", "wisp-hook",
+        "mewty", "wisp", "wisp-hook",
     ]
 
     /// Runtime flags that consume the immediately following argument token.
@@ -66,7 +66,7 @@ public enum AgentClassifier {
         let arg0Basename = normalizedBasename(process.arguments.first)
         let commName = process.processName.map { stripLoginDash($0).lowercased() }
 
-        // Never misclassify Wisp's own binaries or hook helper.
+        // Never misclassify Mewty's own binaries or hook helper.
         if let execBasename, ignoredHelpers.contains(execBasename) { return nil }
         if let arg0Basename, ignoredHelpers.contains(arg0Basename) { return nil }
         if let commName, ignoredHelpers.contains(commName) { return nil }

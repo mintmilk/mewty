@@ -14,22 +14,23 @@ esac
 
 cd "$ROOT_DIR"
 
-echo "==> Building Wisp and wisp-hook ($CONFIG)..."
-swift build -c "$CONFIG" --product Wisp
+echo "==> Building Mewty and wisp-hook ($CONFIG)..."
+swift build -c "$CONFIG" --product Mewty
 swift build -c "$CONFIG" --product wisp-hook
 
 BIN_DIR="$(swift build -c "$CONFIG" --show-bin-path)"
-EXECUTABLE="$BIN_DIR/Wisp"
+EXECUTABLE="$BIN_DIR/Mewty"
 HOOK_EXECUTABLE="$BIN_DIR/wisp-hook"
-APP_DIR="$ROOT_DIR/build/Wisp.app"
+APP_DIR="$ROOT_DIR/build/Mewty.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 
 rm -rf "$APP_DIR"
 mkdir -p "$CONTENTS_DIR/MacOS" "$CONTENTS_DIR/Helpers" "$CONTENTS_DIR/Resources"
 
-cp "$EXECUTABLE" "$CONTENTS_DIR/MacOS/Wisp"
+cp "$EXECUTABLE" "$CONTENTS_DIR/MacOS/Mewty"
 cp "$HOOK_EXECUTABLE" "$CONTENTS_DIR/Helpers/wisp-hook"
 cp "$ROOT_DIR/Resources/Info.plist" "$CONTENTS_DIR/Info.plist"
+cp "$ROOT_DIR/Resources/Mewty.icns" "$CONTENTS_DIR/Resources/"
 
 # Copy GhosttyTerminal's bundled shell-integration and terminfo resources so
 # GhosttyRuntimeResources finds them via Bundle.main.resourceURL.

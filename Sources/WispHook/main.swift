@@ -2,9 +2,9 @@ import Darwin
 import Foundation
 
 /// Ultra-lightweight CLI helper (< 3ms startup, zero AppKit/GhosttyKit dependencies)
-/// invoked by Coding Agent hooks to forward JSON status events into Wisp's Unix socket.
+/// invoked by Coding Agent hooks to forward JSON status events into Mewty's Unix socket.
 ///
-/// Always exits 0 on connection errors or when Wisp is not running so external CLI
+/// Always exits 0 on connection errors or when Mewty is not running so external CLI
 /// workflows are never disrupted.
 
 private struct CLIOptions {
@@ -60,8 +60,8 @@ private func printUsage() {
     let usage = """
     Usage: wisp-hook [options] [json-payload]
 
-    Reads an optional JSON hook payload from stdin (Wisp v1, Claude Code, or Codex)
-    and forwards it to Wisp's local Unix socket ($WISP_SOCKET or /tmp/wisp-<uid>.sock).
+    Reads an optional JSON hook payload from stdin (Mewty v1, Claude Code, or Codex)
+    and forwards it to Mewty's local Unix socket ($WISP_SOCKET or /tmp/wisp-<uid>.sock).
 
     Options:
       -e, --event <name>          Event: running | waiting_input | idle | subagent_start | subagent_stop | session_end

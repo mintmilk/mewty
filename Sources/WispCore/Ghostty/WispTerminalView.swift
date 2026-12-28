@@ -32,6 +32,10 @@ public final class WispTerminalView: AppTerminalView {
 
     public override init(frame: NSRect) {
         super.init(frame: frame)
+        if let metal = layer as? CAMetalLayer {
+            // Double-buffering saves ~10MB IOSurface memory per surface vs macOS's 3-drawable default.
+            metal.maximumDrawableCount = 2
+        }
     }
 
     public override func keyDown(with event: NSEvent) {

@@ -234,7 +234,7 @@ public struct WispSettingsValues: Codable, Equatable, Sendable {
     public var termValue: String = "xterm-ghostty"
     public var shellIntegration: Bool = true
     public var optionAsAlt: Bool = true
-    public var scrollbackLimitMB: Int = 10
+    public var scrollbackLimitMB: Int = 5
 
     // Controls — Autocomplete (matching Otty screenshot)
     public var acceptSuggestionKey: AcceptSuggestionKey = .tab
@@ -273,7 +273,7 @@ public struct WispSettingsValues: Codable, Equatable, Sendable {
     public var fontSize: Double = 13
     public var fontThicken: Bool = false
     public var cursorStyle: WispCursorStyle = .block
-    public var cursorBlink: Bool = true
+    public var cursorBlink: Bool = false
     public var windowPaddingX: Int = 10
     public var windowPaddingY: Int = 8
     public var backgroundOpacityPercent: Int = 100

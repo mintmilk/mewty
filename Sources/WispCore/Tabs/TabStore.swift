@@ -70,10 +70,11 @@ public final class TabStore {
         }
     }
 
-    /// Number of tabs currently needing user attention (waiting for input or unread alert).
+    /// Number of tabs currently needing user attention (waiting for input, unread alert, or waiting subagent).
     public var attentionCount: Int {
         sessions.reduce(into: 0) { count, session in
-            if session.status == .waitingInput || session.hasUnreadNotification {
+            let hasWaitingSubagent = session.subagents.contains { !$0.isFinished && $0.status == .waitingInput }
+            if session.status == .waitingInput || session.hasUnreadNotification || hasWaitingSubagent {
                 count += 1
             }
         }
@@ -143,7 +144,7 @@ public final class TabStore {
         if shouldPrevent && sleepAssertionActivity == nil {
             sleepAssertionActivity = ProcessInfo.processInfo.beginActivity(
                 options: [.idleSystemSleepDisabled],
-                reason: "Wisp coding agent is processing"
+                reason: "Mewty coding agent is processing"
             )
         } else if !shouldPrevent, let activity = sleepAssertionActivity {
             ProcessInfo.processInfo.endActivity(activity)
@@ -172,10 +173,26 @@ public final class TabStore {
         return target.jumpToPrompt(id: promptID)
     }
 
-    /// 1-based index selection (`⌘1` through `⌘9`).
+    /// 1-based index selection (`1...sessions.count`).
     public func selectTab(atOneBasedIndex index: Int) {
         guard index >= 1, index <= sessions.count else { return }
         selectTab(id: sessions[index - 1].id)
+    }
+
+    /// Selects the last open tab (Ghostty `super+9 = last_tab`).
+    public func selectLastTab() {
+        guard let last = sessions.last else { return }
+        selectTab(id: last.id)
+    }
+
+    /// Ghostty-aligned `⌘1`–`⌘9` tab shortcut handler:
+    /// `1...8` selects the exact 1-based tab slot; `9` jumps to the last tab (`last_tab`).
+    public func selectTabShortcut(slot: Int) {
+        if slot == 9 {
+            selectLastTab()
+        } else {
+            selectTab(atOneBasedIndex: slot)
+        }
     }
 
     public func selectNextTab() {
@@ -196,7 +213,7 @@ public final class TabStore {
         selectTab(id: sessions[prevIndex].id)
     }
 
-    /// Jumps to the next tab currently waiting for user input (`⌘⇧U`).
+    /// Jumps to the next tab currently waiting for user input (or hosting a waiting subagent) (`⌘⇧U`).
     @discardableResult
     public func selectNextWaitingTab() -> Bool {
         guard !sessions.isEmpty else { return false }
@@ -209,7 +226,8 @@ public final class TabStore {
 
         for offset in 0 ..< sessions.count {
             let candidate = sessions[(startIndex + offset) % sessions.count]
-            if candidate.status == .waitingInput {
+            let hasWaitingSubagent = candidate.subagents.contains { !$0.isFinished && $0.status == .waitingInput }
+            if candidate.status == .waitingInput || hasWaitingSubagent {
                 selectTab(id: candidate.id)
                 return true
             }
@@ -243,6 +261,12 @@ public final class TabStore {
         guard let session = sessions.first(where: { $0.id == id }) else { return }
         session.isSubagentTreeExpanded.toggle()
         onChange?()
+    }
+
+    /// Expands or collapses the active tab's subagent tree (`⌘⇧E`).
+    public func toggleActiveSubagentTree() {
+        guard let activeTabID else { return }
+        toggleSubagentTree(for: activeTabID)
     }
 
     public func terminateAll() {

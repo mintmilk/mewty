@@ -1,4 +1,6 @@
-# Wisp — Architecture & Implementation Plan
+# Mewty — Architecture & Implementation Plan
+
+Mewty 沿用原有的 `dev.wisp.terminal` 标识、`~/.config/wisp/` 配置目录、`wisp-hook` 和 `WISP_*` 环境变量，保留现有偏好、历史记录和 Agent 集成。应用入口仍在 `Sources/Wisp/`，运行 `scripts/bundle-app.sh` 后打开 `build/Mewty.app`。
 
 > macOS 原生极简多 Agent 终端（Otty 风格）：纯 Swift + AppKit + `libghostty`，零前端框架、零 Zig 本地编译链、零高频轮询。
 
@@ -6,11 +8,11 @@
 
 ## 1. 环境基线与架构约束
 
-基于本机实测环境与 [spec.md](file:///Users/linyi/Developer/sandbox/Wisp/spec.md) 约束：
+基于本机实测环境与 [spec.md](spec.md) 约束：
 
 | 维度 | 事实 / 约束 | 架构决策 |
 | --- | --- | --- |
-| 编译工具链 | Apple Swift 6.4.2 + CommandLineTools（无 `Xcode.app`，无 `zig`） | **纯 SwiftPM (`Package.swift`)** 构建 + 轻量 `scripts/bundle-app.sh` 组装 `Wisp.app`，零 Xcode 工程与 Zig 依赖 |
+| 编译工具链 | Apple Swift 6.4.2 + CommandLineTools（无 `Xcode.app`，无 `zig`） | **纯 SwiftPM (`Package.swift`)** 构建 + 轻量 `scripts/bundle-app.sh` 组装 `Mewty.app`，零 Xcode 工程与 Zig 依赖 |
 | UI 栈 | 纯原生，AppKit 优先 | 窗口、Chrome、标签栏、快捷键、`⌘K` 面板、终端宿主**全 AppKit**（不引入 WebView，也不为每个 Tab 套 SwiftUI `NSViewRepresentable`） |
 | 权限模式 | 非沙盒（Sandbox Off） | `.exec` 真实登录 Shell/Agent PTY + `libproc` 跨子进程读取路径/CWD + Unix Socket 必需 |
 | 性能红线 | 常驻内存 `< 60MB`，空闲 CPU `≈ 0%` | 单例共享 `TerminalController`；隐藏 Tab 停止 `DisplayLink`；全链路事件驱动（`kqueue` / OSC / Socket），禁止 `ps` 与高频轮询 |
@@ -35,13 +37,13 @@
 
 因此最小构建闭环为：
 1. `Package.swift` 定义两个可执行 Target：
-   - `Wisp`（AppKit GUI 主程序，依赖 `GhosttyTerminal` + `GhosttyKit`）
+   - `Mewty`（AppKit GUI 主程序，依赖 `GhosttyTerminal` + `GhosttyKit`）
    - `wisp-hook`（极小纯 Foundation/Darwin CLI，**不链接** AppKit/GhosttyKit，启动 `< 3ms`，供 Agent Hooks 向 Unix Socket 发事件）
-2. `scripts/bundle-app.sh`：执行 `swift build` → 组装 `build/Wisp.app/Contents/{MacOS/Wisp, Helpers/wisp-hook, Resources/GhosttyKit_GhosttyTerminal.bundle, Info.plist}` → Ad-hoc 签名（无 Sandbox Entitlement），保证正常获焦、菜单栏、`⌘Tab` 与 Shell Integration 生效。
+2. `scripts/bundle-app.sh`：执行 `swift build` → 组装 `build/Mewty.app/Contents/{MacOS/Mewty, Helpers/wisp-hook, Resources/Mewty.icns, Resources/GhosttyKit_GhosttyTerminal.bundle, Info.plist}` → Ad-hoc 签名（无 Sandbox Entitlement），保证正常获焦、菜单栏、`⌘Tab` 与 Shell Integration 生效。
 
 ### 2.3 单实例共享 `TerminalController` + 纯 AppKit 多标签托管
 
-> 与 `0x96f/justty` 的关键差异：`justty` 为每个 Tab 创建一个 `TerminalController`（即每个 Tab 一个 `ghostty_app_t`）并用 SwiftUI `TerminalParkingView` 做离屏停放；Wisp 面向 `< 60MB` 内存目标，做两项精简：
+> 与 `0x96f/justty` 的关键差异：`justty` 为每个 Tab 创建一个 `TerminalController`（即每个 Tab 一个 `ghostty_app_t`）并用 SwiftUI `TerminalParkingView` 做离屏停放；Mewty 面向 `< 60MB` 内存目标，做两项精简：
 
 1. **全局单 `TerminalController`（单 `ghostty_app_t`）**
    - 所有 Tab 的 `AppTerminalView` 共享同一个 `TerminalController` 实例，避免每 Tab 重复持有配置、字形缓存与 runtime。
@@ -53,7 +55,7 @@
          envVars: [
              "WISP_TAB_ID": tab.id.uuidString,
              "WISP_SOCKET": HookSocketServer.socketPath,
-             "TERM_PROGRAM": "Wisp",
+             "TERM_PROGRAM": "Mewty",
              "COLORTERM": "truecolor",
          ],
          command: launchCommand // nil 表示默认登录 Shell，或直启 "claude" / "pi" / ...
@@ -100,13 +102,13 @@
 
 ```text
 Wisp/
-├── Package.swift                      # SwiftPM: WispCore (lib), Wisp (app), wisp-hook (CLI), WispTests
+├── Package.swift                      # SwiftPM: WispCore (lib), Mewty (app), wisp-hook (CLI), WispTests
 ├── spec.md
 ├── ARCHITECTURE.md
 ├── Vendor/
 │   └── libghostty-spm/                # git submodule (pinned tag 2.2.2026122402)
 ├── scripts/
-│   ├── bundle-app.sh                  # swift build -> build/Wisp.app（含 Resources + Info.plist）
+│   ├── bundle-app.sh                  # swift build -> build/Mewty.app（含 Resources + Info.plist）
 │   └── install-hooks.sh               # 可选：为 claude / codex / pi / agy 写入轻量 hook 配置
 ├── Resources/
 │   └── Info.plist                     # Bundle ID、LSMinimumSystemVersion、非沙盒配置
@@ -265,7 +267,7 @@ flowchart LR
   4. `MainWindowController`（`.fullSizeContentView` 透明标题栏）+ `MainMenu`（`⌘T` 新建普通 Tab、`⌘W` 关闭、`⌘⇧[`/`⌘⇧]` 切换、基础退出确认）。
 - **验证标准**：
   - `swift build && ./scripts/bundle-app.sh` 一次通过，无警告错误。
-  - 启动 `build/Wisp.app`：字体/行高（`adjust-cell-height = 20%`）/前景色与原版 Ghostty 一致；可流畅运行 `zsh`、`claude`、`pi`、`agy`；开 3 个 Tab 切换无闪烁、后台 Tab 输出不卡死、关闭 Tab 进程干净退出无僵尸进程。
+  - 启动 `build/Mewty.app`：字体/行高（`adjust-cell-height = 20%`）/前景色与原版 Ghostty 一致；可流畅运行 `zsh`、`claude`、`pi`、`agy`；开 3 个 Tab 切换无闪烁、后台 Tab 输出不卡死、关闭 Tab 进程干净退出无僵尸进程。
 
 ### Phase 2：Otty 极简对话标签栏 + 事件驱动进程/CWD 识别 + Unix Socket Hook
 
@@ -283,7 +285,7 @@ flowchart LR
 - **验证标准**：
   - 在 Tab 中 `cd` 切换目录，标签项目名即时更新；输入 `claude` 或 `pi` 自动识别为对应 Agent。
   - 用 `echo '{"tab_id":"...","event":"waiting_input"}' | wisp-hook` 或真实 Claude Hook 触发，指示点在 `< 20ms` 内切换 `running` / `waiting_input` / `idle`。
-  - 空闲放置 60 秒，`Activity Monitor` / `top` 下 Wisp CPU 占用 `≈ 0.0%`。
+  - 空闲放置 60 秒，`Activity Monitor` / `top` 下 Mewty CPU 占用 `≈ 0.0%`。
 
 ### Phase 3：Subagent 发现（Hooks + kqueue 增量日志）与极简折叠树 UI
 
@@ -296,7 +298,7 @@ flowchart LR
   3. `SubagentTracker`：将 Hook 与 JSONL 增量流归并为稳定的 `TabState.subagents: [SubagentNode]` 树（支持自动折叠已完成项、高亮 `running` / `waiting_input` 子项）。
   4. `TabRailView` 折叠树扩展：在有 Subagent 的 Tab 下方极简缩进展示子项（名称/简短任务 + 3 态点），支持键盘展开/折叠，不遮挡右侧终端区域。
 - **验证标准**：
-  - 在 Wisp 内运行 Claude 派生 Subagent（或通过集成测试向模拟 `.jsonl` 追加事件），折叠树实时出现并更新状态，完成后自动标记完成/收起。
+  - 在 Mewty 内运行 Claude 派生 Subagent（或通过集成测试向模拟 `.jsonl` 追加事件），折叠树实时出现并更新状态，完成后自动标记完成/收起。
   - 验证大 `.jsonl`（> 10MB）增量追加时单次解析 `< 2ms`、内存无增长、关闭 Tab 后 `lsof` 无泄漏 fd。
 
 ### Phase 4：全键盘交互（`⌘1–9`、`⌘K` 面板）与内存/CPU 极致优化

@@ -2,13 +2,13 @@
 import PackageDescription
 
 let package = Package(
-    name: "Wisp",
+    name: "Mewty",
     platforms: [
         .macOS(.v14),
     ],
     products: [
         .library(name: "WispCore", targets: ["WispCore"]),
-        .executable(name: "Wisp", targets: ["Wisp"]),
+        .executable(name: "Mewty", targets: ["Mewty"]),
         .executable(name: "wisp-hook", targets: ["WispHook"]),
     ],
     dependencies: [
@@ -24,7 +24,7 @@ let package = Package(
             path: "Sources/WispCore"
         ),
         .executableTarget(
-            name: "Wisp",
+            name: "Mewty",
             dependencies: [
                 "WispCore",
             ],

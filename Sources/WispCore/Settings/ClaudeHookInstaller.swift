@@ -1,6 +1,6 @@
 import Foundation
 
-/// Inspects and installs/uninstalls idempotent Wisp Claude Code hooks in `~/.claude/settings.json`
+/// Inspects and installs/uninstalls idempotent Mewty Claude Code hooks in `~/.claude/settings.json`
 /// directly from Settings → Agents without requiring users to run shell scripts manually.
 public enum ClaudeHookInstaller {
     private static let managedEvents: [String] = [
@@ -47,7 +47,7 @@ public enum ClaudeHookInstaller {
                 return sibling.path
             }
         }
-        return "/Applications/Wisp.app/Contents/Helpers/wisp-hook"
+        return "/Applications/Mewty.app/Contents/Helpers/wisp-hook"
     }
 
     public static func isInstalled(settingsURL: URL = defaultSettingsURL) -> Bool {

@@ -133,76 +133,6 @@ public struct SettingsPalette: Sendable {
     }
 }
 
-// MARK: - Circular App Emblem Badge (Settings Titlebar)
-
-@MainActor
-final class OttyAppBadgeView: NSView {
-    private var palette: SettingsPalette
-
-    init(palette: SettingsPalette) {
-        self.palette = palette
-        super.init(frame: .zero)
-        translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            widthAnchor.constraint(equalToConstant: 20),
-            heightAnchor.constraint(equalToConstant: 20),
-        ])
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    func applyPalette(_ palette: SettingsPalette) {
-        self.palette = palette
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-
-        let circleRect = bounds.insetBy(dx: 0.75, dy: 0.75)
-        let fill = palette.isDark
-            ? WispColor.white.withAlpha(0.14)
-            : WispColor.black.withAlpha(0.10)
-        let stroke = palette.isDark
-            ? WispColor.white.withAlpha(0.16)
-            : WispColor.black.withAlpha(0.12)
-
-        ctx.setFillColor(fill.cgColor)
-        ctx.fillEllipse(in: circleRect)
-        ctx.setStrokeColor(stroke.cgColor)
-        ctx.setLineWidth(0.75)
-        ctx.strokeEllipse(in: circleRect)
-
-        // Minimal `>_` glyph + subtle accent spark dot
-        let glyphColor = palette.isDark
-            ? WispColor.white.withAlpha(0.82)
-            : WispColor.black.withAlpha(0.72)
-        ctx.setStrokeColor(glyphColor.cgColor)
-        ctx.setLineWidth(1.35)
-        ctx.setLineCap(.round)
-        ctx.setLineJoin(.round)
-
-        // `>` chevron
-        ctx.move(to: CGPoint(x: 6.2, y: 12.6))
-        ctx.addLine(to: CGPoint(x: 9.0, y: 10.0))
-        ctx.addLine(to: CGPoint(x: 6.2, y: 7.4))
-        ctx.strokePath()
-
-        // `_` underscore
-        ctx.move(to: CGPoint(x: 10.4, y: 7.4))
-        ctx.addLine(to: CGPoint(x: 13.6, y: 7.4))
-        ctx.strokePath()
-
-        // Tiny spark dot
-        ctx.setFillColor(palette.accent.withAlpha(0.95).cgColor)
-        ctx.fillEllipse(in: CGRect(x: 12.2, y: 11.4, width: 2.3, height: 2.3))
-    }
-}
-
 // MARK: - Top Scroll Edge Gradient Mask
 
 @MainActor
@@ -1327,7 +1257,7 @@ final class OttyTypographyPreviewView: NSView {
         let cMuted = theme.secondary.nsColor
 
         let line1 = NSMutableAttributedString()
-        line1.append(NSAttributedString(string: "~/Wisp ", attributes: [.font: font, .foregroundColor: cCyan]))
+        line1.append(NSAttributedString(string: "~/Mewty ", attributes: [.font: font, .foregroundColor: cCyan]))
         line1.append(NSAttributedString(string: "main ", attributes: [.font: font, .foregroundColor: cBlue]))
         line1.append(NSAttributedString(string: "❯ ", attributes: [.font: font, .foregroundColor: cGreen]))
         line1.append(NSAttributedString(string: "claude \"refactor settings ui\"", attributes: [.font: font, .foregroundColor: cFg]))

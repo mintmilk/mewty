@@ -27,9 +27,9 @@ enum MainMenu {
     static func make() -> NSMenu {
         let mainMenu = NSMenu()
 
-        // App Menu (`Wisp → Settings… ⌘,` matching Otty)
+        // App Menu (`Mewty → Settings… ⌘,` matching Otty)
         let appItem = NSMenuItem()
-        let appMenu = NSMenu(title: "Wisp")
+        let appMenu = NSMenu(title: "Mewty")
 
         let settingsItem = NSMenuItem(
             title: "Settings…",
@@ -39,8 +39,16 @@ enum MainMenu {
         settingsItem.target = AppMenuActions.shared
         appMenu.addItem(settingsItem)
 
+        let reloadConfigItem = NSMenuItem(
+            title: "Reload Configuration",
+            action: #selector(MainWindowController.reloadConfiguration(_:)),
+            keyEquivalent: ","
+        )
+        reloadConfigItem.keyEquivalentModifierMask = [.command, .shift]
+        appMenu.addItem(reloadConfigItem)
+
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Hide Wisp", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "Hide Mewty", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let hideOthers = NSMenuItem(
             title: "Hide Others",
             action: #selector(NSApplication.hideOtherApplications(_:)),
@@ -49,7 +57,7 @@ enum MainMenu {
         hideOthers.keyEquivalentModifierMask = [.command, .option]
         appMenu.addItem(hideOthers)
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Quit Wisp", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "Quit Mewty", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         mainMenu.addItem(appItem)
 
@@ -58,6 +66,15 @@ enum MainMenu {
         let tabsMenu = NSMenu(title: "Tabs")
         tabsMenu.delegate = AppMenuActions.shared
 
+        let commandPalette = NSMenuItem(
+            title: "Command Palette…",
+            action: #selector(MainWindowController.toggleCommandPalette(_:)),
+            keyEquivalent: "p"
+        )
+        commandPalette.keyEquivalentModifierMask = [.command, .shift]
+        tabsMenu.addItem(commandPalette)
+
+        tabsMenu.addItem(.separator())
         tabsMenu.addItem(withTitle: "New Tab", action: #selector(MainWindowController.newTab(_:)), keyEquivalent: "t")
 
         let defaultAgentName = WispSettings.shared.values.resolvedDefaultAgent.displayName.capitalized
@@ -81,6 +98,15 @@ enum MainMenu {
 
         tabsMenu.addItem(.separator())
         tabsMenu.addItem(withTitle: "Close Tab", action: #selector(MainWindowController.closeActiveTab(_:)), keyEquivalent: "w")
+
+        let closeWindowItem = NSMenuItem(
+            title: "Close Window",
+            action: #selector(MainWindowController.closeCurrentWindow(_:)),
+            keyEquivalent: "w"
+        )
+        closeWindowItem.keyEquivalentModifierMask = [.command, .shift]
+        tabsMenu.addItem(closeWindowItem)
+
         tabsMenu.addItem(.separator())
 
         let prevTab = NSMenuItem(
@@ -108,7 +134,7 @@ enum MainMenu {
         tabsMenu.addItem(nextWaitingTab)
 
         tabsMenu.addItem(.separator())
-        for index in 1 ... 9 {
+        for index in 1 ... 8 {
             let item = NSMenuItem(
                 title: "Tab \(index)",
                 action: #selector(MainWindowController.selectTabByMenuItem(_:)),
@@ -117,9 +143,24 @@ enum MainMenu {
             item.tag = index
             tabsMenu.addItem(item)
         }
+        let lastTabItem = NSMenuItem(
+            title: "Last Tab",
+            action: #selector(MainWindowController.selectTabByMenuItem(_:)),
+            keyEquivalent: "9"
+        )
+        lastTabItem.tag = 9
+        tabsMenu.addItem(lastTabItem)
 
         tabsMenu.addItem(.separator())
         tabsMenu.addItem(withTitle: "Toggle Sidebar", action: #selector(MainWindowController.toggleSidebar(_:)), keyEquivalent: "\\")
+
+        let subagentTreeItem = NSMenuItem(
+            title: "Toggle Subagent Tree",
+            action: #selector(MainWindowController.toggleSubagentTree(_:)),
+            keyEquivalent: "e"
+        )
+        subagentTreeItem.keyEquivalentModifierMask = [.command, .shift]
+        tabsMenu.addItem(subagentTreeItem)
 
         let inboxItem = NSMenuItem(
             title: "Toggle Inbox",
@@ -152,12 +193,18 @@ enum MainMenu {
         tabsItem.submenu = tabsMenu
         mainMenu.addItem(tabsItem)
 
-        // Edit Menu (routes through first responder -> AppTerminalView)
+        // Edit Menu (routes through first responder -> AppTerminalView, matching Ghostty)
         let editItem = NSMenuItem()
         let editMenu = NSMenu(title: "Edit")
         editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         editMenu.addItem(withTitle: "Select All", action: #selector(NSResponder.selectAll(_:)), keyEquivalent: "a")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Clear Screen", action: #selector(MainWindowController.clearScreen(_:)), keyEquivalent: "k")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Increase Font Size", action: #selector(MainWindowController.increaseFontSize(_:)), keyEquivalent: "+")
+        editMenu.addItem(withTitle: "Decrease Font Size", action: #selector(MainWindowController.decreaseFontSize(_:)), keyEquivalent: "-")
+        editMenu.addItem(withTitle: "Reset Font Size", action: #selector(MainWindowController.resetFontSize(_:)), keyEquivalent: "0")
         editItem.submenu = editMenu
         mainMenu.addItem(editItem)
 
@@ -166,6 +213,13 @@ enum MainMenu {
         let windowMenu = NSMenu(title: "Window")
         windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         windowMenu.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        let fullScreenItem = NSMenuItem(
+            title: "Toggle Full Screen",
+            action: #selector(MainWindowController.toggleWindowFullScreen(_:)),
+            keyEquivalent: "f"
+        )
+        fullScreenItem.keyEquivalentModifierMask = [.command, .control]
+        windowMenu.addItem(fullScreenItem)
         windowItem.submenu = windowMenu
         mainMenu.addItem(windowItem)
 

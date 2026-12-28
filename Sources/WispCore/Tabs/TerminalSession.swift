@@ -59,16 +59,22 @@ public final class TerminalSession: NSObject, TabSessionProviding {
     public private(set) var latestNotification: String?
     public private(set) var hasUnreadNotification: Bool = false
     public var isTabSelected: Bool = false
-    public private(set) var subagents: [SubagentNode] = []
-    public var isSubagentTreeExpanded: Bool = true
+    public var subagents: [SubagentNode] {
+        subagentTracker.nodes
+    }
+    public var isSubagentTreeExpanded: Bool {
+        get { subagentTracker.isExpanded }
+        set { subagentTracker.setExpanded(newValue, userInitiated: true) }
+    }
     public private(set) var hasExited: Bool = false
 
     public var onChange: ((any TabSessionProviding) -> Void)?
     public var onExited: ((any TabSessionProviding) -> Void)?
 
+    public let subagentTracker = SubagentTracker()
+
     private let launchAgentKind: AgentKind
     private let exitWatcher = ProcessExitWatcher()
-    private let transcriptWatcher = TranscriptPromptWatcher()
     private let autocompleteEngine = ShellAutocompleteEngine()
     private let candidatePanel = AutocompleteCandidatePanel()
     private weak var attachedSurface: TerminalSurface?
@@ -188,6 +194,26 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         candidatePanel.onSelectCandidate = { [weak self] candidate in
             self?.acceptAutocompleteCandidate(candidate)
         }
+        subagentTracker.onSubagentsChanged = { [weak self] in
+            guard let self, !self.hasExited, !self.isTerminating else { return }
+            self.onChange?(self)
+        }
+        subagentTracker.onPromptsDiscovered = { [weak self] entries in
+            guard let self, !self.hasExited, !self.isTerminating else { return }
+            if self.mergePromptEntries(entries) {
+                self.onChange?(self)
+            }
+        }
+        subagentTracker.onSessionStatusFromLog = { [weak self] inferredStatus in
+            guard let self, !self.hasExited, !self.isTerminating else { return }
+            guard self.agentKind != .shell, !self.hasActiveHookSignal, !self.hasProgressSignal else { return }
+            self.applyTelemetryStatus(
+                inferredStatus,
+                notification: nil,
+                markUnreadWhenUnfocused: inferredStatus == .waitingInput,
+                notifyChange: true
+            )
+        }
         CompletionDatabase.shared.bootstrapIfNeeded()
         view.configuration = TerminalSurfaceOptions(
             backend: .exec,
@@ -208,7 +234,7 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         clearSearchHighlightTask?.cancel()
         clearSearchHighlightTask = nil
         exitWatcher.stop()
-        transcriptWatcher.stop()
+        subagentTracker.stop()
         attachedSurface = nil
         terminalView.onWillSubmitReturnKey = nil
         terminalView.onSubmitReturnKey = nil
@@ -314,7 +340,7 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         }
         if let path = event.transcriptPath, transcriptPath != path {
             transcriptPath = path
-            startTranscriptWatcherIfNeeded(path: path, agentKind: agentKind)
+            startTranscriptWatcherIfNeeded(path: path, agentKind: agentKind, extractPrompts: true)
             changed = true
         }
 
@@ -391,7 +417,6 @@ public final class TerminalSession: NSObject, TabSessionProviding {
             hasProgressSignal = false
             titleHadActiveSpinner = false
             stopZeroHookTurnTracking()
-            transcriptWatcher.stop()
             sessionID = nil
             transcriptPath = nil
             if hasUnreadNotification {
@@ -406,13 +431,13 @@ public final class TerminalSession: NSObject, TabSessionProviding {
                 status = .idle
                 changed = true
             }
-            if markAllSubagentsIdle() {
+            if subagentTracker.applyHookEvent(event, notify: false) {
                 changed = true
             }
         case .subagentStart:
             hasActiveHookSignal = true
             stopZeroHookTurnTracking()
-            if let subPayload = event.subagent, upsertSubagent(from: subPayload, defaultStatus: .running) {
+            if subagentTracker.applyHookEvent(event, notify: false) {
                 changed = true
             }
             if status == .idle {
@@ -421,11 +446,8 @@ public final class TerminalSession: NSObject, TabSessionProviding {
             }
         case .subagentStop:
             hasActiveHookSignal = true
-            if let subPayload = event.subagent {
-                let targetStatus = subPayload.state?.agentStatus ?? .idle
-                if upsertSubagent(from: subPayload, defaultStatus: targetStatus) {
-                    changed = true
-                }
+            if subagentTracker.applyHookEvent(event, notify: false) {
+                changed = true
             }
         }
 
@@ -502,7 +524,7 @@ public final class TerminalSession: NSObject, TabSessionProviding {
                 titleHadActiveSpinner = false
                 agentTitle = nil
                 stopZeroHookTurnTracking()
-                transcriptWatcher.stop()
+                subagentTracker.reset()
             }
 
             // If the agent emitted its initial OSC title right before libproc attached,
@@ -539,19 +561,27 @@ public final class TerminalSession: NSObject, TabSessionProviding {
             }
 
             // If no transcript has been provided by Hooks yet, attempt a 1-shot discovery
-            // for Claude/Pi so historical prompts populate even without hooks installed.
-            if WispSettings.shared.values.autoDiscoverTranscriptPrompts,
-               transcriptWatcher.watchedPath == nil
-            {
+            // across Claude / Agy / Codex / Pi so subagents & prompts populate even without hooks.
+            if subagentTracker.watchedMainTranscriptPath == nil {
+                let settingsValues = WispSettings.shared.values
                 if let knownPath = transcriptPath {
-                    startTranscriptWatcherIfNeeded(path: knownPath, agentKind: detectedAgent)
-                } else if let discovered = PromptTranscriptReader.discoverLatestTranscript(
+                    startTranscriptWatcherIfNeeded(
+                        path: knownPath,
+                        agentKind: detectedAgent,
+                        extractPrompts: settingsValues.autoDiscoverTranscriptPrompts
+                    )
+                } else if let discovered = AgentLogAdapterRegistry.discoverLatestTranscript(
                     agentKind: detectedAgent,
                     workingDirectory: workingDirectory,
-                    claudeConfigDir: WispSettings.shared.values.claudeConfigDir
+                    claudeConfigDir: settingsValues.claudeConfigDir,
+                    codexHomeDir: settingsValues.codexHomeDir
                 ) {
                     transcriptPath = discovered.path
-                    startTranscriptWatcherIfNeeded(path: discovered.path, agentKind: detectedAgent)
+                    startTranscriptWatcherIfNeeded(
+                        path: discovered.path,
+                        agentKind: detectedAgent,
+                        extractPrompts: settingsValues.autoDiscoverTranscriptPrompts
+                    )
                 }
             }
 
@@ -821,7 +851,6 @@ public final class TerminalSession: NSObject, TabSessionProviding {
     private func resetAgentStateToShell() -> Bool {
         var changed = false
         exitWatcher.stop()
-        transcriptWatcher.stop()
         stopZeroHookTurnTracking()
         trackedAgentPID = nil
         hasActiveHookSignal = false
@@ -856,7 +885,7 @@ public final class TerminalSession: NSObject, TabSessionProviding {
             latestNotification = nil
             changed = true
         }
-        if markAllSubagentsIdle() {
+        if subagentTracker.markAllFinishedAndStopWatchers(notify: false) {
             changed = true
         }
         return changed
@@ -867,7 +896,6 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         guard trackedAgentPID == nil || trackedAgentPID == pid else { return }
 
         exitWatcher.stop()
-        transcriptWatcher.stop()
         stopZeroHookTurnTracking()
         trackedAgentPID = nil
         hasActiveHookSignal = false
@@ -903,7 +931,7 @@ public final class TerminalSession: NSObject, TabSessionProviding {
             latestNotification = nil
             changed = true
         }
-        if markAllSubagentsIdle() {
+        if subagentTracker.markAllFinishedAndStopWatchers(notify: false) {
             changed = true
         }
 
@@ -915,14 +943,17 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         scheduleForegroundInspection(delaysMs: [80])
     }
 
-    private func startTranscriptWatcherIfNeeded(path: String, agentKind: AgentKind) {
+    private func startTranscriptWatcherIfNeeded(
+        path: String,
+        agentKind: AgentKind,
+        extractPrompts: Bool = true
+    ) {
         guard !hasExited, !isTerminating, !path.isEmpty else { return }
-        transcriptWatcher.watch(path: path, agentKind: agentKind) { [weak self] entries in
-            guard let self, !self.hasExited, !self.isTerminating else { return }
-            if self.mergePromptEntries(entries) {
-                self.onChange?(self)
-            }
-        }
+        subagentTracker.watchMainTranscript(
+            path: path,
+            agentKind: agentKind,
+            extractPrompts: extractPrompts
+        )
     }
 
     private func activeViewportStartRow() -> Int {
@@ -1446,49 +1477,6 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         return dirChanged || projectChanged || branchChanged
     }
 
-    @discardableResult
-    private func upsertSubagent(from payload: HookSubagentPayload, defaultStatus: AgentStatus) -> Bool {
-        let now = Date()
-        let nextStatus = payload.state?.agentStatus ?? defaultStatus
-
-        if let index = subagents.firstIndex(where: { $0.id == payload.id }) {
-            var existing = subagents[index]
-            if let name = payload.name, !name.isEmpty { existing.name = name }
-            if let task = payload.task, !task.isEmpty { existing.task = task }
-            if let path = payload.transcriptPath, !path.isEmpty { existing.transcriptPath = path }
-            existing.status = nextStatus
-            existing.updatedAt = now
-            if subagents[index] != existing {
-                subagents[index] = existing
-                return true
-            }
-            return false
-        }
-
-        let node = SubagentNode(
-            id: payload.id,
-            name: payload.name ?? payload.id,
-            task: payload.task,
-            status: nextStatus,
-            transcriptPath: payload.transcriptPath,
-            startedAt: now,
-            updatedAt: now
-        )
-        subagents.append(node)
-        return true
-    }
-
-    @discardableResult
-    private func markAllSubagentsIdle() -> Bool {
-        var changed = false
-        for index in subagents.indices where subagents[index].status != .idle {
-            subagents[index].status = .idle
-            subagents[index].updatedAt = Date()
-            changed = true
-        }
-        return changed
-    }
-
     // MARK: - Helpers
 
     public static func surfaceEnvironment(tabID: UUID, socketPath: String?) -> [String: String] {
@@ -1498,7 +1486,7 @@ public final class TerminalSession: NSObject, TabSessionProviding {
             "WISP_TAB_ID": tabID.uuidString,
             "TERM": term.isEmpty ? "xterm-256color" : term,
             "COLORTERM": "truecolor",
-            "TERM_PROGRAM": "Wisp",
+            "TERM_PROGRAM": "Mewty",
         ]
         if let socketPath, !socketPath.isEmpty {
             env["WISP_SOCKET"] = socketPath
@@ -1520,7 +1508,7 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         return env
     }
 
-    /// Resolves `wisp-hook` inside `Wisp.app/Contents/Helpers/wisp-hook` (or adjacent
+    /// Resolves `wisp-hook` inside `Mewty.app/Contents/Helpers/wisp-hook` (or adjacent
     /// to the executable in SwiftPM dev builds) if present.
     public static func bundledHookBinaryPath() -> String? {
         let fm = FileManager.default
@@ -1601,7 +1589,7 @@ extension TerminalSession: TerminalSurfaceLifecycleDelegate {
         attachedSurface = nil
         cancelPendingInspections()
         exitWatcher.stop()
-        transcriptWatcher.stop()
+        subagentTracker.stop()
     }
 }
 
@@ -1751,7 +1739,7 @@ extension TerminalSession: TerminalSurfaceCloseDelegate {
         hasExited = true
         cancelPendingInspections()
         exitWatcher.stop()
-        transcriptWatcher.stop()
+        subagentTracker.stop()
         attachedSurface = nil
         onExited?(self)
     }

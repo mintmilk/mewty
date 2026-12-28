@@ -107,7 +107,10 @@ public struct SubagentNode: Identifiable, Equatable, Sendable {
     public var parentID: String?
     public var name: String
     public var task: String?
+    public var activity: String?
     public var status: AgentStatus
+    public var isFinished: Bool
+    public var isError: Bool
     public var transcriptPath: String?
     public var startedAt: Date
     public var updatedAt: Date
@@ -117,7 +120,10 @@ public struct SubagentNode: Identifiable, Equatable, Sendable {
         parentID: String? = nil,
         name: String,
         task: String? = nil,
+        activity: String? = nil,
         status: AgentStatus = .running,
+        isFinished: Bool? = nil,
+        isError: Bool = false,
         transcriptPath: String? = nil,
         startedAt: Date = Date(),
         updatedAt: Date = Date()
@@ -126,10 +132,84 @@ public struct SubagentNode: Identifiable, Equatable, Sendable {
         self.parentID = parentID
         self.name = name
         self.task = task
+        self.activity = activity
         self.status = status
+        self.isFinished = isFinished ?? (status == .idle)
+        self.isError = isError
         self.transcriptPath = transcriptPath
         self.startedAt = startedAt
         self.updatedAt = updatedAt
+    }
+
+    public var isActive: Bool {
+        !isFinished && (status == .running || status == .waitingInput)
+    }
+
+    /// Concise detail string shown alongside the subagent's name in the compact left rail.
+    public var displayDetail: String? {
+        if status == .waitingInput, let activity, !activity.isEmpty {
+            return activity
+        }
+        if let task, !task.isEmpty {
+            return task
+        }
+        if let activity, !activity.isEmpty {
+            return activity
+        }
+        return nil
+    }
+}
+
+/// Flattened display item representing one node in a tab's `Main Agent -> Subagent` tree.
+public struct SubagentTreeItem: Equatable, Sendable {
+    public let node: SubagentNode
+    public let depth: Int
+    public let isLastSibling: Bool
+
+    public init(node: SubagentNode, depth: Int, isLastSibling: Bool) {
+        self.node = node
+        self.depth = depth
+        self.isLastSibling = isLastSibling
+    }
+}
+
+public extension Array where Element == SubagentNode {
+    /// Produces a stable depth-first flattened tree preserving chronological creation order
+    /// within each parent level and guarding against cycles or dangling parent references.
+    func flattenedTreeItems(maxDepth: Int = 3) -> [SubagentTreeItem] {
+        guard !isEmpty else { return [] }
+        let byID = Dictionary(uniqueKeysWithValues: map { ($0.id, $0) })
+        var childrenByParent: [String?: [SubagentNode]] = [:]
+
+        for node in self {
+            let effectiveParent: String?
+            if let pid = node.parentID, pid != node.id, byID[pid] != nil {
+                effectiveParent = pid
+            } else {
+                effectiveParent = nil
+            }
+            childrenByParent[effectiveParent, default: []].append(node)
+        }
+
+        var result: [SubagentTreeItem] = []
+        var visited = Set<String>()
+
+        func walk(parentID: String?, depth: Int) {
+            let siblings = (childrenByParent[parentID] ?? []).sorted { lhs, rhs in
+                if lhs.startedAt != rhs.startedAt { return lhs.startedAt < rhs.startedAt }
+                return lhs.id < rhs.id
+            }
+            for (index, child) in siblings.enumerated() {
+                guard visited.insert(child.id).inserted else { continue }
+                let clampedDepth = Swift.min(depth, maxDepth)
+                let isLast = (index == siblings.count - 1)
+                result.append(SubagentTreeItem(node: child, depth: clampedDepth, isLastSibling: isLast))
+                walk(parentID: child.id, depth: depth + 1)
+            }
+        }
+
+        walk(parentID: nil, depth: 0)
+        return result
     }
 }
 

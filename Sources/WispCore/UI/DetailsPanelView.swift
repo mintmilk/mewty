@@ -946,6 +946,9 @@ public final class DetailsPanelView: NSView, NSTextFieldDelegate {
     private func rebuildInfoSection(snapshot: TabSnapshot, force: Bool) {
         let settings = WispSettings.shared.values
         let procSig = currentProcesses.map { "\($0.pid):\($0.processName ?? "")" }.joined(separator: ",")
+        let subSig = snapshot.subagents.map {
+            "\($0.id):\($0.status.rawValue):\($0.isFinished):\($0.isError):\($0.name):\($0.displayDetail ?? "")"
+        }.joined(separator: ",")
         let signature = [
             theme.id,
             settings.externalEditor.rawValue,
@@ -957,6 +960,7 @@ public final class DetailsPanelView: NSView, NSTextFieldDelegate {
             snapshot.status.rawValue,
             snapshot.ttyName ?? "",
             snapshot.sessionID ?? "",
+            subSig,
             procSig,
         ].joined(separator: "|")
 
@@ -1040,6 +1044,25 @@ public final class DetailsPanelView: NSView, NSTextFieldDelegate {
         }
         infoStack.addArrangedSubview(sessionSection)
         sessionSection.widthAnchor.constraint(equalTo: infoStack.widthAnchor).isActive = true
+
+        // 2b. Subagents hierarchy summary (shown only when subagents exist)
+        if !snapshot.subagents.isEmpty {
+            let activeCount = snapshot.subagents.reduce(into: 0) { count, node in
+                if node.isActive { count += 1 }
+            }
+            let title = activeCount > 0
+                ? "SUBAGENTS (\(activeCount)/\(snapshot.subagents.count))"
+                : "SUBAGENTS (\(snapshot.subagents.count))"
+            let subSection = makeSection(title: title)
+            subSection.spacing = 4
+            for item in snapshot.subagents.flattenedTreeItems() {
+                let row = makeSubagentInfoRow(item: item)
+                subSection.addArrangedSubview(row)
+                row.widthAnchor.constraint(equalTo: subSection.widthAnchor).isActive = true
+            }
+            infoStack.addArrangedSubview(subSection)
+            subSection.widthAnchor.constraint(equalTo: infoStack.widthAnchor).isActive = true
+        }
 
         // 3. Appearance / Active Otty Theme quick switcher
         let themeSection = makeSection(title: "THEME")
@@ -1218,6 +1241,73 @@ public final class DetailsPanelView: NSView, NSTextFieldDelegate {
         row.addArrangedSubview(dot)
         row.addArrangedSubview(label)
         return row
+    }
+
+    private func makeSubagentInfoRow(item: SubagentTreeItem) -> NSView {
+        let node = item.node
+        let container = NSView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+
+        let dot = NSView()
+        dot.wantsLayer = true
+        dot.layer?.cornerRadius = 2.5
+        let dotColor: NSColor
+        if node.isError {
+            dotColor = theme.danger.withAlpha(0.92).nsColor
+        } else if node.isFinished {
+            dotColor = theme.tertiary.withAlpha(theme.isDark ? 0.42 : 0.50).nsColor
+        } else {
+            dotColor = theme.statusColor(for: node.status)
+        }
+        dot.layer?.backgroundColor = dotColor.cgColor
+        dot.translatesAutoresizingMaskIntoConstraints = false
+
+        let nameLabel = NSTextField(labelWithString: node.name)
+        nameLabel.font = NSFont.systemFont(ofSize: 11.2, weight: node.isActive ? .medium : .regular)
+        nameLabel.textColor = node.isActive
+            ? theme.foreground.withAlpha(0.88).nsColor
+            : theme.secondary.nsColor
+        nameLabel.lineBreakMode = .byTruncatingTail
+        nameLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        container.addSubview(dot)
+        container.addSubview(nameLabel)
+
+        let indent = CGFloat(min(max(item.depth, 0), 3)) * 10.0
+        var constraints: [NSLayoutConstraint] = [
+            dot.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: indent),
+            dot.topAnchor.constraint(equalTo: container.topAnchor, constant: 5),
+            dot.widthAnchor.constraint(equalToConstant: 5),
+            dot.heightAnchor.constraint(equalToConstant: 5),
+
+            nameLabel.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 6),
+            nameLabel.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            nameLabel.topAnchor.constraint(equalTo: container.topAnchor),
+        ]
+
+        if let detail = node.displayDetail, !detail.isEmpty, detail != node.name {
+            let detailLabel = NSTextField(labelWithString: detail)
+            detailLabel.font = NSFont.systemFont(ofSize: 10.2, weight: .regular)
+            detailLabel.textColor = theme.tertiary.nsColor
+            detailLabel.lineBreakMode = .byTruncatingTail
+            detailLabel.translatesAutoresizingMaskIntoConstraints = false
+            container.addSubview(detailLabel)
+            constraints.append(contentsOf: [
+                detailLabel.leadingAnchor.constraint(equalTo: nameLabel.leadingAnchor),
+                detailLabel.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                detailLabel.topAnchor.constraint(equalTo: nameLabel.bottomAnchor, constant: 1),
+                detailLabel.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            ])
+        } else {
+            constraints.append(nameLabel.bottomAnchor.constraint(equalTo: container.bottomAnchor))
+        }
+
+        NSLayoutConstraint.activate(constraints)
+        container.toolTip = [node.name, node.task, node.activity, node.transcriptPath]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        return container
     }
 
     private func makeKeyValueRow(key: String, value: String, fullValueTooltip: String? = nil) -> NSView {

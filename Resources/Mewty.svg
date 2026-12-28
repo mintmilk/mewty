@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Mewty · Black Cat</title>
+  <defs>
+    <linearGradient id="warm" x1="0" y1="0" x2="0.3" y2="1">
+      <stop stop-color="#FCF9F2"/>
+      <stop offset="1" stop-color="#F6F1E9"/>
+    </linearGradient>
+    <linearGradient id="ink" x1="0.1" y1="0" x2="0.7" y2="1">
+      <stop stop-color="#2B2F33"/>
+      <stop offset="1" stop-color="#24272B"/>
+    </linearGradient>
+  </defs>
+  <path id="Ivory" fill="url(#warm)" d="M288 0H736C821 0 862 7 905 30C942 50 974 82 994 119C1017 162 1024 203 1024 288V736C1024 821 1017 862 994 905C974 942 942 974 905 994C862 1017 821 1024 736 1024H288C203 1024 162 1017 119 994C82 974 50 942 30 905C7 862 0 821 0 736V288C0 203 7 162 30 119C50 82 82 50 119 30C162 7 203 0 288 0Z"/>
+  <path id="Silhouette" fill="url(#ink)" d="M236 1024
+    C230 899 330 825 330 753
+    C330 715 305 700 268 687
+    C208 666 178 624 164 580
+    C159 567 150 557 150 544
+    C150 536 153 532 161 526
+    C197 501 217 487 230 458
+    C261 390 303 346 360 313
+    C375 246 394 186 408 171
+    C418 160 429 164 443 175
+    C471 197 497 232 522 268
+    C528 277 540 275 546 264
+    C578 207 624 129 655 102
+    C668 91 680 95 692 109
+    C737 161 775 280 790 361
+    C792 373 796 380 803 391
+    C868 495 930 581 1024 645
+    V736C1024 821 1017 862 994 905C974 942 942 974 905 994C862 1017 821 1024 736 1024Z"/>
+  <path id="Prompt" d="M351 427L438 478L350 526" fill="none" stroke="#FBF7EF" stroke-width="41" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

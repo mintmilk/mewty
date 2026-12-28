@@ -1,14 +1,142 @@
 import AppKit
 import Foundation
 
+/// Whisper-quiet disclosure pill inside `TabRowView` shown ONLY when a tab has subagents.
+@MainActor
+private final class SubagentDisclosureButton: NSView {
+    var onToggle: (() -> Void)?
+
+    private var theme: WispTheme
+    private let chevronView = NSImageView()
+    private let countField = NSTextField(labelWithString: "")
+    private var isHovered = false
+    private var trackingArea: NSTrackingArea?
+
+    private var isExpanded = true
+    private var activeCount = 0
+    private var totalCount = 0
+    private var hasWaiting = false
+
+    init(theme: WispTheme) {
+        self.theme = theme
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 4
+        translatesAutoresizingMaskIntoConstraints = false
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        chevronView.imageScaling = .scaleProportionallyDown
+        chevronView.translatesAutoresizingMaskIntoConstraints = false
+
+        countField.font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .medium)
+        countField.alignment = .right
+        countField.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(chevronView)
+        addSubview(countField)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 18),
+            chevronView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            chevronView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            chevronView.widthAnchor.constraint(equalToConstant: 8),
+            chevronView.heightAnchor.constraint(equalToConstant: 8),
+
+            countField.leadingAnchor.constraint(equalTo: chevronView.trailingAnchor, constant: 2),
+            countField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            countField.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func applyTheme(_ theme: WispTheme) {
+        self.theme = theme
+        applyStyle()
+    }
+
+    func configure(expanded: Bool, activeCount: Int, totalCount: Int, hasWaiting: Bool) {
+        self.isExpanded = expanded
+        self.activeCount = activeCount
+        self.totalCount = totalCount
+        self.hasWaiting = hasWaiting
+
+        let symbol = expanded ? "chevron.down" : "chevron.right"
+        let cfg = NSImage.SymbolConfiguration(pointSize: 8, weight: .semibold)
+        chevronView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: expanded ? "Collapse subagents" : "Expand subagents")?
+            .withSymbolConfiguration(cfg)
+
+        countField.stringValue = activeCount > 0 ? "\(activeCount)" : "\(totalCount)"
+        toolTip = activeCount > 0
+            ? "\(activeCount) active / \(totalCount) subagent\(totalCount == 1 ? "" : "s") · Click or ⌘⇧E to \(expanded ? "collapse" : "expand")"
+            : "\(totalCount) completed subagent\(totalCount == 1 ? "" : "s") · Click or ⌘⇧E to \(expanded ? "collapse" : "expand")"
+        applyStyle()
+    }
+
+    private func applyStyle() {
+        if isHovered {
+            layer?.backgroundColor = theme.tabHoverBackground.cgColor
+        } else if hasWaiting {
+            layer?.backgroundColor = theme.warning.withAlpha(0.16).cgColor
+        } else if activeCount > 0 {
+            layer?.backgroundColor = theme.success.withAlpha(0.12).cgColor
+        } else {
+            layer?.backgroundColor = NSColor.clear.cgColor
+        }
+
+        let tint: NSColor
+        if hasWaiting {
+            tint = theme.warning.withAlpha(0.96).nsColor
+        } else if activeCount > 0 {
+            tint = theme.success.withAlpha(0.92).nsColor
+        } else {
+            tint = theme.tertiary.withAlpha(0.85).nsColor
+        }
+        chevronView.contentTintColor = tint
+        countField.textColor = tint
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with _: NSEvent) {
+        isHovered = true
+        applyStyle()
+    }
+
+    override func mouseExited(with _: NSEvent) {
+        isHovered = false
+        applyStyle()
+    }
+
+    override func mouseDown(with _: NSEvent) {
+        onToggle?()
+    }
+}
+
 /// Ultra-minimal Otty-style conversation tab row:
-/// - Standard mode: 3-state status dot + project/agent label + subtle 1-9 index hint.
+/// - Standard mode: 3-state status dot + project/agent label + optional subagent disclosure + 1-9 index hint.
 /// - Inbox mode: 2-line attention card with live status / notification subtitle.
 /// - Fully theme-driven (border, corner radius, leading accent bar for Fluent/Acrylic themes).
 @MainActor
 final class TabRowView: NSView {
     let tabID: UUID
     private let onSelect: (UUID) -> Void
+    private let onToggleSubagents: ((UUID) -> Void)?
     private var theme: WispTheme
 
     private let indicatorBar = NSView()
@@ -16,11 +144,14 @@ final class TabRowView: NSView {
     private let titleField = NSTextField(labelWithString: "")
     private let subtitleField = NSTextField(labelWithString: "")
     private let indexField = NSTextField(labelWithString: "")
+    private let subagentToggle: SubagentDisclosureButton
 
     private var heightConstraint: NSLayoutConstraint?
     private var titleCenterYConstraint: NSLayoutConstraint?
     private var titleTopConstraint: NSLayoutConstraint?
     private var indicatorWidthConstraint: NSLayoutConstraint?
+    private var titleTrailingToIndexConstraint: NSLayoutConstraint?
+    private var titleTrailingToToggleConstraint: NSLayoutConstraint?
 
     private var currentSnapshot: TabSnapshot?
     private var isInboxMode = false
@@ -28,10 +159,17 @@ final class TabRowView: NSView {
     private var isHovered = false
     private var trackingArea: NSTrackingArea?
 
-    init(tabID: UUID, theme: WispTheme, onSelect: @escaping (UUID) -> Void) {
+    init(
+        tabID: UUID,
+        theme: WispTheme,
+        onSelect: @escaping (UUID) -> Void,
+        onToggleSubagents: ((UUID) -> Void)? = nil
+    ) {
         self.tabID = tabID
         self.theme = theme
         self.onSelect = onSelect
+        self.onToggleSubagents = onToggleSubagents
+        self.subagentToggle = SubagentDisclosureButton(theme: theme)
         super.init(frame: .zero)
         setupViews()
     }
@@ -77,20 +215,33 @@ final class TabRowView: NSView {
         indexField.setContentCompressionResistancePriority(.required, for: .horizontal)
         indexField.translatesAutoresizingMaskIntoConstraints = false
 
+        subagentToggle.isHidden = true
+        subagentToggle.onToggle = { [weak self] in
+            guard let self else { return }
+            self.onToggleSubagents?(self.tabID)
+        }
+
+        // Keep `indicatorBar` at subviews[0] and `dotView` at subviews[1].
         addSubview(indicatorBar)
         addSubview(dotView)
         addSubview(titleField)
         addSubview(subtitleField)
         addSubview(indexField)
+        addSubview(subagentToggle)
 
         let rowHeight = heightAnchor.constraint(equalToConstant: 28)
         let titleCenterY = titleField.centerYAnchor.constraint(equalTo: centerYAnchor)
         let titleTop = titleField.topAnchor.constraint(equalTo: topAnchor, constant: 6)
         let barWidth = indicatorBar.widthAnchor.constraint(equalToConstant: max(2, theme.tabIndicatorSize))
+        let trailingToIndex = titleField.trailingAnchor.constraint(lessThanOrEqualTo: indexField.leadingAnchor, constant: -6)
+        let trailingToToggle = titleField.trailingAnchor.constraint(lessThanOrEqualTo: subagentToggle.leadingAnchor, constant: -4)
+        trailingToToggle.isActive = false
         heightConstraint = rowHeight
         titleCenterYConstraint = titleCenterY
         titleTopConstraint = titleTop
         indicatorWidthConstraint = barWidth
+        titleTrailingToIndexConstraint = trailingToIndex
+        titleTrailingToToggleConstraint = trailingToToggle
 
         NSLayoutConstraint.activate([
             rowHeight,
@@ -107,11 +258,14 @@ final class TabRowView: NSView {
 
             titleField.leadingAnchor.constraint(equalTo: dotView.trailingAnchor, constant: 8),
             titleCenterY,
-            titleField.trailingAnchor.constraint(lessThanOrEqualTo: indexField.leadingAnchor, constant: -6),
+            trailingToIndex,
 
             subtitleField.leadingAnchor.constraint(equalTo: titleField.leadingAnchor),
             subtitleField.topAnchor.constraint(equalTo: titleField.bottomAnchor, constant: 2),
             subtitleField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+
+            subagentToggle.trailingAnchor.constraint(equalTo: indexField.leadingAnchor, constant: -4),
+            subagentToggle.centerYAnchor.constraint(equalTo: titleField.centerYAnchor),
 
             indexField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             indexField.centerYAnchor.constraint(equalTo: titleField.centerYAnchor),
@@ -123,6 +277,7 @@ final class TabRowView: NSView {
         layer?.cornerRadius = theme.tabCornerRadius
         indicatorWidthConstraint?.constant = max(2, theme.tabIndicatorSize)
         indicatorBar.layer?.cornerRadius = max(1, theme.tabIndicatorSize / 2)
+        subagentToggle.applyTheme(theme)
         applyVisualStyle()
     }
 
@@ -132,6 +287,23 @@ final class TabRowView: NSView {
         isInboxMode = inboxMode
         let showIndex = WispSettings.shared.values.showTabShortcutNumbers
         indexField.stringValue = (showIndex && !inboxMode && oneBasedIndex <= 9) ? "\(oneBasedIndex)" : ""
+
+        let hasSubagents = !snapshot.subagents.isEmpty
+        subagentToggle.isHidden = !hasSubagents
+        titleTrailingToIndexConstraint?.isActive = !hasSubagents
+        titleTrailingToToggleConstraint?.isActive = hasSubagents
+        if hasSubagents {
+            let activeCount = snapshot.subagents.reduce(into: 0) { count, node in
+                if node.isActive { count += 1 }
+            }
+            let hasWaiting = snapshot.subagents.contains { !$0.isFinished && $0.status == .waitingInput }
+            subagentToggle.configure(
+                expanded: snapshot.isSubagentTreeExpanded,
+                activeCount: activeCount,
+                totalCount: snapshot.subagents.count,
+                hasWaiting: hasWaiting
+            )
+        }
 
         heightConstraint?.constant = inboxMode ? 44 : 28
         titleCenterYConstraint?.isActive = !inboxMode
@@ -362,5 +534,24 @@ final class TabRowView: NSView {
 
     override func mouseDown(with _: NSEvent) {
         onSelect(tabID)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        guard let snapshot = currentSnapshot, !snapshot.subagents.isEmpty else {
+            super.rightMouseDown(with: event)
+            return
+        }
+        let menu = NSMenu()
+        let title = snapshot.isSubagentTreeExpanded
+            ? "Collapse Subagents (⌘⇧E)"
+            : "Expand Subagents (⌘⇧E)"
+        let item = NSMenuItem(title: title, action: #selector(handleToggleSubagentsMenu), keyEquivalent: "")
+        item.target = self
+        menu.addItem(item)
+        NSMenu.popUpContextMenu(menu, with: event, for: self)
+    }
+
+    @objc private func handleToggleSubagentsMenu() {
+        onToggleSubagents?(tabID)
     }
 }

@@ -5,15 +5,17 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>Wisp</string>
+    <string>Mewty</string>
     <key>CFBundleExecutable</key>
-    <string>Wisp</string>
+    <string>Mewty</string>
+    <key>CFBundleIconFile</key>
+    <string>Mewty.icns</string>
     <key>CFBundleIdentifier</key>
     <string>dev.wisp.terminal</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>Wisp</string>
+    <string>Mewty</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

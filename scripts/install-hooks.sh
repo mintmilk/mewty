@@ -11,15 +11,15 @@ usage() {
   cat <<'EOF'
 Usage: scripts/install-hooks.sh [options]
 
-Idempotently installs (or removes) Wisp hook entries in Claude Code's settings.json
+Idempotently installs (or removes) Mewty hook entries in Claude Code's settings.json
 so Claude Code pushes real-time running / waiting_input / idle / subagent events
-to Wisp's local Unix socket ($WISP_SOCKET).
+to Mewty's local Unix socket ($WISP_SOCKET).
 
 Options:
   --hook-bin <path>   Path to the wisp-hook executable (auto-detected if omitted)
   --settings <path>   Claude settings.json path (default: ~/.claude/settings.json)
   --dry-run           Print the resulting hooks config without modifying files
-  --uninstall         Remove Wisp hook entries from settings.json
+  --uninstall         Remove Mewty hook entries from settings.json
   -h, --help          Show this help message
 EOF
 }
@@ -56,7 +56,7 @@ done
 
 if [[ "$UNINSTALL" -eq 0 && -z "$HOOK_BIN" ]]; then
   for candidate in \
-    "$ROOT_DIR/build/Wisp.app/Contents/Helpers/wisp-hook" \
+    "$ROOT_DIR/build/Mewty.app/Contents/Helpers/wisp-hook" \
     "$ROOT_DIR/.build/release/wisp-hook" \
     "$ROOT_DIR/.build/debug/wisp-hook" \
     "$(command -v wisp-hook 2>/dev/null || true)"; do
@@ -162,6 +162,6 @@ else:
     os.makedirs(os.path.dirname(os.path.abspath(settings_path)), exist_ok=True)
     with open(settings_path, "w", encoding="utf-8") as f:
         f.write(rendered)
-    action = "Removed Wisp hooks from" if uninstall else f"Installed Wisp hooks ({hook_bin}) into"
+    action = "Removed Mewty hooks from" if uninstall else f"Installed Mewty hooks ({hook_bin}) into"
     print(f"==> {action} {settings_path}")
 PY

@@ -164,7 +164,6 @@ public final class SettingsWindowController: NSWindowController, NSTextFieldDele
     private let verticalDivider = NSView()
     private let detailContainer = NSView()
     private let topDragBar = SettingsWindowDragBar()
-    private let topBarBadge: OttyAppBadgeView
     private let topBarTitle = NSTextField(labelWithString: "Settings")
     private let topFadeOverlay = SettingsTopFadeOverlayView()
     private var topDragBarHeightConstraint: NSLayoutConstraint?
@@ -192,9 +191,7 @@ public final class SettingsWindowController: NSWindowController, NSTextFieldDele
         self.completionDB = completionDB
         self.recipeStore = recipeStore
 
-        let initialPalette = SettingsPalette(theme: themeManager.activeTheme)
-        self.palette = initialPalette
-        self.topBarBadge = OttyAppBadgeView(palette: initialPalette)
+        self.palette = SettingsPalette(theme: themeManager.activeTheme)
 
         if let savedRaw = UserDefaults.standard.string(forKey: Self.lastSectionDefaultsKey),
            let savedSection = SettingsSection(rawValue: savedRaw)
@@ -366,10 +363,20 @@ public final class SettingsWindowController: NSWindowController, NSTextFieldDele
         topBarTitle.font = NSFont.systemFont(ofSize: 13.5, weight: .medium)
         topBarTitle.translatesAutoresizingMaskIntoConstraints = false
 
+        let topBarBadge = NSImageView()
+        topBarBadge.image = NSImage(named: NSImage.applicationIconName)
+        topBarBadge.imageScaling = .scaleProportionallyUpOrDown
+        topBarBadge.translatesAutoresizingMaskIntoConstraints = false
+        // The app icon includes transparent margins around the 20 pt visible glyph.
+        NSLayoutConstraint.activate([
+            topBarBadge.widthAnchor.constraint(equalToConstant: 24),
+            topBarBadge.heightAnchor.constraint(equalToConstant: 24),
+        ])
+
         let topTitleStack = NSStackView(views: [topBarBadge, topBarTitle])
         topTitleStack.orientation = .horizontal
         topTitleStack.alignment = .centerY
-        topTitleStack.spacing = 7
+        topTitleStack.spacing = 5
         topTitleStack.translatesAutoresizingMaskIntoConstraints = false
         topDragBar.addSubview(topTitleStack)
 
@@ -501,7 +508,6 @@ public final class SettingsWindowController: NSWindowController, NSTextFieldDele
             ]
         )
 
-        topBarBadge.applyPalette(palette)
         topBarTitle.textColor = palette.secondaryText.nsColor
 
         for item in sidebarItems.values {
@@ -633,7 +639,7 @@ public final class SettingsWindowController: NSWindowController, NSTextFieldDele
                 rows: [
                     makeToggleRow(
                         title: "Quit When Last Window Closes",
-                        subtitle: "Exit Wisp automatically after closing the final terminal window",
+                        subtitle: "Exit Mewty automatically after closing the final terminal window",
                         isOn: v.quitWhenLastWindowClosed
                     ) { [weak self] on in
                         self?.settings.update { $0.quitWhenLastWindowClosed = on }
@@ -1364,7 +1370,7 @@ public final class SettingsWindowController: NSWindowController, NSTextFieldDele
         alert.addButton(withTitle: "Cancel")
 
         let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        input.placeholderString = "e.g. Wisp Dev"
+        input.placeholderString = "e.g. Mewty Dev"
         input.stringValue = store.activeSession?.projectName ?? "Workspace"
         alert.accessoryView = input
 
@@ -1379,20 +1385,34 @@ public final class SettingsWindowController: NSWindowController, NSTextFieldDele
         let defaultAgentName = settings.values.resolvedDefaultAgent.displayName.capitalized
         let bindings: [(group: String, items: [(String, String, String)])] = [
             (
-                "Tabs & Navigation",
+                "Tabs & Navigation (Ghostty-Aligned)",
                 [
+                    ("Command Palette & Quick Switcher", "Fuzzy search tabs, subagents, launch agents & commands (! waiting · > commands)", "⌘⇧P"),
                     ("New Tab", "Open a new shell tab", "⌘T"),
                     ("New Default Agent Tab", "Launch a new \(defaultAgentName) coding agent tab", "⌘⇧T"),
-                    ("Close Tab", "Close the active terminal tab", "⌘W"),
-                    ("Switch Tab 1–9", "Jump directly to a tab by index", "⌘1 – ⌘9"),
-                    ("Previous / Next Tab", "Cycle through open tabs", "⌘⇧[ / ⌘⇧]"),
-                    ("Next Waiting Tab", "Jump to the next agent waiting for input", "⌘⇧U"),
+                    ("Close Tab / Close Window", "Close active tab or entire window", "⌘W / ⌘⇧W"),
+                    ("Switch Tab 1–8", "Jump directly to tab 1 through 8", "⌘1 – ⌘8"),
+                    ("Last Tab", "Jump directly to the last tab (Ghostty last_tab)", "⌘9"),
+                    ("Previous / Next Tab", "Cycle tabs (supports both Ghostty bindings)", "⌘⇧[ / ⌘⇧]"),
+                    ("Cycle Tabs (Control+Tab)", "Cycle next or previous tab", "⌃⇥ / ⌃⇧⇥"),
+                    ("Next Waiting Tab", "Jump to the next tab or subagent waiting for input", "⌘⇧U"),
+                ]
+            ),
+            (
+                "Terminal & Ghostty Native",
+                [
+                    ("Clear Screen", "Ghostty native clear_screen on active surface", "⌘K"),
+                    ("Font Size Zoom", "Increase, decrease, or reset terminal font size", "⌘+ / ⌘- / ⌘0"),
+                    ("Jump to Prompt", "Navigate previous or next shell prompt (OSC 133)", "⌘↑ / ⌘↓"),
+                    ("Reload Configuration", "Hot-reload Ghostty config, Mewty settings & themes", "⌘⇧,"),
+                    ("Toggle Full Screen", "Enter or exit native macOS full screen", "⌘⌃F"),
                 ]
             ),
             (
                 "Panels & Settings",
                 [
                     ("Toggle Left Sidebar", "Show or hide the conversation tabs rail", "⌘\\"),
+                    ("Toggle Subagent Tree", "Expand or collapse subagents under the active tab", "⌘⇧E"),
                     ("Toggle Inbox", "Filter tabs needing attention or actively running", "⌘⇧I"),
                     ("Toggle Details Panel", "Show or hide right-side Info & Prompts inspector", "⌘⇧R"),
                     ("Open Settings", "Open this Settings window", "⌘,"),
@@ -1459,7 +1479,7 @@ public final class SettingsWindowController: NSWindowController, NSTextFieldDele
         resetBtn.onClick = { [weak self] in
             let alert = NSAlert()
             alert.messageText = "Reset All Settings?"
-            alert.informativeText = "Restores all Wisp preferences to their default values. Your Otty themes and saved recipes will not be deleted."
+            alert.informativeText = "Restores all Mewty preferences to their default values. Your Otty themes and saved recipes will not be deleted."
             alert.addButton(withTitle: "Reset")
             alert.addButton(withTitle: "Cancel")
             if alert.runModal() == .alertFirstButtonReturn {
@@ -1477,7 +1497,7 @@ public final class SettingsWindowController: NSWindowController, NSTextFieldDele
                 header: "Configuration & Storage",
                 rows: [
                     makeControlRow(
-                        title: "Wisp Settings File",
+                        title: "Mewty Settings File",
                         subtitle: "~/.config/wisp/settings.json",
                         control: revealConfigBtn
                     ),

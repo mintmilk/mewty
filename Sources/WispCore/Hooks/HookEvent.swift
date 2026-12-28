@@ -27,6 +27,7 @@ public enum SubagentState: String, Codable, Equatable, Sendable {
 
 public struct HookSubagentPayload: Codable, Equatable, Sendable {
     public let id: String
+    public let parentID: String?
     public let name: String?
     public let task: String?
     public let state: SubagentState?
@@ -34,6 +35,7 @@ public struct HookSubagentPayload: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id
+        case parentID = "parent_id"
         case name
         case task
         case state
@@ -42,12 +44,14 @@ public struct HookSubagentPayload: Codable, Equatable, Sendable {
 
     public init(
         id: String,
+        parentID: String? = nil,
         name: String? = nil,
         task: String? = nil,
         state: SubagentState? = nil,
         transcriptPath: String? = nil
     ) {
         self.id = id
+        self.parentID = parentID
         self.name = name
         self.task = task
         self.state = state
@@ -271,6 +275,7 @@ public struct HookEvent: Equatable, Sendable {
             let state = stringValue(subDict["state"]).flatMap { SubagentState(rawValue: $0.lowercased()) }
             return HookSubagentPayload(
                 id: id,
+                parentID: stringValue(subDict["parent_id"]),
                 name: stringValue(subDict["name"]),
                 task: stringValue(subDict["task"]),
                 state: state,
@@ -284,6 +289,7 @@ public struct HookEvent: Equatable, Sendable {
             let defaultState: SubagentState = event == .subagentStart ? .running : .done
             return HookSubagentPayload(
                 id: id,
+                parentID: stringValue(dict["parent_agent_id"]),
                 name: stringValue(dict["agent_type"]) ?? stringValue(dict["agent_name"]),
                 task: stringValue(dict["task"]) ?? stringValue(dict["description"]),
                 state: defaultState,

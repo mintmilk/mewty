@@ -243,8 +243,8 @@ public final class StageHeaderView: NSView {
     public func update(snapshot: TabSnapshot?) {
         currentSnapshot = snapshot
         guard let snapshot else {
-            currentTitleText = "Wisp"
-            titleLabel.stringValue = "Wisp"
+            currentTitleText = "Mewty"
+            titleLabel.stringValue = currentTitleText
             agentSuffixLabel.isHidden = true
             statusDot.isHidden = true
             toolTip = nil
@@ -398,6 +398,7 @@ public final class TerminalStageView: NSView {
     private var mountedViews: [UUID: WispTerminalView] = [:]
     private var activeTabID: UUID?
     private var currentTheme: WispTheme?
+    public private(set) var isWindowOccluded: Bool = false
 
     public init(frame frameRect: NSRect = .zero, theme: WispTheme = ThemeManager.shared.activeTheme) {
         self.headerView = StageHeaderView(theme: theme)
@@ -623,12 +624,29 @@ public final class TerminalStageView: NSView {
 
         if let activeID, let activeView = mountedViews[activeID] {
             activeView.isHidden = false
-            activeView.setSurfaceVisible(true)
+            activeView.setSurfaceVisible(!isWindowOccluded)
             layoutSubtreeIfNeeded()
-            activeView.fitToSize()
-            if window?.isKeyWindow == true {
-                activeView.focusTerminal()
+            if !isWindowOccluded {
+                activeView.fitToSize()
+                if window?.isKeyWindow == true {
+                    activeView.focusTerminal()
+                }
             }
+        }
+    }
+
+    /// Pauses the active tab's Metal `DisplayLink` whenever the window is minimized, hidden,
+    /// or completely occluded while keeping every surface mounted to drain background PTY I/O.
+    public func setWindowOccluded(_ occluded: Bool) {
+        guard isWindowOccluded != occluded else { return }
+        isWindowOccluded = occluded
+        guard let activeTabID, let activeView = mountedViews[activeTabID] else { return }
+        if occluded {
+            activeView.inlineSuggestionOverlay.hide()
+            activeView.setSurfaceVisible(false)
+        } else {
+            activeView.setSurfaceVisible(true)
+            activeView.fitToSize()
         }
     }
 

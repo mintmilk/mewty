@@ -99,4 +99,30 @@ public final class GhosttyRuntime {
         let scheme: TerminalColorScheme = currentTheme.isDark ? .dark : .light
         controller.setColorScheme(scheme)
     }
+
+    /// Hot-reloads the user's local Ghostty configuration (`⌘⇧,` — Ghostty's `reload_config`),
+    /// re-sanitizing any incompatible lines and re-applying active Wisp overrides & theme.
+    @discardableResult
+    public func reloadUserConfiguration() -> Bool {
+        let rebuilt = GhosttyConfigLoader.buildMergedConfig()
+        loadedConfigFiles = rebuilt.loadedUserFiles
+        droppedConfigLines = []
+
+        if controller.updateConfigSource(.generated(rebuilt.mergedConfig)) {
+            syncColorSchemeWithSystem()
+            return true
+        }
+
+        let sanitized = GhosttyConfigLoader.sanitize(
+            configText: rebuilt.mergedConfig,
+            loadedUserFiles: rebuilt.loadedUserFiles
+        )
+        droppedConfigLines = sanitized.droppedLines
+        for dropped in sanitized.droppedLines {
+            Self.logger.notice("Dropped incompatible Ghostty config line on reload: \(dropped.line, privacy: .public)")
+        }
+        let ok = controller.updateConfigSource(.generated(sanitized.mergedConfig))
+        syncColorSchemeWithSystem()
+        return ok
+    }
 }
