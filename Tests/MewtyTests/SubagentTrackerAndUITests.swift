@@ -27,7 +27,7 @@ struct SubagentTrackerAndUITests {
     func claudeAdapterFullLifecycle() throws {
         let adapter = ClaudeLogAdapter()
         let mainPath = "/tmp/claude-proj/sess-1.jsonl"
-        var state = AdapterParseState(mainTranscriptPath: mainPath)
+        let parser = adapter.makeSessionParser(mainTranscriptPath: mainPath)
 
         #expect(adapter.subagentsDirectory(forMainTranscriptPath: mainPath) == "/tmp/claude-proj/sess-1/subagents")
         #expect(adapter.subagentID(forSubagentFileName: "agent-adad2916.jsonl") == "adad2916")
@@ -37,7 +37,7 @@ struct SubagentTrackerAndUITests {
 
         // 1. Spawn background Agent tool_use
         let spawnLine = #"{"type":"assistant","timestamp":"2026-12-28T13:00:00Z","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_01bg","name":"Agent","input":{"subagent_type":"Explore","description":"Analyze libghostty API","run_in_background":true}}]}}"#
-        let spawnEvents = adapter.parseMainTranscriptLine(spawnLine, state: &state)
+        let spawnEvents = parser.parseMainTranscriptLine(spawnLine)
         let spawnUpsert = spawnEvents.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }.first
         #expect(spawnUpsert?.id == "toolu_01bg")
         #expect(spawnUpsert?.name == "Explore")
@@ -47,7 +47,7 @@ struct SubagentTrackerAndUITests {
 
         // 2. Async launch tool_result binds real agentId & keeps running!
         let asyncResultLine = #"{"type":"user","timestamp":"2026-12-28T13:00:01Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01bg","content":"launched"}]},"toolUseResult":{"isAsync":true,"status":"async_launched","agentId":"adad2916","description":"Analyze libghostty API"}}"#
-        let asyncEvents = adapter.parseMainTranscriptLine(asyncResultLine, state: &state)
+        let asyncEvents = parser.parseMainTranscriptLine(asyncResultLine)
         let asyncUpsert = asyncEvents.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }.first
         #expect(asyncUpsert?.id == "adad2916")
         #expect(asyncUpsert?.aliasIDs == ["toolu_01bg"])
@@ -69,7 +69,7 @@ struct SubagentTrackerAndUITests {
 
         // 4. `<task-notification>` queue-operation finishes background subagent
         let notifLine = #"{"type":"queue-operation","operation":"enqueue","content":"<task-notification>\n<task-id>adad2916</task-id>\n<tool-use-id>toolu_01bg</tool-use-id>\n<status>completed</status>\n<summary>Found all APIs</summary>\n</task-notification>"}"#
-        let notifEvents = adapter.parseMainTranscriptLine(notifLine, state: &state)
+        let notifEvents = parser.parseMainTranscriptLine(notifLine)
         let notifUpdate = notifEvents.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }.first
         #expect(notifUpdate?.id == "adad2916")
         #expect(notifUpdate?.aliasIDs == ["toolu_01bg"])
@@ -79,9 +79,9 @@ struct SubagentTrackerAndUITests {
 
         // 5. Synchronous Task tool completes on tool_result with error flag
         let syncSpawn = #"{"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_sync","name":"Task","input":{"subagent_type":"Plan","description":"Draft migration plan"}}]}}"#
-        _ = adapter.parseMainTranscriptLine(syncSpawn, state: &state)
+        _ = parser.parseMainTranscriptLine(syncSpawn)
         let syncDone = #"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_sync","is_error":true,"content":"failed"}]}}"#
-        let syncEvents = adapter.parseMainTranscriptLine(syncDone, state: &state)
+        let syncEvents = parser.parseMainTranscriptLine(syncDone)
         let syncUpdate = syncEvents.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }.first
         #expect(syncUpdate?.id == "toolu_sync")
         #expect(syncUpdate?.isFinished == true)
@@ -92,11 +92,11 @@ struct SubagentTrackerAndUITests {
     func agyAdapterLifecycle() throws {
         let adapter = AgyLogAdapter()
         let mainPath = "/Users/dev/.gemini/antigravity-cli/brain/parent-1/.system_generated/logs/transcript.jsonl"
-        var state = AdapterParseState(mainTranscriptPath: mainPath)
+        let parser = adapter.makeSessionParser(mainTranscriptPath: mainPath)
 
         // 1. PLANNER_RESPONSE invoke_subagent (double-quoted JSON string args matching real agy logs)
         let invokeLine = #"{"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"invoke_subagent","args":{"Role":"\"Codebase Researcher\"","TypeName":"\"research\"","Prompt":"\"Audit GhosttyRuntime.swift\""}}]}"#
-        let invokeEvents = adapter.parseMainTranscriptLine(invokeLine, state: &state)
+        let invokeEvents = parser.parseMainTranscriptLine(invokeLine)
         let pending = invokeEvents.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }.first
         #expect(pending?.name == "Codebase Researcher")
         #expect(pending?.task == "Audit GhosttyRuntime.swift")
@@ -104,7 +104,7 @@ struct SubagentTrackerAndUITests {
 
         // 2. GENERIC "Created the following subagent:" binds real conversationId & sibling transcript path
         let createdLine = #"{"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-28\nCreated the following subagent:\n{\n  \"conversationId\": \"sub-conv-99\",\n  \"role\": \"Codebase Researcher\",\n  \"type\": \"research\"\n}"}"#
-        let createdEvents = adapter.parseMainTranscriptLine(createdLine, state: &state)
+        let createdEvents = parser.parseMainTranscriptLine(createdLine)
         let bound = createdEvents.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }.first
         #expect(bound?.id == "sub-conv-99")
         #expect(bound?.aliasIDs == [pending!.id])
@@ -118,13 +118,13 @@ struct SubagentTrackerAndUITests {
 
         // 4. Swarm sharded workers + kill
         let swarmLine = #"{"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"swarm","args":{"action":"\"add\"","name":"\"audit\"","brief":"\"Review files\"","tasks":"[\"UI\",\"Hooks\"]"}}]}"#
-        let swarmEvents = adapter.parseMainTranscriptLine(swarmLine, state: &state)
+        let swarmEvents = parser.parseMainTranscriptLine(swarmLine)
         let swarmIDs = swarmEvents.compactMap { if case let .subagentUpsert(u) = $0 { return u.id }; return nil }
         #expect(swarmIDs == ["audit-1", "audit-2"])
 
         // 5. manage_subagents kill_all
         let killAllLine = #"{"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"manage_subagents","args":{"Action":"\"kill_all\""}}]}"#
-        let killAllEvents = adapter.parseMainTranscriptLine(killAllLine, state: &state)
+        let killAllEvents = parser.parseMainTranscriptLine(killAllLine)
         #expect(killAllEvents.contains { if case .subagentMarkAllFinished = $0 { return true }; return false })
     }
 
@@ -132,27 +132,27 @@ struct SubagentTrackerAndUITests {
     func codexAndPiAdapters() throws {
         // Codex
         let codex = CodexLogAdapter()
-        var codexState = AdapterParseState()
+        let codexParser = codex.makeSessionParser(mainTranscriptPath: "")
 
         let codexStart = #"{"type":"event_msg","payload":{"type":"task_started"}}"#
-        #expect(codex.parseMainTranscriptLine(codexStart, state: &codexState) == [.sessionStatus(.running)])
+        #expect(codexParser.parseMainTranscriptLine(codexStart) == [.sessionStatus(.running)])
 
         let codexSpawn = #"{"type":"response_item","payload":{"type":"function_call","name":"spawn_agent","call_id":"call_1","arguments":"{\"agent_type\":\"worker\",\"message\":\"Run swift test\"}"}}"#
-        let codexSpawnEvents = codex.parseMainTranscriptLine(codexSpawn, state: &codexState)
+        let codexSpawnEvents = codexParser.parseMainTranscriptLine(codexSpawn)
         let spawned = codexSpawnEvents.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }.first
         #expect(spawned?.id == "call_1")
         #expect(spawned?.name == "worker")
         #expect(spawned?.task == "Run swift test")
 
         let codexOut = #"{"type":"response_item","payload":{"type":"function_call_output","call_id":"call_1","output":"{\"agent_id\":\"thread_9\",\"nickname\":\"worker-1\"}"}}"#
-        let codexOutEvents = codex.parseMainTranscriptLine(codexOut, state: &codexState)
+        let codexOutEvents = codexParser.parseMainTranscriptLine(codexOut)
         let bound = codexOutEvents.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }.first
         #expect(bound?.id == "thread_9")
         #expect(bound?.aliasIDs == ["call_1"])
         #expect(bound?.isFinished == false)
 
         let codexClose = #"{"type":"event_msg","payload":{"type":"collab_close_end","receiver_thread_id":"thread_9"}}"#
-        let closedEvents = codex.parseMainTranscriptLine(codexClose, state: &codexState)
+        let closedEvents = codexParser.parseMainTranscriptLine(codexClose)
         let closed = closedEvents.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }.first
         #expect(closed?.id == "thread_9")
         #expect(closed?.isFinished == true)
@@ -172,18 +172,19 @@ struct SubagentTrackerAndUITests {
             .appending("\n")
             .write(to: rolloutURL, atomically: true, encoding: .utf8)
         let discovered = codex.discoverLatestTranscript(
-            workingDirectory: "/Users/dev/Mewty",
-            claudeConfigDir: nil,
-            codexHomeDir: tempHome.path,
-            homeDirectory: tempHome
+            context: TranscriptDiscoveryContext(
+                workingDirectory: "/Users/dev/Mewty",
+                codexHomeDir: tempHome.path,
+                homeDirectory: tempHome
+            )
         )
         #expect(discovered?.standardizedFileURL.path == rolloutURL.standardizedFileURL.path)
 
         // Pi
         let pi = PiLogAdapter()
-        var piState = AdapterParseState()
+        let piParser = pi.makeSessionParser(mainTranscriptPath: "")
         let piCall = #"{"type":"message","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"pi_1","name":"subagent","arguments":{"agent":"reviewer","task":"Check Phase 3 diff"}}]}}"#
-        let piCallEvents = pi.parseMainTranscriptLine(piCall, state: &piState)
+        let piCallEvents = piParser.parseMainTranscriptLine(piCall)
         let piSub = piCallEvents.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }.first
         #expect(piSub?.id == "pi_1")
         #expect(piSub?.name == "reviewer")
@@ -191,7 +192,7 @@ struct SubagentTrackerAndUITests {
         #expect(piSub?.status == .running)
 
         let piResult = #"{"type":"message","message":{"role":"toolResult","toolCallId":"pi_1","isError":false,"content":[{"type":"text","text":"ok"}]}}"#
-        let piResEvents = pi.parseMainTranscriptLine(piResult, state: &piState)
+        let piResEvents = piParser.parseMainTranscriptLine(piResult)
         let piDone = piResEvents.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }.first
         #expect(piDone?.id == "pi_1")
         #expect(piDone?.isFinished == true)

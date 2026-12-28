@@ -186,20 +186,15 @@ struct LogTailWatcherTests {
         let initialSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
         #expect(initialSize > 10 * 1024 * 1024)
 
-        final class StateBox: @unchecked Sendable {
-            var state: AdapterParseState
-            init(_ path: String) { self.state = AdapterParseState(mainTranscriptPath: path) }
-        }
-
         let adapter = ClaudeLogAdapter()
-        let stateBox = StateBox(largeURL.path)
+        let parser = adapter.makeSessionParser(mainTranscriptPath: largeURL.path)
         let receivedEvents = LockedCollector<LogStreamEvent>()
 
         // Attach starting at EOF (`initialTailMaxBytes: 0` simulates already-attached steady state)
         // and verify single-line append latency is well below 2ms!
         let watcher = LogTailWatcher(path: largeURL.path, initialTailMaxBytes: 0) { batch in
             for line in batch.lines {
-                let events = adapter.parseMainTranscriptLine(line, state: &stateBox.state)
+                let events = parser.parseMainTranscriptLine(line)
                 receivedEvents.append(contentsOf: events)
             }
         }

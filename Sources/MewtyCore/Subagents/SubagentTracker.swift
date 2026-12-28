@@ -1,40 +1,51 @@
 import Dispatch
 import Foundation
 
-/// Thread-safe parser context box confined strictly to `SubagentTracker`'s serial `ioQueue`.
-private final class ParseStateBox: @unchecked Sendable {
-    var state: AdapterParseState
-
-    init(mainTranscriptPath: String) {
-        self.state = AdapterParseState(mainTranscriptPath: mainTranscriptPath)
-    }
-}
-
 /// Fuses Coding Agent Hooks (`SubagentStart` / `SubagentStop` / `SessionEnd`) and
 /// zero-polling `kqueue` incremental JSONL streams (`LogTailWatcher` + `DirectoryFileWatcher`)
 /// into a stable `Main Agent -> Subagent` tree per terminal tab.
 ///
 /// Key guarantees:
-/// - **Single-pass main log tailing**: extracts both `PromptHistoryEntry` and `SubagentUpdate`
-///   from ONE `LogTailWatcher` on the main session `.jsonl` (halving fds and I/O).
-/// - **Alias coalescing**: merges `tool_use_id` (from main JSONL), `agent_id` (from Hook),
-///   and `agent-<id>.meta.json` into a single deduplicated `SubagentNode`.
-/// - **Auto-expand / auto-collapse**: expands when active subagents start, auto-collapses
-///   when all subagents finish (respecting any manual user toggle via `⌘⇧E` or chevron click).
-/// - **Strict fd hygiene**: detaches child watchers when subagents finish and synchronously
-///   closes every `O_EVTONLY` fd on `stop()` / tab close / agent exit.
+/// - **Single-pass main log tailing**: extracts both `PromptHistoryEntry` (`.userPrompt`) and
+///   `SubagentUpdate` from ONE `JSONSerialization` call per line via `AgentSessionParser`.
+/// - **Generation safety**: every asynchronous `@MainActor` delivery checks a monotonic
+///   `watchGeneration` token so stale events from prior sessions/resets are always discarded.
+/// - **Hook vs Log provenance**: authoritative `.hook` stops cannot be reopened by historical
+///   `.initialReplay` or late trailing `.liveLog` events; hook-stop state migrates across aliases.
+/// - **Bounded memory & fd hygiene**: caps finished-node history, backfills child watcher slots
+///   as subagents finish, and cancels all watchers in parallel on `stop()` / `deinit`.
 @MainActor
 public final class SubagentTracker {
+    /// Provenance of an incoming subagent update used to enforce Hook > Live Log > Replay priority.
+    public enum EventOrigin: Equatable, Sendable {
+        case hook
+        case liveLog
+        case initialReplay
+    }
+
+    /// Manual vs automatic tree expansion state for the tab rail.
+    public enum ExpansionPreference: Equatable, Sendable {
+        case automatic
+        case pinnedExpanded
+        case pinnedCollapsed
+    }
+
+    public static let defaultMaxFinishedNodes = 64
+
     public private(set) var nodes: [SubagentNode] = []
     public private(set) var isExpanded: Bool = true
+    public private(set) var expansionPreference: ExpansionPreference = .automatic
     public private(set) var watchedMainTranscriptPath: String?
     public private(set) var watchedAgentKind: AgentKind = .shell
+    public private(set) var boundSessionID: String?
 
     /// Delay before automatically collapsing the subagent tree once every subagent finishes.
     /// Set to `0` in tests for instant deterministic verification.
     public var autoCollapseDelaySeconds: TimeInterval
     /// Maximum concurrent child subagent JSONL watchers kept open per tab.
     public var maxChildWatchers: Int
+    /// Maximum number of completed subagent nodes retained in history (active nodes are never pruned).
+    public var maxFinishedNodes: Int
 
     public var onSubagentsChanged: (() -> Void)?
     public var onPromptsDiscovered: (([PromptHistoryEntry]) -> Void)?
@@ -47,27 +58,29 @@ public final class SubagentTracker {
     private var childWatcherPathsByID: [String: String] = [:]
     private var aliasToCanonicalID: [String: String] = [:]
     private var hookStoppedIDs: Set<String> = []
+    private var provisionalIDs: Set<String> = []
     private var activeAdapter: (any AgentLogAdapter)?
     private var autoCollapseTask: Task<Void, Never>?
-
-    private var userPinnedExpanded = false
-    private var userPinnedCollapsed = false
+    private var watchGeneration: UInt64 = 0
+    private var lastWatchedMainTranscriptPath: String?
 
     public init(
         autoCollapseDelaySeconds: TimeInterval = 2.5,
-        maxChildWatchers: Int = 12
+        maxChildWatchers: Int = 12,
+        maxFinishedNodes: Int = SubagentTracker.defaultMaxFinishedNodes
     ) {
         self.autoCollapseDelaySeconds = autoCollapseDelaySeconds
-        self.maxChildWatchers = maxChildWatchers
+        self.maxChildWatchers = max(1, maxChildWatchers)
+        self.maxFinishedNodes = max(1, maxFinishedNodes)
     }
 
     deinit {
         autoCollapseTask?.cancel()
-        mainWatcher?.stop()
-        subagentsDirWatcher?.stop()
-        for watcher in childWatchers.values {
-            watcher.stop()
-        }
+        Self.stopWatchersInParallel(
+            main: mainWatcher,
+            dir: subagentsDirWatcher,
+            children: Array(childWatchers.values)
+        )
     }
 
     public var watchedChildPaths: Set<String> {
@@ -95,8 +108,7 @@ public final class SubagentTracker {
         autoCollapseTask = nil
 
         if userInitiated {
-            userPinnedExpanded = expanded
-            userPinnedCollapsed = !expanded
+            expansionPreference = expanded ? .pinnedExpanded : .pinnedCollapsed
         }
 
         guard isExpanded != expanded else { return }
@@ -104,106 +116,181 @@ public final class SubagentTracker {
         onSubagentsChanged?()
     }
 
-    // MARK: - Main Transcript & Subagent Directory Watching (kqueue EVFILT_VNODE)
+    // MARK: - Session Binding & Main Transcript Watching (kqueue EVFILT_VNODE)
+
+    /// Binds the tracker to a specific agent `sessionID`. If already bound to a different
+    /// session ID, resets all prior session subagent state before binding the new session
+    /// so old session subagents never leak across sessions in the same tab.
+    @discardableResult
+    public func bindSession(id sessionID: String?, notify: Bool = true) -> Bool {
+        let trimmed = sessionID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = (trimmed?.isEmpty ?? true) ? nil : trimmed
+        guard let normalized else { return false }
+
+        if let existing = boundSessionID, existing != normalized {
+            let hadNodes = clearSessionState(stopWatchers: true)
+            boundSessionID = normalized
+            if hadNodes && notify {
+                onSubagentsChanged?()
+            }
+            return hadNodes
+        }
+        boundSessionID = normalized
+        return false
+    }
 
     /// Attaches a single kqueue incremental tailer to the main session JSONL file
-    /// and (when applicable, e.g. Claude Code) a kqueue directory watcher for child subagents.
+    /// and (when supported by `SubagentDirectoryAdapter`, e.g. Claude Code) a kqueue directory
+    /// watcher for child subagents.
+    ///
+    /// When switching from an existing watched transcript to a different `path`, clears all
+    /// prior session subagent state first so subagents from older sessions never leak in.
     public func watchMainTranscript(
         path: String,
         agentKind: AgentKind,
         extractPrompts: Bool = true
     ) {
         guard !path.isEmpty else { return }
-        let normalizedPath = Self.canonicalPath(path)
+        let normalizedPath = PathUtils.canonicalPath(path)
+        guard !normalizedPath.isEmpty else { return }
         if watchedMainTranscriptPath == normalizedPath, watchedAgentKind == agentKind, mainWatcher != nil {
             return
         }
 
-        stopWatchersOnly()
+        let previousPath = watchedMainTranscriptPath ?? lastWatchedMainTranscriptPath
+        let switchingTranscript = (previousPath != nil && previousPath != normalizedPath)
+        var clearedOldNodes = false
 
+        if switchingTranscript {
+            clearedOldNodes = clearSessionState(stopWatchers: true)
+        } else {
+            stopWatchersOnly()
+        }
+
+        let generation = watchGeneration
         watchedMainTranscriptPath = normalizedPath
+        lastWatchedMainTranscriptPath = normalizedPath
         watchedAgentKind = agentKind
         let adapter = AgentLogAdapterRegistry.adapter(for: agentKind)
         activeAdapter = adapter
+        let sessionParser = adapter?.makeSessionParser(mainTranscriptPath: normalizedPath)
 
-        let stateBox = ParseStateBox(mainTranscriptPath: normalizedPath)
         let watcher = LogTailWatcher(path: normalizedPath, queue: ioQueue) { [weak self] batch in
             var parsedPrompts: [PromptHistoryEntry] = []
             var parsedEvents: [LogStreamEvent] = []
 
-            for line in batch.lines {
-                if extractPrompts,
-                   let prompt = PromptTranscriptReader.extractPrompt(fromJSONLLine: line, agentKind: agentKind)
-                {
-                    parsedPrompts.append(prompt)
+            if let sessionParser {
+                for line in batch.lines {
+                    let lineEvents = sessionParser.parseMainTranscriptLine(
+                        line,
+                        extractPrompts: extractPrompts
+                    )
+                    for event in lineEvents {
+                        if case let .userPrompt(prompt) = event {
+                            parsedPrompts.append(prompt)
+                        } else {
+                            parsedEvents.append(event)
+                        }
+                    }
                 }
-                if let adapter {
-                    let evs = adapter.parseMainTranscriptLine(line, state: &stateBox.state)
-                    if !evs.isEmpty {
-                        parsedEvents.append(contentsOf: evs)
+            } else if extractPrompts {
+                for line in batch.lines {
+                    if let prompt = PromptTranscriptReader.extractPrompt(
+                        fromJSONLLine: line,
+                        agentKind: agentKind
+                    ) {
+                        parsedPrompts.append(prompt)
                     }
                 }
             }
 
             let promptsSnapshot = parsedPrompts
             let eventsSnapshot = parsedEvents
-            let isInitial = batch.isInitial
+            let origin: EventOrigin = batch.isInitial ? .initialReplay : .liveLog
             guard !promptsSnapshot.isEmpty || !eventsSnapshot.isEmpty else { return }
 
             Task { @MainActor [weak self] in
-                guard let self, self.watchedMainTranscriptPath == normalizedPath else { return }
+                guard let self, self.watchGeneration == generation else { return }
                 if !promptsSnapshot.isEmpty {
                     self.onPromptsDiscovered?(promptsSnapshot)
                 }
                 if !eventsSnapshot.isEmpty {
-                    self.applyLogEvents(eventsSnapshot, isInitial: isInitial)
+                    self.applyLogEvents(eventsSnapshot, origin: origin)
                 }
             }
         }
         mainWatcher = watcher
         watcher.start()
 
-        if let adapter,
-           let subDir = adapter.subagentsDirectory(forMainTranscriptPath: normalizedPath)
+        if let dirAdapter = adapter as? any SubagentDirectoryAdapter,
+           let subDir = dirAdapter.subagentsDirectory(forMainTranscriptPath: normalizedPath)
         {
             let dirWatcher = DirectoryFileWatcher(
                 directoryPath: subDir,
                 queue: ioQueue,
-                fileFilter: { fileName in adapter.isRelevantSubagentFile(fileName) }
+                fileFilter: { fileName in dirAdapter.isRelevantSubagentFile(fileName) }
             ) { [weak self] changeSet in
                 var metaEvents: [LogStreamEvent] = []
                 var newSubagentFiles: [(id: String, path: String)] = []
 
-                for url in changeSet.addedFiles + changeSet.modifiedFiles {
+                for url in changeSet.addedFiles {
                     let name = url.lastPathComponent
-                    guard let subID = adapter.subagentID(forSubagentFileName: name) else { continue }
-                    if adapter.isSubagentMetadataFile(name) {
-                        metaEvents.append(contentsOf: adapter.parseSubagentMetadataFile(at: url.path, subagentID: subID))
-                    } else if changeSet.addedFiles.contains(url) {
+                    guard let subID = dirAdapter.subagentID(forSubagentFileName: name) else { continue }
+                    if dirAdapter.isSubagentMetadataFile(name) {
+                        metaEvents.append(contentsOf: dirAdapter.parseSubagentMetadataFile(at: url.path, subagentID: subID))
+                    } else {
                         newSubagentFiles.append((id: subID, path: url.path))
+                    }
+                }
+
+                for url in changeSet.modifiedFiles {
+                    let name = url.lastPathComponent
+                    guard let subID = dirAdapter.subagentID(forSubagentFileName: name) else { continue }
+                    if dirAdapter.isSubagentMetadataFile(name) {
+                        metaEvents.append(contentsOf: dirAdapter.parseSubagentMetadataFile(at: url.path, subagentID: subID))
                     }
                 }
 
                 let eventsSnapshot = metaEvents
                 let filesSnapshot = newSubagentFiles
-                let isInitial = changeSet.isInitial
+                let origin: EventOrigin = changeSet.isInitial ? .initialReplay : .liveLog
+                guard !eventsSnapshot.isEmpty || !filesSnapshot.isEmpty else { return }
 
                 Task { @MainActor [weak self] in
-                    guard let self, self.watchedMainTranscriptPath == normalizedPath else { return }
+                    guard let self, self.watchGeneration == generation else { return }
+                    var batchChanged = false
+                    var latestSessionStatus: AgentStatus?
+
                     if !eventsSnapshot.isEmpty {
-                        self.applyLogEvents(eventsSnapshot, isInitial: isInitial)
+                        let result = self.applyLogEventsWithoutNotifying(eventsSnapshot, origin: origin)
+                        if result.changed { batchChanged = true }
+                        if let status = result.latestSessionStatus { latestSessionStatus = status }
                     }
+
                     for item in filesSnapshot {
-                        self.ensureSubagentEntryAndWatch(
+                        if self.ensureSubagentEntryAndWatch(
                             id: item.id,
                             transcriptPath: item.path,
-                            isInitial: isInitial
-                        )
+                            origin: origin
+                        ) {
+                            batchChanged = true
+                        }
+                    }
+
+                    if batchChanged {
+                        self.onSubagentsChanged?()
+                    }
+                    if let latestSessionStatus {
+                        self.onSessionStatusFromLog?(latestSessionStatus)
                     }
                 }
             }
             subagentsDirWatcher = dirWatcher
             dirWatcher.start()
+        }
+
+        if clearedOldNodes {
+            onSubagentsChanged?()
         }
     }
 
@@ -214,10 +301,21 @@ public final class SubagentTracker {
     @discardableResult
     public func applyHookEvent(_ event: HookEvent, notify: Bool = true) -> Bool {
         let now = Date()
+        var sessionResetChanged = false
+        if event.event != .sessionEnd, let sid = event.sessionID {
+            sessionResetChanged = bindSession(id: sid, notify: false)
+        }
+
         switch event.event {
         case .subagentStart:
-            guard let payload = event.subagent else { return false }
+            guard let payload = event.subagent else {
+                if sessionResetChanged && notify { onSubagentsChanged?() }
+                return sessionResetChanged
+            }
+            let resolvedExisting = resolveAlias(payload.id)
             hookStoppedIDs.remove(payload.id)
+            hookStoppedIDs.remove(resolvedExisting)
+
             let update = SubagentUpdate(
                 id: payload.id,
                 parentID: payload.parentID,
@@ -227,20 +325,25 @@ public final class SubagentTracker {
                 isFinished: false,
                 isError: payload.state == .error,
                 transcriptPath: payload.transcriptPath,
+                isProvisional: false,
                 timestamp: now
             )
-            let changed = applyUpsert(update, fromHook: true, isInitial: false)
+            let changed = applyUpsert(update, origin: .hook, resetErrorOnStart: true) || sessionResetChanged
             if changed && notify {
                 onSubagentsChanged?()
             }
             return changed
 
         case .subagentStop:
-            guard let payload = event.subagent else { return false }
+            guard let payload = event.subagent else {
+                if sessionResetChanged && notify { onSubagentsChanged?() }
+                return sessionResetChanged
+            }
             let targetState = payload.state ?? .done
             let isFinished = (targetState == .done || targetState == .error)
             if isFinished {
                 hookStoppedIDs.insert(payload.id)
+                hookStoppedIDs.insert(resolveAlias(payload.id))
             }
             let update = SubagentUpdate(
                 id: payload.id,
@@ -251,49 +354,40 @@ public final class SubagentTracker {
                 isFinished: isFinished,
                 isError: targetState == .error,
                 transcriptPath: payload.transcriptPath,
+                isProvisional: false,
                 timestamp: now
             )
-            let changed = applyUpsert(update, fromHook: true, isInitial: false)
+            let changed = applyUpsert(update, origin: .hook, resetErrorOnStart: false) || sessionResetChanged
             if changed && notify {
                 onSubagentsChanged?()
             }
             return changed
 
         case .sessionEnd:
+            boundSessionID = nil
             return markAllFinishedAndStopWatchers(notify: notify)
 
         default:
-            return false
+            if sessionResetChanged && notify { onSubagentsChanged?() }
+            return sessionResetChanged
         }
     }
 
     // MARK: - Incremental Log Event Fusion
 
     public func applyLogEvents(_ events: [LogStreamEvent], isInitial: Bool) {
-        var changed = false
-        var latestSessionStatus: AgentStatus?
+        applyLogEvents(events, origin: isInitial ? .initialReplay : .liveLog)
+    }
 
-        for event in events {
-            switch event {
-            case let .sessionStatus(status):
-                if !isInitial {
-                    latestSessionStatus = status
-                }
-            case let .subagentUpsert(update):
-                if applyUpsert(update, fromHook: false, isInitial: isInitial) {
-                    changed = true
-                }
-            case let .subagentMarkAllFinished(date):
-                if markAllFinished(at: date, isInitial: isInitial) {
-                    changed = true
-                }
-            }
+    public func applyLogEvents(_ events: [LogStreamEvent], origin: EventOrigin) {
+        let result = applyLogEventsWithoutNotifying(events, origin: origin)
+        if !result.prompts.isEmpty {
+            onPromptsDiscovered?(result.prompts)
         }
-
-        if changed {
+        if result.changed {
             onSubagentsChanged?()
         }
-        if let latestSessionStatus {
+        if let latestSessionStatus = result.latestSessionStatus {
             onSessionStatusFromLog?(latestSessionStatus)
         }
     }
@@ -303,14 +397,14 @@ public final class SubagentTracker {
     @discardableResult
     public func markAllFinishedAndStopWatchers(notify: Bool = true) -> Bool {
         stopWatchersOnly()
-        let changed = markAllFinished(at: Date(), isInitial: false)
+        let changed = markAllFinished(at: Date(), origin: .liveLog)
         if changed && notify {
             onSubagentsChanged?()
         }
         return changed
     }
 
-    /// Stops all `kqueue` watchers and cancels pending timers synchronously (zero leaked fds).
+    /// Stops all `kqueue` watchers in parallel and cancels pending auto-collapse tasks (zero leaked fds).
     public func stop() {
         autoCollapseTask?.cancel()
         autoCollapseTask = nil
@@ -319,33 +413,93 @@ public final class SubagentTracker {
 
     /// Clears all subagent nodes and stops all watchers (used when resetting a tab to a fresh run).
     public func reset() {
-        stop()
-        let hadNodes = !nodes.isEmpty
-        nodes.removeAll()
-        aliasToCanonicalID.removeAll()
-        hookStoppedIDs.removeAll()
-        userPinnedExpanded = false
-        userPinnedCollapsed = false
-        isExpanded = true
+        let hadNodes = clearSessionState(stopWatchers: true)
+        lastWatchedMainTranscriptPath = nil
+        boundSessionID = nil
         if hadNodes {
             onSubagentsChanged?()
         }
     }
 
+    @discardableResult
+    private func clearSessionState(stopWatchers: Bool) -> Bool {
+        autoCollapseTask?.cancel()
+        autoCollapseTask = nil
+        if stopWatchers {
+            stopWatchersOnly()
+        }
+        lastWatchedMainTranscriptPath = nil
+        let hadNodes = !nodes.isEmpty
+        nodes.removeAll()
+        aliasToCanonicalID.removeAll()
+        hookStoppedIDs.removeAll()
+        provisionalIDs.removeAll()
+        expansionPreference = .automatic
+        isExpanded = true
+        return hadNodes
+    }
+
     // MARK: - Internal Merging & Coalescing
+
+    private func applyLogEventsWithoutNotifying(
+        _ events: [LogStreamEvent],
+        origin: EventOrigin
+    ) -> (changed: Bool, latestSessionStatus: AgentStatus?, prompts: [PromptHistoryEntry]) {
+        var changed = false
+        var latestSessionStatus: AgentStatus?
+        var prompts: [PromptHistoryEntry] = []
+
+        for event in events {
+            switch event {
+            case let .sessionStatus(status):
+                if origin != .initialReplay {
+                    latestSessionStatus = status
+                }
+            case let .subagentUpsert(update):
+                if applyUpsert(update, origin: origin, resetErrorOnStart: false) {
+                    changed = true
+                }
+            case let .subagentMarkAllFinished(date):
+                if markAllFinished(at: date, origin: origin) {
+                    changed = true
+                }
+            case let .userPrompt(prompt):
+                prompts.append(prompt)
+            }
+        }
+
+        return (changed, latestSessionStatus, prompts)
+    }
 
     @discardableResult
     private func applyUpsert(
         _ update: SubagentUpdate,
-        fromHook: Bool,
-        isInitial: Bool
+        origin: EventOrigin,
+        resetErrorOnStart: Bool
     ) -> Bool {
-        // Resolve canonical ID through alias map (and promote pending synthetic/tool_use IDs
-        // to real canonical agent IDs when aliases or matching active pending nodes arrive).
-        let canonicalID = resolveOrCoalesceCanonicalID(for: update, fromHook: fromHook)
+        let canonicalTranscript = update.transcriptPath
+            .map { PathUtils.canonicalPath($0) }
+            .flatMap { $0.isEmpty ? nil : $0 }
 
-        // Never let initial historical JSONL lines reopen a subagent already stopped by a live Hook.
-        let blockedByHookStop = !fromHook && isInitial && hookStoppedIDs.contains(canonicalID)
+        let canonicalID = resolveOrCoalesceCanonicalID(
+            for: update,
+            canonicalTranscriptPath: canonicalTranscript,
+            origin: origin
+        )
+
+        if update.isProvisional {
+            provisionalIDs.insert(canonicalID)
+        } else {
+            provisionalIDs.remove(canonicalID)
+        }
+
+        if origin == .hook && update.isFinished == true {
+            hookStoppedIDs.insert(canonicalID)
+        }
+
+        // Once stopped by an authoritative Hook, neither historical replay nor late trailing
+        // log lines may reopen the subagent.
+        let blockedByHookStop = (origin != .hook) && hookStoppedIDs.contains(canonicalID)
 
         var changed = false
         if let idx = nodes.firstIndex(where: { $0.id == canonicalID }) {
@@ -366,11 +520,14 @@ public final class SubagentTracker {
             if let activity = update.activity, !activity.isEmpty {
                 existing.activity = activity
             }
-            if let path = update.transcriptPath, !path.isEmpty {
+            if let path = canonicalTranscript {
                 existing.transcriptPath = path
             }
 
             if !blockedByHookStop {
+                if resetErrorOnStart {
+                    existing.isError = update.isError
+                }
                 if let isFinished = update.isFinished {
                     existing.isFinished = isFinished
                     if isFinished {
@@ -378,7 +535,7 @@ public final class SubagentTracker {
                     }
                 }
                 if let nextStatus = update.status {
-                    if !existing.isFinished || fromHook || update.isFinished == false {
+                    if !existing.isFinished || origin == .hook || update.isFinished == false {
                         existing.status = nextStatus
                         if nextStatus != .idle {
                             existing.isFinished = false
@@ -421,7 +578,7 @@ public final class SubagentTracker {
                 status: resolvedStatus,
                 isFinished: resolvedFinished,
                 isError: update.isError,
-                transcriptPath: update.transcriptPath,
+                transcriptPath: canonicalTranscript,
                 startedAt: update.timestamp,
                 updatedAt: update.timestamp
             )
@@ -431,46 +588,52 @@ public final class SubagentTracker {
             syncChildWatcher(for: node)
         }
 
-        if updateTreeExpansionPolicy(isInitial: isInitial) {
+        if pruneFinishedNodesIfNeeded() {
+            changed = true
+        }
+        if updateTreeExpansionPolicy(origin: origin) {
             changed = true
         }
         return changed
     }
 
-    private func resolveOrCoalesceCanonicalID(for update: SubagentUpdate, fromHook: Bool) -> String {
+    private func resolveOrCoalesceCanonicalID(
+        for update: SubagentUpdate,
+        canonicalTranscriptPath: String?,
+        origin: EventOrigin
+    ) -> String {
         // 1. If the incoming ID is already registered as an alias of an existing canonical ID, reuse it.
         if let mapped = aliasToCanonicalID[update.id] {
             for alias in update.aliasIDs where alias != mapped {
                 aliasToCanonicalID[alias] = mapped
+                promoteExistingNode(fromOldID: alias, toCanonicalID: mapped)
             }
             return mapped
         }
 
         let canonicalID = update.id
 
-        // 2. If any declared alias currently exists as a node (e.g. `toolu_...` created before
-        //    `agentId` was known), promote that node in-place to `canonicalID`.
+        // 2. If any declared alias currently exists as a node (e.g. provisional call ID created
+        //    before `agentId` / `conversationId` was known), promote that node in-place.
         for alias in update.aliasIDs where alias != canonicalID {
             aliasToCanonicalID[alias] = canonicalID
             promoteExistingNode(fromOldID: alias, toCanonicalID: canonicalID)
         }
 
-        // 3. Heuristic coalescing when Hook `SubagentStart(agent_id)` arrives right after main JSONL
-        //    emitted a `toolu_...` / `agy-sub-...` call without knowing the real agent ID yet.
+        // 3. Coalesce by canonical transcript path (O(N) string compare, zero syscalls) or FIFO
+        //    provisional node matching when Hook `SubagentStart` arrives before main JSONL binds ID.
         if !nodes.contains(where: { $0.id == canonicalID }) {
-            if let path = update.transcriptPath,
-               let normIncoming = Optional(Self.canonicalPath(path)),
+            if let canonicalTranscriptPath,
                let byPath = nodes.first(where: { candidate in
-                   guard let candidatePath = candidate.transcriptPath else { return false }
-                   return Self.canonicalPath(candidatePath) == normIncoming && candidate.id != canonicalID
+                   candidate.transcriptPath == canonicalTranscriptPath && candidate.id != canonicalID
                })
             {
                 aliasToCanonicalID[byPath.id] = canonicalID
                 promoteExistingNode(fromOldID: byPath.id, toCanonicalID: canonicalID)
-            } else if fromHook,
+            } else if origin == .hook,
                       let incomingName = update.name,
-                      let pendingIdx = nodes.lastIndex(where: { candidate in
-                          isProvisionalID(candidate.id)
+                      let pendingIdx = nodes.firstIndex(where: { candidate in
+                          provisionalIDs.contains(candidate.id)
                               && candidate.transcriptPath == nil
                               && !candidate.isFinished
                               && candidate.name.caseInsensitiveCompare(incomingName) == .orderedSame
@@ -487,57 +650,82 @@ public final class SubagentTracker {
 
     private func promoteExistingNode(fromOldID oldID: String, toCanonicalID newID: String) {
         guard oldID != newID else { return }
-        guard let oldIndex = nodes.firstIndex(where: { $0.id == oldID }) else { return }
 
-        if let existingNewIndex = nodes.firstIndex(where: { $0.id == newID }) {
-            // Merge older node's metadata into existing canonical node and remove duplicate.
+        // Migrate provenance and provisional tracking even if oldID wasn't materialized as a node.
+        if hookStoppedIDs.remove(oldID) != nil {
+            hookStoppedIDs.insert(newID)
+        }
+        provisionalIDs.remove(oldID)
+
+        if let oldIndex = nodes.firstIndex(where: { $0.id == oldID }) {
             let oldNode = nodes[oldIndex]
-            var target = nodes[existingNewIndex]
-            if shouldReplaceName(existing: target.name, with: oldNode.name, id: newID) {
-                target.name = oldNode.name
+            if let existingNewIndex = nodes.firstIndex(where: { $0.id == newID }) {
+                var target = nodes[existingNewIndex]
+                if target.parentID == nil, let oldParent = oldNode.parentID, oldParent != newID {
+                    target.parentID = oldParent
+                }
+                if shouldReplaceName(existing: target.name, with: oldNode.name, id: newID) {
+                    target.name = oldNode.name
+                }
+                if target.task == nil { target.task = oldNode.task }
+                if target.activity == nil { target.activity = oldNode.activity }
+                if target.transcriptPath == nil { target.transcriptPath = oldNode.transcriptPath }
+                target.isError = target.isError || oldNode.isError
+                target.startedAt = min(target.startedAt, oldNode.startedAt)
+
+                if hookStoppedIDs.contains(newID) {
+                    target.isFinished = true
+                    target.status = .idle
+                } else if oldNode.updatedAt > target.updatedAt {
+                    target.isFinished = oldNode.isFinished
+                    target.status = oldNode.status
+                }
+                target.updatedAt = max(target.updatedAt, oldNode.updatedAt)
+
+                nodes[existingNewIndex] = target
+                nodes.remove(at: oldIndex)
+            } else {
+                nodes[oldIndex] = SubagentNode(
+                    id: newID,
+                    parentID: oldNode.parentID == newID ? nil : oldNode.parentID,
+                    name: oldNode.name,
+                    task: oldNode.task,
+                    activity: oldNode.activity,
+                    status: hookStoppedIDs.contains(newID) ? .idle : oldNode.status,
+                    isFinished: hookStoppedIDs.contains(newID) ? true : oldNode.isFinished,
+                    isError: oldNode.isError,
+                    transcriptPath: oldNode.transcriptPath,
+                    startedAt: oldNode.startedAt,
+                    updatedAt: oldNode.updatedAt
+                )
             }
-            if target.task == nil { target.task = oldNode.task }
-            if target.activity == nil { target.activity = oldNode.activity }
-            if target.transcriptPath == nil { target.transcriptPath = oldNode.transcriptPath }
-            target.startedAt = min(target.startedAt, oldNode.startedAt)
-            nodes[existingNewIndex] = target
-            nodes.remove(at: oldIndex)
-        } else {
-            let old = nodes[oldIndex]
-            nodes[oldIndex] = SubagentNode(
-                id: newID,
-                parentID: old.parentID,
-                name: old.name,
-                task: old.task,
-                activity: old.activity,
-                status: old.status,
-                isFinished: old.isFinished,
-                isError: old.isError,
-                transcriptPath: old.transcriptPath,
-                startedAt: old.startedAt,
-                updatedAt: old.updatedAt
-            )
         }
 
         // Remap any child nodes referencing `oldID` as `parentID`.
         for i in nodes.indices where nodes[i].parentID == oldID {
-            nodes[i].parentID = newID
+            nodes[i].parentID = (nodes[i].id == newID) ? nil : newID
         }
         // Remap any aliases that pointed to `oldID`.
         for (k, v) in aliasToCanonicalID where v == oldID {
             aliasToCanonicalID[k] = newID
         }
-        if let watchedPath = childWatcherPathsByID.removeValue(forKey: oldID) {
-            childWatcherPathsByID[newID] = watchedPath
+        // Reconcile child watcher mapping without leaking duplicate fds.
+        if let oldWatchedPath = childWatcherPathsByID.removeValue(forKey: oldID) {
+            if let existingNewPath = childWatcherPathsByID[newID] {
+                if existingNewPath != oldWatchedPath,
+                   let duplicateWatcher = childWatchers.removeValue(forKey: oldWatchedPath)
+                {
+                    duplicateWatcher.stopAsync()
+                    backfillChildWatchersIfNeeded()
+                }
+            } else {
+                childWatcherPathsByID[newID] = oldWatchedPath
+            }
         }
     }
 
     private func resolveAlias(_ id: String) -> String {
         aliasToCanonicalID[id] ?? id
-    }
-
-    private func isProvisionalID(_ id: String) -> Bool {
-        id.hasPrefix("toolu_") || id.hasPrefix("agy-sub-") || id.hasPrefix("codex-sub-") || id.hasPrefix("pi-sub-")
     }
 
     private func shouldReplaceName(existing: String, with candidate: String, id: String) -> Bool {
@@ -550,27 +738,36 @@ public final class SubagentTracker {
 
     // MARK: - Child Subagent Log Watching (Bounded, Zero-Polling)
 
+    @discardableResult
     private func ensureSubagentEntryAndWatch(
         id: String,
         transcriptPath: String,
-        isInitial: Bool
-    ) {
+        origin: EventOrigin
+    ) -> Bool {
         let canonicalID = resolveAlias(id)
-        if !nodes.contains(where: { $0.id == canonicalID }) {
-            let update = SubagentUpdate(
-                id: canonicalID,
-                name: nil,
-                status: isInitial ? nil : .running,
-                isFinished: isInitial ? nil : false,
-                transcriptPath: transcriptPath,
-                timestamp: Date()
-            )
-            if applyUpsert(update, fromHook: false, isInitial: isInitial) {
-                onSubagentsChanged?()
+        let normalizedPath = PathUtils.canonicalPath(transcriptPath)
+        guard !normalizedPath.isEmpty else { return false }
+
+        if let idx = nodes.firstIndex(where: { $0.id == canonicalID }) {
+            var changed = false
+            if nodes[idx].transcriptPath != normalizedPath {
+                nodes[idx].transcriptPath = normalizedPath
+                changed = true
             }
-        } else if let existing = nodes.first(where: { $0.id == canonicalID }) {
-            syncChildWatcher(for: existing)
+            syncChildWatcher(for: nodes[idx])
+            return changed
         }
+
+        let update = SubagentUpdate(
+            id: canonicalID,
+            name: nil,
+            status: origin == .initialReplay ? nil : .running,
+            isFinished: origin == .initialReplay ? nil : false,
+            transcriptPath: normalizedPath,
+            isProvisional: false,
+            timestamp: Date()
+        )
+        return applyUpsert(update, origin: origin, resetErrorOnStart: false)
     }
 
     private func syncChildWatcher(for node: SubagentNode) {
@@ -578,17 +775,18 @@ public final class SubagentTracker {
             detachChildWatcher(forSubagentID: node.id, path: node.transcriptPath)
             return
         }
-        guard let rawPath = node.transcriptPath, !rawPath.isEmpty else { return }
-        let path = Self.canonicalPath(rawPath)
+        guard let path = node.transcriptPath, !path.isEmpty else { return }
         guard childWatchers[path] == nil else {
             childWatcherPathsByID[node.id] = path
             return
         }
         guard childWatchers.count < maxChildWatchers else { return }
-        guard FileManager.default.fileExists(atPath: path) else { return }
         guard let adapter = activeAdapter ?? AgentLogAdapterRegistry.adapter(for: watchedAgentKind) else { return }
 
+        // Note: `LogTailWatcher` watches the parent directory via kqueue when `path` does not
+        // exist yet, so we attach immediately without dropping early before the file appears.
         let subID = node.id
+        let generation = watchGeneration
         let watcher = LogTailWatcher(path: path, queue: ioQueue) { [weak self] batch in
             var events: [LogStreamEvent] = []
             for line in batch.lines {
@@ -598,11 +796,12 @@ public final class SubagentTracker {
                 }
             }
             let eventsSnapshot = events
-            let isInitial = batch.isInitial
+            let origin: EventOrigin = batch.isInitial ? .initialReplay : .liveLog
             guard !eventsSnapshot.isEmpty else { return }
 
             Task { @MainActor [weak self] in
-                self?.applyLogEvents(eventsSnapshot, isInitial: isInitial)
+                guard let self, self.watchGeneration == generation else { return }
+                self.applyLogEvents(eventsSnapshot, origin: origin)
             }
         }
         childWatchers[path] = watcher
@@ -616,34 +815,77 @@ public final class SubagentTracker {
             candidatePaths.append(mapped)
         }
         if let path, !path.isEmpty {
-            let normalized = Self.canonicalPath(path)
+            let normalized = PathUtils.canonicalPath(path)
             if !candidatePaths.contains(normalized) {
                 candidatePaths.append(normalized)
             }
         }
+
+        var detachedAny = false
         for candidate in candidatePaths {
             if let watcher = childWatchers.removeValue(forKey: candidate) {
                 watcher.stop()
+                detachedAny = true
             }
+        }
+        if detachedAny {
+            backfillChildWatchersIfNeeded()
         }
     }
 
-    private static func canonicalPath(_ path: String) -> String {
-        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+    private func backfillChildWatchersIfNeeded() {
+        guard childWatchers.count < maxChildWatchers else { return }
+        for node in nodes where !node.isFinished {
+            guard childWatchers.count < maxChildWatchers else { break }
+            guard let path = node.transcriptPath, !path.isEmpty, childWatchers[path] == nil else {
+                continue
+            }
+            syncChildWatcher(for: node)
+        }
+    }
+
+    // MARK: - History Pruning
+
+    @discardableResult
+    private func pruneFinishedNodesIfNeeded() -> Bool {
+        let finishedIndices = nodes.indices.filter { nodes[$0].isFinished }
+        guard finishedIndices.count > maxFinishedNodes else { return false }
+
+        let excessCount = finishedIndices.count - maxFinishedNodes
+        let sortedOldestFirst = finishedIndices.sorted { lhs, rhs in
+            if nodes[lhs].updatedAt != nodes[rhs].updatedAt {
+                return nodes[lhs].updatedAt < nodes[rhs].updatedAt
+            }
+            return nodes[lhs].startedAt < nodes[rhs].startedAt
+        }
+        let idsToRemove = Set(sortedOldestFirst.prefix(excessCount).map { nodes[$0].id })
+        guard !idsToRemove.isEmpty else { return false }
+
+        nodes.removeAll { idsToRemove.contains($0.id) }
+        for removedID in idsToRemove {
+            hookStoppedIDs.remove(removedID)
+            provisionalIDs.remove(removedID)
+            if let path = childWatcherPathsByID.removeValue(forKey: removedID),
+               let watcher = childWatchers.removeValue(forKey: path)
+            {
+                watcher.stopAsync()
+            }
+        }
+        aliasToCanonicalID = aliasToCanonicalID.filter { !idsToRemove.contains($0.value) }
+        return true
     }
 
     // MARK: - Auto-Expand / Auto-Collapse Policy
 
     @discardableResult
-    private func updateTreeExpansionPolicy(isInitial: Bool) -> Bool {
+    private func updateTreeExpansionPolicy(origin: EventOrigin) -> Bool {
         guard !nodes.isEmpty else { return false }
 
         let hasActive = nodes.contains(where: \.isActive)
         if hasActive {
             autoCollapseTask?.cancel()
             autoCollapseTask = nil
-            // Auto-expand when active subagents appear unless the user explicitly collapsed the tree.
-            if !isExpanded && !userPinnedCollapsed {
+            if !isExpanded && expansionPreference != .pinnedCollapsed {
                 isExpanded = true
                 return true
             }
@@ -651,9 +893,9 @@ public final class SubagentTracker {
         }
 
         // Every tracked subagent is finished.
-        guard !userPinnedExpanded else { return false }
+        guard expansionPreference != .pinnedExpanded else { return false }
 
-        if isInitial || autoCollapseDelaySeconds <= 0 {
+        if origin == .initialReplay || autoCollapseDelaySeconds <= 0 {
             autoCollapseTask?.cancel()
             autoCollapseTask = nil
             if isExpanded {
@@ -664,14 +906,14 @@ public final class SubagentTracker {
         }
 
         if isExpanded && autoCollapseTask == nil {
-            let delayNs = UInt64(autoCollapseDelaySeconds * 1_000_000_000)
+            let delaySeconds = autoCollapseDelaySeconds
             autoCollapseTask = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: delayNs)
+                try? await Task.sleep(for: .seconds(delaySeconds))
                 guard !Task.isCancelled, let self else { return }
                 self.autoCollapseTask = nil
                 guard !self.nodes.isEmpty,
                       !self.nodes.contains(where: \.isActive),
-                      !self.userPinnedExpanded,
+                      self.expansionPreference != .pinnedExpanded,
                       self.isExpanded
                 else { return }
                 self.isExpanded = false
@@ -682,7 +924,7 @@ public final class SubagentTracker {
     }
 
     @discardableResult
-    private func markAllFinished(at date: Date, isInitial: Bool) -> Bool {
+    private func markAllFinished(at date: Date, origin: EventOrigin) -> Bool {
         var changed = false
         for i in nodes.indices {
             if !nodes[i].isFinished || nodes[i].status != .idle {
@@ -691,26 +933,56 @@ public final class SubagentTracker {
                 nodes[i].updatedAt = max(nodes[i].updatedAt, date)
                 changed = true
             }
-            detachChildWatcher(forSubagentID: nodes[i].id, path: nodes[i].transcriptPath)
         }
-        if updateTreeExpansionPolicy(isInitial: isInitial) {
+        let activeChildren = Array(childWatchers.values)
+        childWatchers.removeAll()
+        childWatcherPathsByID.removeAll()
+        Self.stopWatchersInParallel(main: nil, dir: nil, children: activeChildren)
+
+        if pruneFinishedNodesIfNeeded() {
+            changed = true
+        }
+        if updateTreeExpansionPolicy(origin: origin) {
             changed = true
         }
         return changed
     }
 
     private func stopWatchersOnly() {
+        watchGeneration &+= 1
         watchedMainTranscriptPath = nil
-        mainWatcher?.stop()
-        mainWatcher = nil
-        subagentsDirWatcher?.stop()
-        subagentsDirWatcher = nil
 
-        let activeChildren = Array(childWatchers.values)
+        let main = mainWatcher
+        mainWatcher = nil
+        let dir = subagentsDirWatcher
+        subagentsDirWatcher = nil
+        let children = Array(childWatchers.values)
         childWatchers.removeAll()
         childWatcherPathsByID.removeAll()
-        for child in activeChildren {
-            child.stop()
+
+        Self.stopWatchersInParallel(main: main, dir: dir, children: children)
+    }
+
+    nonisolated private static func stopWatchersInParallel(
+        main: LogTailWatcher?,
+        dir: DirectoryFileWatcher?,
+        children: [LogTailWatcher]
+    ) {
+        guard main != nil || dir != nil || !children.isEmpty else { return }
+
+        let group = DispatchGroup()
+        if let main {
+            group.enter()
+            main.stopAsync { group.leave() }
         }
+        if let dir {
+            group.enter()
+            dir.stopAsync { group.leave() }
+        }
+        for child in children {
+            group.enter()
+            child.stopAsync { group.leave() }
+        }
+        _ = group.wait(timeout: .now() + .milliseconds(250))
     }
 }

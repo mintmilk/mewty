@@ -1,6 +1,6 @@
 import Foundation
 
-/// Normalized incremental subagent update emitted by any `AgentLogAdapter`.
+/// Normalized incremental subagent update emitted by any `AgentLogAdapter` / `AgentSessionParser`.
 public struct SubagentUpdate: Equatable, Sendable {
     public let id: String
     public let aliasIDs: [String]
@@ -12,6 +12,7 @@ public struct SubagentUpdate: Equatable, Sendable {
     public let isFinished: Bool?
     public let isError: Bool
     public let transcriptPath: String?
+    public var isProvisional: Bool
     public let timestamp: Date
 
     public init(
@@ -25,6 +26,7 @@ public struct SubagentUpdate: Equatable, Sendable {
         isFinished: Bool? = nil,
         isError: Bool = false,
         transcriptPath: String? = nil,
+        isProvisional: Bool = false,
         timestamp: Date = Date()
     ) {
         self.id = id
@@ -37,7 +39,114 @@ public struct SubagentUpdate: Equatable, Sendable {
         self.isFinished = isFinished
         self.isError = isError
         self.transcriptPath = transcriptPath
+        self.isProvisional = isProvisional
         self.timestamp = timestamp
+    }
+
+    public static func started(
+        id: String,
+        aliasIDs: [String] = [],
+        parentID: String? = nil,
+        name: String? = nil,
+        task: String? = nil,
+        activity: String? = nil,
+        transcriptPath: String? = nil,
+        isProvisional: Bool = false,
+        timestamp: Date = Date()
+    ) -> SubagentUpdate {
+        SubagentUpdate(
+            id: id,
+            aliasIDs: aliasIDs,
+            parentID: parentID,
+            name: name,
+            task: task,
+            activity: activity,
+            status: .running,
+            isFinished: false,
+            isError: false,
+            transcriptPath: transcriptPath,
+            isProvisional: isProvisional,
+            timestamp: timestamp
+        )
+    }
+
+    public static func activity(
+        id: String,
+        aliasIDs: [String] = [],
+        parentID: String? = nil,
+        name: String? = nil,
+        task: String? = nil,
+        activity: String? = nil,
+        transcriptPath: String? = nil,
+        timestamp: Date = Date()
+    ) -> SubagentUpdate {
+        SubagentUpdate(
+            id: id,
+            aliasIDs: aliasIDs,
+            parentID: parentID,
+            name: name,
+            task: task,
+            activity: activity,
+            status: .running,
+            isFinished: false,
+            isError: false,
+            transcriptPath: transcriptPath,
+            isProvisional: false,
+            timestamp: timestamp
+        )
+    }
+
+    public static func waitingInput(
+        id: String,
+        aliasIDs: [String] = [],
+        parentID: String? = nil,
+        name: String? = nil,
+        task: String? = nil,
+        activity: String? = "Waiting for input",
+        transcriptPath: String? = nil,
+        timestamp: Date = Date()
+    ) -> SubagentUpdate {
+        SubagentUpdate(
+            id: id,
+            aliasIDs: aliasIDs,
+            parentID: parentID,
+            name: name,
+            task: task,
+            activity: activity,
+            status: .waitingInput,
+            isFinished: false,
+            isError: false,
+            transcriptPath: transcriptPath,
+            isProvisional: false,
+            timestamp: timestamp
+        )
+    }
+
+    public static func finished(
+        id: String,
+        aliasIDs: [String] = [],
+        parentID: String? = nil,
+        name: String? = nil,
+        task: String? = nil,
+        activity: String? = nil,
+        isError: Bool = false,
+        transcriptPath: String? = nil,
+        timestamp: Date = Date()
+    ) -> SubagentUpdate {
+        SubagentUpdate(
+            id: id,
+            aliasIDs: aliasIDs,
+            parentID: parentID,
+            name: name,
+            task: task,
+            activity: activity,
+            status: .idle,
+            isFinished: true,
+            isError: isError,
+            transcriptPath: transcriptPath,
+            isProvisional: false,
+            timestamp: timestamp
+        )
     }
 }
 
@@ -46,60 +155,60 @@ public enum LogStreamEvent: Equatable, Sendable {
     case sessionStatus(AgentStatus)
     case subagentUpsert(SubagentUpdate)
     case subagentMarkAllFinished(Date)
+    case userPrompt(PromptHistoryEntry)
 }
 
-/// Lightweight per-session parser scratchpad passed `inout` across incremental JSONL lines
-/// so adapters can correlate tool calls (`tool_use` / `invoke_subagent`) with later responses.
-public struct AdapterParseState: Sendable {
-    public struct TrackedCall: Sendable {
-        public var id: String
-        public var name: String?
-        public var task: String?
-        public var agentID: String?
-        public var isAsync: Bool
+/// Shared parameter bundle passed to `AgentLogAdapter.discoverLatestTranscript(context:)`.
+public struct TranscriptDiscoveryContext: Equatable, Sendable {
+    public var workingDirectory: String
+    public var claudeConfigDir: String?
+    public var codexHomeDir: String?
+    public var homeDirectory: URL
+    /// Canonical transcript paths already claimed by other open tabs — discovery must never claim these.
+    public var excludedTranscriptPaths: Set<String>
+    /// When non-nil (e.g. `agentStartTime - 3s` for a freshly launched non-resumed agent),
+    /// only transcripts modified on or after this timestamp may be matched.
+    public var minimumModificationDate: Date?
+    /// When non-nil (e.g. `agentStartTime - 3s` for a freshly launched non-resumed agent),
+    /// only transcripts *created* (macOS APFS `creationDate` / `st_birthtime`) on or after
+    /// this timestamp may be matched — preventing a fresh tab from hijacking an older external
+    /// session in the same workspace that happens to be actively writing right now.
+    public var minimumCreationDate: Date?
 
-        public init(
-            id: String,
-            name: String? = nil,
-            task: String? = nil,
-            agentID: String? = nil,
-            isAsync: Bool = false
-        ) {
-            self.id = id
-            self.name = name
-            self.task = task
-            self.agentID = agentID
-            self.isAsync = isAsync
-        }
+    public init(
+        workingDirectory: String,
+        claudeConfigDir: String? = nil,
+        codexHomeDir: String? = nil,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        excludedTranscriptPaths: Set<String> = [],
+        minimumModificationDate: Date? = nil,
+        minimumCreationDate: Date? = nil
+    ) {
+        self.workingDirectory = workingDirectory
+        self.claudeConfigDir = claudeConfigDir
+        self.codexHomeDir = codexHomeDir
+        self.homeDirectory = homeDirectory
+        self.excludedTranscriptPaths = excludedTranscriptPaths
+        self.minimumModificationDate = minimumModificationDate
+        self.minimumCreationDate = minimumCreationDate
     }
+}
 
-    public struct PendingInvocation: Sendable {
-        public let tempID: String
-        public let role: String?
-        public let typeName: String?
-        public let task: String?
+/// Stateful per-session parser owning private correlation state for one main session transcript.
+/// Instances are confined to the caller's serial parsing queue (e.g. `SubagentTracker`'s `ioQueue`).
+public protocol AgentSessionParser: AnyObject, Sendable {
+    var agentKind: AgentKind { get }
+    var mainTranscriptPath: String { get }
 
-        public init(tempID: String, role: String?, typeName: String?, task: String?) {
-            self.tempID = tempID
-            self.role = role
-            self.typeName = typeName
-            self.task = task
-        }
-    }
+    /// Parses one complete JSONL line from the main agent session transcript in a single pass.
+    /// When `extractPrompts` is `true`, user prompt events (`.userPrompt`) are emitted from the
+    /// same parsed JSON object without double `JSONSerialization`.
+    func parseMainTranscriptLine(_ line: String, extractPrompts: Bool) -> [LogStreamEvent]
+}
 
-    public var mainTranscriptPath: String
-    public var trackedCalls: [String: TrackedCall] = [:]
-    public var pendingInvocations: [PendingInvocation] = []
-    public var knownSubagentIDs: Set<String> = []
-    public var sequence: Int = 0
-
-    public init(mainTranscriptPath: String = "") {
-        self.mainTranscriptPath = mainTranscriptPath
-    }
-
-    public mutating func nextSequenceID(prefix: String) -> String {
-        sequence += 1
-        return "\(prefix)-\(sequence)"
+public extension AgentSessionParser {
+    func parseMainTranscriptLine(_ line: String) -> [LogStreamEvent] {
+        parseMainTranscriptLine(line, extractPrompts: false)
     }
 }
 
@@ -107,8 +216,8 @@ public struct AdapterParseState: Sendable {
 public protocol AgentLogAdapter: Sendable {
     var agentKind: AgentKind { get }
 
-    /// Parses one complete JSONL line from the main agent session transcript.
-    func parseMainTranscriptLine(_ line: String, state: inout AdapterParseState) -> [LogStreamEvent]
+    /// Creates a fresh stateful per-session parser for one main transcript stream.
+    func makeSessionParser(mainTranscriptPath: String) -> any AgentSessionParser
 
     /// Parses one complete JSONL line from a child subagent transcript file.
     func parseSubagentTranscriptLine(
@@ -117,10 +226,14 @@ public protocol AgentLogAdapter: Sendable {
         transcriptPath: String
     ) -> [LogStreamEvent]
 
-    /// Optional sidecar metadata file parser (e.g. Claude's `agent-<id>.meta.json`).
-    func parseSubagentMetadataFile(at path: String, subagentID: String) -> [LogStreamEvent]
+    /// Best-effort 1-shot transcript discovery for an active tab when Hooks did not provide `transcript_path`.
+    func discoverLatestTranscript(context: TranscriptDiscoveryContext) -> URL?
+}
 
-    /// Optional directory where child subagent transcripts appear (watched via kqueue).
+/// Optional extension protocol for agents that store child subagent transcripts and sidecar
+/// metadata files in a dedicated directory (e.g. Claude Code's `<session-id>/subagents/`).
+public protocol SubagentDirectoryAdapter: AgentLogAdapter {
+    /// Directory where child subagent transcripts appear (watched via kqueue).
     func subagentsDirectory(forMainTranscriptPath mainPath: String) -> String?
 
     /// Returns true if a filename inside `subagentsDirectory` is relevant to this adapter.
@@ -132,21 +245,8 @@ public protocol AgentLogAdapter: Sendable {
     /// Returns true if a filename inside `subagentsDirectory` is a metadata sidecar rather than a JSONL stream.
     func isSubagentMetadataFile(_ fileName: String) -> Bool
 
-    /// Best-effort 1-shot transcript discovery for an active tab when Hooks did not provide `transcript_path`.
-    func discoverLatestTranscript(
-        workingDirectory: String,
-        claudeConfigDir: String?,
-        codexHomeDir: String?,
-        homeDirectory: URL
-    ) -> URL?
-}
-
-public extension AgentLogAdapter {
-    func parseSubagentMetadataFile(at _: String, subagentID _: String) -> [LogStreamEvent] { [] }
-    func subagentsDirectory(forMainTranscriptPath _: String) -> String? { nil }
-    func isRelevantSubagentFile(_: String) -> Bool { false }
-    func subagentID(forSubagentFileName _: String) -> String? { nil }
-    func isSubagentMetadataFile(_: String) -> Bool { false }
+    /// Parses a sidecar metadata file (e.g. Claude's `agent-<id>.meta.json`).
+    func parseSubagentMetadataFile(at path: String, subagentID: String) -> [LogStreamEvent]
 }
 
 /// Registry mapping `AgentKind` to its pluggable `AgentLogAdapter`.
@@ -163,16 +263,30 @@ public enum AgentLogAdapterRegistry {
 
     public static func discoverLatestTranscript(
         agentKind: AgentKind,
+        context: TranscriptDiscoveryContext
+    ) -> URL? {
+        adapter(for: agentKind)?.discoverLatestTranscript(context: context)
+    }
+
+    public static func discoverLatestTranscript(
+        agentKind: AgentKind,
         workingDirectory: String,
         claudeConfigDir: String? = nil,
         codexHomeDir: String? = nil,
-        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        excludedTranscriptPaths: Set<String> = [],
+        minimumModificationDate: Date? = nil
     ) -> URL? {
-        adapter(for: agentKind)?.discoverLatestTranscript(
-            workingDirectory: workingDirectory,
-            claudeConfigDir: claudeConfigDir,
-            codexHomeDir: codexHomeDir,
-            homeDirectory: homeDirectory
+        discoverLatestTranscript(
+            agentKind: agentKind,
+            context: TranscriptDiscoveryContext(
+                workingDirectory: workingDirectory,
+                claudeConfigDir: claudeConfigDir,
+                codexHomeDir: codexHomeDir,
+                homeDirectory: homeDirectory,
+                excludedTranscriptPaths: excludedTranscriptPaths,
+                minimumModificationDate: minimumModificationDate
+            )
         )
     }
 }
@@ -197,15 +311,51 @@ public enum AdapterJSON {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    /// Returns the first non-empty string value found across `keys` in `dict`.
+    public static func firstString(in dict: [String: Any], keys: [String]) -> String? {
+        for key in keys {
+            if let value = string(dict[key]) {
+                return value
+            }
+        }
+        return nil
+    }
+
+    /// Returns the first non-empty unquoted string value found across `keys` in `dict`.
+    public static func firstUnquotedString(in dict: [String: Any], keys: [String]) -> String? {
+        for key in keys {
+            if let value = unquoteJSONString(dict[key]) {
+                return value
+            }
+        }
+        return nil
+    }
+
+    /// Parses a JSON boolean strictly (`CFBooleanGetTypeID()` check prevents coercing numbers like `42` into `true`).
     public static func bool(_ raw: Any?) -> Bool? {
+        if let num = raw as? NSNumber {
+            guard CFGetTypeID(num) == CFBooleanGetTypeID() else { return nil }
+            return num.boolValue
+        }
         if let b = raw as? Bool { return b }
-        if let num = raw as? NSNumber { return num.boolValue }
         if let str = raw as? String {
             switch str.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
             case "true", "1", "yes": return true
             case "false", "0", "no": return false
             default: return nil
             }
+        }
+        return nil
+    }
+
+    /// Parses a JSON integer while rejecting `CFBoolean` values.
+    public static func int(_ raw: Any?) -> Int? {
+        if let num = raw as? NSNumber {
+            guard CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
+            return num.intValue
+        }
+        if let str = unquoteJSONString(raw) {
+            return Int(str)
         }
         return nil
     }
@@ -242,48 +392,23 @@ public enum AdapterJSON {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { !$0.isEmpty } ?? ""
         guard !firstLine.isEmpty else { return nil }
-        let collapsed = firstLine.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-        guard collapsed.count > maxLength else { return collapsed }
-        return String(collapsed.prefix(maxLength - 1)) + "…"
+        let collapsed = StringSanitizers.collapseWhitespace(firstLine, maxLength: maxLength)
+        return collapsed.isEmpty ? nil : collapsed
     }
 
     public static func parseTimestamp(_ raw: Any?) -> Date? {
-        if let str = raw as? String {
-            let formatter = ISO8601DateFormatter()
-            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            if let date = formatter.date(from: str) { return date }
-            formatter.formatOptions = [.withInternetDateTime]
-            return formatter.date(from: str)
-        }
-        if let ms = raw as? Int64, ms > 1_000_000_000_000 {
-            return Date(timeIntervalSince1970: Double(ms) / 1000.0)
-        }
-        if let num = raw as? Double, num > 1_000_000_000 {
-            return num > 1_000_000_000_000
-                ? Date(timeIntervalSince1970: num / 1000.0)
-                : Date(timeIntervalSince1970: num)
-        }
-        return nil
+        DateParsing.parseTimestamp(raw)
     }
 
     public static func extractXMLTag(_ tag: String, from text: String) -> String? {
-        let open = "<\(tag)>"
-        let close = "</\(tag)>"
-        guard let start = text.range(of: open),
-              let end = text.range(of: close, range: start.upperBound ..< text.endIndex)
-        else {
-            return nil
-        }
-        let value = text[start.upperBound ..< end.lowerBound]
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return value.isEmpty ? nil : value
+        StringSanitizers.extractXMLTag(tag, from: text)
     }
 
     public static func normalizePath(_ path: String) -> String {
-        var cleaned = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        while cleaned.count > 1 && cleaned.hasSuffix("/") {
-            cleaned.removeLast()
-        }
-        return cleaned
+        PathUtils.normalize(path)
+    }
+
+    public static func canonicalPath(_ path: String) -> String {
+        PathUtils.canonicalPath(path)
     }
 }
