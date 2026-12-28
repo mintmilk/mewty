@@ -68,7 +68,7 @@ struct OttyThemeTests {
         border = "1px solid #e5e5e5"
         """
 
-        let cardTheme = try #require(OttyThemeParser.parse(floatingCardTOML, fallbackID: "floating-card"))
+        let cardTheme = try #require(ThemeParser.parse(floatingCardTOML, fallbackID: "floating-card"))
         #expect(cardTheme.name == "Floating Card")
         #expect(cardTheme.isDark == false)
         #expect(cardTheme.windowMaterial == .glass)
@@ -101,7 +101,7 @@ struct OttyThemeTests {
         indicator-size = 3
         """
 
-        let glass = try #require(OttyThemeParser.parse(glassDarkTOML, fallbackID: "glass-dark"))
+        let glass = try #require(ThemeParser.parse(glassDarkTOML, fallbackID: "glass-dark"))
         #expect(glass.isDark == true)
         #expect(glass.terminalBackgroundIsTransparent == true)
         #expect(glass.windowMaterial == .vibrancyRegular)
@@ -121,7 +121,7 @@ struct OttyThemeTests {
         theme-dark = "One Dark"
         theme = "Paper" # light theme comment
         """
-        let prefs = OttyThemeParser.parseConfigPreferences(sample)
+        let prefs = OttyThemeMigrator.parseConfigPreferences(sample)
         #expect(prefs.lightThemeName == "Paper")
         #expect(prefs.darkThemeName == "One Dark")
     }
@@ -141,7 +141,7 @@ struct OttyThemeTests {
         ).filter { $0.pathExtension.lowercased() == "ottytheme" }
 
         let loaded = ThemeManager.loadThemes(from: [localDir])
-        #expect(loaded.count == themeFiles.count)
+        #expect(loaded.count >= themeFiles.count)
         #expect(loaded.count >= 20)
 
         for theme in loaded {
@@ -209,11 +209,15 @@ struct OttyThemeTests {
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
+        let settingsURL = tempDir.appendingPathComponent("settings.json")
+        let isolatedSettings = MewtySettings(configFileURL: settingsURL)
+
         var isSystemDark = true
         let manager = ThemeManager(
             themeDirectories: [themesDir], // empty -> exercises embedded Paper/Nord/One Dark fallback
+            settings: isolatedSettings,
+            userDefaults: defaults,
             ottyConfigURL: configURL,
-            defaults: defaults,
             observeSystemAppearance: false,
             systemIsDarkProvider: { isSystemDark }
         )
@@ -231,11 +235,13 @@ struct OttyThemeTests {
         #expect(manager.followSystemAppearance == false)
         #expect(manager.activeTheme.name == "One Dark")
 
-        // Reload with same defaults preserves user's saved selection
+        // Reload with same persisted settings preserves user's saved selection
+        let reloadedSettings = MewtySettings(configFileURL: settingsURL)
         let restored = ThemeManager(
             themeDirectories: [themesDir],
+            settings: reloadedSettings,
+            userDefaults: defaults,
             ottyConfigURL: configURL,
-            defaults: defaults,
             observeSystemAppearance: false,
             systemIsDarkProvider: { false }
         )

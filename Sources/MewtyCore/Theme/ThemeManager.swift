@@ -5,31 +5,33 @@ public extension Notification.Name {
     static let mewtyThemeDidChange = Notification.Name("dev.mewty.themeDidChange")
 }
 
-/// Discovers, resolves, persists, and live-switches Otty themes directly from
-/// `~/.config/otty/themes/*.ottytheme` (and `~/.config/mewty/themes/*.ottytheme`),
-/// inheriting initial theme slots from `~/.config/otty/config.toml` and optionally
-/// following macOS Light/Dark appearance automatically.
+public extension Notification {
+    /// Typed accessor for the `MewtyTheme` payload attached to `.mewtyThemeDidChange`.
+    var mewtyTheme: MewtyTheme? {
+        userInfo?[ThemeManager.themeNotificationUserInfoKey] as? MewtyTheme
+    }
+}
+
+/// Discovers, resolves, persists, and live-switches Mewty themes from
+/// `~/.config/mewty/themes` and `~/.config/otty/themes` (`.mewtytheme` and `.ottytheme`),
+/// persisting user theme preferences inside `MewtySettings` and optionally following
+/// macOS Light/Dark appearance automatically.
 @MainActor
 public final class ThemeManager {
     public static let shared = ThemeManager()
 
-    private enum DefaultsKey {
-        static let hasInitialized = "mewty.theme.initialized.v1"
-        static let followSystem = "mewty.theme.followSystemAppearance"
-        static let selectedTheme = "mewty.theme.selected"
-        static let lightTheme = "mewty.theme.light"
-        static let darkTheme = "mewty.theme.dark"
-    }
+    public nonisolated static let themeNotificationUserInfoKey = "theme"
+    public nonisolated static let supportedFileExtensions: Set<String> = ["mewtytheme", "ottytheme"]
+
+    public let themeDirectories: [URL]
 
     public private(set) var themes: [MewtyTheme] = []
     public private(set) var activeTheme: MewtyTheme
 
-    public private(set) var followSystemAppearance: Bool = false
+    public private(set) var followSystemAppearance: Bool = true
     public private(set) var selectedThemeName: String = "One Dark"
     public private(set) var lightThemeName: String = "Paper"
-    public private(set) var darkThemeName: String = "Nord"
-
-    public var onThemeChange: ((MewtyTheme) -> Void)?
+    public private(set) var darkThemeName: String = "One Dark"
 
     public var lightThemes: [MewtyTheme] {
         themes.filter { !$0.isDark }
@@ -39,16 +41,20 @@ public final class ThemeManager {
         themes.filter(\.isDark)
     }
 
-    private let themeDirectories: [URL]
+    private let settings: MewtySettings
+    private let userDefaults: UserDefaults
     private let ottyConfigURL: URL
-    private let defaults: UserDefaults
-    private var appearanceObservation: NSKeyValueObservation?
     private let systemIsDarkProvider: () -> Bool
+    private var reloadGeneration: UInt64 = 0
+
+    private nonisolated(unsafe) var appearanceObservation: NSKeyValueObservation?
+    private nonisolated(unsafe) var launchObserver: (any NSObjectProtocol)?
 
     public init(
         themeDirectories: [URL]? = nil,
+        settings: MewtySettings = .shared,
+        userDefaults: UserDefaults = .standard,
         ottyConfigURL: URL? = nil,
-        defaults: UserDefaults = .standard,
         observeSystemAppearance: Bool = true,
         systemIsDarkProvider: (() -> Bool)? = nil
     ) {
@@ -57,9 +63,9 @@ public final class ThemeManager {
             home.appendingPathComponent(".config/otty/themes", isDirectory: true),
             home.appendingPathComponent(".config/mewty/themes", isDirectory: true),
         ]
-        self.ottyConfigURL = ottyConfigURL
-            ?? home.appendingPathComponent(".config/otty/config.toml")
-        self.defaults = defaults
+        self.settings = settings
+        self.userDefaults = userDefaults
+        self.ottyConfigURL = ottyConfigURL ?? OttyThemeMigrator.defaultConfigURL(homeDirectory: home)
         self.systemIsDarkProvider = systemIsDarkProvider ?? Self.detectSystemIsDark
 
         let loaded = Self.loadThemes(from: self.themeDirectories)
@@ -74,14 +80,55 @@ public final class ThemeManager {
         }
     }
 
+    deinit {
+        appearanceObservation?.invalidate()
+        appearanceObservation = nil
+        if let launchObserver {
+            NotificationCenter.default.removeObserver(launchObserver)
+            self.launchObserver = nil
+        }
+    }
+
+    /// Returns the preferred user themes directory for "Open Themes Folder" actions without
+    /// duplicating `~/.config/mewty/themes` vs `~/.config/otty/themes` resolution in UI code.
+    public func primaryUserThemesDirectory() -> URL {
+        let fm = FileManager.default
+        // Check from highest-precedence (Mewty) back to legacy (Otty).
+        for directory in themeDirectories.reversed() {
+            if fm.fileExists(atPath: directory.path) {
+                return directory
+            }
+        }
+        if let preferred = themeDirectories.last {
+            return preferred
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/mewty/themes", isDirectory: true)
+    }
+
     public func reloadThemes() {
+        reloadGeneration &+= 1
         themes = Self.loadThemes(from: themeDirectories)
-        applyResolvedTheme(forceNotify: true)
+        reconcileAndApplyAfterReload()
+    }
+
+    /// Scans and parses theme files off `@MainActor`, then updates active state on `@MainActor`.
+    public func reloadThemesAsync() async {
+        reloadGeneration &+= 1
+        let generation = reloadGeneration
+        let directories = themeDirectories
+        let loaded = await Task.detached(priority: .userInitiated) {
+            Self.loadThemes(from: directories)
+        }.value
+        guard generation == reloadGeneration else { return }
+        themes = loaded
+        reconcileAndApplyAfterReload()
     }
 
     /// Selects a theme by name (case-insensitive) and applies it immediately.
     ///
-    /// - When `followSystemAppearance` is disabled, sets `selectedThemeName` directly.
+    /// - When `followSystemAppearance` is disabled, updates ONLY `selectedThemeName`
+    ///   without overwriting the saved Light/Dark auto slots.
     /// - When `followSystemAppearance` is enabled:
     ///   - If `respectAutoSlots` is `true` (e.g. from the Swatch Picker), assigns the
     ///     theme to its matching Light or Dark slot; if the picked theme matches the
@@ -96,33 +143,20 @@ public final class ThemeManager {
         if followSystemAppearance {
             if target.isDark {
                 darkThemeName = target.name
-                defaults.set(darkThemeName, forKey: DefaultsKey.darkTheme)
             } else {
                 lightThemeName = target.name
-                defaults.set(lightThemeName, forKey: DefaultsKey.lightTheme)
             }
 
             let currentlyDark = systemIsDarkProvider()
             if !respectAutoSlots && target.isDark != currentlyDark {
                 followSystemAppearance = false
                 selectedThemeName = target.name
-                defaults.set(false, forKey: DefaultsKey.followSystem)
-                defaults.set(selectedThemeName, forKey: DefaultsKey.selectedTheme)
             }
         } else {
             selectedThemeName = target.name
-            defaults.set(selectedThemeName, forKey: DefaultsKey.selectedTheme)
-            if target.isDark {
-                darkThemeName = target.name
-                defaults.set(darkThemeName, forKey: DefaultsKey.darkTheme)
-            } else {
-                lightThemeName = target.name
-                defaults.set(lightThemeName, forKey: DefaultsKey.lightTheme)
-            }
         }
 
-        defaults.set(true, forKey: DefaultsKey.hasInitialized)
-        applyResolvedTheme(forceNotify: false)
+        applyResolvedTheme(forceNotify: false, persist: true)
         return true
     }
 
@@ -132,30 +166,29 @@ public final class ThemeManager {
         guard let target = findTheme(named: name) else { return false }
         if forDark {
             darkThemeName = target.name
-            defaults.set(darkThemeName, forKey: DefaultsKey.darkTheme)
         } else {
             lightThemeName = target.name
-            defaults.set(lightThemeName, forKey: DefaultsKey.lightTheme)
         }
-        defaults.set(true, forKey: DefaultsKey.hasInitialized)
-        applyResolvedTheme(forceNotify: false)
+        applyResolvedTheme(forceNotify: false, persist: true)
         return true
     }
 
     public func setFollowSystemAppearance(_ enabled: Bool) {
         guard followSystemAppearance != enabled else { return }
         followSystemAppearance = enabled
-        defaults.set(enabled, forKey: DefaultsKey.followSystem)
-        defaults.set(true, forKey: DefaultsKey.hasInitialized)
-        applyResolvedTheme(forceNotify: false)
+        applyResolvedTheme(forceNotify: false, persist: true)
     }
 
     public func syncWithSystemAppearance() {
         guard followSystemAppearance else { return }
-        applyResolvedTheme(forceNotify: false)
+        applyResolvedTheme(forceNotify: false, persist: false)
     }
 
     public func findTheme(named name: String) -> MewtyTheme? {
+        Self.findTheme(named: name, in: themes)
+    }
+
+    public nonisolated static func findTheme(named name: String, in themes: [MewtyTheme]) -> MewtyTheme? {
         let needle = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !needle.isEmpty else { return nil }
         return themes.first {
@@ -163,50 +196,81 @@ public final class ThemeManager {
         }
     }
 
-    // MARK: - Preferences Bootstrap
+    // MARK: - Preferences Bootstrap & Persistence
 
     private func loadOrBootstrapPreferences() {
-        if defaults.bool(forKey: DefaultsKey.hasInitialized) {
-            followSystemAppearance = defaults.bool(forKey: DefaultsKey.followSystem)
-            selectedThemeName = defaults.string(forKey: DefaultsKey.selectedTheme) ?? "One Dark"
-            lightThemeName = defaults.string(forKey: DefaultsKey.lightTheme) ?? "Paper"
-            darkThemeName = defaults.string(forKey: DefaultsKey.darkTheme) ?? "Nord"
+        let stored = settings.values
+        if stored.hasInitializedThemePreferences {
+            followSystemAppearance = stored.themeFollowsSystem
+            selectedThemeName = stored.selectedThemeName
+            lightThemeName = stored.lightThemeName
+            darkThemeName = stored.darkThemeName
             return
         }
 
-        // First launch: inherit directly from local ~/.config/otty/config.toml when present.
-        if let rawConfig = try? String(contentsOf: ottyConfigURL, encoding: .utf8) {
-            let prefs = OttyThemeParser.parseConfigPreferences(rawConfig)
-            let light = prefs.lightThemeName
-            let dark = prefs.darkThemeName
+        let availableThemes = themes
+        if let migrated = OttyThemeMigrator.migrateInitialPreferences(
+            userDefaults: userDefaults,
+            ottyConfigURL: ottyConfigURL,
+            resolveThemeName: { name in Self.findTheme(named: name, in: availableThemes)?.name },
+            isSystemDark: systemIsDarkProvider()
+        ) {
+            followSystemAppearance = migrated.followSystemAppearance
+            selectedThemeName = migrated.selectedThemeName
+            lightThemeName = migrated.lightThemeName
+            darkThemeName = migrated.darkThemeName
+        } else {
+            // Fresh install default: Paper (light) + Nord (dark), following system appearance.
+            followSystemAppearance = true
+            lightThemeName = findTheme(named: "Paper")?.name ?? lightThemes.first?.name ?? "Paper"
+            darkThemeName = findTheme(named: "Nord")?.name ?? darkThemes.first?.name ?? "Nord"
+            selectedThemeName = systemIsDarkProvider() ? darkThemeName : lightThemeName
+        }
 
-            if let light, let dark {
-                if light.caseInsensitiveCompare(dark) == .orderedSame {
-                    followSystemAppearance = false
-                    selectedThemeName = findTheme(named: light)?.name ?? light
-                    lightThemeName = findTheme(named: "Paper")?.name ?? light
-                    darkThemeName = selectedThemeName
-                } else {
-                    followSystemAppearance = true
-                    lightThemeName = findTheme(named: light)?.name ?? "Paper"
-                    darkThemeName = findTheme(named: dark)?.name ?? "Nord"
-                    selectedThemeName = systemIsDarkProvider() ? darkThemeName : lightThemeName
-                }
-                return
-            } else if let single = light ?? dark {
-                followSystemAppearance = false
-                selectedThemeName = findTheme(named: single)?.name ?? single
-                lightThemeName = findTheme(named: "Paper")?.name ?? single
-                darkThemeName = findTheme(named: "Nord")?.name ?? single
-                return
+        persistPreferencesToSettings()
+    }
+
+    private func persistPreferencesToSettings() {
+        let follow = followSystemAppearance
+        let selected = selectedThemeName
+        let light = lightThemeName
+        let dark = darkThemeName
+        settings.update { values in
+            values.themeFollowsSystem = follow
+            values.selectedThemeName = selected
+            values.lightThemeName = light
+            values.darkThemeName = dark
+            values.hasInitializedThemePreferences = true
+        }
+    }
+
+    private func reconcileAndApplyAfterReload() {
+        var didReconcile = false
+        let fallback = resolveActiveTheme()
+
+        if !followSystemAppearance, findTheme(named: selectedThemeName) == nil {
+            selectedThemeName = fallback.name
+            didReconcile = true
+        }
+        if followSystemAppearance {
+            if findTheme(named: lightThemeName) == nil {
+                lightThemeName = findTheme(named: "Paper")?.name ?? lightThemes.first?.name ?? fallback.name
+                didReconcile = true
+            }
+            if findTheme(named: darkThemeName) == nil {
+                darkThemeName = findTheme(named: "One Dark")?.name
+                    ?? findTheme(named: "Nord")?.name
+                    ?? darkThemes.first?.name
+                    ?? fallback.name
+                didReconcile = true
+            }
+            if findTheme(named: selectedThemeName) == nil {
+                selectedThemeName = fallback.name
+                didReconcile = true
             }
         }
 
-        // Otty default fallback: Paper (light) + Nord (dark), following system appearance.
-        followSystemAppearance = true
-        lightThemeName = findTheme(named: "Paper")?.name ?? lightThemes.first?.name ?? "Paper"
-        darkThemeName = findTheme(named: "Nord")?.name ?? darkThemes.first?.name ?? "Nord"
-        selectedThemeName = systemIsDarkProvider() ? darkThemeName : lightThemeName
+        applyResolvedTheme(forceNotify: true, persist: didReconcile)
     }
 
     private func resolveActiveTheme() -> MewtyTheme {
@@ -225,34 +289,76 @@ public final class ThemeManager {
         return Self.fallbackOneDark
     }
 
-    private func applyResolvedTheme(forceNotify: Bool) {
+    private func applyResolvedTheme(forceNotify: Bool, persist: Bool) {
         let next = resolveActiveTheme()
         let changed = next != activeTheme
         activeTheme = next
+
+        if persist {
+            persistPreferencesToSettings()
+        }
+
         guard changed || forceNotify else { return }
-        onThemeChange?(next)
-        NotificationCenter.default.post(name: .mewtyThemeDidChange, object: self, userInfo: ["theme": next])
+        NotificationCenter.default.post(
+            name: .mewtyThemeDidChange,
+            object: self,
+            userInfo: [Self.themeNotificationUserInfoKey: next]
+        )
     }
 
+    // MARK: - System Appearance Observation
+
     private func startObservingSystemAppearance() {
-        // Defer safely so NSApp is available; observe effectiveAppearance changes with zero polling.
-        appearanceObservation = NSApplication.shared.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
-            Task { @MainActor in
+        if let app = NSApp {
+            attachAppearanceObserver(to: app)
+            return
+        }
+
+        // Do not force-initialize NSApplication.shared prematurely; defer until launch completes.
+        launchObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didFinishLaunchingNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let observer = self.launchObserver {
+                    NotificationCenter.default.removeObserver(observer)
+                    self.launchObserver = nil
+                }
+                if let app = NSApp {
+                    self.attachAppearanceObserver(to: app)
+                    self.syncWithSystemAppearance()
+                }
+            }
+        }
+    }
+
+    private func attachAppearanceObserver(to app: NSApplication) {
+        appearanceObservation?.invalidate()
+        appearanceObservation = app.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
                 self?.syncWithSystemAppearance()
             }
         }
     }
 
     private static func detectSystemIsDark() -> Bool {
-        let appearance = NSApp?.effectiveAppearance ?? NSAppearance.currentDrawing()
-        let best = appearance.bestMatch(from: [.darkAqua, .aqua])
-        return best == .darkAqua
+        if let appearance = NSApp?.effectiveAppearance {
+            return appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        }
+        return UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark"
     }
 
     // MARK: - Discovery & Embedded Fallbacks
 
     public nonisolated static func loadThemes(from directories: [URL]) -> [MewtyTheme] {
+        // Always seed built-in fallbacks first so core themes remain available even if
+        // user theme directories contain only a single custom file.
         var byKey: [String: MewtyTheme] = [:]
+        for fallback in embeddedFallbacks {
+            byKey[fallback.name.lowercased()] = fallback
+        }
 
         for directory in directories {
             guard let urls = try? FileManager.default.contentsOfDirectory(
@@ -261,117 +367,234 @@ public final class ThemeManager {
                 options: [.skipsHiddenFiles]
             ) else { continue }
 
-            for url in urls where url.pathExtension.lowercased() == "ottytheme" {
-                if let theme = OttyThemeParser.parseFile(at: url) {
+            // Sort deterministically: `.ottytheme` before `.mewtytheme` (so Mewty overrides legacy),
+            // and lexicographically by filename within each extension.
+            let themeURLs = urls
+                .filter { supportedFileExtensions.contains($0.pathExtension.lowercased()) }
+                .sorted { lhs, rhs in
+                    let lhsPriority = lhs.pathExtension.lowercased() == "mewtytheme" ? 1 : 0
+                    let rhsPriority = rhs.pathExtension.lowercased() == "mewtytheme" ? 1 : 0
+                    if lhsPriority != rhsPriority {
+                        return lhsPriority < rhsPriority
+                    }
+                    let lhsName = lhs.lastPathComponent
+                    let rhsName = rhs.lastPathComponent
+                    let cmp = lhsName.localizedStandardCompare(rhsName)
+                    if cmp != .orderedSame {
+                        return cmp == .orderedAscending
+                    }
+                    return lhsName < rhsName
+                }
+
+            for url in themeURLs {
+                if let theme = ThemeParser.parseFile(at: url) {
                     byKey[theme.name.lowercased()] = theme
                 }
             }
         }
 
-        if byKey.isEmpty {
-            for fallback in embeddedFallbacks {
-                byKey[fallback.name.lowercased()] = fallback
+        let sorted = byKey.values.sorted {
+            let cmp = $0.name.localizedStandardCompare($1.name)
+            if cmp != .orderedSame {
+                return cmp == .orderedAscending
+            }
+            return $0.id < $1.id
+        }
+
+        // Guarantee globally unique IDs even if two distinct theme names slugify identically.
+        var usedIDs = Set<String>()
+        var deduplicated: [MewtyTheme] = []
+        deduplicated.reserveCapacity(sorted.count)
+        for theme in sorted {
+            if usedIDs.insert(theme.id).inserted {
+                deduplicated.append(theme)
+            } else {
+                var suffix = 2
+                var candidate = "\(theme.id)-\(suffix)"
+                while !usedIDs.insert(candidate).inserted {
+                    suffix += 1
+                    candidate = "\(theme.id)-\(suffix)"
+                }
+                deduplicated.append(theme.withID(candidate))
             }
         }
-
-        return byKey.values.sorted {
-            $0.name.localizedStandardCompare($1.name) == .orderedAscending
-        }
+        return deduplicated
     }
 
-    public nonisolated static let fallbackOneDark: MewtyTheme = OttyThemeParser.parse(
-        """
-        [meta]
-        name = "One Dark"
-        mode = "dark"
-        [terminal]
-        foreground = "#ABB2BF"
-        background = "#282C34"
-        palette = [
-            "#1E2127", "#E06C75", "#98C379", "#D19A66",
-            "#61AFEF", "#C678DD", "#56B6C2", "#ABB2BF",
-            "#5C6370", "#E06C75", "#98C379", "#D19A66",
-            "#61AFEF", "#C678DD", "#56B6C2", "#FFFFFF",
-        ]
-        """,
-        fallbackID: "one-dark"
-    )!
+    public nonisolated static let fallbackOneDark: MewtyTheme = {
+        let termBg = MewtyColor(r8: 0x28, g8: 0x2C, b8: 0x34)
+        let termFg = MewtyColor(r8: 0xAB, g8: 0xB2, b8: 0xBF)
+        let palette = ThemeDefaults.darkANSIPalette
+        let panelBg = termBg.blended(withFraction: 0.14, of: .black)
+        let panelSurface = panelBg.blended(withFraction: 0.07, of: .white)
+        let panelBorder = MewtyColor.white.withAlpha(0.09)
+        let secondary = termFg.blended(withFraction: 0.36, of: termBg)
+        let tertiary = termFg.blended(withFraction: 0.58, of: termBg)
+        let accent = palette[4]
 
-    public nonisolated static let fallbackNord: MewtyTheme = OttyThemeParser.parse(
-        """
-        [meta]
-        name = "Nord"
-        mode = "dark"
-        [terminal]
-        foreground = "#f1f6ff"
-        background = "#2E3440"
-        cursor = "#E5E9F0"
-        cursor-text = "#2E3440"
-        selection-foreground = "#2e3440"
-        selection-background = "#e5e9f0"
-        palette = [
-            "#3B4252", "#BF616A", "#A3BE8C", "#EBCB8B",
-            "#81A1C1", "#B48EAD", "#88C0D0", "#E5E9F0",
-            "#4C566A", "#BF616A", "#A3BE8C", "#EBCB8B",
-            "#81A1C1", "#B48EAD", "#8FBCBB", "#ECEFF4",
-        ]
-        [token]
-        foreground = "#E5E9F0"
-        secondary = "#C0C7D3"
-        tertiary = "#7B8294"
-        accent = "#88C0D0"
-        success = "#A3BE8C"
-        warning = "#EBCB8B"
-        danger = "#BF616A"
-        [panel]
-        background = "#2E3440"
-        surface = "#3B4252"
-        border = "rgba(255,255,255,0.06)"
-        [sidebar]
-        background = "#2E3440"
-        border-right = "1px solid #434C5E"
-        [tab.active]
-        background = "#3B4252"
-        foreground = "#ECEFF4"
-        """,
-        fallbackID: "nord"
-    )!
+        return MewtyTheme(
+            metadata: .init(id: "one-dark", name: "One Dark", isDark: true),
+            terminal: .init(
+                background: termBg,
+                foreground: termFg,
+                palette: palette
+            ),
+            chrome: .init(
+                windowBackground: termBg,
+                sidebarBackground: panelBg,
+                detailsBackground: panelBg,
+                sidebarDivider: panelBorder,
+                detailsDivider: panelBorder,
+                panelBackground: panelBg,
+                panelSurface: panelSurface,
+                panelBorder: panelBorder
+            ),
+            semantic: .init(
+                foreground: termFg,
+                secondary: secondary,
+                tertiary: tertiary,
+                accent: accent,
+                success: palette[2],
+                warning: palette[3],
+                danger: palette[1]
+            ),
+            tabs: .init(
+                foreground: secondary,
+                activeBackground: MewtyColor.white.withAlpha(0.11),
+                activeForeground: termFg,
+                hoverBackground: MewtyColor.white.withAlpha(0.055),
+                cornerRadius: 6,
+                indicator: .none,
+                indicatorColor: accent,
+                indicatorSize: 3,
+                activeWeight: 500
+            ),
+            container: .flush
+        )
+    }()
 
-    public nonisolated static let fallbackPaper: MewtyTheme = OttyThemeParser.parse(
-        """
-        [meta]
-        name = "Paper"
-        mode = "light"
-        [terminal]
-        foreground = "#1A1A1A"
-        background = "#FCFBF9"
-        palette = [
-            "#1A1A1A", "#A33A3A", "#2B5A38", "#A85A20",
-            "#4A7A8A", "#4A3A6A", "#3A7A6A", "#474646",
-            "#8C8A80", "#C36A6A", "#6B9A78", "#C88A50",
-            "#7A9AAA", "#8A7A9A", "#6ABAAA", "#2F2E2E",
+    public nonisolated static let fallbackNord: MewtyTheme = {
+        let termBg = MewtyColor(r8: 0x2E, g8: 0x34, b8: 0x40)
+        let termFg = MewtyColor(r8: 0xF1, g8: 0xF6, b8: 0xFF)
+        let cursor = MewtyColor(r8: 0xE5, g8: 0xE9, b8: 0xF0)
+        let surface = MewtyColor(r8: 0x3B, g8: 0x42, b8: 0x52)
+        let divider = MewtyColor(r8: 0x43, g8: 0x4C, b8: 0x5E)
+        let accent = MewtyColor(r8: 0x88, g8: 0xC0, b8: 0xD0)
+        let secondary = MewtyColor(r8: 0xC0, g8: 0xC7, b8: 0xD3)
+        let palette: [MewtyColor] = [
+            surface,
+            MewtyColor(r8: 0xBF, g8: 0x61, b8: 0x6A),
+            MewtyColor(r8: 0xA3, g8: 0xBE, b8: 0x8C),
+            MewtyColor(r8: 0xEB, g8: 0xCB, b8: 0x8B),
+            MewtyColor(r8: 0x81, g8: 0xA1, b8: 0xC1),
+            MewtyColor(r8: 0xB4, g8: 0x8E, b8: 0xAD),
+            accent,
+            cursor,
+            MewtyColor(r8: 0x4C, g8: 0x56, b8: 0x6A),
+            MewtyColor(r8: 0xBF, g8: 0x61, b8: 0x6A),
+            MewtyColor(r8: 0xA3, g8: 0xBE, b8: 0x8C),
+            MewtyColor(r8: 0xEB, g8: 0xCB, b8: 0x8B),
+            MewtyColor(r8: 0x81, g8: 0xA1, b8: 0xC1),
+            MewtyColor(r8: 0xB4, g8: 0x8E, b8: 0xAD),
+            MewtyColor(r8: 0x8F, g8: 0xBC, b8: 0xBB),
+            MewtyColor(r8: 0xEC, g8: 0xEF, b8: 0xF4),
         ]
-        [token]
-        foreground = "#1A1A1A"
-        secondary = "#8C8A80"
-        tertiary = "#C1BEB5"
-        accent = "#2B5A38"
-        [panel]
-        background = "#F5F4F0"
-        surface = "#FCFBF9"
-        border = "#E0DFD5"
-        [sidebar]
-        background = "#F5F4F0"
-        border-right = "1px solid #E0DFD5"
-        [tab.active]
-        background = "#FFFFFF"
-        foreground = "#1A1A1A"
-        border = "1px solid #E0DFD5"
-        [tab.hover]
-        background = "#EBEAE5"
-        """,
-        fallbackID: "paper"
-    )!
+
+        return MewtyTheme(
+            metadata: .init(id: "nord", name: "Nord", isDark: true),
+            terminal: .init(
+                background: termBg,
+                foreground: termFg,
+                palette: palette,
+                cursor: cursor,
+                cursorText: termBg,
+                selectionBackground: cursor,
+                selectionForeground: termBg
+            ),
+            chrome: .init(
+                windowBackground: termBg,
+                sidebarBackground: termBg,
+                detailsBackground: termBg,
+                sidebarDivider: divider,
+                detailsDivider: divider,
+                panelBackground: termBg,
+                panelSurface: surface,
+                panelBorder: MewtyColor.white.withAlpha(0.06)
+            ),
+            semantic: .init(
+                foreground: cursor,
+                secondary: secondary,
+                tertiary: MewtyColor(r8: 0x7B, g8: 0x82, b8: 0x94),
+                accent: accent,
+                success: MewtyColor(r8: 0xA3, g8: 0xBE, b8: 0x8C),
+                warning: MewtyColor(r8: 0xEB, g8: 0xCB, b8: 0x8B),
+                danger: MewtyColor(r8: 0xBF, g8: 0x61, b8: 0x6A)
+            ),
+            tabs: .init(
+                foreground: secondary,
+                activeBackground: surface,
+                activeForeground: MewtyColor(r8: 0xEC, g8: 0xEF, b8: 0xF4),
+                hoverBackground: MewtyColor.white.withAlpha(0.055),
+                cornerRadius: 6,
+                indicator: .none,
+                indicatorColor: accent,
+                indicatorSize: 3,
+                activeWeight: 500
+            ),
+            container: .flush
+        )
+    }()
+
+    public nonisolated static let fallbackPaper: MewtyTheme = {
+        let termBg = MewtyColor(r8: 0xFC, g8: 0xFB, b8: 0xF9)
+        let termFg = MewtyColor(r8: 0x1A, g8: 0x1A, b8: 0x1A)
+        let palette = ThemeDefaults.lightANSIPalette
+        let sidebarBg = MewtyColor(r8: 0xF5, g8: 0xF4, b8: 0xF0)
+        let border = MewtyColor(r8: 0xE0, g8: 0xDF, b8: 0xD5)
+        let secondary = MewtyColor(r8: 0x8C, g8: 0x8A, b8: 0x80)
+        let accent = MewtyColor(r8: 0x2B, g8: 0x5A, b8: 0x38)
+
+        return MewtyTheme(
+            metadata: .init(id: "paper", name: "Paper", isDark: false),
+            terminal: .init(
+                background: termBg,
+                foreground: termFg,
+                palette: palette
+            ),
+            chrome: .init(
+                windowBackground: termBg,
+                sidebarBackground: sidebarBg,
+                detailsBackground: sidebarBg,
+                sidebarDivider: border,
+                detailsDivider: border,
+                panelBackground: sidebarBg,
+                panelSurface: termBg,
+                panelBorder: border
+            ),
+            semantic: .init(
+                foreground: termFg,
+                secondary: secondary,
+                tertiary: MewtyColor(r8: 0xC1, g8: 0xBE, b8: 0xB5),
+                accent: accent,
+                success: palette[2],
+                warning: palette[3],
+                danger: palette[1]
+            ),
+            tabs: .init(
+                foreground: secondary,
+                activeBackground: .white,
+                activeForeground: termFg,
+                activeBorder: border,
+                hoverBackground: MewtyColor(r8: 0xEB, g8: 0xEA, b8: 0xE5),
+                cornerRadius: 6,
+                indicator: .none,
+                indicatorColor: accent,
+                indicatorSize: 3,
+                activeWeight: 500
+            ),
+            container: .flush
+        )
+    }()
 
     public nonisolated static let embeddedFallbacks: [MewtyTheme] = [
         fallbackNord,

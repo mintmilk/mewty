@@ -9,6 +9,17 @@ import GhosttyTerminal
 /// by `TerminalStageView` inside a sibling non-Metal overlay host strictly above Metal.
 @MainActor
 public final class MewtyTerminalView: AppTerminalView {
+    private enum CellGeometryBounds {
+        static let minCellWidth: CGFloat = 3
+        static let maxCellWidth: CGFloat = 40
+        static let minCellHeight: CGFloat = 6
+        static let maxCellHeight: CGFloat = 80
+        static let minBaselineCellHeight: CGFloat = 4
+        static let sameAxisTolerance: CGFloat = 0.5
+        static let snapEpsilon: CGFloat = 0.001
+        static let baselineFloorEpsilon: CGFloat = 0.0001
+    }
+
     /// Fired immediately before Return/Enter is forwarded to the PTY (while the typed
     /// input line is still visible on screen).
     public var onWillSubmitReturnKey: (() -> Void)?
@@ -43,15 +54,17 @@ public final class MewtyTerminalView: AppTerminalView {
             return
         }
 
-        let isReturnKey = event.keyCode == 36 || event.keyCode == 76
+        let isReturnKey = KeyCode.isReturn(event.keyCode)
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let isPlainReturn = isReturnKey && modifiers.isDisjoint(with: [.shift, .command, .option, .control])
+        // Never treat IME composition confirmation (e.g. Pinyin / Kana preedit Return) as a PTY submit.
+        let isSubmittingReturn = isPlainReturn && !hasMarkedText()
 
-        if isPlainReturn {
+        if isSubmittingReturn {
             onWillSubmitReturnKey?()
         }
         super.keyDown(with: event)
-        if isPlainReturn {
+        if isSubmittingReturn {
             onSubmitReturnKey?()
         } else {
             onPostKeyDown?(event)
@@ -85,16 +98,36 @@ public final class MewtyTerminalView: AppTerminalView {
         firstRect(forCharacterRange: NSRange(location: 0, length: 0), actualRange: nil)
     }
 
-    /// Returns exact cursor cell geometry (cell rect in overlay coordinates + Ghostty's exact
-    /// sub-pixel text baseline offset above the cell bottom) queried directly from `surface`.
-    public func cursorCellGeometry(surface: TerminalSurface?) -> CursorCellGeometry {
+    /// Returns exact cursor cell geometry (cell rect in `coordinateView` coordinates + Ghostty's
+    /// exact sub-pixel text baseline offset above the cell bottom) queried directly from `surface`.
+    ///
+    /// Pass `coordinateView` explicitly (e.g. the sibling overlay host view) rather than coupling
+    /// through `inlineSuggestionOverlay.superview`. When `nil`, falls back to
+    /// `inlineSuggestionOverlay.superview ?? self`.
+    public func cursorCellGeometry(
+        surface: TerminalSurface?,
+        in coordinateView: NSView? = nil
+    ) -> CursorCellGeometry {
         let screenRect = cursorScreenRect()
-        guard let window, screenRect != .zero else {
+        guard let window,
+              screenRect != .zero,
+              bounds.width >= CellGeometryBounds.minCellWidth,
+              bounds.height >= CellGeometryBounds.minCellHeight
+        else {
             return CursorCellGeometry(overlayRect: .zero, baselineFromCellBottom: nil)
         }
+
         let windowRect = window.convertFromScreen(screenRect)
         let localRect = convert(windowRect, from: nil)
-        let targetView = inlineSuggestionOverlay.superview ?? self
+        guard localRect.minX.isFinite,
+              localRect.minY.isFinite,
+              localRect.width.isFinite,
+              localRect.height.isFinite
+        else {
+            return CursorCellGeometry(overlayRect: .zero, baselineFromCellBottom: nil)
+        }
+
+        let targetView = coordinateView ?? inlineSuggestionOverlay.superview ?? self
         var overlayRect = targetView.convert(windowRect, from: nil)
 
         var exactBaselineFromCellBottom: CGFloat?
@@ -102,14 +135,23 @@ public final class MewtyTerminalView: AppTerminalView {
 
         if let surface,
            let c0 = surface.readCells(0 ... 0, columns: 2, viewport: true),
+           c0.firstBaseline.x.isFinite, c0.firstBaseline.y.isFinite,
            c0.firstBaseline.x >= 0, c0.firstBaseline.y >= 0
         {
             var cellWidth = localRect.width
-            if let c1 = surface.readCells(1 ... 1, columns: 2, viewport: true),
-               c1.firstBaseline.x > c0.firstBaseline.x
+            // Guard against 1-column terminals: require at least two columns of view width
+            // and verify the probed cell (1, 0) lies on the exact same row to the right of (0, 0).
+            if bounds.width >= CellGeometryBounds.minCellWidth * 2,
+               let c1 = surface.readCells(1 ... 1, columns: 2, viewport: true),
+               c1.firstBaseline.x.isFinite, c1.firstBaseline.y.isFinite,
+               c1.firstBaseline.x > c0.firstBaseline.x,
+               c1.firstBaseline.y >= 0,
+               abs(c1.firstBaseline.y - c0.firstBaseline.y) <= CellGeometryBounds.sameAxisTolerance
             {
                 let measuredCellW = c1.firstBaseline.x - c0.firstBaseline.x
-                if measuredCellW > 3 && measuredCellW < 40 {
+                if measuredCellW > CellGeometryBounds.minCellWidth
+                    && measuredCellW < CellGeometryBounds.maxCellWidth
+                {
                     cellWidth = measuredCellW
                     overlayRect.size.width = measuredCellW
                 }
@@ -118,8 +160,11 @@ public final class MewtyTerminalView: AppTerminalView {
             // Ghostty's `ghostty_surface_ime_point` reports X at the horizontal center of the
             // cursor cell (`col * cellWidth + cellWidth / 2`) for macOS IME popups. Snap back
             // to the exact column cell left edge using Ghostty's live `firstBaseline.x` grid.
-            if cellWidth > 3 {
-                let col = max(0, floor((localRect.minX - c0.firstBaseline.x + 0.001) / cellWidth))
+            if cellWidth > CellGeometryBounds.minCellWidth {
+                let col = max(
+                    0,
+                    floor((localRect.minX - c0.firstBaseline.x + CellGeometryBounds.snapEpsilon) / cellWidth)
+                )
                 resolvedCursorColumn = Int(col)
                 let exactLocalX = c0.firstBaseline.x + col * cellWidth
                 let deltaX = exactLocalX - localRect.minX
@@ -127,21 +172,29 @@ public final class MewtyTerminalView: AppTerminalView {
             }
 
             var cellHeight = localRect.height
-            if let r1 = surface.readCells(2 ... 2, columns: 2, viewport: true),
-               r1.firstBaseline.y > c0.firstBaseline.y
+            // Guard against 1-row terminals: require at least two rows of view height
+            // and verify the probed cell (0, 1) shares the same column directly below (0, 0).
+            if bounds.height >= CellGeometryBounds.minCellHeight * 2,
+               let r1 = surface.readCells(2 ... 2, columns: 2, viewport: true),
+               r1.firstBaseline.x.isFinite, r1.firstBaseline.y.isFinite,
+               r1.firstBaseline.x >= 0,
+               r1.firstBaseline.y > c0.firstBaseline.y,
+               abs(r1.firstBaseline.x - c0.firstBaseline.x) <= CellGeometryBounds.sameAxisTolerance
             {
                 let measuredCellH = r1.firstBaseline.y - c0.firstBaseline.y
-                if measuredCellH > 6 && measuredCellH < 80 {
+                if measuredCellH > CellGeometryBounds.minCellHeight
+                    && measuredCellH < CellGeometryBounds.maxCellHeight
+                {
                     cellHeight = measuredCellH
                     overlayRect.size.height = measuredCellH
                 }
             }
 
-            if cellHeight > 4 {
+            if cellHeight > CellGeometryBounds.minBaselineCellHeight {
                 let imeBottomFromTop = bounds.height - localRect.minY
                 let delta = imeBottomFromTop - c0.firstBaseline.y
-                let baseline = delta - floor((delta + 0.0001) / cellHeight) * cellHeight
-                if baseline >= 0 && baseline < cellHeight {
+                let baseline = delta - floor((delta + CellGeometryBounds.baselineFloorEpsilon) / cellHeight) * cellHeight
+                if baseline.isFinite, baseline >= 0, baseline < cellHeight {
                     exactBaselineFromCellBottom = baseline
                 }
             }

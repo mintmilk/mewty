@@ -7,7 +7,9 @@ import OSLog
 /// Sharing one controller across all tabs minimizes font atlas, config, and runtime overhead.
 @MainActor
 public final class GhosttyRuntime {
-    public static let shared = GhosttyRuntime()
+    private static let _shared = GhosttyRuntime()
+
+    public static var shared: GhosttyRuntime { _shared }
 
     private static let logger = Logger(subsystem: "dev.mewty.terminal", category: "GhosttyRuntime")
 
@@ -21,47 +23,48 @@ public final class GhosttyRuntime {
         currentTheme.terminalBackground.nsColor
     }
 
-    /// Relative luminance heuristic so window chrome matches the terminal's theme polarity.
+    /// Relative luminance polarity so window chrome matches the terminal's theme.
     public var isDarkBackground: Bool {
         currentTheme.isDark
     }
 
-    private init() {
+    internal init(
+        settings: MewtySettings = .shared,
+        themeManager: ThemeManager = .shared
+    ) {
         let initial = GhosttyConfigLoader.buildMergedConfig()
         loadedConfigFiles = initial.loadedUserFiles
         droppedConfigLines = []
 
-        let initialTheme = ThemeManager.shared.activeTheme
-        let initialSettings = MewtySettings.shared.values
+        let initialTheme = themeManager.activeTheme
+        let initialSettings = settings.values
         currentTheme = initialTheme
         currentSettings = initialSettings
 
         let themeConfig = initialTheme.makeGhosttyConfiguration(
-            opacityOverridePercent: initialSettings.backgroundOpacityPercent
+            opacityOverridePercent: initialSettings.clampedBackgroundOpacityPercent
         )
         let terminalTheme = TerminalTheme(light: themeConfig, dark: themeConfig)
+        let overrides = initialSettings.makeGhosttyOverrides(
+            respectingUserConfig: !initial.loadedUserFiles.isEmpty
+        )
 
         let ctrl = TerminalController(
             configSource: .generated(initial.mergedConfig),
             theme: terminalTheme,
-            terminalConfiguration: initialSettings.makeGhosttyOverrides()
+            terminalConfiguration: overrides
         )
-
-        if let issue = ctrl.lastConfigurationIssue {
-            Self.logger.warning("Initial Ghostty config had diagnostics; sanitizing offending lines: \(issue, privacy: .public)")
-            let sanitized = GhosttyConfigLoader.sanitize(
-                configText: initial.mergedConfig,
-                loadedUserFiles: initial.loadedUserFiles
-            )
-            droppedConfigLines = sanitized.droppedLines
-            for dropped in sanitized.droppedLines {
-                Self.logger.notice("Dropped incompatible Ghostty config line: \(dropped.line, privacy: .public) -> \(dropped.diagnostics.joined(separator: "; "), privacy: .public)")
-            }
-            _ = ctrl.updateConfigSource(.generated(sanitized.mergedConfig))
-        }
-
         controller = ctrl
-        syncColorSchemeWithSystem()
+
+        if ctrl.lastConfigurationIssue != nil {
+            _ = loadMergedAndSanitizedConfig(
+                prebuilt: initial,
+                alreadyAttempted: true,
+                context: "startup"
+            )
+        } else {
+            syncColorSchemeWithSystem()
+        }
     }
 
     /// Hot-reloads terminal colors, 16-color palette, cursor/selection, and opacity across
@@ -69,7 +72,7 @@ public final class GhosttyRuntime {
     public func applyTheme(_ theme: MewtyTheme) {
         currentTheme = theme
         let cfg = theme.makeGhosttyConfiguration(
-            opacityOverridePercent: currentSettings.backgroundOpacityPercent
+            opacityOverridePercent: currentSettings.clampedBackgroundOpacityPercent
         )
         let terminalTheme = TerminalTheme(light: cfg, dark: cfg)
         _ = controller.setTheme(terminalTheme)
@@ -79,17 +82,32 @@ public final class GhosttyRuntime {
         syncColorSchemeWithSystem()
     }
 
-    /// Hot-reloads font, cursor, padding, scrollback, clipboard, and opacity settings live.
+    /// Hot-reloads font, cursor, padding, scrollback, clipboard, and opacity settings live,
+    /// preserving lossless user `~/.config/ghostty/config` inheritance and coalescing
+    /// unchanged overrides/opacity to avoid redundant Ghostty reloads.
     public func applySettings(_ settings: MewtySettingsValues) {
-        let opacityChanged = currentSettings.backgroundOpacityPercent != settings.backgroundOpacityPercent
+        let previousOpacity = currentSettings.clampedBackgroundOpacityPercent
+        let nextOpacity = settings.clampedBackgroundOpacityPercent
+        let opacityChanged = previousOpacity != nextOpacity
         currentSettings = settings
-        _ = controller.setTerminalConfiguration(settings.makeGhosttyOverrides())
+
+        let overrides = settings.makeGhosttyOverrides(
+            respectingUserConfig: !loadedConfigFiles.isEmpty
+        )
+        if overrides != controller.terminalConfiguration {
+            _ = controller.setTerminalConfiguration(overrides)
+        }
+
         if opacityChanged {
             let cfg = currentTheme.makeGhosttyConfiguration(
-                opacityOverridePercent: settings.backgroundOpacityPercent
+                opacityOverridePercent: nextOpacity
             )
-            _ = controller.setTheme(TerminalTheme(light: cfg, dark: cfg))
+            let nextTheme = TerminalTheme(light: cfg, dark: cfg)
+            if nextTheme != controller.theme {
+                _ = controller.setTheme(nextTheme)
+            }
         }
+
         if let issue = controller.lastConfigurationIssue {
             Self.logger.warning("Settings update reported Ghostty diagnostic: \(issue, privacy: .public)")
         }
@@ -104,23 +122,50 @@ public final class GhosttyRuntime {
     /// re-sanitizing any incompatible lines and re-applying active Mewty overrides & theme.
     @discardableResult
     public func reloadUserConfiguration() -> Bool {
-        let rebuilt = GhosttyConfigLoader.buildMergedConfig()
-        loadedConfigFiles = rebuilt.loadedUserFiles
+        let ok = loadMergedAndSanitizedConfig(context: "reload")
+        let overrides = currentSettings.makeGhosttyOverrides(
+            respectingUserConfig: !loadedConfigFiles.isEmpty
+        )
+        if overrides != controller.terminalConfiguration {
+            _ = controller.setTerminalConfiguration(overrides)
+        }
+        return ok
+    }
+
+    // MARK: - Shared Merge & Sanitization Helper
+
+    @discardableResult
+    private func loadMergedAndSanitizedConfig(
+        prebuilt: GhosttyConfigBuildResult? = nil,
+        alreadyAttempted: Bool = false,
+        context: String
+    ) -> Bool {
+        let built = prebuilt ?? GhosttyConfigLoader.buildMergedConfig()
+        loadedConfigFiles = built.loadedUserFiles
         droppedConfigLines = []
 
-        if controller.updateConfigSource(.generated(rebuilt.mergedConfig)) {
+        if !alreadyAttempted, controller.updateConfigSource(.generated(built.mergedConfig)) {
             syncColorSchemeWithSystem()
             return true
         }
 
+        if let issue = controller.lastConfigurationIssue {
+            Self.logger.warning(
+                "Ghostty config had diagnostics during \(context, privacy: .public); sanitizing offending lines: \(issue, privacy: .public)"
+            )
+        }
+
         let sanitized = GhosttyConfigLoader.sanitize(
-            configText: rebuilt.mergedConfig,
-            loadedUserFiles: rebuilt.loadedUserFiles
+            configText: built.mergedConfig,
+            loadedUserFiles: built.loadedUserFiles
         )
         droppedConfigLines = sanitized.droppedLines
         for dropped in sanitized.droppedLines {
-            Self.logger.notice("Dropped incompatible Ghostty config line on reload: \(dropped.line, privacy: .public)")
+            Self.logger.notice(
+                "Dropped incompatible Ghostty config line (\(context, privacy: .public)): \(dropped.line, privacy: .public) -> \(dropped.diagnostics.joined(separator: "; "), privacy: .public)"
+            )
         }
+
         let ok = controller.updateConfigSource(.generated(sanitized.mergedConfig))
         syncColorSchemeWithSystem()
         return ok

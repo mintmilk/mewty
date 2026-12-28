@@ -64,6 +64,7 @@ public enum GhosttyConfigLoader {
         "super+digit_6=unbind",
         "super+digit_7=unbind",
         "super+digit_8=unbind",
+        "super+digit_9=unbind",
         "super+shift+[=unbind",
         "super+shift+]=unbind",
         "ctrl+tab=unbind",
@@ -168,6 +169,8 @@ public enum GhosttyConfigLoader {
 
     /// Rewrites relative `config-file = ...` entries to absolute paths so they remain
     /// valid after merging into a generated temporary Ghostty config file.
+    /// Supports unquoted (`foo`), optional (`?foo`), quoted (`"foo"`), and both quoted-optional
+    /// forms (`?"foo"` and `"?foo"`).
     public static func normalizeRelativeIncludes(in contents: String, relativeTo directory: URL) -> String {
         contents
             .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
@@ -180,34 +183,89 @@ public enum GhosttyConfigLoader {
                 var value = line[line.index(after: eqIndex)...].trimmingCharacters(in: .whitespaces)
                 guard !value.isEmpty else { return line }
 
-                let isOptional = value.hasPrefix("?")
-                if isOptional {
+                var isOptional = false
+                var isQuoted = false
+                var optionalInsideQuotes = false
+
+                if value.hasPrefix("?") {
+                    isOptional = true
                     value.removeFirst()
+                    value = value.trimmingCharacters(in: .whitespaces)
                 }
-                let isQuoted = value.count >= 2 && value.hasPrefix("\"") && value.hasSuffix("\"")
-                if isQuoted {
+
+                if value.count >= 2, value.hasPrefix("\""), value.hasSuffix("\"") {
+                    isQuoted = true
                     value = String(value.dropFirst().dropLast())
+                    if !isOptional, value.hasPrefix("?") {
+                        isOptional = true
+                        optionalInsideQuotes = true
+                        value.removeFirst()
+                    }
                 }
+
                 guard !value.isEmpty, !value.hasPrefix("/"), !value.hasPrefix("~") else {
                     return line
                 }
 
                 let resolved = directory.appendingPathComponent(value).standardizedFileURL.path
-                let prefix = isOptional ? "?" : ""
-                let formatted = isQuoted ? "\"\(resolved)\"" : resolved
-                return "config-file = \(prefix)\(formatted)"
+                let formatted: String
+                if isQuoted {
+                    if optionalInsideQuotes {
+                        formatted = "\"?\(resolved)\""
+                    } else {
+                        formatted = "\(isOptional ? "?" : "")\"\(resolved)\""
+                    }
+                } else {
+                    formatted = "\(isOptional ? "?" : "")\(resolved)"
+                }
+                return "config-file = \(formatted)"
             }
             .joined(separator: "\n")
     }
 
     /// Filters out only lines that produce Ghostty config diagnostics while keeping every
-    /// valid user preference intact.
+    /// valid user preference (including valid `config-file = ...` includes) intact.
+    ///
+    /// Performs a single-pass fast check first. When diagnostics occur, uses divide-and-conquer
+    /// batch pruning over a single reusable temporary file to avoid N atomic disk writes.
     public static func sanitize(
         configText: String,
         loadedUserFiles: [URL] = [],
-        validator: (String) -> [String] = validateWithGhostty(_:)
+        validator: ((String) -> [String])? = nil
     ) -> GhosttyConfigBuildResult {
-        let initialDiagnostics = validator(configText)
+        if let validator {
+            return sanitizeWithValidator(
+                configText: configText,
+                loadedUserFiles: loadedUserFiles,
+                validate: validator
+            )
+        }
+
+        let session = ValidationSession()
+        defer { session.cleanup() }
+        return sanitizeWithValidator(
+            configText: configText,
+            loadedUserFiles: loadedUserFiles,
+            validate: { session.validate($0) }
+        )
+    }
+
+    /// Validates a Ghostty config snippet via the `GhosttyKit` C API.
+    /// Must only be called after `ghostty_init` (e.g. after `TerminalController` initialization).
+    public static func validateWithGhostty(_ configText: String) -> [String] {
+        let session = ValidationSession()
+        defer { session.cleanup() }
+        return session.validate(configText)
+    }
+
+    // MARK: - Divide-and-Conquer Sanitization & Reusable Temp File Session
+
+    private static func sanitizeWithValidator(
+        configText: String,
+        loadedUserFiles: [URL],
+        validate: (String) -> [String]
+    ) -> GhosttyConfigBuildResult {
+        let initialDiagnostics = validate(configText)
         guard !initialDiagnostics.isEmpty else {
             return GhosttyConfigBuildResult(
                 mergedConfig: configText,
@@ -216,25 +274,42 @@ public enum GhosttyConfigLoader {
             )
         }
 
-        let lines = configText.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
-        var keptLines: [String] = []
-        var dropped: [GhosttyDroppedConfigLine] = []
+        let lines = configText
+            .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+            .map(String.init)
 
-        for line in lines {
+        var activeIndices: [Int] = []
+        activeIndices.reserveCapacity(lines.count)
+        for (idx, line) in lines.enumerated() {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty || trimmed.hasPrefix("#") {
-                keptLines.append(line)
-                continue
-            }
-            let diagnostics = validator(line + "\n")
-            if diagnostics.isEmpty {
-                keptLines.append(line)
-            } else {
-                dropped.append(GhosttyDroppedConfigLine(line: line, diagnostics: diagnostics))
+            if !trimmed.isEmpty && !trimmed.hasPrefix("#") {
+                activeIndices.append(idx)
             }
         }
 
-        let rebuilt = keptLines.joined(separator: "\n") + "\n"
+        let offending = findOffendingLines(
+            in: activeIndices,
+            lines: lines,
+            knownDiagnostics: initialDiagnostics,
+            validate: validate
+        ).sorted { $0.index < $1.index }
+
+        let droppedIndexSet = Set(offending.map(\.index))
+        let dropped = offending.map {
+            GhosttyDroppedConfigLine(line: lines[$0.index], diagnostics: $0.diagnostics)
+        }
+
+        var keptLines: [String] = []
+        keptLines.reserveCapacity(lines.count - droppedIndexSet.count)
+        for (idx, line) in lines.enumerated() where !droppedIndexSet.contains(idx) {
+            keptLines.append(line)
+        }
+
+        var rebuilt = keptLines.joined(separator: "\n")
+        if !rebuilt.hasSuffix("\n") {
+            rebuilt.append("\n")
+        }
+
         return GhosttyConfigBuildResult(
             mergedConfig: rebuilt,
             loadedUserFiles: loadedUserFiles,
@@ -242,32 +317,119 @@ public enum GhosttyConfigLoader {
         )
     }
 
-    /// Validates a Ghostty config snippet via the `GhosttyKit` C API.
-    /// Must only be called after `ghostty_init` (e.g. after `TerminalController` initialization).
-    public static func validateWithGhostty(_ configText: String) -> [String] {
-        let tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("mewty-config-check-\(UUID().uuidString).conf")
-        do {
-            try configText.write(to: tempURL, atomically: true, encoding: .utf8)
-        } catch {
-            return ["failed to write temp config: \(error.localizedDescription)"]
+    private static func findOffendingLines(
+        in indices: [Int],
+        lines: [String],
+        knownDiagnostics: [String]? = nil,
+        validate: (String) -> [String]
+    ) -> [(index: Int, diagnostics: [String])] {
+        guard !indices.isEmpty else { return [] }
+        let diagnostics = knownDiagnostics ?? validate(configSnippet(for: indices, in: lines))
+        guard !diagnostics.isEmpty else { return [] }
+
+        if indices.count == 1 {
+            return [(indices[0], diagnostics)]
         }
-        defer { try? FileManager.default.removeItem(at: tempURL) }
 
-        guard let rawConfig = ghostty_config_new() else {
-            return ["ghostty_config_new returned nil"]
+        let mid = indices.count / 2
+        let left = Array(indices[..<mid])
+        let right = Array(indices[mid...])
+
+        let leftDiagnostics = validate(configSnippet(for: left, in: lines))
+        let rightDiagnostics = validate(configSnippet(for: right, in: lines))
+
+        // If each half passes independently, a cross-line interaction triggered the error.
+        // Validate incrementally so earlier valid lines (including valid `config-file`
+        // includes) are preserved and only the conflicting line(s) are dropped.
+        if leftDiagnostics.isEmpty && rightDiagnostics.isEmpty {
+            var accepted: [String] = []
+            var conflicting: [(index: Int, diagnostics: [String])] = []
+            for idx in indices {
+                let candidate = (accepted + [lines[idx]]).joined(separator: "\n") + "\n"
+                let candidateDiagnostics = validate(candidate)
+                if candidateDiagnostics.isEmpty {
+                    accepted.append(lines[idx])
+                } else {
+                    conflicting.append((idx, candidateDiagnostics))
+                }
+            }
+            return conflicting
         }
-        defer { ghostty_config_free(rawConfig) }
 
-        ghostty_config_load_file(rawConfig, tempURL.path)
-        ghostty_config_finalize(rawConfig)
+        var bad: [(index: Int, diagnostics: [String])] = []
+        if !leftDiagnostics.isEmpty {
+            bad.append(contentsOf: findOffendingLines(
+                in: left,
+                lines: lines,
+                knownDiagnostics: leftDiagnostics,
+                validate: validate
+            ))
+        }
+        if !rightDiagnostics.isEmpty {
+            bad.append(contentsOf: findOffendingLines(
+                in: right,
+                lines: lines,
+                knownDiagnostics: rightDiagnostics,
+                validate: validate
+            ))
+        }
+        return bad
+    }
 
-        let count = ghostty_config_diagnostics_count(rawConfig)
-        guard count > 0 else { return [] }
+    private static func configSnippet(for indices: [Int], in lines: [String]) -> String {
+        indices.map { lines[$0] }.joined(separator: "\n") + "\n"
+    }
 
-        return (0 ..< count).map { index in
-            let diag = ghostty_config_get_diagnostic(rawConfig, index)
-            return String(cString: diag.message)
+    /// Reuses a single temporary directory and config file across all `GhosttyKit` validation
+    /// calls in a sanitization pass to eliminate per-line temp-file creation and atomic rename overhead.
+    private final class ValidationSession {
+        private let tempDir: URL
+        private let checkFileURL: URL
+        private var dirCreated = false
+
+        init() {
+            self.tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("mewty-config-check-\(UUID().uuidString)", isDirectory: true)
+            self.checkFileURL = tempDir.appendingPathComponent("check.conf")
+        }
+
+        func validate(_ configText: String) -> [String] {
+            if !dirCreated {
+                do {
+                    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                    dirCreated = true
+                } catch {
+                    return ["failed to create temp config directory: \(error.localizedDescription)"]
+                }
+            }
+
+            do {
+                try configText.write(to: checkFileURL, atomically: false, encoding: .utf8)
+            } catch {
+                return ["failed to write temp config: \(error.localizedDescription)"]
+            }
+
+            guard let rawConfig = ghostty_config_new() else {
+                return ["ghostty_config_new returned nil"]
+            }
+            defer { ghostty_config_free(rawConfig) }
+
+            ghostty_config_load_file(rawConfig, checkFileURL.path)
+            ghostty_config_finalize(rawConfig)
+
+            let count = ghostty_config_diagnostics_count(rawConfig)
+            guard count > 0 else { return [] }
+
+            return (0 ..< count).map { index in
+                let diag = ghostty_config_get_diagnostic(rawConfig, index)
+                return String(cString: diag.message)
+            }
+        }
+
+        func cleanup() {
+            guard dirCreated else { return }
+            try? FileManager.default.removeItem(at: tempDir)
+            dirCreated = false
         }
     }
 }
