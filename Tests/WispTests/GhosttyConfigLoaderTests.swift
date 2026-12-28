@@ -1,0 +1,122 @@
+import Foundation
+import Testing
+@testable import WispCore
+
+@Suite("GhosttyConfigLoader")
+struct GhosttyConfigLoaderTests {
+    @Test("Discovers user Ghostty configs in macOS XDG -> Application Support order")
+    func discoversConfigPrecedence() {
+        let home = URL(fileURLWithPath: "/Users/tester", isDirectory: true)
+        let existing: Set<String> = [
+            "/Users/tester/.config/ghostty/config",
+            "/Users/tester/Library/Application Support/com.mitchellh.ghostty/config.ghostty",
+        ]
+
+        let found = GhosttyConfigLoader.discoverUserConfigFiles(
+            environment: [:],
+            homeDirectory: home,
+            fileExists: { existing.contains($0) }
+        )
+
+        #expect(found.map(\.path) == [
+            "/Users/tester/.config/ghostty/config",
+            "/Users/tester/Library/Application Support/com.mitchellh.ghostty/config.ghostty",
+        ])
+    }
+
+    @Test("Normalizes relative config-file includes including optional '?' prefix")
+    func normalizesRelativeIncludes() {
+        let baseDir = URL(fileURLWithPath: "/Users/tester/.config/ghostty", isDirectory: true)
+        let input = """
+        font-size = 14
+        config-file = themes/otty.conf
+        config-file = ?local-overrides
+        config-file = /abs/path/theme
+        config-file = ~/my-theme
+        """
+
+        let output = GhosttyConfigLoader.normalizeRelativeIncludes(in: input, relativeTo: baseDir)
+        let lines = output.components(separatedBy: "\n")
+
+        #expect(lines[0] == "font-size = 14")
+        #expect(lines[1] == "config-file = /Users/tester/.config/ghostty/themes/otty.conf")
+        #expect(lines[2] == "config-file = ?/Users/tester/.config/ghostty/local-overrides")
+        #expect(lines[3] == "config-file = /abs/path/theme")
+        #expect(lines[4] == "config-file = ~/my-theme")
+    }
+
+    @Test("Merges defaults before user config and targeted unbinds after without keybind=clear")
+    func mergesConfigOrderAndUnbinds() {
+        let userFile = URL(fileURLWithPath: "/Users/tester/Library/Application Support/com.mitchellh.ghostty/config.ghostty")
+        let userContent = """
+        adjust-cell-height = 20%
+        foreground = #e5e5e5
+        keybind = cmd+shift+r=reload_config
+        """
+
+        let result = GhosttyConfigLoader.buildMergedConfig(
+            userFiles: [userFile],
+            readFile: { _ in userContent }
+        )
+
+        #expect(result.loadedUserFiles == [userFile])
+        #expect(!result.mergedConfig.contains("keybind = clear"))
+        #expect(result.mergedConfig.contains("adjust-cell-height = 20%"))
+        #expect(result.mergedConfig.contains("foreground = #e5e5e5"))
+        #expect(result.mergedConfig.contains("keybind = super+t=unbind"))
+        #expect(result.mergedConfig.contains("keybind = super+1=unbind"))
+
+        let defaultRange = result.mergedConfig.range(of: "window-padding-x = 10")
+        let userRange = result.mergedConfig.range(of: "foreground = #e5e5e5")
+        let unbindRange = result.mergedConfig.range(of: "keybind = super+t=unbind")
+        #expect(defaultRange != nil && userRange != nil && unbindRange != nil)
+        #expect(defaultRange!.lowerBound < userRange!.lowerBound)
+        #expect(userRange!.lowerBound < unbindRange!.lowerBound)
+    }
+
+    @Test("Sanitize drops only offending lines while keeping valid settings")
+    func sanitizesOnlyInvalidLines() {
+        let raw = """
+        # comment
+        adjust-cell-height = 20%
+        invalid-option = bogus
+        foreground = #e5e5e5
+        """
+
+        let result = GhosttyConfigLoader.sanitize(
+            configText: raw,
+            validator: { snippet in
+                snippet.contains("invalid-option") ? ["unknown field: invalid-option"] : []
+            }
+        )
+
+        #expect(result.droppedLines.count == 1)
+        #expect(result.droppedLines[0].line == "invalid-option = bogus")
+        #expect(result.mergedConfig.contains("adjust-cell-height = 20%"))
+        #expect(result.mergedConfig.contains("foreground = #e5e5e5"))
+        #expect(!result.mergedConfig.contains("invalid-option"))
+    }
+
+    @Test("GhosttyRuntime initializes shared TerminalController cleanly with local config")
+    @MainActor
+    func runtimeInitializesWithoutDiagnostics() {
+        let runtime = GhosttyRuntime.shared
+        #expect(runtime.controller.lastConfigurationIssue == nil)
+        #expect(runtime.controller.renderedConfig.contains("keybind = super+t=unbind"))
+        #expect(runtime.controller.renderedConfig.contains("shell-integration = detect"))
+
+        // Verify live GhosttyKit validation preserves valid user preferences while filtering bogus ones.
+        let sample = """
+        shell-integration-features = cursor,title,path,ssh-env,ssh-terminfo
+        keybind = global:cmd+ctrl+t=new_window
+        adjust-cell-height = 20%
+        foreground = #e5e5e5
+        wisp-nonexistent-key = true
+        """
+        let sanitized = GhosttyConfigLoader.sanitize(configText: sample)
+        #expect(sanitized.mergedConfig.contains("adjust-cell-height = 20%"))
+        #expect(sanitized.mergedConfig.contains("foreground = #e5e5e5"))
+        #expect(!sanitized.mergedConfig.contains("wisp-nonexistent-key"))
+        #expect(sanitized.droppedLines.contains { $0.line.contains("wisp-nonexistent-key") })
+    }
+}
