@@ -2,6 +2,7 @@ import AppKit
 import CoreText
 import Foundation
 import GhosttyTerminal
+import QuartzCore
 
 /// Exact cursor-cell geometry extracted from Ghostty's live renderer in overlay coordinates.
 public struct CursorCellGeometry: Equatable, Sendable {
@@ -27,15 +28,18 @@ public struct CursorCellGeometry: Equatable, Sendable {
 // MARK: - Inline Faded Ghost Text Overlay (Sub-Pixel CoreText Cell-Grid Renderer)
 
 /// Click-through faded grey ghost-text preview rendered directly onto Ghostty's exact
-/// cell grid and font baseline using CoreText `CTLineDraw`, mounted on a non-Metal sibling
-/// overlay layer strictly above `MewtyTerminalView`.
+/// cell grid and font baseline using precomputed CoreText `CTLine` glyph runs, mounted on
+/// a non-Metal sibling overlay layer strictly above `MewtyTerminalView`.
 @MainActor
 public final class InlineSuggestionOverlayView: NSView {
+    private struct PositionedGlyphLine {
+        let line: CTLine
+        let originX: CGFloat
+    }
+
     private var suffixText: String = ""
-    private var resolvedFont: NSFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
-    private var ghostColor: NSColor = NSColor.gray
-    private var cellWidth: CGFloat = 8
     private var baselineY: CGFloat = 3
+    private var cachedGlyphLines: [PositionedGlyphLine] = []
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -68,7 +72,7 @@ public final class InlineSuggestionOverlayView: NSView {
             return
         }
 
-        let baseFont = Self.resolveTerminalFont(settings: settings)
+        let baseFont = settings.resolveTerminalFont(clampedTo: 9 ... 28)
         let baseAdvance = Self.measureSingleCellAdvance(font: baseFont)
         let resolvedCellWidth = cursorRect.width > 3 ? cursorRect.width : baseAdvance
 
@@ -121,11 +125,34 @@ public final class InlineSuggestionOverlayView: NSView {
         let width = min(neededWidth, availableWidth)
         let height = cursorRect.height
 
+        // Precompute cell-locked CTLine runs once here so `draw(_:)` performs zero allocations.
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: color,
+        ]
+        var precomputed: [PositionedGlyphLine] = []
+        precomputed.reserveCapacity(suffix.count)
+
+        var cursorX: CGFloat = 0
+        for ch in suffix {
+            let cols = Self.displayCellColumns(for: ch)
+            let slotWidth = CGFloat(cols) * resolvedCellWidth
+            if cursorX >= width {
+                break
+            }
+            if ch != " " {
+                let piece = NSAttributedString(string: String(ch), attributes: attrs)
+                let line = CTLineCreateWithAttributedString(piece)
+                let glyphWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+                let microCenter = max(0, (slotWidth - glyphWidth) * 0.5)
+                precomputed.append(PositionedGlyphLine(line: line, originX: cursorX + microCenter))
+            }
+            cursorX += slotWidth
+        }
+
         suffixText = suffix
-        resolvedFont = font
-        ghostColor = color
-        cellWidth = resolvedCellWidth
         baselineY = resolvedBaseline
+        cachedGlyphLines = precomputed
 
         frame = NSRect(
             x: cursorRect.minX,
@@ -138,15 +165,16 @@ public final class InlineSuggestionOverlayView: NSView {
     }
 
     public func hide() {
-        guard !isHidden || !suffixText.isEmpty else { return }
+        guard !isHidden || !suffixText.isEmpty || !cachedGlyphLines.isEmpty else { return }
         isHidden = true
         suffixText = ""
+        cachedGlyphLines.removeAll(keepingCapacity: true)
         needsDisplay = true
     }
 
     public override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        guard !suffixText.isEmpty,
+        guard !cachedGlyphLines.isEmpty,
               let ctx = NSGraphicsContext.current?.cgContext
         else { return }
 
@@ -156,29 +184,9 @@ public final class InlineSuggestionOverlayView: NSView {
         ctx.setShouldSmoothFonts(true)
         ctx.textMatrix = .identity
 
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: resolvedFont,
-            .foregroundColor: ghostColor,
-        ]
-
-        // Draw cell-by-cell on Ghostty's exact column grid and baseline so zero drift occurs
-        // even when macOS system monospace advance differs slightly from Ghostty's embedded font.
-        var cursorX: CGFloat = 0
-        for ch in suffixText {
-            let cols = Self.displayCellColumns(for: ch)
-            let slotWidth = CGFloat(cols) * cellWidth
-            if cursorX >= bounds.width {
-                break
-            }
-            if ch != " " {
-                let piece = NSAttributedString(string: String(ch), attributes: attrs)
-                let line = CTLineCreateWithAttributedString(piece)
-                let glyphWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-                let microCenter = max(0, (slotWidth - glyphWidth) * 0.5)
-                ctx.textPosition = CGPoint(x: cursorX + microCenter, y: baselineY)
-                CTLineDraw(line, ctx)
-            }
-            cursorX += slotWidth
+        for glyph in cachedGlyphLines {
+            ctx.textPosition = CGPoint(x: glyph.originX, y: baselineY)
+            CTLineDraw(glyph.line, ctx)
         }
 
         ctx.restoreGState()
@@ -207,88 +215,42 @@ public final class InlineSuggestionOverlayView: NSView {
         }
         return 1
     }
-
-    private static func resolveTerminalFont(settings: MewtySettingsValues) -> NSFont {
-        let fontSize = CGFloat(min(max(settings.fontSize, 9), 28))
-        let weight: NSFont.Weight = settings.fontThicken ? .medium : .regular
-        let family = settings.fontFamily.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        if !family.isEmpty, let custom = NSFont(name: family, size: fontSize) {
-            return custom
-        }
-        if family.isEmpty {
-            let preferred = settings.fontThicken
-                ? ["JetBrainsMono-Medium", "JetBrains Mono Medium", "JetBrainsMono-Regular", "JetBrains Mono"]
-                : ["JetBrainsMono-Regular", "JetBrains Mono"]
-            for name in preferred {
-                if let jb = NSFont(name: name, size: fontSize) {
-                    return jb
-                }
-            }
-        }
-        return NSFont.monospacedSystemFont(ofSize: fontSize, weight: weight)
-    }
 }
 
-// MARK: - Candidate Row View
+// MARK: - Pooled Candidate Row View
 
 @MainActor
-private final class CandidateRowView: NSView {
-    let index: Int
-    private let onPick: (Int) -> Void
+private final class CandidateRowView: HoverTrackingView {
+    private(set) var candidateIndex: Int = 0
 
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
     private let detailLabel = NSTextField(labelWithString: "")
     private var isSelectedRow = false
-    private var isHovered = false
     private var theme: MewtyTheme
-    private var trackingArea: NSTrackingArea?
+    private var lastKind: AutocompleteCandidateKind?
 
-    init(
-        index: Int,
-        candidate: AutocompleteCandidate,
-        isSelected: Bool,
-        theme: MewtyTheme,
-        onPick: @escaping (Int) -> Void
-    ) {
-        self.index = index
-        self.isSelectedRow = isSelected
+    init(theme: MewtyTheme) {
         self.theme = theme
-        self.onPick = onPick
         super.init(frame: .zero)
-        setup(candidate: candidate)
+        setup()
     }
 
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    private func setup(candidate: AutocompleteCandidate) {
-        wantsLayer = true
-        layer?.cornerRadius = 6
+    private func setup() {
+        tracksOutsideKeyWindow = true
+        isInteractive = true
+        layer?.cornerRadius = UIRadius.sm
         translatesAutoresizingMaskIntoConstraints = false
 
-        let symbolName: String = switch candidate.kind {
-        case .history: "clock.arrow.circlepath"
-        case .command: "terminal"
-        case .directory: "folder"
-        case .file: "doc.text"
-        }
-        let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
-        iconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: candidate.kind.rawValue)?
-            .withSymbolConfiguration(cfg)
+        iconView.imageScaling = .scaleProportionallyDown
         iconView.translatesAutoresizingMaskIntoConstraints = false
 
-        titleLabel.stringValue = candidate.title
-        titleLabel.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        titleLabel.font = UITypography.monoRow
         titleLabel.lineBreakMode = .byTruncatingMiddle
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        detailLabel.stringValue = candidate.detail ?? ""
-        detailLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .regular)
+        detailLabel.font = UITypography.compactRowSubtitle
         detailLabel.alignment = .right
         detailLabel.setContentHuggingPriority(.required, for: .horizontal)
         detailLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -309,17 +271,51 @@ private final class CandidateRowView: NSView {
             detailLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -9),
             detailLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
-        applyStyle()
+    }
+
+    func configure(
+        index: Int,
+        candidate: AutocompleteCandidate,
+        isSelected: Bool,
+        theme: MewtyTheme
+    ) {
+        self.candidateIndex = index
+        self.isSelectedRow = isSelected
+        self.theme = theme
+
+        if lastKind != candidate.kind {
+            lastKind = candidate.kind
+            let symbolName: String = switch candidate.kind {
+            case .history: "clock.arrow.circlepath"
+            case .command: "terminal"
+            case .directory: "folder"
+            case .file: "doc.text"
+            }
+            let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
+            iconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: candidate.kind.rawValue)?
+                .withSymbolConfiguration(cfg)
+        }
+
+        titleLabel.stringValue = candidate.title
+        detailLabel.stringValue = candidate.detail ?? ""
+        if let detail = candidate.detail, !detail.isEmpty {
+            setAccessibilityLabel("\(candidate.title), \(detail)")
+        } else {
+            setAccessibilityLabel(candidate.title)
+        }
+
+        syncHoverStateFromCursor()
+        performAppearanceUpdate()
     }
 
     func setSelected(_ selected: Bool) {
         guard isSelectedRow != selected else { return }
         isSelectedRow = selected
-        applyStyle()
+        performAppearanceUpdate()
     }
 
-    private func applyStyle() {
-        if isSelectedRow {
+    override func updateAppearance() {
+        if isSelectedRow || isPressed {
             layer?.backgroundColor = theme.tabActiveBackground.cgColor
             iconView.contentTintColor = theme.accent.nsColor
             titleLabel.textColor = theme.tabActiveForeground.nsColor
@@ -335,33 +331,6 @@ private final class CandidateRowView: NSView {
             titleLabel.textColor = theme.foreground.withAlpha(0.84).nsColor
             detailLabel.textColor = theme.tertiary.withAlpha(0.80).nsColor
         }
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let trackingArea { removeTrackingArea(trackingArea) }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingArea = area
-    }
-
-    override func mouseEntered(with _: NSEvent) {
-        isHovered = true
-        applyStyle()
-    }
-
-    override func mouseExited(with _: NSEvent) {
-        isHovered = false
-        applyStyle()
-    }
-
-    override func mouseDown(with _: NSEvent) {
-        onPick(index)
     }
 }
 
@@ -380,7 +349,7 @@ public final class AutocompleteCandidatePanel: NSPanel {
     private let stackView = NSStackView()
     private let footerDivider = NSView()
     private let footerLabel = NSTextField(labelWithString: "↑↓ Navigate  ·  Tab / ↵ Accept  ·  Esc Dismiss")
-    private var rowViews: [CandidateRowView] = []
+    private var rowPool: [CandidateRowView] = []
     private weak var attachedParentWindow: NSWindow?
 
     public init() {
@@ -398,13 +367,14 @@ public final class AutocompleteCandidatePanel: NSPanel {
         hidesOnDeactivate = true
 
         containerView.wantsLayer = true
-        containerView.layer?.cornerRadius = 10
+        containerView.layer?.cornerRadius = UIRadius.lg
         containerView.layer?.borderWidth = 0.75
         contentView = containerView
 
         stackView.orientation = .vertical
         stackView.alignment = .leading
-        stackView.spacing = 2
+        stackView.detachesHiddenViews = true
+        stackView.spacing = UISpacing.xxs
         stackView.translatesAutoresizingMaskIntoConstraints = false
         containerView.addSubview(stackView)
 
@@ -412,7 +382,7 @@ public final class AutocompleteCandidatePanel: NSPanel {
         footerDivider.translatesAutoresizingMaskIntoConstraints = false
         containerView.addSubview(footerDivider)
 
-        footerLabel.font = NSFont.systemFont(ofSize: 10, weight: .medium)
+        footerLabel.font = UITypography.microLabel
         footerLabel.alignment = .left
         footerLabel.translatesAutoresizingMaskIntoConstraints = false
         containerView.addSubview(footerLabel)
@@ -461,40 +431,53 @@ public final class AutocompleteCandidatePanel: NSPanel {
         self.candidates = candidates
         self.selectedIndex = 0
 
-        let palette = SettingsPalette(theme: theme)
+        let palette = SurfacePalette(theme: theme)
         appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
-        containerView.layer?.backgroundColor = palette.cardSurface.withAlpha(0.97).cgColor
-        containerView.layer?.borderColor = palette.cardBorder.cgColor
-        footerDivider.layer?.backgroundColor = palette.divider.cgColor
-        footerLabel.textColor = palette.tertiaryText.nsColor
 
-        for sub in stackView.arrangedSubviews {
-            stackView.removeArrangedSubview(sub)
-            sub.removeFromSuperview()
+        CATransaction.withoutActions {
+            containerView.layer?.backgroundColor = palette.overlaySurface.cgColor
+            containerView.layer?.borderColor = palette.overlayBorder.cgColor
+            footerDivider.layer?.backgroundColor = palette.divider.cgColor
+            footerLabel.textColor = palette.tertiaryText.nsColor
         }
-        rowViews.removeAll()
 
-        for (idx, item) in candidates.enumerated() {
-            let row = CandidateRowView(
-                index: idx,
-                candidate: item,
-                isSelected: idx == 0,
-                theme: theme
-            ) { [weak self] pickedIndex in
-                guard let self, pickedIndex < self.candidates.count else { return }
+        while rowPool.count < candidates.count {
+            let row = CandidateRowView(theme: theme)
+            row.onAction = { [weak self, weak row] in
+                guard let self, let pickedIndex = row?.candidateIndex, pickedIndex < self.candidates.count else {
+                    return
+                }
                 let picked = self.candidates[pickedIndex]
                 self.dismiss()
                 self.onSelectCandidate?(picked)
             }
-            rowViews.append(row)
             stackView.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: stackView.widthAnchor).isActive = true
+            rowPool.append(row)
+        }
+
+        for (idx, item) in candidates.enumerated() {
+            let row = rowPool[idx]
+            row.configure(index: idx, candidate: item, isSelected: idx == 0, theme: theme)
+            if row.isHidden {
+                row.isHidden = false
+            }
+        }
+
+        if candidates.count < rowPool.count {
+            for idx in candidates.count ..< rowPool.count {
+                if !rowPool[idx].isHidden {
+                    rowPool[idx].isHidden = true
+                }
+            }
         }
 
         let width: CGFloat = 356
         let rowsHeight = CGFloat(candidates.count) * 28 - 2
         let height = rowsHeight + 12 + 24
-        let screenFrame = parentWindow.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let screenFrame = parentWindow.screen?.visibleFrame
+            ?? NSScreen.main?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
         var originX = cursorScreenRect.minX
         if originX + width > screenFrame.maxX - 8 {
@@ -521,8 +504,8 @@ public final class AutocompleteCandidatePanel: NSPanel {
     public func moveSelection(by delta: Int) {
         guard !candidates.isEmpty else { return }
         selectedIndex = (selectedIndex + delta + candidates.count) % candidates.count
-        for (idx, row) in rowViews.enumerated() {
-            row.setSelected(idx == selectedIndex)
+        for idx in 0 ..< candidates.count where idx < rowPool.count {
+            rowPool[idx].setSelected(idx == selectedIndex)
         }
     }
 
