@@ -1,0 +1,571 @@
+import Foundation
+import GhosttyTerminal
+
+/// Explicit priority hierarchy for status signal sources, replacing ad-hoc boolean flags.
+public enum SignalAuthority: Int, Comparable, Equatable, Sendable {
+    case none = 0
+    case screenOrLog = 1
+    case titleSpinner = 2
+    case progressOSC94 = 3
+    case hook = 4
+
+    public static func < (lhs: SignalAuthority, rhs: SignalAuthority) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+}
+
+/// Side-effect directives emitted by `AgentSessionStateMachine` transitions so `TerminalSession`
+/// can coordinate presenter alerts and zero-hook turn monitoring without duplicating status logic.
+public struct AgentStatusTransitionOutcome: Equatable, Sendable {
+    public let changed: Bool
+    public let shouldRequestUserAttention: Bool
+    public let shouldStopZeroHookTurnTracking: Bool
+    public let shouldStartZeroHookTurnObserver: Bool
+
+    public static let noChange = AgentStatusTransitionOutcome(
+        changed: false,
+        shouldRequestUserAttention: false,
+        shouldStopZeroHookTurnTracking: false,
+        shouldStartZeroHookTurnObserver: false
+    )
+
+    public init(
+        changed: Bool,
+        shouldRequestUserAttention: Bool = false,
+        shouldStopZeroHookTurnTracking: Bool = false,
+        shouldStartZeroHookTurnObserver: Bool = false
+    ) {
+        self.changed = changed
+        self.shouldRequestUserAttention = shouldRequestUserAttention
+        self.shouldStopZeroHookTurnTracking = shouldStopZeroHookTurnTracking
+        self.shouldStartZeroHookTurnObserver = shouldStartZeroHookTurnObserver
+    }
+}
+
+/// Pure, syscall-free state-fusion reducer for one terminal/agent tab.
+///
+/// Unifies Hook events (`HookEvent`), OSC 9;4 progress reports, OSC 0/2 window titles,
+/// OSC 9/777 desktop notifications, log-inferred statuses, and visible screen-tail fallbacks
+/// under a single status transition reducer and explicit `SignalAuthority`.
+public struct AgentSessionStateMachine: Equatable, Sendable {
+    public private(set) var agentKind: AgentKind
+    public private(set) var status: AgentStatus
+    public private(set) var authority: SignalAuthority
+    public private(set) var titleHadActiveSpinner: Bool
+    public private(set) var oscTitle: String?
+    public private(set) var agentTitle: String?
+    public private(set) var titleBeforeLastCommand: String?
+    public private(set) var latestNotification: String?
+    public private(set) var hasUnreadNotification: Bool
+
+    public init(agentKind: AgentKind = .shell, status: AgentStatus = .idle) {
+        self.agentKind = agentKind
+        self.status = status
+        self.authority = .none
+        self.titleHadActiveSpinner = false
+        self.oscTitle = nil
+        self.agentTitle = nil
+        self.titleBeforeLastCommand = nil
+        self.latestNotification = nil
+        self.hasUnreadNotification = false
+    }
+
+    public var hasHookOwnership: Bool {
+        authority == .hook
+    }
+
+    public var hasProgressOrHookOwnership: Bool {
+        authority >= .progressOSC94
+    }
+
+    // MARK: - Basic Mutators
+
+    @discardableResult
+    public mutating func setAgentKind(_ nextKind: AgentKind) -> Bool {
+        guard agentKind != nextKind else { return false }
+        agentKind = nextKind
+        return true
+    }
+
+    public mutating func recordTitleBeforeCommand() {
+        titleBeforeLastCommand = oscTitle
+    }
+
+    /// Resets per-run telemetry authority and spinner tracking whenever a fresh agent run
+    /// starts in a tab (`.shell -> agent` transition or replacing an active agent PID).
+    public mutating func resetTelemetryFlagsForNewAgentRun(clearAgentTitle: Bool) {
+        authority = .none
+        titleHadActiveSpinner = false
+        if clearAgentTitle {
+            agentTitle = nil
+        }
+    }
+
+    @discardableResult
+    public mutating func markNotificationsRead() -> Bool {
+        guard hasUnreadNotification else { return false }
+        hasUnreadNotification = false
+        return true
+    }
+
+    /// Unified reset used when returning a tab to shell or after a watched agent exits.
+    @discardableResult
+    public mutating func resetRun(fallbackAgentKind: AgentKind, clearOSCTitle: Bool) -> Bool {
+        var changed = false
+        authority = .none
+        titleHadActiveSpinner = false
+        titleBeforeLastCommand = nil
+
+        if agentTitle != nil {
+            agentTitle = nil
+            changed = true
+        }
+        if clearOSCTitle && oscTitle != nil {
+            oscTitle = nil
+            changed = true
+        }
+        if agentKind != fallbackAgentKind {
+            agentKind = fallbackAgentKind
+            changed = true
+        }
+        if status != .idle {
+            status = .idle
+            changed = true
+        }
+        if hasUnreadNotification {
+            hasUnreadNotification = false
+            changed = true
+        }
+        if latestNotification != nil {
+            latestNotification = nil
+            changed = true
+        }
+        return changed
+    }
+
+    // MARK: - Signal Handlers
+
+    /// Fuses a Hook event (`HookEvent`) with highest authority (`.hook`).
+    public mutating func applyHookEvent(
+        _ event: HookEvent,
+        isTabSelected: Bool,
+        isAppActive: Bool,
+        notifyWhenWaitingInput: Bool
+    ) -> AgentStatusTransitionOutcome {
+        var changed = false
+        var shouldRequestAttention = false
+        var shouldStopTracking = false
+        let isUnfocused = !isTabSelected || !isAppActive
+
+        if let incomingAgent = event.agent, incomingAgent != .shell, agentKind != incomingAgent {
+            agentKind = incomingAgent
+            changed = true
+        }
+
+        let incomingNote = event.notificationMessage ?? event.notificationTitle
+        let cleanedNote = incomingNote?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonEmptyNote = (cleanedNote?.isEmpty == false) ? cleanedNote : nil
+
+        switch event.event {
+        case .running:
+            authority = .hook
+            shouldStopTracking = true
+            let result = transitionStatus(
+                to: .running,
+                notification: nonEmptyNote,
+                clearNotificationIfNil: true,
+                markUnreadWhenUnfocused: false,
+                isUnfocused: isUnfocused,
+                notifyWhenWaitingInput: notifyWhenWaitingInput,
+                isAppActive: isAppActive
+            )
+            changed = changed || result.changed
+
+        case .waitingInput:
+            authority = .hook
+            shouldStopTracking = true
+            let result = transitionStatus(
+                to: .waitingInput,
+                notification: nonEmptyNote,
+                clearNotificationIfNil: false,
+                markUnreadWhenUnfocused: true,
+                isUnfocused: isUnfocused,
+                notifyWhenWaitingInput: notifyWhenWaitingInput,
+                isAppActive: isAppActive
+            )
+            changed = changed || result.changed
+            shouldRequestAttention = result.shouldRequestUserAttention
+
+        case .idle:
+            authority = .hook
+            shouldStopTracking = true
+            let result = transitionStatus(
+                to: .idle,
+                notification: nonEmptyNote,
+                clearNotificationIfNil: false,
+                markUnreadWhenUnfocused: false,
+                isUnfocused: isUnfocused,
+                notifyWhenWaitingInput: notifyWhenWaitingInput,
+                isAppActive: isAppActive
+            )
+            changed = changed || result.changed
+
+        case .sessionEnd:
+            authority = .none
+            titleHadActiveSpinner = false
+            shouldStopTracking = true
+            if hasUnreadNotification {
+                hasUnreadNotification = false
+                changed = true
+            }
+            if latestNotification != nil {
+                latestNotification = nil
+                changed = true
+            }
+            if status != .idle {
+                status = .idle
+                changed = true
+            }
+
+        case .subagentStart:
+            authority = .hook
+            shouldStopTracking = true
+            if status == .idle {
+                let result = transitionStatus(
+                    to: .running,
+                    notification: nonEmptyNote,
+                    clearNotificationIfNil: true,
+                    markUnreadWhenUnfocused: false,
+                    isUnfocused: isUnfocused,
+                    notifyWhenWaitingInput: notifyWhenWaitingInput,
+                    isAppActive: isAppActive
+                )
+                changed = changed || result.changed
+            } else if let nonEmptyNote, latestNotification != nonEmptyNote {
+                latestNotification = nonEmptyNote
+                changed = true
+            }
+
+        case .subagentStop:
+            authority = .hook
+            if let nonEmptyNote, latestNotification != nonEmptyNote {
+                latestNotification = nonEmptyNote
+                changed = true
+            }
+        }
+
+        return AgentStatusTransitionOutcome(
+            changed: changed,
+            shouldRequestUserAttention: shouldRequestAttention,
+            shouldStopZeroHookTurnTracking: shouldStopTracking,
+            shouldStartZeroHookTurnObserver: false
+        )
+    }
+
+    /// Fuses an OSC 9;4 progress report. Strictly ignored when `agentKind == .shell`
+    /// so plain shell commands (`brew`, `cargo`) never pollute shell status or block
+    /// zero-hook detection for a coding agent launched later in the same tab.
+    public mutating func applyProgressReport(
+        state: TerminalProgressState,
+        isTabSelected: Bool,
+        isAppActive: Bool,
+        notifyWhenWaitingInput: Bool
+    ) -> AgentStatusTransitionOutcome {
+        guard agentKind != .shell else { return .noChange }
+
+        if authority < .progressOSC94 {
+            authority = .progressOSC94
+        }
+
+        guard authority < .hook else {
+            return AgentStatusTransitionOutcome(
+                changed: false,
+                shouldStopZeroHookTurnTracking: true
+            )
+        }
+
+        let nextStatus = AgentStatusTelemetry.status(forProgressState: state)
+        let note: String? = (state == .error) ? "Agent reported an error" : nil
+        let result = transitionStatus(
+            to: nextStatus,
+            notification: note,
+            clearNotificationIfNil: nextStatus == .running,
+            markUnreadWhenUnfocused: nextStatus == .waitingInput,
+            isUnfocused: !isTabSelected || !isAppActive,
+            notifyWhenWaitingInput: notifyWhenWaitingInput,
+            isAppActive: isAppActive
+        )
+        return AgentStatusTransitionOutcome(
+            changed: result.changed,
+            shouldRequestUserAttention: result.shouldRequestUserAttention,
+            shouldStopZeroHookTurnTracking: true,
+            shouldStartZeroHookTurnObserver: false
+        )
+    }
+
+    /// Fuses an OSC 0/2 window title update into `oscTitle`, sanitized `agentTitle`, and
+    /// optional title-spinner telemetry when neither Hooks nor OSC 9;4 own the session.
+    public mutating func applyTitle(
+        _ rawTitle: String,
+        allowShellProgramsToSetTitle: Bool,
+        hasTrackedAgent: Bool,
+        isTabSelected: Bool,
+        isAppActive: Bool,
+        notifyWhenWaitingInput: Bool
+    ) -> AgentStatusTransitionOutcome {
+        let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, oscTitle != trimmed else { return .noChange }
+        oscTitle = trimmed
+
+        var changed = (agentKind == .shell && allowShellProgramsToSetTitle)
+
+        if agentKind != .shell {
+            if let nextAgentTitle = AgentStatusTelemetry.sanitizedAgentTitle(trimmed, agentKind: agentKind),
+               agentTitle != nextAgentTitle
+            {
+                agentTitle = nextAgentTitle
+                changed = true
+            }
+        }
+
+        guard !hasProgressOrHookOwnership && (agentKind != .shell || hasTrackedAgent) else {
+            return AgentStatusTransitionOutcome(changed: changed)
+        }
+
+        let signal = AgentStatusTelemetry.classifyTitle(trimmed, previouslyHadSpinner: titleHadActiveSpinner)
+        titleHadActiveSpinner = signal.hasActiveSpinner
+        if signal.hasActiveSpinner {
+            if authority < .titleSpinner {
+                authority = .titleSpinner
+            }
+        } else if authority == .titleSpinner {
+            authority = .none
+        }
+
+        guard let nextStatus = signal.status else {
+            return AgentStatusTransitionOutcome(changed: changed)
+        }
+
+        let result = transitionStatus(
+            to: nextStatus,
+            notification: nil,
+            clearNotificationIfNil: nextStatus == .running,
+            markUnreadWhenUnfocused: nextStatus == .waitingInput,
+            isUnfocused: !isTabSelected || !isAppActive,
+            notifyWhenWaitingInput: notifyWhenWaitingInput,
+            isAppActive: isAppActive
+        )
+
+        return AgentStatusTransitionOutcome(
+            changed: changed || result.changed,
+            shouldRequestUserAttention: result.shouldRequestUserAttention,
+            shouldStopZeroHookTurnTracking: result.shouldStopZeroHookTurnTracking,
+            shouldStartZeroHookTurnObserver: nextStatus == .running && !signal.hasActiveSpinner
+        )
+    }
+
+    /// Promotes a live OSC title emitted right before `libproc` attached into `agentTitle`
+    /// and runs initial title telemetry without clobbering higher-authority signals.
+    public mutating func promoteInitialOSCTitleIfNeeded(
+        for detectedAgent: AgentKind,
+        isTabSelected: Bool,
+        isAppActive: Bool,
+        notifyWhenWaitingInput: Bool
+    ) -> AgentStatusTransitionOutcome {
+        guard agentTitle == nil,
+              let latestOsc = oscTitle,
+              latestOsc != titleBeforeLastCommand
+        else { return .noChange }
+
+        var changed = false
+        if let cleaned = AgentStatusTelemetry.sanitizedAgentTitle(latestOsc, agentKind: detectedAgent) {
+            agentTitle = cleaned
+            changed = true
+        }
+
+        guard !hasProgressOrHookOwnership else {
+            return AgentStatusTransitionOutcome(changed: changed)
+        }
+
+        let signal = AgentStatusTelemetry.classifyTitle(latestOsc, previouslyHadSpinner: titleHadActiveSpinner)
+        titleHadActiveSpinner = signal.hasActiveSpinner
+        if signal.hasActiveSpinner, authority < .titleSpinner {
+            authority = .titleSpinner
+        } else if !signal.hasActiveSpinner, authority == .titleSpinner {
+            authority = .none
+        }
+
+        guard let nextStatus = signal.status else {
+            return AgentStatusTransitionOutcome(changed: changed)
+        }
+
+        let result = transitionStatus(
+            to: nextStatus,
+            notification: nil,
+            clearNotificationIfNil: nextStatus == .running,
+            markUnreadWhenUnfocused: nextStatus == .waitingInput,
+            isUnfocused: !isTabSelected || !isAppActive,
+            notifyWhenWaitingInput: notifyWhenWaitingInput,
+            isAppActive: isAppActive
+        )
+        return AgentStatusTransitionOutcome(
+            changed: changed || result.changed,
+            shouldRequestUserAttention: result.shouldRequestUserAttention,
+            shouldStopZeroHookTurnTracking: result.shouldStopZeroHookTurnTracking,
+            shouldStartZeroHookTurnObserver: nextStatus == .running && !signal.hasActiveSpinner
+        )
+    }
+
+    /// Fuses an OSC 9 / OSC 777 desktop notification.
+    public mutating func applyDesktopNotification(
+        title: String,
+        body: String,
+        summary: String,
+        hasTrackedAgent: Bool,
+        isTabSelected: Bool,
+        isAppActive: Bool,
+        notifyWhenWaitingInput: Bool
+    ) -> AgentStatusTransitionOutcome {
+        let isUnfocused = !isTabSelected || !isAppActive
+
+        if !hasHookOwnership && (agentKind != .shell || hasTrackedAgent) {
+            let inferred = AgentStatusTelemetry.classifyNotification(title: title, body: body)
+            return transitionStatus(
+                to: inferred,
+                notification: summary,
+                clearNotificationIfNil: false,
+                markUnreadWhenUnfocused: true,
+                isUnfocused: isUnfocused,
+                notifyWhenWaitingInput: notifyWhenWaitingInput,
+                isAppActive: isAppActive
+            )
+        }
+
+        var changed = false
+        if latestNotification != summary {
+            latestNotification = summary
+            changed = true
+        }
+        if isUnfocused && !hasUnreadNotification {
+            hasUnreadNotification = true
+            changed = true
+        }
+        return AgentStatusTransitionOutcome(changed: changed)
+    }
+
+    /// Fuses lower-priority telemetry (JSONL log status, visible screen tail, bell fallback,
+    /// or user prompt submission) when neither Hooks nor OSC 9;4 own the session.
+    public mutating func applyTelemetryStatus(
+        _ nextStatus: AgentStatus,
+        notification: String?,
+        markUnreadWhenUnfocused: Bool,
+        isTabSelected: Bool,
+        isAppActive: Bool,
+        notifyWhenWaitingInput: Bool
+    ) -> AgentStatusTransitionOutcome {
+        guard !hasProgressOrHookOwnership else { return .noChange }
+        if authority < .screenOrLog {
+            authority = .screenOrLog
+        }
+        return transitionStatus(
+            to: nextStatus,
+            notification: notification,
+            clearNotificationIfNil: nextStatus == .running,
+            markUnreadWhenUnfocused: markUnreadWhenUnfocused,
+            isUnfocused: !isTabSelected || !isAppActive,
+            notifyWhenWaitingInput: notifyWhenWaitingInput,
+            isAppActive: isAppActive
+        )
+    }
+
+    // MARK: - Single Unified Status Transition Reducer
+
+    private mutating func transitionStatus(
+        to nextStatus: AgentStatus,
+        notification: String?,
+        clearNotificationIfNil: Bool,
+        markUnreadWhenUnfocused: Bool,
+        isUnfocused: Bool,
+        notifyWhenWaitingInput: Bool,
+        isAppActive: Bool
+    ) -> AgentStatusTransitionOutcome {
+        var changed = false
+        var shouldRequestAttention = false
+        var shouldStopTracking = false
+        let nonEmptyNote = (notification?.isEmpty == false) ? notification : nil
+
+        switch nextStatus {
+        case .running:
+            if status != .running {
+                status = .running
+                changed = true
+            }
+            if hasUnreadNotification {
+                hasUnreadNotification = false
+                changed = true
+            }
+            if let nonEmptyNote {
+                if latestNotification != nonEmptyNote {
+                    latestNotification = nonEmptyNote
+                    changed = true
+                }
+            } else if clearNotificationIfNil && latestNotification != nil {
+                latestNotification = nil
+                changed = true
+            }
+
+        case .waitingInput:
+            shouldStopTracking = true
+            let wasWaiting = (status == .waitingInput)
+            if status != .waitingInput {
+                status = .waitingInput
+                changed = true
+            }
+            let resolvedNote = nonEmptyNote ?? latestNotification ?? "Waiting for input"
+            if latestNotification != resolvedNote {
+                latestNotification = resolvedNote
+                changed = true
+            }
+            if markUnreadWhenUnfocused && isUnfocused && !hasUnreadNotification {
+                hasUnreadNotification = true
+                changed = true
+            }
+            if !wasWaiting && notifyWhenWaitingInput && !isAppActive {
+                shouldRequestAttention = true
+            }
+
+        case .idle:
+            shouldStopTracking = true
+            let wasWaiting = (status == .waitingInput)
+            if status != .idle {
+                status = .idle
+                changed = true
+            }
+            if let nonEmptyNote {
+                if latestNotification != nonEmptyNote {
+                    latestNotification = nonEmptyNote
+                    changed = true
+                }
+            } else if wasWaiting || latestNotification == "Waiting for input" {
+                if latestNotification != nil {
+                    latestNotification = nil
+                    changed = true
+                }
+            }
+            if markUnreadWhenUnfocused && isUnfocused && !hasUnreadNotification {
+                hasUnreadNotification = true
+                changed = true
+            } else if !isUnfocused && hasUnreadNotification {
+                hasUnreadNotification = false
+                changed = true
+            }
+        }
+
+        return AgentStatusTransitionOutcome(
+            changed: changed,
+            shouldRequestUserAttention: shouldRequestAttention,
+            shouldStopZeroHookTurnTracking: shouldStopTracking,
+            shouldStartZeroHookTurnObserver: false
+        )
+    }
+}

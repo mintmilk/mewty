@@ -1,4 +1,7 @@
+import AppKit
 import Foundation
+@testable import GhosttyTerminal
+import SQLite3
 import Testing
 @testable import MewtyCore
 
@@ -9,7 +12,8 @@ struct PromptHistoryTests {
         #expect(GitInfoReader.parseHeadContents("ref: refs/heads/main\n") == "main")
         #expect(GitInfoReader.parseHeadContents("ref: refs/heads/feat/otty-sidebar\n") == "feat/otty-sidebar")
         #expect(GitInfoReader.parseHeadContents("ref: refs/tags/v0.2.0\n") == "v0.2.0")
-        #expect(GitInfoReader.parseHeadContents("213453f9abcdef1234567890\n") == "213453f")
+        #expect(GitInfoReader.parseHeadContents("213453f9abcdef1234567890abcdef1234567890\n") == "213453f")
+        #expect(GitInfoReader.parseHeadContents("not-a-commit-sha\n") == nil)
         #expect(GitInfoReader.parseHeadContents("   \n") == nil)
 
         // Verify zero-subprocess read on the live repository itself.
@@ -73,7 +77,7 @@ struct PromptHistoryTests {
         )
 
         let shellScreen = """
-        ~/Developer/sandbox/Mewty main ❯ swift test --filter Hook
+        ~/Developer/sandbox/mewty main ❯ swift test --filter Hook
         """
         #expect(
             TerminalSession.extractInputPrompt(fromScreenTail: shellScreen, agentKind: .shell)
@@ -118,5 +122,363 @@ struct PromptHistoryTests {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         #expect(received.map(\.text) == ["First prompt", "Second prompt"])
+    }
+
+    @Test("PromptTranscriptReader filters Codex internal wrappers and CodexSessionParser deduplicates back-to-back pairs")
+    func filtersCodexNoiseAndDuplicates() {
+        let envWrapper = #"{"type":"response_item","timestamp":"2026-04-01T10:00:00.000Z","payload":{"role":"user","content":[{"type":"input_text","text":"<environment_context>\n<cwd>/tmp</cwd>\n</environment_context>"}]}}"#
+        let agentsMdWrapper = ##"{"type":"response_item","timestamp":"2026-04-01T10:00:00.100Z","payload":{"role":"user","content":"# AGENTS.md instructions for /tmp"}}"##
+        let realResponseItem = #"{"type":"response_item","timestamp":"2026-04-01T10:00:01.000Z","payload":{"role":"user","content":[{"type":"text","text":"重构 prompt 跳转和高亮逻辑"}]}}"#
+        let realEventMsg = #"{"type":"event_msg","timestamp":"2026-04-01T10:00:01.050Z","payload":{"type":"user_message","message":"重构 prompt 跳转和高亮逻辑"}}"#
+        let secondTurn = #"{"type":"event_msg","timestamp":"2026-04-01T10:00:15.000Z","payload":{"type":"user_message","message":"重构 prompt 跳转和高亮逻辑"}}"#
+
+        #expect(PromptTranscriptReader.extractPrompt(fromJSONLLine: envWrapper, agentKind: .codex) == nil)
+        #expect(PromptTranscriptReader.extractPrompt(fromJSONLLine: agentsMdWrapper, agentKind: .codex) == nil)
+
+        let parser = CodexLogAdapter().makeSessionParser(mainTranscriptPath: "/tmp/rollout.jsonl")
+        var prompts: [PromptHistoryEntry] = []
+        for line in [envWrapper, agentsMdWrapper, realResponseItem, realEventMsg, secondTurn] {
+            for event in parser.parseMainTranscriptLine(line, extractPrompts: true) {
+                if case let .userPrompt(entry) = event {
+                    prompts.append(entry)
+                }
+            }
+        }
+        // Back-to-back response_item + event_msg deduplicates to 1, while intentional repeat 14s later stays!
+        #expect(prompts.count == 2)
+        #expect(prompts[0].text == "重构 prompt 跳转和高亮逻辑")
+        #expect(prompts[1].text == "重构 prompt 跳转和高亮逻辑")
+    }
+
+    @Test("PromptHistoryEntry generates CJK-width-aware fallback search needles and deduplicates Hook/Transcript bidirectionally")
+    @MainActor
+    func searchNeedlesAndAuthoritativePromptMerging() {
+        let longCJK = PromptHistoryEntry(
+            id: "cjk-1",
+            text: "目前的prompt的显示机制是什么，感觉不够优雅，cd等命令也显示出来了，另外我打了一半的prompt也会出现，点击prompt也不会高亮跳转",
+            source: .transcript,
+            agentKind: .agy
+        )
+        let needles = longCJK.searchNeedles
+        #expect(needles.count == 3)
+        #expect(ShellScreenLineExtractor.displayColumnWidth(of: needles[0]) <= 48)
+        #expect(ShellScreenLineExtractor.displayColumnWidth(of: needles[1]) <= 26)
+        #expect(ShellScreenLineExtractor.displayColumnWidth(of: needles[2]) <= 14)
+
+        let controller = PromptHistoryController()
+        // Recording a pending submission NEVER pollutes visible prompt history (eliminates half-typed / IME drafts).
+        let pending = controller.recordPendingSubmission(
+            fromScreenTail: "❯ 目前的prompt的显示",
+            agentKind: .claude,
+            anchorRow: 120
+        )
+        #expect(pending == "目前的prompt的显示")
+        #expect(controller.entries.isEmpty)
+
+        // When authoritative transcript arrives first and Hook arrives second, merge deduplicates cleanly
+        // while keeping `.transcript` canonical and attaching the live anchorRow hint.
+        let now = Date()
+        let transcriptEntry = PromptHistoryEntry(
+            id: "tr-1",
+            text: "目前的prompt的显示机制是什么",
+            timestamp: now,
+            source: .transcript,
+            anchorRow: nil,
+            agentKind: .claude
+        )
+        let hookEntry = PromptHistoryEntry(
+            id: "hk-1",
+            text: "目前的prompt的显示机制是什么",
+            timestamp: now.addingTimeInterval(0.1),
+            source: .hook,
+            anchorRow: 125,
+            agentKind: .claude
+        )
+        #expect(controller.merge([transcriptEntry]) == true)
+        #expect(controller.entries.count == 1)
+        #expect(controller.entries[0].anchorRow == 120)
+
+        _ = controller.merge([hookEntry])
+        #expect(controller.entries.count == 1)
+        #expect(controller.entries[0].id == "tr-1")
+        #expect(controller.entries[0].source == .transcript)
+    }
+
+    @Test("Shell commands never pollute PromptHistory and live Ghostty jumpToPrompt scrolls & highlights CJK, wrapped, and repeated prompts")
+    @MainActor
+    func liveGhosttyPromptJumpAndHighlightTest() async throws {
+        let window = NSWindow(
+            contentRect: NSRect(x: 100, y: 100, width: 680, height: 320),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+
+        let stage = TerminalStageView(frame: NSRect(x: 0, y: 0, width: 680, height: 320))
+        window.contentView = stage
+
+        // Emit >100 lines so the earlier prompts are scrolled well off the top of the viewport.
+        let tempScript = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mewty-jump-test-\(UUID().uuidString).sh")
+        let script = """
+        #!/bin/sh
+        printf 'PROMPT_ALPHA_START: 逐项检查目前的所有实现\\r\\n'
+        printf 'REPEAT_TOKEN: 继续\\r\\n'
+        i=1; while [ "$i" -le 35 ]; do printf 'filler-line-A-%02d\\r\\n' "$i"; i=$((i+1)); done
+        printf '│ 很长的中文提示词被窄框折断第一段 │\\r\\n'
+        printf '│ 第二段内容在这里 │\\r\\n'
+        i=1; while [ "$i" -le 35 ]; do printf 'filler-line-B-%02d\\r\\n' "$i"; i=$((i+1)); done
+        printf 'REPEAT_TOKEN: 继续\\r\\n'
+        printf 'Assistant quoted PROMPT_ALPHA_START: 逐项检查目前的所有实现 below\\r\\n'
+        i=1; while [ "$i" -le 35 ]; do printf 'filler-line-C-%02d\\r\\n' "$i"; i=$((i+1)); done
+        printf 'BOTTOM_MARKER_END\\r\\n'
+        sleep 5
+        """
+        try script.write(to: tempScript, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: tempScript) }
+
+        let session = TerminalSession(
+            profile: TabLaunchProfile(
+                agentKind: .shell,
+                command: "/bin/sh \(tempScript.path)",
+                workingDirectory: "/tmp"
+            )
+        )
+        defer { session.terminate() }
+
+        stage.sync(sessions: [session], activeID: session.id)
+        stage.layoutSubtreeIfNeeded()
+
+        let deadline = Date().addingTimeInterval(3.0)
+        var ready = false
+        while Date() < deadline {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            if let text = session.activeSurfaceForTesting?.readScreenText(fromRow: 0),
+               text.contains("BOTTOM_MARKER_END")
+            {
+                ready = true
+                break
+            }
+        }
+        #expect(ready == true)
+
+        // Shell session must NOT record shell commands into promptHistory.
+        #expect(session.promptHistory.isEmpty)
+
+        // Transition into an agent via Hook and add 4 authoritative prompts (including live anchorRow != nil).
+        let pAlpha = PromptHistoryEntry(
+            id: "p-alpha",
+            text: "PROMPT_ALPHA_START: 逐项检查目前的所有实现",
+            source: .hook,
+            anchorRow: 999, // intentionally stale/bottom anchorRow to prove search+highlight runs instead of blind scrollToRow!
+            agentKind: .claude
+        )
+        let pRepeat1 = PromptHistoryEntry(
+            id: "p-rep-1",
+            text: "REPEAT_TOKEN: 继续",
+            source: .transcript,
+            agentKind: .claude
+        )
+        let pWrapped = PromptHistoryEntry(
+            id: "p-wrapped",
+            text: "很长的中文提示词被窄框折断第一段后面的文字在终端中被折到了下一行边框里",
+            source: .transcript,
+            agentKind: .claude
+        )
+        let pRepeat2 = PromptHistoryEntry(
+            id: "p-rep-2",
+            text: "REPEAT_TOKEN: 继续",
+            source: .transcript,
+            agentKind: .claude
+        )
+        #expect(session.mergePromptEntries([pAlpha, pRepeat1, pWrapped, pRepeat2]) == true)
+
+        let surface = try #require(session.activeSurfaceForTesting)
+        let metrics = try #require(surface.size())
+        let columns = Int(metrics.columns)
+        let visibleCells = 0 ... (Int(metrics.rows) * columns - 1)
+
+        // 1. Jumping to pAlpha (even though anchorRow is set AND assistant quoted it below!)
+        // must scroll all the way up to the user's top prompt (near filler-line-A-01), NOT the bottom quote.
+        #expect(session.jumpToPrompt(id: pAlpha.id) == true)
+        var alphaAtTopVisible = false
+        var lastAlphaViewport = ""
+        for _ in 0 ..< 40 {
+            try? await Task.sleep(nanoseconds: 30_000_000)
+            let viewportText = surface.readCells(visibleCells, columns: columns, viewport: true)?.text ?? ""
+            lastAlphaViewport = viewportText
+            if viewportText.contains("PROMPT_ALPHA_START") && viewportText.contains("filler-line-A-01") {
+                alphaAtTopVisible = true
+                break
+            }
+        }
+        #expect(alphaAtTopVisible == true, "Expected pAlpha to jump to top user prompt near filler-line-A-01, got:\n\(lastAlphaViewport.prefix(300))")
+
+        // 2. Jumping to wrapped CJK prompt whose full first line doesn't exist verbatim must fall back to shorter needle and jump!
+        #expect(session.jumpToPrompt(id: pWrapped.id) == true)
+        var wrappedVisible = false
+        for _ in 0 ..< 40 {
+            try? await Task.sleep(nanoseconds: 30_000_000)
+            let viewportText = surface.readCells(visibleCells, columns: columns, viewport: true)?.text ?? ""
+            if viewportText.contains("很长的中文提示词被窄框折断第一段") {
+                wrappedVisible = true
+                break
+            }
+        }
+        #expect(wrappedVisible == true)
+
+        // 3. Repeated prompt disambiguation: pRepeat1 should land near filler-line-A-01, pRepeat2 near filler-line-C-01!
+        #expect(session.jumpToPrompt(id: pRepeat1.id) == true)
+        var repeat1NearTop = false
+        var lastRepeat1Viewport = ""
+        for _ in 0 ..< 40 {
+            try? await Task.sleep(nanoseconds: 30_000_000)
+            let viewportText = surface.readCells(visibleCells, columns: columns, viewport: true)?.text ?? ""
+            lastRepeat1Viewport = viewportText
+            if viewportText.contains("REPEAT_TOKEN: 继续") && viewportText.contains("filler-line-A-01") {
+                repeat1NearTop = true
+                break
+            }
+        }
+        #expect(repeat1NearTop == true, "Expected repeat1 near filler-line-A-01, got viewport:\n\(lastRepeat1Viewport.prefix(300))")
+
+        #expect(session.jumpToPrompt(id: pRepeat2.id) == true)
+        var repeat2NearBottom = false
+        var lastRepeat2Viewport = ""
+        for _ in 0 ..< 40 {
+            try? await Task.sleep(nanoseconds: 30_000_000)
+            let viewportText = surface.readCells(visibleCells, columns: columns, viewport: true)?.text ?? ""
+            lastRepeat2Viewport = viewportText
+            if viewportText.contains("REPEAT_TOKEN: 继续") && viewportText.contains("filler-line-C-01") {
+                repeat2NearBottom = true
+                break
+            }
+        }
+        #expect(repeat2NearBottom == true, "Expected repeat2 near filler-line-C-01, got viewport:\n\(lastRepeat2Viewport.prefix(300))")
+
+        // 4. Switching to a different agent session via Hook must clear previous session prompts.
+        session.applyHookEvent(HookEvent(tabID: session.id, agent: .claude, event: .running, sessionID: "sess-1"))
+        session.applyHookEvent(HookEvent(tabID: session.id, agent: .claude, event: .running, sessionID: "sess-2", prompt: "新会话的第一条 prompt"))
+        #expect(session.promptHistory.map(\.text) == ["新会话的第一条 prompt"])
+    }
+
+    @Test("MewtyTerminalView suppresses Return submission callbacks while IME marked text is active")
+    @MainActor
+    func imeMarkedTextReturnDoesNotFireSubmitCallbacks() throws {
+        let view = MewtyTerminalView(frame: NSRect(x: 0, y: 0, width: 400, height: 240))
+        var willSubmitCount = 0
+        var didSubmitCount = 0
+        view.onWillSubmitReturnKey = { willSubmitCount += 1 }
+        view.onSubmitReturnKey = { didSubmitCount += 1 }
+
+        let returnEvent = try #require(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "\r",
+            charactersIgnoringModifiers: "\r",
+            isARepeat: false,
+            keyCode: KeyCode.returnKey
+        ))
+
+        // While IME composition has marked text (e.g. Pinyin preedit), Return must NOT trigger submit callbacks.
+        view.setMarkedText("nihao", selectedRange: NSRange(location: 5, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        #expect(view.hasMarkedText() == true)
+        view.keyDown(with: returnEvent)
+        #expect(willSubmitCount == 0)
+        #expect(didSubmitCount == 0)
+
+        // Once composition is cleared, plain Return fires submission callbacks normally.
+        view.unmarkText()
+        #expect(view.hasMarkedText() == false)
+        view.keyDown(with: returnEvent)
+        #expect(willSubmitCount == 1)
+        #expect(didSubmitCount == 1)
+    }
+
+    @Test("AgyLogAdapter discovers short transcripts without workspace text via history.jsonl & conversation_summaries.db and streams prompts")
+    @MainActor
+    func agyDiscoversShortTranscriptViaHistoryAndSummariesDB() async throws {
+        let tempHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mewty-agy-hist-\(UUID().uuidString)", isDirectory: true)
+        let agyHome = tempHome.appendingPathComponent(".gemini/antigravity-cli", isDirectory: true)
+        let workspace = "/Users/dev/homelab/openwrt"
+        let convID = "6eb081de-1677-4047-90e9-f7287dbec9be"
+        let logsDir = agyHome
+            .appendingPathComponent("brain/\(convID)/.system_generated/logs", isDirectory: true)
+        try FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempHome) }
+
+        // Transcript does NOT mention `/Users/dev/homelab/openwrt` anywhere in its body!
+        let transcriptURL = logsDir.appendingPathComponent("transcript.jsonl")
+        let transcriptText = """
+        {"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-28T16:01:38Z","content":"<USER_REQUEST>\\ntest1\\n</USER_REQUEST>\\n<ADDITIONAL_METADATA>\\nNow\\n</ADDITIONAL_METADATA>"}
+        {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-28T16:01:38Z","content":"Received test1"}
+        """ + "\n"
+        try transcriptText.write(to: transcriptURL, atomically: true, encoding: .utf8)
+
+        // 1. Tier 1: history.jsonl discovery (with epoch ms timestamp)
+        let historyURL = agyHome.appendingPathComponent("history.jsonl")
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let historyLine = #"{"display":"test1","timestamp":"# + "\(nowMs)" + #","workspace":""# + workspace + #"","conversationId":""# + convID + #""}"# + "\n"
+        try historyLine.write(to: historyURL, atomically: true, encoding: .utf8)
+
+        let adapter = AgyLogAdapter()
+        let cutoff = Date().addingTimeInterval(-10)
+        let discoveredViaHistory = adapter.discoverLatestTranscript(
+            context: TranscriptDiscoveryContext(
+                workingDirectory: workspace,
+                homeDirectory: tempHome,
+                minimumModificationDate: cutoff,
+                minimumCreationDate: cutoff
+            )
+        )
+        #expect(discoveredViaHistory.map { PathUtils.canonicalPath($0.path) } == PathUtils.canonicalPath(transcriptURL.path))
+
+        // Verify SubagentTracker extracts `test1` from that exact Agy transcript!
+        let tracker = SubagentTracker(autoCollapseDelaySeconds: 0)
+        defer { tracker.stop() }
+        var discoveredPrompts: [PromptHistoryEntry] = []
+        tracker.onPromptsDiscovered = { discoveredPrompts.append(contentsOf: $0) }
+        tracker.watchMainTranscript(path: try #require(discoveredViaHistory?.path), agentKind: .agy, extractPrompts: true)
+        for _ in 0 ..< 50 {
+            if !discoveredPrompts.isEmpty { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(discoveredPrompts.map(\.text) == ["test1"])
+
+        // 2. Tier 2: Remove history.jsonl and verify SQLite conversation_summaries.db fallback finds it too!
+        try FileManager.default.removeItem(at: historyURL)
+        let dbURL = agyHome.appendingPathComponent("conversation_summaries.db")
+        var db: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &db) == SQLITE_OK)
+        defer { if let db { sqlite3_close(db) } }
+        let createSQL = """
+        CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            workspace_uris TEXT NOT NULL,
+            parent_conversation_id TEXT NOT NULL DEFAULT '',
+            non_top_level NUMERIC NOT NULL DEFAULT 0,
+            last_modified_time DATETIME NOT NULL
+        );
+        INSERT INTO conversation_summaries (conversation_id, workspace_uris, parent_conversation_id, non_top_level, last_modified_time)
+        VALUES ('\(convID)', '["file://\(workspace)"]', '', 0, '2026-12-28 16:01:43+00:00');
+        """
+        #expect(sqlite3_exec(db, createSQL, nil, nil, nil) == SQLITE_OK)
+
+        let discoveredViaDB = adapter.discoverLatestTranscript(
+            context: TranscriptDiscoveryContext(
+                workingDirectory: workspace,
+                homeDirectory: tempHome,
+                minimumModificationDate: cutoff,
+                minimumCreationDate: cutoff
+            )
+        )
+        #expect(discoveredViaDB.map { PathUtils.canonicalPath($0.path) } == PathUtils.canonicalPath(transcriptURL.path))
     }
 }

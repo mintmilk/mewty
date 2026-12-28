@@ -3,102 +3,64 @@ import Darwin
 import Foundation
 import GhosttyTerminal
 
-/// Abstraction over a tab session so `TabStore` can be unit-tested without spawning real PTYs.
-@MainActor
-public protocol TabSessionProviding: AnyObject, Identifiable where ID == UUID {
-    var id: UUID { get }
-    var workingDirectory: String { get }
-    var resolvedWorkingDirectory: String { get }
-    var projectName: String { get }
-    var gitBranch: String? { get }
-    var agentKind: AgentKind { get }
-    var status: AgentStatus { get }
-    var displayTitle: String { get }
-    var ttyName: String? { get }
-    var foregroundPid: pid_t? { get }
-    var trackedAgentPID: pid_t? { get }
-    var sessionID: String? { get }
-    var transcriptPath: String? { get }
-    var promptHistory: [PromptHistoryEntry] { get }
-    var latestNotification: String? { get }
-    var hasUnreadNotification: Bool { get }
-    var isTabSelected: Bool { get set }
-    var subagents: [SubagentNode] { get }
-    var isSubagentTreeExpanded: Bool { get set }
-    var hasExited: Bool { get }
-    var onChange: ((any TabSessionProviding) -> Void)? { get set }
-    var onExited: ((any TabSessionProviding) -> Void)? { get set }
-    func applyHookEvent(_ event: HookEvent)
-    func markNotificationsRead()
-    @discardableResult
-    func jumpToPrompt(id: String) -> Bool
-    func currentProcessTree() -> [ProcessDescriptor]
-    func terminate()
-}
-
-/// Owns one `MewtyTerminalView` (`libghostty` `.exec` surface), event-driven process/CWD
-/// discovery (`libproc` + `kqueue NOTE_EXIT`), Hook status fusion, and prompt history quick-jump.
+/// Slim coordinator owning one `MewtyTerminalView` (`libghostty` `.exec` surface),
+/// delegating launch config, status state-fusion, shell autocomplete, prompt history / L1
+/// subagent scrollback navigation, and host UI presentation to dedicated collaborators.
 @MainActor
 public final class TerminalSession: NSObject, TabSessionProviding {
-    private static let maxPromptHistoryCount = 200
+    private static let negativeDiscoveryCooldownSeconds: TimeInterval = 2.0
+    private static let maxTurnMonitorDuration: Duration = .seconds(600)
+
+    private struct BackgroundInspectionPayload: Sendable {
+        let inspection: ForegroundInspection?
+        let isWatchedAgentAlive: Bool
+        let resolvedWorkingDirectory: String?
+        let resolvedProjectName: String?
+        let resolvedGitBranch: String?
+        let discoveredTranscriptPath: String?
+        let didAttemptTranscriptDiscovery: Bool
+    }
 
     public let id: UUID
     public let terminalView: MewtyTerminalView
+    public let subagentTracker = SubagentTracker()
 
     public private(set) var workingDirectory: String
     public private(set) var projectName: String
     public private(set) var gitBranch: String?
-    public private(set) var agentKind: AgentKind
-    public private(set) var status: AgentStatus
-    public private(set) var oscTitle: String?
-    public private(set) var agentTitle: String?
     public private(set) var trackedAgentPID: pid_t?
     public private(set) var sessionID: String?
     public private(set) var transcriptPath: String?
-    public private(set) var promptHistory: [PromptHistoryEntry] = []
-    public private(set) var latestNotification: String?
-    public private(set) var hasUnreadNotification: Bool = false
+    public private(set) var isResumingSession: Bool = false
     public var isTabSelected: Bool = false
-    public var subagents: [SubagentNode] {
-        subagentTracker.nodes
-    }
-    public var isSubagentTreeExpanded: Bool {
-        get { subagentTracker.isExpanded }
-        set { subagentTracker.setExpanded(newValue, userInitiated: true) }
-    }
     public private(set) var hasExited: Bool = false
 
     public var onChange: ((any TabSessionProviding) -> Void)?
     public var onExited: ((any TabSessionProviding) -> Void)?
+    public weak var presenter: (any TerminalSessionPresenter)?
+    public var claimedTranscriptPathsProvider: ((UUID) -> Set<String>)?
 
-    public let subagentTracker = SubagentTracker()
+    public var agentKind: AgentKind { stateMachine.agentKind }
+    public var status: AgentStatus { stateMachine.status }
+    public var oscTitle: String? { stateMachine.oscTitle }
+    public var agentTitle: String? { stateMachine.agentTitle }
+    public var latestNotification: String? { stateMachine.latestNotification }
+    public var hasUnreadNotification: Bool { stateMachine.hasUnreadNotification }
+    public var promptHistory: [PromptHistoryEntry] { promptController.entries }
+    public var subagents: [SubagentNode] { subagentTracker.nodes }
 
-    private let launchAgentKind: AgentKind
-    private let exitWatcher = ProcessExitWatcher()
-    private let autocompleteEngine = ShellAutocompleteEngine()
-    private let candidatePanel = AutocompleteCandidatePanel()
-    private weak var attachedSurface: TerminalSurface?
-    private var lastScrollbar: TerminalScrollbar?
-    private var titleOverride: String?
-    private var titleBeforeLastCommand: String?
-    private var reportedWorkingDirectory: String?
-    private var hasActiveHookSignal = false
-    private var hasProgressSignal = false
-    private var titleHadActiveSpinner = false
-    private var isTerminating = false
-    private var pendingInspectTask: Task<Void, Never>?
-    private var screenRecheckTask: Task<Void, Never>?
-    private var activeTurnObserverTask: Task<Void, Never>?
-    private var pendingSearchJumpNeedle: String?
-    private var clearSearchHighlightTask: Task<Void, Never>?
-    private var autocompleteTask: Task<Void, Never>?
-    private var currentInlineSuggestion: AutocompleteCandidate?
-    private var lastAutocompleteInputLine: String?
-    private var lastSubmittedPromptText: String?
-    private var verifiedShellPID: pid_t = 0
+    public var isSubagentTreeExpanded: Bool {
+        get { subagentTracker.isExpanded }
+        set { subagentTracker.setExpanded(newValue, userInitiated: true) }
+    }
 
-    public var foregroundPid: pid_t? {
+    public var foregroundPID: pid_t? {
         terminalView.foregroundPid
+    }
+
+    /// Backwards-compatible alias for `foregroundPID`.
+    public var foregroundPid: pid_t? {
+        foregroundPID
     }
 
     public var ttyName: String? {
@@ -110,18 +72,53 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         attachedSurface
     }
 
+    private let launchAgentKind: AgentKind
+    private let settings: MewtySettings
+    private let themeManager: ThemeManager
+    private let completionDatabase: CompletionDatabase
+    private let sessionCreatedAt: Date
+    private let exitWatcher = ProcessExitWatcher()
+    private let promptController = PromptHistoryController()
+    private var autocompleteController: ShellAutocompleteController!
+    private var stateMachine: AgentSessionStateMachine
+
+    private weak var attachedSurface: TerminalSurface?
+    private var lastScrollbar: TerminalScrollbar?
+    private var titleOverride: String?
+    private var reportedWorkingDirectory: String?
+    private var activeAgentStartTime: Date?
+    private var lastTranscriptDiscoveryMissAt: Date?
+    private var forceNextTranscriptDiscovery = false
+    private var pendingCommandFinishedReset = false
+    private var suppressSubagentChangeNotification = false
+    private var isTerminating = false
+
+    private var inspectionGeneration: UInt64 = 0
+    private var turnMonitorGeneration: UInt64 = 0
+    private nonisolated(unsafe) var pendingInspectTask: Task<Void, Never>?
+    private nonisolated(unsafe) var turnMonitorTask: Task<Void, Never>?
+    private var turnMonitorRequiresIdleHysteresis = true
+    private var lastScrollbarActivityAt: ContinuousClock.Instant?
+
+    private var isApplicationActive: Bool {
+        NSApp?.isActive ?? false
+    }
+
     /// Authoritative CWD for inheriting into new sibling tabs:
     /// kernel `PROC_PIDVNODEPATHINFO` on foreground PID -> OSC 7 -> launch CWD -> home.
     public var resolvedWorkingDirectory: String {
-        if let pid = terminalView.foregroundPid,
+        if let pid = foregroundPID,
            let kernelCwd = ProcessInspector.workingDirectory(pid: pid),
-           Self.isUsableDirectory(kernelCwd) {
+           TerminalLaunchConfiguration.isUsableDirectory(kernelCwd)
+        {
             return kernelCwd
         }
-        if let reportedWorkingDirectory, Self.isUsableDirectory(reportedWorkingDirectory) {
+        if let reportedWorkingDirectory,
+           TerminalLaunchConfiguration.isUsableDirectory(reportedWorkingDirectory)
+        {
             return reportedWorkingDirectory
         }
-        if Self.isUsableDirectory(workingDirectory) {
+        if TerminalLaunchConfiguration.isUsableDirectory(workingDirectory) {
             return workingDirectory
         }
         return NSHomeDirectory()
@@ -140,7 +137,7 @@ public final class TerminalSession: NSObject, TabSessionProviding {
             return agentTitle
         }
         if agentKind == .shell,
-           MewtySettings.shared.values.allowProgramsToSetTitle,
+           settings.values.allowProgramsToSetTitle,
            let oscTitle, !oscTitle.isEmpty
         {
             return oscTitle
@@ -155,18 +152,28 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         id: UUID = UUID(),
         profile: TabLaunchProfile = .shell(),
         runtime: GhosttyRuntime = .shared,
-        socketPath: String? = nil
+        socketPath: String? = nil,
+        settings: MewtySettings = .shared,
+        themeManager: ThemeManager = .shared,
+        completionDatabase: CompletionDatabase = .shared,
+        presenter: (any TerminalSessionPresenter)? = nil,
+        claimedTranscriptPathsProvider: ((UUID) -> Set<String>)? = nil
     ) {
         self.id = id
-        let launchCwd = Self.resolveInitialDirectory(profile.workingDirectory)
+        self.settings = settings
+        self.themeManager = themeManager
+        self.completionDatabase = completionDatabase
+        self.presenter = presenter
+        self.claimedTranscriptPathsProvider = claimedTranscriptPathsProvider
+        self.sessionCreatedAt = Date()
+
+        let launchCwd = TerminalLaunchConfiguration.resolveInitialDirectory(profile.workingDirectory)
+        let metadata = Self.resolveDirectoryMetadata(for: launchCwd)
         self.workingDirectory = launchCwd
-        self.projectName = AgentClassifier.projectName(for: launchCwd)
-        self.gitBranch = GitInfoReader.read(for: launchCwd)?.branch
+        self.projectName = metadata.projectName
+        self.gitBranch = metadata.gitBranch
         self.launchAgentKind = profile.agentKind
-        self.agentKind = profile.agentKind
-        // Start idle until the agent actually begins a turn (via Hook, OSC 9;4, spinner title,
-        // or user prompt submission) so fresh agent tabs sitting at their prompt aren't stuck green.
-        self.status = .idle
+        self.stateMachine = AgentSessionStateMachine(agentKind: profile.agentKind, status: .idle)
         self.titleOverride = profile.titleOverride
 
         let view = MewtyTerminalView(frame: NSRect(x: 0, y: 0, width: 960, height: 640))
@@ -174,28 +181,49 @@ public final class TerminalSession: NSObject, TabSessionProviding {
 
         super.init()
 
+        self.autocompleteController = ShellAutocompleteController(
+            terminalView: view,
+            settings: settings,
+            themeManager: themeManager,
+            completionDatabase: completionDatabase,
+            contextProvider: { [weak self] in
+                guard let self else { return nil }
+                return ShellAutocompleteController.SessionContext(
+                    isAlive: !self.hasExited && !self.isTerminating,
+                    agentKind: self.agentKind,
+                    trackedAgentPID: self.trackedAgentPID,
+                    foregroundPID: self.foregroundPID,
+                    workingDirectory: self.workingDirectory,
+                    surface: self.attachedSurface,
+                    activeViewportStartRow: self.activeViewportStartRow(),
+                    isScrolledIntoHistory: self.isScrolledIntoHistory
+                )
+            }
+        )
+
         view.delegate = self
         view.onWillSubmitReturnKey = { [weak self] in
-            self?.clearAutocompleteUI()
-            self?.lastSubmittedPromptText = self?.capturePromptFromVisibleScreen()
+            self?.handleWillSubmitReturnKey()
         }
         view.onSubmitReturnKey = { [weak self] in
             self?.handleSubmitReturnKey()
         }
         view.onInterceptKeyDown = { [weak self] event in
-            self?.handleAutocompleteKeyIntercept(event) ?? false
+            self?.autocompleteController.handleKeyIntercept(event) ?? false
         }
         view.onPostKeyDown = { [weak self] event in
-            self?.handleAutocompletePostKey(event)
+            self?.handlePostKeyDown(event)
         }
         view.onShouldClearAutocomplete = { [weak self] in
             self?.clearAutocompleteUI()
         }
-        candidatePanel.onSelectCandidate = { [weak self] candidate in
-            self?.acceptAutocompleteCandidate(candidate)
-        }
+
         subagentTracker.onSubagentsChanged = { [weak self] in
-            guard let self, !self.hasExited, !self.isTerminating else { return }
+            guard let self,
+                  !self.hasExited,
+                  !self.isTerminating,
+                  !self.suppressSubagentChangeNotification
+            else { return }
             self.onChange?(self)
         }
         subagentTracker.onPromptsDiscovered = { [weak self] entries in
@@ -205,34 +233,51 @@ public final class TerminalSession: NSObject, TabSessionProviding {
             }
         }
         subagentTracker.onSessionStatusFromLog = { [weak self] inferredStatus in
-            guard let self, !self.hasExited, !self.isTerminating else { return }
-            guard self.agentKind != .shell, !self.hasActiveHookSignal, !self.hasProgressSignal else { return }
-            self.applyTelemetryStatus(
-                inferredStatus,
-                notification: nil,
-                markUnreadWhenUnfocused: inferredStatus == .waitingInput,
-                notifyChange: true
-            )
+            guard let self, !self.hasExited, !self.isTerminating, self.agentKind != .shell else { return }
+            self.applyTelemetry(inferredStatus, markUnreadWhenUnfocused: inferredStatus == .waitingInput)
         }
-        CompletionDatabase.shared.bootstrapIfNeeded()
+
+        let initialSettings = settings.values
+        completionDatabase.bootstrapIfNeeded(
+            skipSecrets: initialSettings.skipSecretsEnabled,
+            includeHistory: initialSettings.onDeviceLearningEnabled
+        )
+
         view.configuration = TerminalSurfaceOptions(
             backend: .exec,
             workingDirectory: launchCwd,
-            envVars: Self.surfaceEnvironment(tabID: id, socketPath: socketPath),
-            command: Self.resolvedLaunchCommand(for: profile)
+            envVars: TerminalLaunchConfiguration.surfaceEnvironment(
+                tabID: id,
+                socketPath: socketPath,
+                settings: initialSettings
+            ),
+            command: TerminalLaunchConfiguration.resolvedLaunchCommand(
+                profile: profile,
+                settings: initialSettings
+            )
         )
         view.controller = runtime.controller
     }
 
+    deinit {
+        pendingInspectTask?.cancel()
+        turnMonitorTask?.cancel()
+    }
+
+    // MARK: - Lifecycle & Teardown
+
     /// Host-initiated teardown (closing tab/window). Suppresses spontaneous `onExited` callback.
     public func terminate() {
         guard !hasExited, !isTerminating else { return }
+        cleanupResources()
+    }
+
+    private func cleanupResources() {
         isTerminating = true
         hasExited = true
         cancelPendingInspections()
-        clearAutocompleteUI()
-        clearSearchHighlightTask?.cancel()
-        clearSearchHighlightTask = nil
+        autocompleteController?.teardown()
+        promptController.cancelTasks()
         exitWatcher.stop()
         subagentTracker.stop()
         attachedSurface = nil
@@ -247,23 +292,34 @@ public final class TerminalSession: NSObject, TabSessionProviding {
     }
 
     public func clearAutocompleteUI() {
-        autocompleteTask?.cancel()
-        autocompleteTask = nil
-        currentInlineSuggestion = nil
-        terminalView.inlineSuggestionOverlay.hide()
-        candidatePanel.dismiss()
+        autocompleteController?.clearUI()
     }
 
     public func markNotificationsRead() {
-        guard hasUnreadNotification else { return }
-        hasUnreadNotification = false
-        onChange?(self)
+        markNotificationsRead(notify: true)
+    }
+
+    public func markNotificationsRead(notify: Bool) {
+        guard stateMachine.markNotificationsRead() else { return }
+        if notify {
+            onChange?(self)
+        }
+    }
+
+    public func setSubagentTreeExpanded(_ expanded: Bool, notify: Bool) {
+        if notify {
+            subagentTracker.setExpanded(expanded, userInitiated: true)
+        } else {
+            withSubagentNotificationsSuppressed {
+                subagentTracker.setExpanded(expanded, userInitiated: true)
+            }
+        }
     }
 
     /// On-demand process tree snapshot for the right Details Panel `Info` tab (zero polling).
     public func currentProcessTree() -> [ProcessDescriptor] {
         guard !hasExited, !isTerminating else { return [] }
-        guard let fg = terminalView.foregroundPid ?? trackedAgentPID else { return [] }
+        guard let fg = foregroundPID ?? trackedAgentPID else { return [] }
 
         var result: [ProcessDescriptor] = []
         var visited = Set<pid_t>()
@@ -288,32 +344,40 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         return result
     }
 
-    // MARK: - Prompt Quick Jump (Right Sidebar -> Terminal Viewport)
+    // MARK: - Prompt & Subagent Quick Jump
 
     @discardableResult
     public func jumpToPrompt(id promptID: String) -> Bool {
         guard !hasExited, !isTerminating else { return false }
-        guard let entry = promptHistory.first(where: { $0.id == promptID }) else { return false }
+        return promptController.jumpToPrompt(
+            id: promptID,
+            in: terminalView,
+            surface: attachedSurface,
+            settings: settings.values
+        )
+    }
 
-        clearSearchHighlightTask?.cancel()
-        clearSearchHighlightTask = nil
-        pendingSearchJumpNeedle = nil
-
-        terminalView.focusTerminal()
-
-        // Prefer the exact recorded scrollback row when captured live (handles repeated
-        // short prompts like "继续" or "ok" accurately without jumping to an earlier match).
-        if let anchorRow = entry.anchorRow {
-            let targetRow: UInt = anchorRow > 2 ? anchorRow - 2 : 0
-            return terminalView.scrollToRow(targetRow)
+    @discardableResult
+    public func jumpToSubagent(id subagentID: String) -> Bool {
+        guard !hasExited, !isTerminating else { return false }
+        guard let node = subagentTracker.nodes.first(where: { $0.id == subagentID }) else {
+            return false
         }
+        return promptController.jumpToSubagent(
+            node,
+            in: terminalView,
+            surface: attachedSurface,
+            settings: settings.values
+        )
+    }
 
-        // For historical prompts loaded from JSONL transcripts (e.g. `--resume`), leverage
-        // Ghostty's native scrollback search + highlight + navigate_search.
-        let needle = entry.searchNeedle
-        guard !needle.isEmpty else { return false }
-        pendingSearchJumpNeedle = needle
-        return terminalView.performBindingAction("search:\(needle)")
+    @discardableResult
+    public func mergePromptEntries(_ incoming: [PromptHistoryEntry]) -> Bool {
+        promptController.merge(incoming)
+    }
+
+    public static func extractInputPrompt(fromScreenTail screenTail: String, agentKind: AgentKind) -> String? {
+        PromptHistoryController.extractInputPrompt(fromScreenTail: screenTail, agentKind: agentKind)
     }
 
     // MARK: - Hook Event Fusion (Highest Priority Signal)
@@ -323,29 +387,79 @@ public final class TerminalSession: NSObject, TabSessionProviding {
 
         var changed = false
 
-        if let incomingAgent = event.agent, incomingAgent != .shell, agentKind != incomingAgent {
-            agentKind = incomingAgent
-            changed = true
+        if let incomingAgent = event.agent, incomingAgent != .shell {
+            if stateMachine.setAgentKind(incomingAgent) {
+                changed = true
+            }
         }
 
-        if let cwd = event.cwd, Self.isUsableDirectory(cwd) {
+        if let cwd = event.cwd, TerminalLaunchConfiguration.isUsableDirectory(cwd) {
             if updateWorkingDirectory(cwd) {
                 changed = true
             }
         }
 
-        if let sid = event.sessionID, sessionID != sid {
-            sessionID = sid
-            changed = true
+        // Cross-session isolation: if a DIFFERENT non-nil sessionID or canonical transcriptPath
+        // arrives in this tab, reset prior session subagents BEFORE binding the new session.
+        let normalizedSessionID = Self.nonEmptyTrimmed(event.sessionID)
+        let normalizedTranscriptPath: String? = Self.nonEmptyTrimmed(event.transcriptPath).map { raw in
+            let canonical = PathUtils.canonicalPath(raw)
+            return canonical.isEmpty ? raw : canonical
         }
-        if let path = event.transcriptPath, transcriptPath != path {
-            transcriptPath = path
-            startTranscriptWatcherIfNeeded(path: path, agentKind: agentKind, extractPrompts: true)
-            changed = true
+        let existingCanonicalTranscript: String? = transcriptPath.flatMap { raw in
+            guard !raw.isEmpty else { return nil }
+            let canonical = PathUtils.canonicalPath(raw)
+            return canonical.isEmpty ? raw : canonical
         }
 
-        // Capture real user prompt delivered by Claude `UserPromptSubmit` or custom hook.
-        if let prompt = event.prompt, !prompt.isEmpty {
+        if event.event != .sessionEnd {
+            let switchingSession = (normalizedSessionID != nil && sessionID != nil && sessionID != normalizedSessionID)
+                || (normalizedTranscriptPath != nil && existingCanonicalTranscript != nil && existingCanonicalTranscript != normalizedTranscriptPath)
+
+            if switchingSession {
+                withSubagentNotificationsSuppressed {
+                    subagentTracker.reset()
+                }
+                if promptController.reset() {
+                    changed = true
+                }
+                if normalizedSessionID != nil { sessionID = nil }
+                if normalizedTranscriptPath != nil { transcriptPath = nil }
+                lastTranscriptDiscoveryMissAt = nil
+                changed = true
+            }
+
+            if let sid = normalizedSessionID {
+                if sessionID != sid {
+                    sessionID = sid
+                    changed = true
+                }
+                if subagentTracker.bindSession(id: sid, notify: false) {
+                    changed = true
+                }
+            }
+
+            if let path = normalizedTranscriptPath {
+                if existingCanonicalTranscript != path || transcriptPath != path {
+                    transcriptPath = path
+                    lastTranscriptDiscoveryMissAt = nil
+                    forceNextTranscriptDiscovery = false
+                    startTranscriptWatcherIfNeeded(
+                        path: path,
+                        agentKind: agentKind,
+                        extractPrompts: true
+                    )
+                    changed = true
+                }
+            }
+        }
+
+        // Capture real user prompt delivered by Claude `UserPromptSubmit` or custom agent hook.
+        if agentKind != .shell,
+           let prompt = event.prompt,
+           !prompt.isEmpty,
+           !PromptTranscriptReader.isInternalNoisePrompt(prompt, agentKind: agentKind)
+        {
             let entry = PromptHistoryEntry(
                 text: prompt,
                 timestamp: Date(),
@@ -358,103 +472,43 @@ public final class TerminalSession: NSObject, TabSessionProviding {
             }
         }
 
-        if let msg = event.notificationMessage ?? event.notificationTitle, !msg.isEmpty {
-            if latestNotification != msg {
-                latestNotification = msg
-                changed = true
-            }
+        let outcome = stateMachine.applyHookEvent(
+            event,
+            isTabSelected: isTabSelected,
+            isAppActive: isApplicationActive,
+            notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput
+        )
+        if outcome.changed {
+            changed = true
+        }
+        if outcome.shouldStopZeroHookTurnTracking {
+            stopZeroHookTurnMonitor()
+        }
+        if outcome.shouldRequestUserAttention {
+            presenter?.sessionRequestsUserAttention(self, beep: true)
         }
 
         switch event.event {
-        case .running:
-            hasActiveHookSignal = true
-            stopZeroHookTurnTracking()
-            if status != .running {
-                status = .running
-                changed = true
-            }
-            if hasUnreadNotification {
-                hasUnreadNotification = false
-                changed = true
-            }
-            if event.notificationMessage == nil && event.notificationTitle == nil && latestNotification != nil {
-                latestNotification = nil
-                changed = true
-            }
-        case .waitingInput:
-            hasActiveHookSignal = true
-            stopZeroHookTurnTracking()
-            let wasWaiting = (status == .waitingInput)
-            if status != .waitingInput {
-                status = .waitingInput
-                changed = true
-            }
-            if latestNotification == nil {
-                latestNotification = "Waiting for input"
-            }
-            let shouldMarkUnread = !isTabSelected || !(NSApp?.isActive ?? false)
-            if shouldMarkUnread && !hasUnreadNotification {
-                hasUnreadNotification = true
-                changed = true
-            }
-            if !wasWaiting, MewtySettings.shared.values.notifyWhenWaitingInput, !(NSApp?.isActive ?? false) {
-                NSSound.beep()
-                NSApp?.requestUserAttention(.informationalRequest)
-            }
-        case .idle:
-            hasActiveHookSignal = true
-            stopZeroHookTurnTracking()
-            if status != .idle {
-                status = .idle
-                changed = true
-            }
-            if isTabSelected && (NSApp?.isActive ?? false) && hasUnreadNotification {
-                hasUnreadNotification = false
-                changed = true
-            }
         case .sessionEnd:
-            hasActiveHookSignal = false
-            hasProgressSignal = false
-            titleHadActiveSpinner = false
-            stopZeroHookTurnTracking()
             sessionID = nil
             transcriptPath = nil
-            if hasUnreadNotification {
-                hasUnreadNotification = false
-                changed = true
-            }
-            if latestNotification != nil {
-                latestNotification = nil
-                changed = true
-            }
-            if status != .idle {
-                status = .idle
-                changed = true
-            }
+            lastTranscriptDiscoveryMissAt = nil
+            forceNextTranscriptDiscovery = false
             if subagentTracker.applyHookEvent(event, notify: false) {
                 changed = true
             }
-        case .subagentStart:
-            hasActiveHookSignal = true
-            stopZeroHookTurnTracking()
+        case .subagentStart, .subagentStop:
             if subagentTracker.applyHookEvent(event, notify: false) {
                 changed = true
             }
-            if status == .idle {
-                status = .running
-                changed = true
-            }
-        case .subagentStop:
-            hasActiveHookSignal = true
-            if subagentTracker.applyHookEvent(event, notify: false) {
-                changed = true
-            }
+        case .running, .waitingInput, .idle:
+            break
         }
 
         // Ensure kqueue NOTE_EXIT is attached to the active agent process even if a Hook
         // was the very first signal observed for this run.
         if trackedAgentPID == nil, event.event != .sessionEnd {
-            scheduleForegroundInspection(delayMs: 50, followUpDelayMs: nil)
+            scheduleForegroundInspection(delaysMs: [50])
         }
 
         if changed {
@@ -462,10 +516,8 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         }
     }
 
-    // MARK: - Event-Driven Foreground Process Inspection (Zero Polling)
+    // MARK: - Event-Driven Off-MainActor Foreground Process Inspection
 
-    /// Schedules a bounded sequence of debounced `libproc` inspections (stopping early
-    /// as soon as an agent PID is discovered). Never creates a repeating timer.
     public func scheduleForegroundInspection(delayMs: UInt64 = 150, followUpDelayMs: UInt64? = nil) {
         var delays: [UInt64] = [delayMs]
         if let followUpDelayMs {
@@ -477,80 +529,286 @@ public final class TerminalSession: NSObject, TabSessionProviding {
     public func scheduleForegroundInspection(delaysMs: [UInt64]) {
         guard !hasExited, !isTerminating, !delaysMs.isEmpty else { return }
 
+        inspectionGeneration &+= 1
+        let generation = inspectionGeneration
         pendingInspectTask?.cancel()
-        pendingInspectTask = Task { [weak self] in
+
+        pendingInspectTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.inspectionGeneration == generation {
+                    self.pendingInspectTask = nil
+                }
+            }
             for (index, waitMs) in delaysMs.enumerated() {
                 if waitMs > 0 {
                     try? await Task.sleep(nanoseconds: waitMs * 1_000_000)
                 }
-                guard !Task.isCancelled, let self, !self.hasExited, !self.isTerminating else { return }
-                self.inspectForegroundNow()
-                if index > 0 || delaysMs.count > 1, self.trackedAgentPID != nil {
+                guard !Task.isCancelled,
+                      let self,
+                      !self.hasExited,
+                      !self.isTerminating,
+                      self.inspectionGeneration == generation
+                else { return }
+
+                guard let fg = self.foregroundPID else { continue }
+                let watchedPID = self.trackedAgentPID
+                let currentWD = self.workingDirectory
+                let existingTranscript = self.transcriptPath
+                let alreadyWatchingTranscript = (self.subagentTracker.watchedMainTranscriptPath != nil)
+                let shouldAttemptDiscovery = !alreadyWatchingTranscript
+                    && existingTranscript == nil
+                    && self.canAttemptTranscriptDiscoveryNow()
+                let excludedPaths = shouldAttemptDiscovery
+                    ? (self.claimedTranscriptPathsProvider?(self.id) ?? [])
+                    : []
+                let settingsValues = self.settings.values
+                let claudeConfigDir = settingsValues.claudeConfigDir
+                let codexHomeDir = settingsValues.codexHomeDir
+                let sessionCreated = self.sessionCreatedAt
+                let existingAgentStart = self.activeAgentStartTime
+                let existingIsResuming = self.isResumingSession
+                let consumeCommandFinished = self.pendingCommandFinishedReset
+
+                let payload = await Task.detached(priority: .utility) {
+                    Self.performBackgroundInspection(
+                        foregroundPID: fg,
+                        watchedPID: watchedPID,
+                        currentWorkingDirectory: currentWD,
+                        shouldAttemptDiscovery: shouldAttemptDiscovery,
+                        excludedTranscriptPaths: excludedPaths,
+                        claudeConfigDir: claudeConfigDir,
+                        codexHomeDir: codexHomeDir,
+                        sessionCreatedAt: sessionCreated,
+                        existingAgentStartTime: existingAgentStart,
+                        existingIsResuming: existingIsResuming
+                    )
+                }.value
+
+                guard !Task.isCancelled,
+                      !self.hasExited,
+                      !self.isTerminating,
+                      self.inspectionGeneration == generation
+                else { return }
+
+                if consumeCommandFinished {
+                    self.pendingCommandFinishedReset = false
+                }
+                let isFinalAttempt = (index == delaysMs.count - 1)
+                self.applyForegroundInspection(
+                    payload,
+                    triggeredByCommandFinished: consumeCommandFinished,
+                    isFinalDiscoveryAttempt: isFinalAttempt
+                )
+
+                let discoveryDone = self.subagentTracker.watchedMainTranscriptPath != nil
+                    || !self.forceNextTranscriptDiscovery
+                if (index > 0 || delaysMs.count > 1), self.trackedAgentPID != nil, discoveryDone {
                     return
                 }
             }
         }
     }
 
-    /// Runs a single synchronous `libproc` + `KERN_PROCARGS2` check (< 0.1ms) and fuses
-    /// any newly discovered agent/CWD into tab state without clobbering active Hook or
-    /// native OSC telemetry signals.
+    /// Runs a single synchronous `libproc` + Git + transcript check and fuses the result
+    /// into tab state (retained for synchronous callers and deterministic tests).
     public func inspectForegroundNow(triggeredByCommandFinished: Bool = false) {
         guard !hasExited, !isTerminating else { return }
-        guard let fg = terminalView.foregroundPid else { return }
-        guard let inspection = ProcessInspector.inspectForeground(pgidOrPID: fg) else { return }
+        let effectiveCommandFinished = triggeredByCommandFinished || pendingCommandFinishedReset
+        pendingCommandFinishedReset = false
+
+        guard let fg = foregroundPID else { return }
+        let shouldAttemptDiscovery = subagentTracker.watchedMainTranscriptPath == nil
+            && transcriptPath == nil
+            && canAttemptTranscriptDiscoveryNow()
+        let excludedPaths = shouldAttemptDiscovery
+            ? (claimedTranscriptPathsProvider?(id) ?? [])
+            : []
+        let settingsValues = settings.values
+
+        let payload = Self.performBackgroundInspection(
+            foregroundPID: fg,
+            watchedPID: trackedAgentPID,
+            currentWorkingDirectory: workingDirectory,
+            shouldAttemptDiscovery: shouldAttemptDiscovery,
+            excludedTranscriptPaths: excludedPaths,
+            claudeConfigDir: settingsValues.claudeConfigDir,
+            codexHomeDir: settingsValues.codexHomeDir,
+            sessionCreatedAt: sessionCreatedAt,
+            existingAgentStartTime: activeAgentStartTime,
+            existingIsResuming: isResumingSession
+        )
+        applyForegroundInspection(payload, triggeredByCommandFinished: effectiveCommandFinished)
+    }
+
+    /// Public entry point for deterministic telemetry simulation tests (no hooks required).
+    @discardableResult
+    public func applySimulatedScreenTail(_ screenTail: String) -> Bool {
+        guard !hasExited, !isTerminating, agentKind != .shell else { return false }
+        guard !stateMachine.hasProgressOrHookOwnership else { return false }
+        guard let inferred = AgentStatusTelemetry.classifyScreenTail(screenTail, agentKind: agentKind) else {
+            return false
+        }
+        return applyTelemetry(inferred, markUnreadWhenUnfocused: inferred == .waitingInput)
+    }
+
+    // MARK: - Background Inspection Core & Application
+
+    private nonisolated static func performBackgroundInspection(
+        foregroundPID: pid_t,
+        watchedPID: pid_t?,
+        currentWorkingDirectory: String,
+        shouldAttemptDiscovery: Bool,
+        excludedTranscriptPaths: Set<String>,
+        claudeConfigDir: String,
+        codexHomeDir: String,
+        sessionCreatedAt: Date,
+        existingAgentStartTime: Date?,
+        existingIsResuming: Bool
+    ) -> BackgroundInspectionPayload {
+        let inspection = ProcessInspector.inspectForeground(pgidOrPID: foregroundPID)
+        let isWatchedAlive: Bool
+        if let watchedPID {
+            isWatchedAlive = ProcessInspector.isProcessAlive(pid: watchedPID)
+        } else {
+            isWatchedAlive = false
+        }
+
+        guard let inspection else {
+            return BackgroundInspectionPayload(
+                inspection: nil,
+                isWatchedAgentAlive: isWatchedAlive,
+                resolvedWorkingDirectory: nil,
+                resolvedProjectName: nil,
+                resolvedGitBranch: nil,
+                discoveredTranscriptPath: nil,
+                didAttemptTranscriptDiscovery: false
+            )
+        }
+
+        let resolvedCwd: String?
+        let resolvedProject: String?
+        let resolvedBranch: String?
+        let effectiveCwd: String
+        if let cwd = inspection.workingDirectory, TerminalLaunchConfiguration.isUsableDirectory(cwd) {
+            let meta = resolveDirectoryMetadata(for: cwd)
+            resolvedCwd = cwd
+            resolvedProject = meta.projectName
+            resolvedBranch = meta.gitBranch
+            effectiveCwd = cwd
+        } else {
+            resolvedCwd = nil
+            resolvedProject = nil
+            resolvedBranch = nil
+            effectiveCwd = currentWorkingDirectory
+        }
+
+        var discoveredPath: String?
+        var attemptedDiscovery = false
+        if let detectedAgent = inspection.detectedAgent, shouldAttemptDiscovery {
+            attemptedDiscovery = true
+            let resuming = inspection.isResumingSession || existingIsResuming
+            let startReference = inspection.agentStartTime ?? existingAgentStartTime ?? sessionCreatedAt
+            let minDate: Date? = resuming ? nil : startReference.addingTimeInterval(-3.0)
+            let context = TranscriptDiscoveryContext(
+                workingDirectory: effectiveCwd,
+                claudeConfigDir: claudeConfigDir,
+                codexHomeDir: codexHomeDir,
+                excludedTranscriptPaths: excludedTranscriptPaths,
+                minimumModificationDate: minDate,
+                minimumCreationDate: minDate
+            )
+            discoveredPath = AgentLogAdapterRegistry.discoverLatestTranscript(
+                agentKind: detectedAgent,
+                context: context
+            )?.path
+        }
+
+        return BackgroundInspectionPayload(
+            inspection: inspection,
+            isWatchedAgentAlive: isWatchedAlive,
+            resolvedWorkingDirectory: resolvedCwd,
+            resolvedProjectName: resolvedProject,
+            resolvedGitBranch: resolvedBranch,
+            discoveredTranscriptPath: discoveredPath,
+            didAttemptTranscriptDiscovery: attemptedDiscovery
+        )
+    }
+
+    private func applyForegroundInspection(
+        _ payload: BackgroundInspectionPayload,
+        triggeredByCommandFinished: Bool,
+        isFinalDiscoveryAttempt: Bool = true
+    ) {
+        guard !hasExited, !isTerminating else { return }
+
+        guard let inspection = payload.inspection else {
+            if let watchedPID = trackedAgentPID, !payload.isWatchedAgentAlive {
+                handleWatchedAgentExit(pid: watchedPID)
+            }
+            return
+        }
 
         var changed = false
 
-        if let cwd = inspection.workingDirectory, Self.isUsableDirectory(cwd) {
-            if updateWorkingDirectory(cwd) {
+        if let cwd = payload.resolvedWorkingDirectory,
+           let nextProject = payload.resolvedProjectName
+        {
+            if applyWorkingDirectoryMetadata(path: cwd, projectName: nextProject, gitBranch: payload.resolvedGitBranch) {
                 changed = true
             }
         }
 
         if let detectedAgent = inspection.detectedAgent {
+            let previousKind = agentKind
             let newPID = inspection.agentPID
             let previousPID = trackedAgentPID
-            let replacedPreviousAgent = previousPID != nil && newPID != nil && previousPID != newPID
+            let transitioningFromShell = (previousKind == .shell)
+            let replacedPreviousAgent = (previousPID != nil && newPID != nil && previousPID != newPID)
 
-            if agentKind != detectedAgent {
-                agentKind = detectedAgent
+            if replacedPreviousAgent {
+                stateMachine.resetTelemetryFlagsForNewAgentRun(clearAgentTitle: true)
+                stopZeroHookTurnMonitor()
+                sessionID = nil
+                transcriptPath = nil
+                lastTranscriptDiscoveryMissAt = nil
+                forceNextTranscriptDiscovery = true
+                activeAgentStartTime = inspection.agentStartTime ?? Date()
+                _ = promptController.reset()
+                withSubagentNotificationsSuppressed {
+                    subagentTracker.reset()
+                }
+                changed = true
+            } else if transitioningFromShell {
+                stateMachine.resetTelemetryFlagsForNewAgentRun(clearAgentTitle: false)
+                activeAgentStartTime = inspection.agentStartTime ?? Date()
+                if promptController.reset() {
+                    changed = true
+                }
+            } else if activeAgentStartTime == nil {
+                activeAgentStartTime = inspection.agentStartTime ?? sessionCreatedAt
+            }
+
+            if inspection.isResumingSession != isResumingSession {
+                isResumingSession = inspection.isResumingSession
+            }
+
+            if stateMachine.setAgentKind(detectedAgent) {
                 changed = true
             }
 
-            if replacedPreviousAgent {
-                hasActiveHookSignal = false
-                hasProgressSignal = false
-                titleHadActiveSpinner = false
-                agentTitle = nil
-                stopZeroHookTurnTracking()
-                subagentTracker.reset()
+            let titleOutcome = stateMachine.promoteInitialOSCTitleIfNeeded(
+                for: detectedAgent,
+                isTabSelected: isTabSelected,
+                isAppActive: isApplicationActive,
+                notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput
+            )
+            if titleOutcome.changed { changed = true }
+            if titleOutcome.shouldStopZeroHookTurnTracking { stopZeroHookTurnMonitor() }
+            if titleOutcome.shouldStartZeroHookTurnObserver {
+                startZeroHookTurnMonitor(initialDelayMs: 900, requireIdleHysteresis: true)
             }
-
-            // If the agent emitted its initial OSC title right before libproc attached,
-            // promote it into `agentTitle` and run title telemetry so neither title nor status is missed.
-            if agentTitle == nil,
-               let latestOsc = oscTitle,
-               latestOsc != titleBeforeLastCommand
-            {
-                if let cleaned = AgentStatusTelemetry.sanitizedAgentTitle(latestOsc, agentKind: detectedAgent) {
-                    agentTitle = cleaned
-                    changed = true
-                }
-                if !hasActiveHookSignal && !hasProgressSignal {
-                    let signal = AgentStatusTelemetry.classifyTitle(latestOsc, previouslyHadSpinner: titleHadActiveSpinner)
-                    titleHadActiveSpinner = signal.hasActiveSpinner
-                    if let nextStatus = signal.status {
-                        if applyTelemetryStatus(
-                            nextStatus,
-                            notification: nil,
-                            markUnreadWhenUnfocused: nextStatus == .waitingInput,
-                            notifyChange: false
-                        ) {
-                            changed = true
-                        }
-                    }
-                }
+            if titleOutcome.shouldRequestUserAttention {
+                presenter?.sessionRequestsUserAttention(self, beep: true)
             }
 
             if let newPID {
@@ -560,62 +818,68 @@ public final class TerminalSession: NSObject, TabSessionProviding {
                 }
             }
 
-            // If no transcript has been provided by Hooks yet, attempt a 1-shot discovery
-            // across Claude / Agy / Codex / Pi so subagents & prompts populate even without hooks.
+            // Attach transcript watcher (respecting claimed transcript exclusion across open tabs).
             if subagentTracker.watchedMainTranscriptPath == nil {
-                let settingsValues = MewtySettings.shared.values
+                let extractPrompts = settings.values.autoDiscoverTranscriptPrompts
                 if let knownPath = transcriptPath {
                     startTranscriptWatcherIfNeeded(
                         path: knownPath,
                         agentKind: detectedAgent,
-                        extractPrompts: settingsValues.autoDiscoverTranscriptPrompts
+                        extractPrompts: extractPrompts
                     )
-                } else if let discovered = AgentLogAdapterRegistry.discoverLatestTranscript(
-                    agentKind: detectedAgent,
-                    workingDirectory: workingDirectory,
-                    claudeConfigDir: settingsValues.claudeConfigDir,
-                    codexHomeDir: settingsValues.codexHomeDir
-                ) {
-                    transcriptPath = discovered.path
-                    startTranscriptWatcherIfNeeded(
-                        path: discovered.path,
-                        agentKind: detectedAgent,
-                        extractPrompts: settingsValues.autoDiscoverTranscriptPrompts
-                    )
+                } else if let discoveredPath = payload.discoveredTranscriptPath {
+                    let canonicalDiscovered = PathUtils.canonicalPath(discoveredPath)
+                    let claimed = claimedTranscriptPathsProvider?(id) ?? []
+                    if !canonicalDiscovered.isEmpty && !claimed.contains(canonicalDiscovered) {
+                        transcriptPath = canonicalDiscovered
+                        lastTranscriptDiscoveryMissAt = nil
+                        forceNextTranscriptDiscovery = false
+                        startTranscriptWatcherIfNeeded(
+                            path: canonicalDiscovered,
+                            agentKind: detectedAgent,
+                            extractPrompts: extractPrompts
+                        )
+                        changed = true
+                    } else if isFinalDiscoveryAttempt {
+                        lastTranscriptDiscoveryMissAt = Date()
+                        forceNextTranscriptDiscovery = false
+                    }
+                } else if payload.didAttemptTranscriptDiscovery, isFinalDiscoveryAttempt {
+                    lastTranscriptDiscoveryMissAt = Date()
+                    forceNextTranscriptDiscovery = false
                 }
             }
 
-            // Without Hooks or OSC 9;4 / title spinner ownership, inspect the visible screen
-            // once instead of blindly marking `.running` (so idle agents at their prompt stay idle,
-            // trust/permission prompts show amber `.waitingInput`, and active turns show `.running`).
-            if !hasActiveHookSignal && !hasProgressSignal && !titleHadActiveSpinner {
+            if replacedPreviousAgent && subagentTracker.watchedMainTranscriptPath == nil && transcriptPath == nil {
+                scheduleForegroundInspection(delaysMs: [100])
+            }
+
+            // Zero-hook initial screen inspection when no stronger signal owns the session.
+            if !stateMachine.hasProgressOrHookOwnership && !stateMachine.titleHadActiveSpinner {
                 if let tail = attachedSurface?.readScreenText(fromRow: activeViewportStartRow()),
                    let inferred = AgentStatusTelemetry.classifyScreenTail(tail, agentKind: detectedAgent)
                 {
-                    if applyTelemetryStatus(
+                    if applyTelemetry(
                         inferred,
-                        notification: nil,
                         markUnreadWhenUnfocused: inferred == .waitingInput,
                         notifyChange: false
                     ) {
                         changed = true
                     }
                     if inferred == .running {
-                        startActiveTurnObserverIfNeeded()
+                        startZeroHookTurnMonitor(initialDelayMs: 900, requireIdleHysteresis: true)
                     }
                 }
             }
-        } else if let watchedPID = trackedAgentPID, !ProcessInspector.isProcessAlive(pid: watchedPID) {
+        } else if let watchedPID = trackedAgentPID, !payload.isWatchedAgentAlive {
             handleWatchedAgentExit(pid: watchedPID)
             return
         } else if triggeredByCommandFinished && launchAgentKind == .shell {
-            // Shell prompt returned (OSC 133;D) and foreground process is back to shell:
-            // clean up any prior agent state even if a Hook skipped SessionEnd.
-            if resetAgentStateToShell() {
+            if resetActiveAgentRun(fallbackAgentKind: .shell, clearOSCTitle: true) {
                 changed = true
             }
-        } else if trackedAgentPID == nil && launchAgentKind == .shell && !hasActiveHookSignal {
-            if resetAgentStateToShell() {
+        } else if trackedAgentPID == nil && launchAgentKind == .shell && !stateMachine.hasHookOwnership {
+            if resetActiveAgentRun(fallbackAgentKind: .shell, clearOSCTitle: true) {
                 changed = true
             }
         }
@@ -625,50 +889,118 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         }
     }
 
-    /// Public entry point for deterministic telemetry simulation tests (no hooks required).
+    // MARK: - Unified Agent Run Reset & Exit Handling
+
     @discardableResult
-    public func applySimulatedScreenTail(_ screenTail: String) -> Bool {
-        guard !hasExited, !isTerminating, agentKind != .shell else { return false }
-        guard !hasActiveHookSignal && !hasProgressSignal else { return false }
-        guard let inferred = AgentStatusTelemetry.classifyScreenTail(screenTail, agentKind: agentKind) else {
-            return false
+    private func resetActiveAgentRun(fallbackAgentKind: AgentKind, clearOSCTitle: Bool) -> Bool {
+        cancelPendingInspections()
+        exitWatcher.stop()
+        trackedAgentPID = nil
+        activeAgentStartTime = nil
+        isResumingSession = false
+        sessionID = nil
+        transcriptPath = nil
+        lastTranscriptDiscoveryMissAt = nil
+        forceNextTranscriptDiscovery = false
+        promptController.clearPendingSubmittedPrompt()
+        autocompleteController?.resetShellVerification()
+
+        var changed = stateMachine.resetRun(
+            fallbackAgentKind: fallbackAgentKind,
+            clearOSCTitle: clearOSCTitle
+        )
+        if fallbackAgentKind == .shell {
+            let hadNodes = !subagentTracker.nodes.isEmpty
+            withSubagentNotificationsSuppressed {
+                subagentTracker.reset()
+            }
+            if hadNodes {
+                changed = true
+            }
+        } else if subagentTracker.markAllFinishedAndStopWatchers(notify: false) {
+            changed = true
         }
-        return applyTelemetryStatus(
-            inferred,
-            notification: nil,
-            markUnreadWhenUnfocused: inferred == .waitingInput,
-            notifyChange: true
+        return changed
+    }
+
+    private func handleWatchedAgentExit(pid: pid_t) {
+        guard !hasExited, !isTerminating, trackedAgentPID == pid else { return }
+
+        let changed = resetActiveAgentRun(
+            fallbackAgentKind: launchAgentKind,
+            clearOSCTitle: launchAgentKind == .shell
+        )
+        if changed {
+            onChange?(self)
+        }
+
+        // Refresh shell CWD once after the foreground agent exits.
+        scheduleForegroundInspection(delaysMs: [80])
+    }
+
+    // MARK: - Keyboard Submission & Post-Key Feedback
+
+    private func handleWillSubmitReturnKey() {
+        clearAutocompleteUI()
+        guard !hasExited, !isTerminating, let surface = attachedSurface else { return }
+        let screenTail = surface.readScreenText(fromRow: activeViewportStartRow())
+
+        // Plain shell tabs feed on-device autocomplete learning only — never pollute
+        // the Agent Prompts panel with shell commands (`cd`, `ls`, `git`, etc.).
+        if agentKind == .shell {
+            promptController.clearPendingSubmittedPrompt()
+            if autocompleteController.isForegroundInteractiveShell(),
+               let screenTail,
+               let shellCmd = PromptHistoryController.extractInputPrompt(
+                   fromScreenTail: screenTail,
+                   agentKind: .shell
+               )
+            {
+                let settingsValues = settings.values
+                completionDatabase.recordCommand(
+                    shellCmd,
+                    onDeviceLearningEnabled: settingsValues.onDeviceLearningEnabled,
+                    skipSecretsEnabled: settingsValues.skipSecretsEnabled
+                )
+            }
+            return
+        }
+
+        // For coding agents, record only an internal submission hint (for exit detection,
+        // zero-hook turn monitoring, and fallback row anchoring). Visible prompt history
+        // comes strictly from authoritative Hook and JSONL transcript events.
+        _ = promptController.recordPendingSubmission(
+            fromScreenTail: screenTail,
+            agentKind: agentKind,
+            anchorRow: currentPromptAnchorRow()
         )
     }
 
     private func handleSubmitReturnKey() {
-        verifiedShellPID = 0
-        lastAutocompleteInputLine = nil
-        let submitted = lastSubmittedPromptText
-        lastSubmittedPromptText = nil
+        autocompleteController.resetShellVerification()
+        let submitted = promptController.consumePendingSubmittedPrompt()
+
         if agentKind == .shell {
-            titleBeforeLastCommand = oscTitle
-        }
+            stateMachine.recordTitleBeforeCommand()
+        } else {
+            var changed = stateMachine.markNotificationsRead()
 
-        if agentKind != .shell {
-            var changed = false
-            if hasUnreadNotification {
-                hasUnreadNotification = false
-                changed = true
-            }
-
-            if !hasActiveHookSignal && !hasProgressSignal {
+            if !stateMachine.hasProgressOrHookOwnership {
                 if status == .waitingInput {
-                    // User responded to a permission / approval prompt: recheck screen promptly.
-                    scheduleZeroHookScreenRecheck(delaysMs: [180, 650])
+                    startZeroHookTurnMonitor(initialDelayMs: 180, requireIdleHysteresis: false)
                 } else if let submitted, !submitted.isEmpty, !AgentStatusTelemetry.isExitCommand(submitted) {
-                    if applyTelemetryStatus(.running, notification: nil, markUnreadWhenUnfocused: false, notifyChange: false) {
+                    if applyTelemetry(.running, markUnreadWhenUnfocused: false, notifyChange: false) {
                         changed = true
                     }
-                    startActiveTurnObserverIfNeeded()
+                    startZeroHookTurnMonitor(initialDelayMs: 900, requireIdleHysteresis: true)
                 } else {
-                    scheduleZeroHookScreenRecheck(delaysMs: [200, 750])
+                    startZeroHookTurnMonitor(initialDelayMs: 200, requireIdleHysteresis: false)
                 }
+            }
+
+            let isExitInput = submitted.map(AgentStatusTelemetry.isExitCommand) ?? false
+            if !isExitInput && subagentTracker.watchedMainTranscriptPath == nil && transcriptPath == nil {
+                forceNextTranscriptDiscovery = true
             }
 
             if changed {
@@ -676,271 +1008,234 @@ public final class TerminalSession: NSObject, TabSessionProviding {
             }
         }
 
-        // Bounded cold-start inspection (handles slow `.zshrc` + heavy agent binaries like `agy`).
-        if trackedAgentPID == nil {
+        let isExitingAgent = agentKind != .shell && (submitted.map(AgentStatusTelemetry.isExitCommand) ?? false)
+        // Bounded cold-start / post-Return inspection (runs off-MainActor).
+        if isExitingAgent {
+            // Suppress transcript discovery while exiting so a dying agent never attaches a foreign log.
+            forceNextTranscriptDiscovery = false
+            lastTranscriptDiscoveryMissAt = Date.distantFuture
+            scheduleForegroundInspection(delaysMs: [200])
+        } else if trackedAgentPID == nil {
             scheduleForegroundInspection(delaysMs: [150, 500, 1200, 2500])
+        } else if forceNextTranscriptDiscovery {
+            scheduleForegroundInspection(delaysMs: [250, 800, 1800, 3500])
         } else {
             scheduleForegroundInspection(delaysMs: [150])
         }
     }
 
-    @discardableResult
-    private func applyTelemetryStatus(
-        _ nextStatus: AgentStatus,
-        notification: String?,
-        markUnreadWhenUnfocused: Bool,
-        notifyChange: Bool
-    ) -> Bool {
-        var changed = false
+    private func handlePostKeyDown(_ event: NSEvent) {
+        guard !hasExited, !isTerminating else { return }
 
-        switch nextStatus {
-        case .running:
-            if status != .running {
-                status = .running
-                changed = true
-            }
+        if agentKind != .shell {
+            clearAutocompleteUI()
             if hasUnreadNotification {
-                hasUnreadNotification = false
-                changed = true
+                markNotificationsRead()
             }
-            if latestNotification != nil {
-                latestNotification = nil
-                changed = true
-            }
-        case .waitingInput:
-            stopZeroHookTurnTracking()
-            let wasWaiting = (status == .waitingInput)
-            if status != .waitingInput {
-                status = .waitingInput
-                changed = true
-            }
-            let resolvedNote = notification ?? latestNotification ?? "Waiting for input"
-            if latestNotification != resolvedNote {
-                latestNotification = resolvedNote
-                changed = true
-            }
-            let isUnfocused = !isTabSelected || !(NSApp?.isActive ?? false)
-            if markUnreadWhenUnfocused && isUnfocused && !hasUnreadNotification {
-                hasUnreadNotification = true
-                changed = true
-            }
-            if !wasWaiting, MewtySettings.shared.values.notifyWhenWaitingInput, !(NSApp?.isActive ?? false) {
-                NSSound.beep()
-                NSApp?.requestUserAttention(.informationalRequest)
-            }
-        case .idle:
-            stopZeroHookTurnTracking()
-            if status != .idle {
-                status = .idle
-                changed = true
-            }
-            if let notification, !notification.isEmpty, latestNotification != notification {
-                latestNotification = notification
-                changed = true
-            }
-            let isUnfocused = !isTabSelected || !(NSApp?.isActive ?? false)
-            if markUnreadWhenUnfocused && isUnfocused && !hasUnreadNotification {
-                hasUnreadNotification = true
-                changed = true
-            } else if !isUnfocused && hasUnreadNotification {
-                hasUnreadNotification = false
-                changed = true
-            }
-        }
-
-        if changed && notifyChange {
-            onChange?(self)
-        }
-        return changed
-    }
-
-    private func scheduleZeroHookScreenRecheck(delaysMs: [UInt64]) {
-        guard !hasExited, !isTerminating, agentKind != .shell else { return }
-        guard !hasActiveHookSignal && !hasProgressSignal else { return }
-        screenRecheckTask?.cancel()
-        screenRecheckTask = Task { [weak self] in
-            for waitMs in delaysMs {
-                if waitMs > 0 {
-                    try? await Task.sleep(nanoseconds: waitMs * 1_000_000)
+            if !stateMachine.hasProgressOrHookOwnership {
+                let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                let isEsc = (event.keyCode == KeyCode.escape)
+                let isCtrlC = modifiers.contains(.control)
+                    && event.charactersIgnoringModifiers?.lowercased() == "c"
+                if status == .waitingInput {
+                    startZeroHookTurnMonitor(initialDelayMs: 180, requireIdleHysteresis: false)
+                } else if status == .running && (isEsc || isCtrlC) {
+                    startZeroHookTurnMonitor(initialDelayMs: 250, requireIdleHysteresis: false)
                 }
-                guard !Task.isCancelled, let self, !self.hasExited, !self.isTerminating else { return }
-                guard !self.hasActiveHookSignal && !self.hasProgressSignal && self.agentKind != .shell else { return }
-                self.recheckScreenTailForZeroHookStatus()
             }
+            return
         }
+
+        autocompleteController.handlePostKey(event)
     }
 
-    /// Self-terminating observer active ONLY during an in-flight non-hook, non-OSC-9;4 agent turn
-    /// (`status == .running`). Stops immediately as soon as the turn finishes or pauses -> 0% idle CPU.
-    private func startActiveTurnObserverIfNeeded() {
-        guard !hasExited, !isTerminating, agentKind != .shell, status == .running else { return }
-        guard !hasActiveHookSignal && !hasProgressSignal else { return }
-        guard activeTurnObserverTask == nil else { return }
+    // MARK: - Unified Bounded Zero-Hook Turn Monitor
 
-        activeTurnObserverTask = Task { [weak self] in
-            // Initial brief grace period so the agent begins rendering its turn before inspecting.
-            try? await Task.sleep(nanoseconds: 900_000_000)
+    /// Single debounced, bounded-lifetime monitor replacing the previous split `screenRecheckTask`
+    /// and `activeTurnObserverTask`. Coalesces scrollbar bursts via `lastScrollbarActivityAt`
+    /// without spawning tasks per frame and preserves 2-read idle hysteresis during active turns.
+    private func startZeroHookTurnMonitor(initialDelayMs: UInt64, requireIdleHysteresis: Bool) {
+        guard !hasExited, !isTerminating, agentKind != .shell else { return }
+        guard !stateMachine.hasProgressOrHookOwnership else { return }
+
+        // If already monitoring an active turn with hysteresis and caller also wants hysteresis
+        // (e.g. scrollbar activity), reuse the active task with zero churn.
+        if turnMonitorTask != nil && requireIdleHysteresis && turnMonitorRequiresIdleHysteresis {
+            return
+        }
+
+        turnMonitorGeneration &+= 1
+        let monitorGeneration = turnMonitorGeneration
+        turnMonitorTask?.cancel()
+        turnMonitorRequiresIdleHysteresis = requireIdleHysteresis
+        let deadline = ContinuousClock.now.advanced(by: Self.maxTurnMonitorDuration)
+
+        turnMonitorTask = Task { @MainActor [weak self] in
+            if initialDelayMs > 0 {
+                try? await Task.sleep(nanoseconds: initialDelayMs * 1_000_000)
+            }
+
             var consecutiveIdleReads = 0
+            var quickProbeAttempts = 0
+            var useHysteresis = requireIdleHysteresis
+            var intervalMs: UInt64 = 1_200
 
             while !Task.isCancelled {
-                guard let self, !self.hasExited, !self.isTerminating else { return }
-                guard self.agentKind != .shell,
-                      self.status == .running,
-                      !self.hasActiveHookSignal,
-                      !self.hasProgressSignal
+                guard let session = self else { return }
+                guard session.turnMonitorGeneration == monitorGeneration,
+                      !session.hasExited,
+                      !session.isTerminating,
+                      session.agentKind != .shell,
+                      !session.stateMachine.hasProgressOrHookOwnership,
+                      ContinuousClock.now < deadline
                 else {
-                    self.activeTurnObserverTask = nil
+                    if session.turnMonitorGeneration == monitorGeneration {
+                        session.turnMonitorTask = nil
+                    }
                     return
                 }
 
-                if let tail = self.attachedSurface?.readScreenText(fromRow: self.activeViewportStartRow()),
-                   let inferred = AgentStatusTelemetry.classifyScreenTail(tail, agentKind: self.agentKind)
+                // Skip expensive screen read right in the middle of an active scrollbar burst;
+                // reset hysteresis & backoff while output is streaming.
+                if let lastScroll = session.lastScrollbarActivityAt,
+                   lastScroll.duration(to: ContinuousClock.now) < .milliseconds(350)
+                {
+                    consecutiveIdleReads = 0
+                    intervalMs = 1_200
+                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    continue
+                }
+
+                if let tail = session.attachedSurface?.readScreenText(fromRow: session.activeViewportStartRow()),
+                   let inferred = AgentStatusTelemetry.classifyScreenTail(tail, agentKind: session.agentKind)
                 {
                     switch inferred {
                     case .waitingInput:
-                        self.activeTurnObserverTask = nil
-                        self.applyTelemetryStatus(.waitingInput, notification: nil, markUnreadWhenUnfocused: true, notifyChange: true)
+                        session.turnMonitorTask = nil
+                        session.applyTelemetry(.waitingInput, markUnreadWhenUnfocused: true)
                         return
+
                     case .idle:
-                        consecutiveIdleReads += 1
-                        // Require 2 consecutive idle reads (~1.2s apart) so brief pauses between
-                        // tool calls don't prematurely flicker back to idle.
-                        if consecutiveIdleReads >= 2 {
-                            self.activeTurnObserverTask = nil
-                            self.applyTelemetryStatus(.idle, notification: nil, markUnreadWhenUnfocused: true, notifyChange: true)
+                        if !useHysteresis {
+                            session.turnMonitorTask = nil
+                            session.applyTelemetry(.idle, markUnreadWhenUnfocused: false)
                             return
                         }
+                        consecutiveIdleReads += 1
+                        if consecutiveIdleReads >= 2 {
+                            session.turnMonitorTask = nil
+                            session.applyTelemetry(.idle, markUnreadWhenUnfocused: true)
+                            return
+                        }
+
                     case .running:
                         consecutiveIdleReads = 0
+                        useHysteresis = true
+                        session.turnMonitorRequiresIdleHysteresis = true
+                        if session.status != .running {
+                            session.applyTelemetry(.running, markUnreadWhenUnfocused: false)
+                        }
                     }
                 } else {
                     consecutiveIdleReads = 0
                 }
 
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                // If we were doing a quick probe while already non-running and it didn't transition,
+                // stop cleanly after 2 bounded checks so idle tabs stay at 0% CPU.
+                if !useHysteresis && session.status != .running {
+                    quickProbeAttempts += 1
+                    if quickProbeAttempts >= 2 {
+                        session.turnMonitorTask = nil
+                        return
+                    }
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    continue
+                }
+
+                // Gentle exponential backoff when no scrollbar output has occurred recently.
+                if let lastScroll = session.lastScrollbarActivityAt,
+                   lastScroll.duration(to: ContinuousClock.now) < .seconds(5)
+                {
+                    intervalMs = 1_200
+                } else {
+                    intervalMs = min(5_000, UInt64(Double(intervalMs) * 1.5))
+                }
+                try? await Task.sleep(nanoseconds: intervalMs * 1_000_000)
+            }
+
+            if let session = self, session.turnMonitorGeneration == monitorGeneration {
+                session.turnMonitorTask = nil
             }
         }
     }
 
-    private func recheckScreenTailForZeroHookStatus() {
-        guard !hasExited, !isTerminating, agentKind != .shell else { return }
-        guard !hasActiveHookSignal && !hasProgressSignal else { return }
-        guard let tail = attachedSurface?.readScreenText(fromRow: activeViewportStartRow()),
-              let inferred = AgentStatusTelemetry.classifyScreenTail(tail, agentKind: agentKind)
-        else { return }
-
-        applyTelemetryStatus(
-            inferred,
-            notification: nil,
-            markUnreadWhenUnfocused: inferred == .waitingInput,
-            notifyChange: true
-        )
-        if inferred == .running {
-            startActiveTurnObserverIfNeeded()
-        }
+    private func stopZeroHookTurnMonitor() {
+        turnMonitorGeneration &+= 1
+        turnMonitorTask?.cancel()
+        turnMonitorTask = nil
     }
 
-    private func stopZeroHookTurnTracking() {
-        screenRecheckTask?.cancel()
-        screenRecheckTask = nil
-        activeTurnObserverTask?.cancel()
-        activeTurnObserverTask = nil
+    private func cancelPendingInspections() {
+        inspectionGeneration &+= 1
+        pendingInspectTask?.cancel()
+        pendingInspectTask = nil
+        stopZeroHookTurnMonitor()
     }
+
+    // MARK: - Internal Helpers
 
     @discardableResult
-    private func resetAgentStateToShell() -> Bool {
-        var changed = false
-        exitWatcher.stop()
-        stopZeroHookTurnTracking()
-        trackedAgentPID = nil
-        hasActiveHookSignal = false
-        hasProgressSignal = false
-        titleHadActiveSpinner = false
-        sessionID = nil
-        transcriptPath = nil
-
-        if agentTitle != nil {
-            agentTitle = nil
-            changed = true
-        }
-        if oscTitle != nil {
-            oscTitle = nil
-            changed = true
-        }
-        titleBeforeLastCommand = nil
-
-        if agentKind != .shell {
-            agentKind = .shell
-            changed = true
-        }
-        if status != .idle {
-            status = .idle
-            changed = true
-        }
-        if hasUnreadNotification {
-            hasUnreadNotification = false
-            changed = true
-        }
-        if latestNotification != nil {
-            latestNotification = nil
-            changed = true
-        }
-        if subagentTracker.markAllFinishedAndStopWatchers(notify: false) {
-            changed = true
-        }
-        return changed
+    private func applyTelemetry(
+        _ nextStatus: AgentStatus,
+        notification: String? = nil,
+        markUnreadWhenUnfocused: Bool,
+        notifyChange: Bool = true
+    ) -> Bool {
+        let outcome = stateMachine.applyTelemetryStatus(
+            nextStatus,
+            notification: notification,
+            markUnreadWhenUnfocused: markUnreadWhenUnfocused,
+            isTabSelected: isTabSelected,
+            isAppActive: isApplicationActive,
+            notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput
+        )
+        handleTransitionOutcome(outcome, notifyChange: notifyChange)
+        return outcome.changed
     }
 
-    private func handleWatchedAgentExit(pid: pid_t) {
-        guard !hasExited, !isTerminating else { return }
-        guard trackedAgentPID == nil || trackedAgentPID == pid else { return }
-
-        exitWatcher.stop()
-        stopZeroHookTurnTracking()
-        trackedAgentPID = nil
-        hasActiveHookSignal = false
-        hasProgressSignal = false
-        titleHadActiveSpinner = false
-        sessionID = nil
-        transcriptPath = nil
-
-        var changed = false
-        if agentTitle != nil {
-            agentTitle = nil
-            changed = true
+    private func handleTransitionOutcome(
+        _ outcome: AgentStatusTransitionOutcome,
+        notifyChange: Bool
+    ) {
+        if outcome.shouldStopZeroHookTurnTracking {
+            stopZeroHookTurnMonitor()
         }
-        if launchAgentKind == .shell && oscTitle != nil {
-            oscTitle = nil
-            changed = true
+        if outcome.shouldStartZeroHookTurnObserver {
+            startZeroHookTurnMonitor(initialDelayMs: 900, requireIdleHysteresis: true)
         }
-        titleBeforeLastCommand = nil
-        let fallbackKind: AgentKind = launchAgentKind == .shell ? .shell : launchAgentKind
-        if agentKind != fallbackKind {
-            agentKind = fallbackKind
-            changed = true
+        if outcome.shouldRequestUserAttention {
+            presenter?.sessionRequestsUserAttention(self, beep: true)
         }
-        if status != .idle {
-            status = .idle
-            changed = true
-        }
-        if hasUnreadNotification {
-            hasUnreadNotification = false
-            changed = true
-        }
-        if latestNotification != nil {
-            latestNotification = nil
-            changed = true
-        }
-        if subagentTracker.markAllFinishedAndStopWatchers(notify: false) {
-            changed = true
-        }
-
-        if changed {
+        if outcome.changed && notifyChange {
             onChange?(self)
         }
+    }
 
-        // Refresh shell CWD once after the foreground agent exits.
-        scheduleForegroundInspection(delaysMs: [80])
+    private func canAttemptTranscriptDiscoveryNow() -> Bool {
+        if forceNextTranscriptDiscovery {
+            return true
+        }
+        guard let lastMiss = lastTranscriptDiscoveryMissAt else {
+            return true
+        }
+        return Date().timeIntervalSince(lastMiss) >= Self.negativeDiscoveryCooldownSeconds
+    }
+
+    private func withSubagentNotificationsSuppressed(_ body: () -> Void) {
+        let previous = suppressSubagentChangeNotification
+        suppressSubagentChangeNotification = true
+        defer { suppressSubagentChangeNotification = previous }
+        body()
     }
 
     private func startTranscriptWatcherIfNeeded(
@@ -966,359 +1261,6 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         return sb.offset + sb.len < sb.total
     }
 
-    @discardableResult
-    private func capturePromptFromVisibleScreen() -> String? {
-        guard !hasExited, !isTerminating, let surface = attachedSurface else { return nil }
-        guard let screenTail = surface.readScreenText(fromRow: activeViewportStartRow()),
-              let promptText = Self.extractInputPrompt(fromScreenTail: screenTail, agentKind: agentKind)
-        else {
-            return nil
-        }
-
-        // On-device learning for shell commands (respecting On-device Learning & Skip Secrets).
-        if agentKind == .shell && isForegroundInteractiveShell() {
-            CompletionDatabase.shared.recordCommand(promptText)
-        }
-
-        let entry = PromptHistoryEntry(
-            text: promptText,
-            timestamp: Date(),
-            source: .terminalInput,
-            anchorRow: currentPromptAnchorRow(),
-            agentKind: agentKind
-        )
-        if mergePromptEntries([entry]) {
-            onChange?(self)
-        }
-        return promptText
-    }
-
-    // MARK: - Shell Autocomplete (Inline Suggestion, Candidate Panel, Tab Path Resolution)
-
-    private func isForegroundInteractiveShell() -> Bool {
-        guard agentKind == .shell, trackedAgentPID == nil else { return false }
-        guard let fg = terminalView.foregroundPid, fg > 1 else { return true }
-        if fg == verifiedShellPID {
-            return true
-        }
-        let procName = (ProcessInspector.inspect(pid: fg)?.processName ?? "").lowercased()
-        let shells: Set<String> = ["zsh", "-zsh", "bash", "-bash", "fish", "-fish", "sh", "-sh", "nu"]
-        let isShell = procName.isEmpty || shells.contains(procName)
-        if isShell {
-            verifiedShellPID = fg
-        }
-        return isShell
-    }
-
-    private func readCurrentShellInputLine(cursorColumn: Int? = nil) -> String? {
-        guard let surface = attachedSurface, !isScrolledIntoHistory else { return nil }
-        guard let tail = surface.readScreenText(fromRow: activeViewportStartRow()) else { return nil }
-        return ShellAutocompleteEngine.extractShellInputLine(
-            fromScreenText: tail,
-            cursorColumn: cursorColumn
-        )
-    }
-
-    private func handleAutocompleteKeyIntercept(_ event: NSEvent) -> Bool {
-        guard !hasExited, !isTerminating, isForegroundInteractiveShell() else {
-            clearAutocompleteUI()
-            return false
-        }
-        // Do not interfere while an IME (Chinese/Japanese) composition is open.
-        if terminalView.hasMarkedText() {
-            clearAutocompleteUI()
-            return false
-        }
-
-        let settings = MewtySettings.shared.values
-        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        let isUnmodified = modifiers.isDisjoint(with: [.command, .control, .option, .shift])
-        let keyCode = event.keyCode
-
-        // 1. Candidate panel navigation & acceptance when visible
-        if candidatePanel.isVisible {
-            if isUnmodified {
-                switch keyCode {
-                case 125: // Down Arrow
-                    candidatePanel.moveSelection(by: 1)
-                    return true
-                case 126: // Up Arrow
-                    candidatePanel.moveSelection(by: -1)
-                    return true
-                case 53: // Escape
-                    candidatePanel.dismiss()
-                    return true
-                case 36, 76: // Return / Enter
-                    if let selected = candidatePanel.selectedCandidate {
-                        acceptAutocompleteCandidate(selected)
-                        return true
-                    }
-                default:
-                    if matchesAcceptKey(keyCode: keyCode, setting: settings.acceptSuggestionKey),
-                       let selected = candidatePanel.selectedCandidate
-                    {
-                        acceptAutocompleteCandidate(selected)
-                        return true
-                    }
-                }
-            }
-            return false
-        }
-
-        // 2. Option + Right Arrow (`⌥→`): accept next word chunk of faded inline ghost suggestion
-        if modifiers == .option, keyCode == 124,
-           let inline = currentInlineSuggestion,
-           let suffix = inline.inlineGhostSuffix,
-           !suffix.isEmpty
-        {
-            let chunk = ShellAutocompleteEngine.nextWordChunk(of: suffix)
-            if !chunk.isEmpty {
-                clearAutocompleteUI()
-                _ = terminalView.paste(text: chunk)
-                scheduleAutocompleteRefresh(initialDelayMs: 30, retryIfUnchanged: true)
-                return true
-            }
-        }
-
-        guard isUnmodified else {
-            if modifiers.contains(.control) && (event.charactersIgnoringModifiers == "c"
-                || event.charactersIgnoringModifiers == "u"
-                || event.charactersIgnoringModifiers == "d"
-                || event.charactersIgnoringModifiers == "w"
-                || event.charactersIgnoringModifiers == "l")
-            {
-                clearAutocompleteUI()
-                lastAutocompleteInputLine = nil
-            }
-            return false
-        }
-
-        // 3. Accept visible inline ghost suggestion (`Tab`, `Right Arrow`, or either)
-        if let inline = currentInlineSuggestion,
-           matchesAcceptKey(keyCode: keyCode, setting: settings.acceptSuggestionKey)
-        {
-            acceptAutocompleteCandidate(inline)
-            return true
-        }
-
-        // 4. Otty `Tab to Resolve Paths` (pinyin / romaji / typos -> real path)
-        if keyCode == 48, settings.tabToResolvePaths {
-            let geometry = terminalView.cursorCellGeometry(surface: attachedSurface)
-            if let inputLine = readCurrentShellInputLine(cursorColumn: geometry.cursorColumn) {
-                let resolved = autocompleteEngine.resolvePathOnTab(
-                    inputLine: inputLine,
-                    workingDirectory: resolvedWorkingDirectory
-                )
-                if resolved.count == 1, let only = resolved.first {
-                    acceptAutocompleteCandidate(only)
-                    return true
-                } else if resolved.count > 1, let window = terminalView.window {
-                    terminalView.inlineSuggestionOverlay.hide()
-                    currentInlineSuggestion = nil
-                    candidatePanel.show(
-                        candidates: resolved,
-                        anchoredToScreenRect: terminalView.cursorScreenRect(),
-                        parentWindow: window,
-                        theme: ThemeManager.shared.activeTheme
-                    )
-                    return true
-                }
-            }
-        }
-
-        // 5. Explicit Candidate Panel trigger (`Escape Key` or `Tab`)
-        let triggersPanel: Bool = switch settings.candidatePanelTrigger {
-        case .escapeKey: keyCode == 53
-        case .tabKey: keyCode == 48
-        case .auto, .off: false
-        }
-        if triggersPanel,
-           let window = terminalView.window
-        {
-            let geometry = terminalView.cursorCellGeometry(surface: attachedSurface)
-            if let inputLine = readCurrentShellInputLine(cursorColumn: geometry.cursorColumn) {
-                let result = autocompleteEngine.suggest(
-                    for: inputLine,
-                    workingDirectory: resolvedWorkingDirectory,
-                    allowPhoneticPaths: settings.tabToResolvePaths
-                )
-                if !result.candidates.isEmpty {
-                    candidatePanel.show(
-                        candidates: result.candidates,
-                        anchoredToScreenRect: terminalView.cursorScreenRect(),
-                        parentWindow: window,
-                        theme: ThemeManager.shared.activeTheme
-                    )
-                    return true
-                }
-            }
-        }
-
-        return false
-    }
-
-    private func handleAutocompletePostKey(_ event: NSEvent) {
-        guard !hasExited, !isTerminating else { return }
-
-        // Handle zero-hook agent key feedback (interrupting a turn via Esc/Ctrl+C or
-        // answering a permission prompt) before bailing out of shell autocomplete.
-        if agentKind != .shell {
-            clearAutocompleteUI()
-            if hasUnreadNotification {
-                markNotificationsRead()
-            }
-            if !hasActiveHookSignal && !hasProgressSignal {
-                let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-                let isEsc = event.keyCode == 53
-                let isCtrlC = modifiers.contains(.control) && event.charactersIgnoringModifiers?.lowercased() == "c"
-                if status == .waitingInput {
-                    scheduleZeroHookScreenRecheck(delaysMs: [180, 650])
-                } else if status == .running && (isEsc || isCtrlC) {
-                    scheduleZeroHookScreenRecheck(delaysMs: [250, 850])
-                }
-            }
-            return
-        }
-
-        let settings = MewtySettings.shared.values
-        guard settings.inlineSuggestionEnabled || settings.candidatePanelTrigger == .auto || candidatePanel.isVisible else {
-            clearAutocompleteUI()
-            return
-        }
-        guard isForegroundInteractiveShell(), !terminalView.hasMarkedText() else {
-            clearAutocompleteUI()
-            return
-        }
-
-        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if modifiers.contains(.command) || modifiers.contains(.control) {
-            clearAutocompleteUI()
-            return
-        }
-
-        // Only refresh on printable characters or backspace (keyCode 51) / forward delete (117).
-        let keyCode = event.keyCode
-        let isDelete = keyCode == 51 || keyCode == 117
-        let hasPrintable = (event.characters?.unicodeScalars.contains { $0.value >= 0x20 && $0.value != 0x7F } ?? false)
-        guard isDelete || hasPrintable else {
-            if keyCode == 123 || keyCode == 124 || keyCode == 125 || keyCode == 126 || keyCode == 53 {
-                clearAutocompleteUI()
-            }
-            return
-        }
-
-        // Immediately hide the previous ghost text so it never overlaps the newly typed character
-        // during the ~20ms PTY echo round-trip.
-        terminalView.inlineSuggestionOverlay.hide()
-        currentInlineSuggestion = nil
-        scheduleAutocompleteRefresh(initialDelayMs: 20, retryIfUnchanged: true)
-    }
-
-    private func scheduleAutocompleteRefresh(initialDelayMs: UInt64, retryIfUnchanged: Bool) {
-        let previousLine = lastAutocompleteInputLine
-        autocompleteTask?.cancel()
-        autocompleteTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: initialDelayMs * 1_000_000)
-            guard !Task.isCancelled, let self, !self.hasExited, !self.isTerminating else { return }
-            let changed = self.refreshAutocompleteOverlays(comparingAgainst: previousLine)
-            if retryIfUnchanged && !changed {
-                try? await Task.sleep(nanoseconds: 65_000_000)
-                guard !Task.isCancelled, !self.hasExited, !self.isTerminating else { return }
-                _ = self.refreshAutocompleteOverlays(comparingAgainst: previousLine)
-            }
-        }
-    }
-
-    @discardableResult
-    private func refreshAutocompleteOverlays(comparingAgainst previousLine: String? = nil) -> Bool {
-        let settings = MewtySettings.shared.values
-        guard isForegroundInteractiveShell(),
-              !terminalView.hasMarkedText(),
-              !isScrolledIntoHistory
-        else {
-            lastAutocompleteInputLine = nil
-            clearAutocompleteUI()
-            return previousLine != nil
-        }
-
-        let geometry = terminalView.cursorCellGeometry(surface: attachedSurface)
-        guard let inputLine = readCurrentShellInputLine(cursorColumn: geometry.cursorColumn),
-              !inputLine.trimmingCharacters(in: .whitespaces).isEmpty
-        else {
-            lastAutocompleteInputLine = nil
-            clearAutocompleteUI()
-            return previousLine != nil
-        }
-
-        let didChange = (inputLine != previousLine)
-        lastAutocompleteInputLine = inputLine
-
-        let result = autocompleteEngine.suggest(
-            for: inputLine,
-            workingDirectory: resolvedWorkingDirectory,
-            allowPhoneticPaths: settings.tabToResolvePaths
-        )
-
-        let theme = ThemeManager.shared.activeTheme
-        if settings.inlineSuggestionEnabled,
-           let inline = result.inlineSuggestion,
-           let suffix = inline.inlineGhostSuffix,
-           !suffix.isEmpty
-        {
-            currentInlineSuggestion = inline
-            let overlayBounds = terminalView.inlineSuggestionOverlay.superview?.bounds ?? terminalView.bounds
-            terminalView.inlineSuggestionOverlay.show(
-                suffix: suffix,
-                geometry: geometry,
-                in: overlayBounds,
-                theme: theme,
-                settings: settings
-            )
-        } else {
-            currentInlineSuggestion = nil
-            terminalView.inlineSuggestionOverlay.hide()
-        }
-
-        if (candidatePanel.isVisible || settings.candidatePanelTrigger == .auto),
-           let window = terminalView.window
-        {
-            if result.candidates.isEmpty {
-                candidatePanel.dismiss()
-            } else {
-                candidatePanel.show(
-                    candidates: result.candidates,
-                    anchoredToScreenRect: terminalView.cursorScreenRect(),
-                    parentWindow: window,
-                    theme: theme
-                )
-            }
-        }
-        return didChange
-    }
-
-    private func acceptAutocompleteCandidate(_ candidate: AutocompleteCandidate) {
-        clearAutocompleteUI()
-        for _ in 0 ..< candidate.replaceBackspaces {
-            _ = terminalView.sendKey(TerminalKeyPress(.backspace))
-        }
-        if !candidate.insertText.isEmpty {
-            _ = terminalView.paste(text: candidate.insertText)
-            // If the accepted completion ends with `/` or space (e.g. directory or subcommand prefix),
-            // chain a quick follow-up ghost suggestion automatically!
-            if candidate.insertText.hasSuffix("/") || candidate.insertText.hasSuffix(" ") {
-                scheduleAutocompleteRefresh(initialDelayMs: 40, retryIfUnchanged: true)
-            }
-        }
-    }
-
-    private func matchesAcceptKey(keyCode: UInt16, setting: AcceptSuggestionKey) -> Bool {
-        switch setting {
-        case .tab: keyCode == 48
-        case .rightArrow: keyCode == 124
-        case .tabOrRightArrow: keyCode == 48 || keyCode == 124
-        }
-    }
-
     private func currentPromptAnchorRow() -> UInt? {
         guard let sb = lastScrollbar, sb.total > 0 else { return nil }
         if sb.total <= sb.len {
@@ -1328,146 +1270,22 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         return UInt(sb.total > lead ? sb.total - lead : 0)
     }
 
-    /// Merges incoming prompt entries while deduplicating live screen captures against
-    /// Hook / JSONL entries and preserving live `anchorRow` scrollback coordinates.
-    @discardableResult
-    public func mergePromptEntries(_ incoming: [PromptHistoryEntry]) -> Bool {
-        guard !incoming.isEmpty else { return false }
-        var changed = false
-
-        for entry in incoming {
-            let trimmed = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-
-            // 1. Exact ID match: upgrade metadata if richer while keeping existing anchorRow.
-            if let idx = promptHistory.firstIndex(where: { $0.id == entry.id }) {
-                var existing = promptHistory[idx]
-                if existing.anchorRow == nil, let anchor = entry.anchorRow {
-                    existing.anchorRow = anchor
-                    promptHistory[idx] = existing
-                    changed = true
-                }
-                if entry.text.count > existing.text.count {
-                    existing.text = entry.text
-                    existing.preview = entry.preview
-                    existing.source = entry.source
-                    promptHistory[idx] = existing
-                    changed = true
-                }
-                continue
-            }
-
-            // 2. Deduplicate a live `.terminalInput` capture with a `.hook` or `.transcript`
-            //    event that describes the exact same submitted prompt within a short window.
-            let recentRangeStart = max(0, promptHistory.count - 4)
-            if let matchIdx = promptHistory[recentRangeStart...].firstIndex(where: { existing in
-                let samePreview = existing.preview == entry.preview
-                    || (existing.source == .terminalInput && entry.preview.hasPrefix(existing.preview))
-                    || (entry.source == .terminalInput && existing.preview.hasPrefix(entry.preview))
-                guard samePreview else { return false }
-                let delta = abs(existing.timestamp.timeIntervalSince(entry.timestamp))
-                return delta < 20.0 || (existing.source == .transcript && entry.source == .transcript)
-            }) {
-                var existing = promptHistory[matchIdx]
-                let mergedAnchor = existing.anchorRow ?? entry.anchorRow
-                // Upgrade terminalInput -> hook/transcript when fuller text arrives.
-                if existing.source == .terminalInput && entry.source != .terminalInput {
-                    let upgraded = PromptHistoryEntry(
-                        id: entry.id,
-                        text: entry.text,
-                        preview: entry.preview,
-                        timestamp: entry.timestamp,
-                        source: entry.source,
-                        anchorRow: mergedAnchor,
-                        agentKind: entry.agentKind != .shell ? entry.agentKind : existing.agentKind
-                    )
-                    if promptHistory[matchIdx] != upgraded {
-                        promptHistory[matchIdx] = upgraded
-                        changed = true
-                    }
-                } else if existing.anchorRow == nil, let anchor = entry.anchorRow {
-                    existing.anchorRow = anchor
-                    promptHistory[matchIdx] = existing
-                    changed = true
-                }
-                continue
-            }
-
-            promptHistory.append(entry)
-            changed = true
-        }
-
-        if promptHistory.count > Self.maxPromptHistoryCount {
-            promptHistory.removeFirst(promptHistory.count - Self.maxPromptHistoryCount)
-        }
-        return changed
-    }
-
-    /// Extracts the active user input line from the tail of the visible screen immediately
-    /// before Enter is dispatched (works for Claude `❯`, Codex `›`, Pi `>`, and shell prompts).
-    public static func extractInputPrompt(fromScreenTail screenTail: String, agentKind: AgentKind) -> String? {
-        let lines = screenTail
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .split(whereSeparator: \.isNewline)
-            .map { String($0).trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-
-        guard !lines.isEmpty else { return nil }
-
-        // Scan upwards through the bottom lines (skipping bottom status bars / borders).
-        for line in lines.reversed().prefix(8) {
-            if isLikelyDecoratorOrStatusBar(line) {
-                continue
-            }
-            if let extracted = stripPromptPrefix(from: line, agentKind: agentKind) {
-                let cleaned = extracted.trimmingCharacters(in: .whitespacesAndNewlines)
-                // Ignore empty inputs or trivial single-key confirmation responses.
-                guard cleaned.count >= 2 else { return nil }
-                return cleaned
-            }
-        }
-        return nil
-    }
-
-    private static func isLikelyDecoratorOrStatusBar(_ line: String) -> Bool {
-        let stripped = line.trimmingCharacters(in: CharacterSet(charactersIn: "─━═┄┈┌┐└┘├┤┬┴┼╭╮╰╯│┃ "))
-        if stripped.isEmpty { return true }
-        let lower = line.lowercased()
-        if lower.contains("bypass permissions") || lower.contains("shift+tab") || lower.contains("esc to interrupt") {
-            return true
-        }
-        return false
-    }
-
-    private static func stripPromptPrefix(from line: String, agentKind: AgentKind) -> String? {
-        // Common TUI prompt glyphs (Claude `❯`, Codex `›`, Pi `>`, generic `»`).
-        let directPrefixes = ["❯ ", "› ", "> ", "» ", "$ ", "% "]
-        for prefix in directPrefixes where line.hasPrefix(prefix) {
-            return String(line.dropFirst(prefix.count))
-        }
-
-        // Shell prompts often have user/path/branch before `❯ `, `$ `, `% `, or `➜ `.
-        if agentKind == .shell {
-            let markers = [" ❯ ", " ➜ ", " $ ", " % "]
-            for marker in markers {
-                if let range = line.range(of: marker, options: .backwards) {
-                    return String(line[range.upperBound...])
-                }
-            }
-        }
-        return nil
-    }
-
-    private func cancelPendingInspections() {
-        pendingInspectTask?.cancel()
-        pendingInspectTask = nil
-        stopZeroHookTurnTracking()
-    }
-
     @discardableResult
     private func updateWorkingDirectory(_ path: String) -> Bool {
-        let nextProject = AgentClassifier.projectName(for: path)
-        let nextBranch = GitInfoReader.read(for: path)?.branch
+        let meta = Self.resolveDirectoryMetadata(for: path)
+        return applyWorkingDirectoryMetadata(
+            path: path,
+            projectName: meta.projectName,
+            gitBranch: meta.gitBranch
+        )
+    }
+
+    @discardableResult
+    private func applyWorkingDirectoryMetadata(
+        path: String,
+        projectName nextProject: String,
+        gitBranch nextBranch: String?
+    ) -> Bool {
         let dirChanged = workingDirectory != path
         let projectChanged = projectName != nextProject
         let branchChanged = gitBranch != nextBranch
@@ -1477,101 +1295,53 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         return dirChanged || projectChanged || branchChanged
     }
 
-    // MARK: - Helpers
-
-    public static func surfaceEnvironment(tabID: UUID, socketPath: String?) -> [String: String] {
-        let settings = MewtySettings.shared.values
-        let term = settings.termValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        var env: [String: String] = [
-            "MEWTY_TAB_ID": tabID.uuidString,
-            "TERM": term.isEmpty ? "xterm-256color" : term,
-            "COLORTERM": "truecolor",
-            "TERM_PROGRAM": "Mewty",
-        ]
-        if let socketPath, !socketPath.isEmpty {
-            env["MEWTY_SOCKET"] = socketPath
-        }
-        if let hookBin = bundledHookBinaryPath() {
-            env["MEWTY_HOOK_BIN"] = hookBin
-        }
-        let claudeDir = settings.claudeConfigDir.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !claudeDir.isEmpty {
-            env["CLAUDE_CONFIG_DIR"] = (claudeDir as NSString).expandingTildeInPath
-        }
-        let codexDir = settings.codexHomeDir.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !codexDir.isEmpty {
-            env["CODEX_HOME"] = (codexDir as NSString).expandingTildeInPath
-        }
-        if ProcessInfo.processInfo.environment["LANG"] == nil {
-            env["LANG"] = "en_US.UTF-8"
-        }
-        return env
+    /// Computes Git info ONCE and passes `gitRoot` into `AgentClassifier.projectName`
+    /// (eliminating the double 32-level `.git` walk).
+    private nonisolated static func resolveDirectoryMetadata(
+        for path: String
+    ) -> (projectName: String, gitBranch: String?) {
+        let gitInfo = GitInfoReader.read(for: path)
+        let project = AgentClassifier.projectName(for: path, gitRoot: gitInfo?.rootPath ?? "")
+        return (project, gitInfo?.branch)
     }
 
-    /// Resolves `mewty-hook` inside `Mewty.app/Contents/Helpers/mewty-hook` (or adjacent
-    /// to the executable in SwiftPM dev builds) if present.
+    private static func nonEmptyTrimmed(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty
+        else { return nil }
+        return trimmed
+    }
+
+    // MARK: - Launch Configuration Forwarding Helpers
+
+    public static func surfaceEnvironment(
+        tabID: UUID,
+        socketPath: String?,
+        settings: MewtySettingsValues = MewtySettingsValues()
+    ) -> [String: String] {
+        TerminalLaunchConfiguration.surfaceEnvironment(
+            tabID: tabID,
+            socketPath: socketPath,
+            settings: settings
+        )
+    }
+
     public static func bundledHookBinaryPath() -> String? {
-        let fm = FileManager.default
-        let bundleHelper = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/Helpers/mewty-hook")
-            .path
-        if fm.isExecutableFile(atPath: bundleHelper) {
-            return bundleHelper
-        }
-        if let execDir = Bundle.main.executableURL?.deletingLastPathComponent() {
-            let sibling = execDir.appendingPathComponent("mewty-hook").path
-            if fm.isExecutableFile(atPath: sibling) {
-                return sibling
-            }
-        }
-        return nil
+        TerminalLaunchConfiguration.bundledHookBinaryPath()
     }
 
-    /// Returns `nil` for default login shells so Ghostty `.exec` runs the user's shell
-    /// with built-in shell integration (`OSC 7` / `OSC 133` / `OSC 2`).
-    /// For direct Agent launches, wraps in an interactive login shell so user PATH
-    /// entries like `~/.local/bin` are available when launched from a GUI `.app`.
-    public static func resolvedLaunchCommand(for profile: TabLaunchProfile) -> String? {
-        let rawCustomShell = MewtySettings.shared.values.customShellPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        let customShell = rawCustomShell.isEmpty ? "" : (rawCustomShell as NSString).expandingTildeInPath
-        guard let rawCommand = profile.command?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !rawCommand.isEmpty
-        else {
-            if !customShell.isEmpty, FileManager.default.isExecutableFile(atPath: customShell) {
-                return "\(shellQuote(customShell)) -l"
-            }
-            return nil
-        }
-        let shell = (!customShell.isEmpty && FileManager.default.isExecutableFile(atPath: customShell))
-            ? customShell
-            : loginShellPath()
-        let inner = "exec \(rawCommand)"
-        return "\(shellQuote(shell)) -lic \(shellQuote(inner))"
+    public static func resolvedLaunchCommand(
+        for profile: TabLaunchProfile,
+        settings: MewtySettingsValues = MewtySettingsValues()
+    ) -> String? {
+        TerminalLaunchConfiguration.resolvedLaunchCommand(
+            profile: profile,
+            settings: settings
+        )
     }
 
     public static func loginShellPath() -> String {
-        if let pw = getpwuid(getuid()), let cShell = pw.pointee.pw_shell {
-            let path = String(cString: cShell)
-            if !path.isEmpty { return path }
-        }
-        return ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
-    }
-
-    private static func shellQuote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-
-    private static func resolveInitialDirectory(_ candidate: String?) -> String {
-        if let candidate, isUsableDirectory(candidate) {
-            return candidate
-        }
-        return NSHomeDirectory()
-    }
-
-    private static func isUsableDirectory(_ path: String) -> Bool {
-        guard !path.isEmpty, path.hasPrefix("/") else { return false }
-        var isDir: ObjCBool = false
-        return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+        TerminalLaunchConfiguration.loginShellPath()
     }
 }
 
@@ -1588,6 +1358,8 @@ extension TerminalSession: TerminalSurfaceLifecycleDelegate {
     public func terminalDidDetachSurface() {
         attachedSurface = nil
         cancelPendingInspections()
+        autocompleteController?.clearUI()
+        promptController.cancelTasks()
         exitWatcher.stop()
         subagentTracker.stop()
     }
@@ -1599,8 +1371,9 @@ extension TerminalSession: TerminalSurfaceScrollbarDelegate {
         if isScrolledIntoHistory {
             clearAutocompleteUI()
         }
-        if agentKind != .shell && status == .running && !hasActiveHookSignal && !hasProgressSignal {
-            scheduleZeroHookScreenRecheck(delaysMs: [500])
+        if agentKind != .shell && status == .running && !stateMachine.hasProgressOrHookOwnership {
+            lastScrollbarActivityAt = ContinuousClock.now
+            startZeroHookTurnMonitor(initialDelayMs: 600, requireIdleHysteresis: true)
         }
     }
 }
@@ -1608,22 +1381,27 @@ extension TerminalSession: TerminalSurfaceScrollbarDelegate {
 extension TerminalSession: TerminalSurfaceProgressReportDelegate {
     public func terminalDidReportProgress(state: TerminalProgressState, percent _: Int?) {
         guard !hasExited, !isTerminating else { return }
-        hasProgressSignal = true
-        stopZeroHookTurnTracking()
+        // Ignore OSC 9;4 in plain shell tabs (`brew`, `cargo`, etc.) so they never pollute
+        // shell status or blind zero-hook detection for agents launched later in the same tab.
+        guard agentKind != .shell else { return }
 
         if trackedAgentPID == nil {
             scheduleForegroundInspection(delaysMs: [80, 400])
+        } else if subagentTracker.watchedMainTranscriptPath == nil,
+                  transcriptPath == nil,
+                  pendingInspectTask == nil,
+                  canAttemptTranscriptDiscoveryNow()
+        {
+            scheduleForegroundInspection(delaysMs: [150])
         }
 
-        guard !hasActiveHookSignal else { return }
-        let nextStatus = AgentStatusTelemetry.status(forProgressState: state)
-        let note: String? = (state == .error) ? "Agent reported an error" : nil
-        applyTelemetryStatus(
-            nextStatus,
-            notification: note,
-            markUnreadWhenUnfocused: nextStatus == .waitingInput,
-            notifyChange: true
+        let outcome = stateMachine.applyProgressReport(
+            state: state,
+            isTabSelected: isTabSelected,
+            isAppActive: isApplicationActive,
+            notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput
         )
+        handleTransitionOutcome(outcome, notifyChange: true)
     }
 }
 
@@ -1631,81 +1409,54 @@ extension TerminalSession: TerminalSurfaceSearchDelegate {
     public func terminalDidStartSearch(needle _: String?) {}
 
     public func terminalDidUpdateSearchTotal(_ total: Int?) {
-        guard pendingSearchJumpNeedle != nil else { return }
-        guard let total else { return }
-        pendingSearchJumpNeedle = nil
-
-        if total > 0 {
-            _ = terminalView.performBindingAction("navigate_search:next")
-            let delayNs = UInt64(max(0.5, MewtySettings.shared.values.promptJumpHighlightSeconds) * 1_000_000_000)
-            clearSearchHighlightTask?.cancel()
-            clearSearchHighlightTask = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: delayNs)
-                guard !Task.isCancelled, let self, !self.hasExited else { return }
-                _ = self.terminalView.performBindingAction("end_search")
-            }
-        } else {
-            _ = terminalView.performBindingAction("end_search")
-        }
+        promptController.handleSearchTotalUpdated(
+            total,
+            in: terminalView,
+            surface: attachedSurface,
+            highlightSeconds: settings.values.promptJumpHighlightSeconds
+        )
     }
 
     public func terminalDidUpdateSearchSelected(_: Int?) {}
 
     public func terminalDidEndSearch() {
-        pendingSearchJumpNeedle = nil
+        promptController.handleSearchEnded()
     }
 }
 
 extension TerminalSession: TerminalSurfaceTitleDelegate {
     public func terminalDidChangeTitle(_ title: String) {
+        guard !hasExited, !isTerminating else { return }
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, oscTitle != trimmed else { return }
-        oscTitle = trimmed
 
-        var changed = (agentKind == .shell && MewtySettings.shared.values.allowProgramsToSetTitle)
-
-        // Trigger bounded discovery if an agent hasn't been attached to kqueue yet.
         if trackedAgentPID == nil {
             scheduleForegroundInspection(delaysMs: [120, 600])
+        } else if agentKind != .shell,
+                  subagentTracker.watchedMainTranscriptPath == nil,
+                  transcriptPath == nil,
+                  pendingInspectTask == nil,
+                  canAttemptTranscriptDiscoveryNow()
+        {
+            scheduleForegroundInspection(delaysMs: [150])
         }
 
-        // Sync live agent-returned title into both the left tab rail and the right stage header.
-        if agentKind != .shell {
-            let nextAgentTitle = AgentStatusTelemetry.sanitizedAgentTitle(trimmed, agentKind: agentKind)
-            if let nextAgentTitle, agentTitle != nextAgentTitle {
-                agentTitle = nextAgentTitle
-                changed = true
-            }
-        }
-
-        // Native OSC 0/2 title telemetry (e.g. Claude Code Braille spinner `⠋` vs ready `✳`).
-        if !hasActiveHookSignal && !hasProgressSignal && (agentKind != .shell || trackedAgentPID != nil) {
-            let signal = AgentStatusTelemetry.classifyTitle(trimmed, previouslyHadSpinner: titleHadActiveSpinner)
-            titleHadActiveSpinner = signal.hasActiveSpinner
-            if let nextStatus = signal.status {
-                if applyTelemetryStatus(
-                    nextStatus,
-                    notification: nil,
-                    markUnreadWhenUnfocused: nextStatus == .waitingInput,
-                    notifyChange: false
-                ) {
-                    changed = true
-                }
-                if nextStatus == .running && !signal.hasActiveSpinner {
-                    startActiveTurnObserverIfNeeded()
-                }
-            }
-        }
-
-        if changed {
-            onChange?(self)
-        }
+        let outcome = stateMachine.applyTitle(
+            trimmed,
+            allowShellProgramsToSetTitle: settings.values.allowProgramsToSetTitle,
+            hasTrackedAgent: trackedAgentPID != nil,
+            isTabSelected: isTabSelected,
+            isAppActive: isApplicationActive,
+            notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput
+        )
+        handleTransitionOutcome(outcome, notifyChange: true)
     }
 }
 
 extension TerminalSession: TerminalSurfacePwdDelegate {
     public func terminalDidChangeWorkingDirectory(_ path: String) {
-        guard Self.isUsableDirectory(path) else { return }
+        guard !hasExited, !isTerminating else { return }
+        guard TerminalLaunchConfiguration.isUsableDirectory(path) else { return }
         reportedWorkingDirectory = path
         if updateWorkingDirectory(path) {
             onChange?(self)
@@ -1718,58 +1469,44 @@ extension TerminalSession: TerminalSurfacePwdDelegate {
 
 extension TerminalSession: TerminalSurfaceCommandFinishedDelegate {
     public func terminalDidFinishCommand(exitCode _: Int?, durationNanos _: UInt64) {
-        verifiedShellPID = 0
-        lastAutocompleteInputLine = nil
+        autocompleteController?.resetShellVerification()
         clearAutocompleteUI()
-        // Shell prompt returned after a command finished: inspect once to ensure any exited
-        // agent cleanly returns to `.shell` / `.idle` even if a Hook skipped SessionEnd.
-        pendingInspectTask?.cancel()
-        pendingInspectTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 40_000_000)
-            guard !Task.isCancelled, let self, !self.hasExited, !self.isTerminating else { return }
-            self.inspectForegroundNow(triggeredByCommandFinished: true)
-        }
+        // Preserve `pendingCommandFinishedReset` across coalesced reschedules so a title
+        // change arriving within 40ms never drops the command-finished agent reset.
+        pendingCommandFinishedReset = true
+        scheduleForegroundInspection(delaysMs: [40])
     }
 }
 
 extension TerminalSession: TerminalSurfaceCloseDelegate {
     public func terminalDidClose(processAlive _: Bool) {
         guard !isTerminating else { return }
-        isTerminating = true
-        hasExited = true
-        cancelPendingInspections()
-        exitWatcher.stop()
-        subagentTracker.stop()
-        attachedSurface = nil
-        onExited?(self)
+        let exitedHandler = onExited
+        cleanupResources()
+        exitedHandler?(self)
     }
 }
 
 extension TerminalSession: TerminalSurfaceBellDelegate {
     public func terminalDidRingBell() {
-        NSSound.beep()
-        if !(NSApp?.isActive ?? false) {
-            NSApp?.requestUserAttention(.informationalRequest)
-        }
+        presenter?.sessionRequestsUserAttention(self, beep: true)
 
-        guard !hasExited, !isTerminating, !hasActiveHookSignal, agentKind != .shell else { return }
+        guard !hasExited, !isTerminating, !stateMachine.hasHookOwnership, agentKind != .shell else { return }
         if let tail = attachedSurface?.readScreenText(fromRow: activeViewportStartRow()),
            let inferred = AgentStatusTelemetry.classifyScreenTail(tail, agentKind: agentKind)
         {
             if inferred == .waitingInput || inferred == .idle {
-                applyTelemetryStatus(
+                applyTelemetry(
                     inferred,
                     notification: inferred == .waitingInput ? "Waiting for input" : nil,
-                    markUnreadWhenUnfocused: true,
-                    notifyChange: true
+                    markUnreadWhenUnfocused: true
                 )
             }
         } else if status == .running {
-            applyTelemetryStatus(
+            applyTelemetry(
                 .waitingInput,
                 notification: "Attention requested",
-                markUnreadWhenUnfocused: true,
-                notifyChange: true
+                markUnreadWhenUnfocused: true
             )
         }
     }
@@ -1788,86 +1525,36 @@ extension TerminalSession: TerminalSurfaceDesktopNotificationDelegate {
             scheduleForegroundInspection(delaysMs: [80])
         }
 
-        if !hasActiveHookSignal && (agentKind != .shell || trackedAgentPID != nil) {
-            let inferred = AgentStatusTelemetry.classifyNotification(title: title, body: body)
-            applyTelemetryStatus(
-                inferred,
-                notification: summary,
-                markUnreadWhenUnfocused: true,
-                notifyChange: true
-            )
-            return
-        }
-
-        latestNotification = summary
-        if !isTabSelected || !(NSApp?.isActive ?? false) {
-            hasUnreadNotification = true
-        }
-        onChange?(self)
+        let outcome = stateMachine.applyDesktopNotification(
+            title: title,
+            body: body,
+            summary: summary,
+            hasTrackedAgent: trackedAgentPID != nil,
+            isTabSelected: isTabSelected,
+            isAppActive: isApplicationActive,
+            notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput
+        )
+        handleTransitionOutcome(outcome, notifyChange: true)
     }
 }
 
 extension TerminalSession: TerminalSurfaceClipboardConfirmationDelegate {
     public func terminalDidRequestClipboardConfirmation(_ request: TerminalClipboardConfirmationRequest) {
-        guard !hasExited, !isTerminating else {
+        guard !hasExited, !isTerminating, let presenter else {
             request.respond(allow: false)
             return
         }
-
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-
-        let contents = request.contents
-        let lines = contents.replacingOccurrences(of: "\r\n", with: "\n")
-            .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
-        let lineCount = max(1, lines.count)
-
-        switch request.kind {
-        case .paste:
-            alert.messageText = "Paste Protected Text?"
-            alert.informativeText = "This clipboard payload contains \(lineCount) \(lineCount == 1 ? "line" : "lines") (\(contents.count) characters) and may execute commands immediately."
-            alert.addButton(withTitle: "Paste")
-            alert.addButton(withTitle: "Cancel")
-        case .osc52Read:
-            alert.messageText = "Allow Terminal to Read Clipboard?"
-            alert.informativeText = "A program inside this terminal requested read access to your macOS clipboard."
-            alert.addButton(withTitle: "Allow")
-            alert.addButton(withTitle: "Deny")
-        case .osc52Write:
-            alert.messageText = "Allow Terminal to Write Clipboard?"
-            alert.informativeText = "A program inside this terminal wants to copy \(contents.count) characters to your clipboard."
-            alert.addButton(withTitle: "Allow")
-            alert.addButton(withTitle: "Deny")
-        }
-
-        if !contents.isEmpty {
-            let previewLines = lines.prefix(6).map(String.init).joined(separator: "\n")
-            let clipped = previewLines.count > 320
-                ? String(previewLines.prefix(320)) + "…"
-                : (lines.count > 6 ? previewLines + "\n…" : previewLines)
-            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 340, height: 84))
-            scroll.hasVerticalScroller = true
-            scroll.borderType = .bezelBorder
-            let textView = NSTextView(frame: scroll.bounds)
-            textView.isEditable = false
-            textView.isSelectable = true
-            textView.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
-            textView.string = clipped
-            scroll.documentView = textView
-            alert.accessoryView = scroll
-        }
-
-        let allowed = (alert.runModal() == .alertFirstButtonReturn)
-        request.respond(allow: allowed)
+        presenter.session(self, requestClipboardConfirmation: request)
     }
 }
 
 extension TerminalSession: TerminalSurfaceOpenURLDelegate {
     public func terminalDidRequestOpenURL(_ url: String, kind _: TerminalOpenURLKind) {
-        guard let target = URL(string: url),
+        guard !hasExited, !isTerminating,
+              let target = URL(string: url),
               let scheme = target.scheme?.lowercased(),
               scheme == "http" || scheme == "https" || scheme == "mailto"
         else { return }
-        NSWorkspace.shared.open(target)
+        presenter?.session(self, openExternalURL: target)
     }
 }

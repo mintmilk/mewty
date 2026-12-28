@@ -8,6 +8,15 @@ public enum AgentKind: String, CaseIterable, Equatable, Sendable {
     case pi
     case agy
 
+    /// Canonical list of supported coding agents (excluding plain `.shell`).
+    public static let codingAgents: [AgentKind] = [.claude, .codex, .pi, .agy]
+
+    /// Returns `codingAgents` with `defaultFirst` moved to the front when it is a coding agent.
+    public static func orderedCodingAgents(defaultFirst: AgentKind) -> [AgentKind] {
+        guard codingAgents.contains(defaultFirst) else { return codingAgents }
+        return [defaultFirst] + codingAgents.filter { $0 != defaultFirst }
+    }
+
     public var cliName: String? {
         switch self {
         case .shell: nil
@@ -29,7 +38,7 @@ public enum AgentKind: String, CaseIterable, Equatable, Sendable {
     }
 }
 
-/// Three-state indicator matching Otty minimal aesthetics:
+/// Three-state indicator matching Mewty's minimal aesthetics:
 /// idle (dim), running (active green), waitingInput (warm amber).
 public enum AgentStatus: String, Equatable, Sendable {
     case idle
@@ -74,26 +83,86 @@ public struct PromptHistoryEntry: Identifiable, Equatable, Sendable {
     }
 
     public static func makePreview(from raw: String, maxLength: Int = 140) -> String {
-        let collapsed = raw
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard collapsed.count > maxLength else { return collapsed }
-        return String(collapsed.prefix(maxLength - 1)) + "…"
+        StringSanitizers.collapseWhitespace(raw, maxLength: maxLength)
     }
 
     /// Clean single-line needle suited for Ghostty's native `search:` binding action.
     public var searchNeedle: String {
-        let firstLine = text
+        searchNeedles.first ?? ""
+    }
+
+    /// Ordered fallback search needles capped by terminal display column width (accounting for
+    /// 2-cell CJK/Emoji glyphs) so prompts wrapped inside narrow panes or boxed TUI bubbles still
+    /// match reliably via Ghostty's scrollback search.
+    public var searchNeedles: [String] {
+        let cleanedText = StringSanitizers.stripTerminalControlSequences(text)
             .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\t", with: " ")
+
+        let lines = cleanedText
             .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .first { !$0.isEmpty } ?? preview
-        return String(firstLine.prefix(72))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        let primaryLine = lines.first ?? preview
+        guard !primaryLine.isEmpty else { return [] }
+
+        let collapsedLine = primaryLine
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+
+        var candidates: [String] = []
+        func appendUnique(_ value: String) {
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !candidates.contains(trimmed) else { return }
+            candidates.append(trimmed)
+        }
+
+        // Start with the longest prefix that comfortably fits on one terminal row (~48 cols =
+        // ~24 CJK chars or ~48 ASCII chars), then fall back to narrower widths for boxed/narrow TUIs.
+        for columnBudget in [48, 26, 14] {
+            appendUnique(Self.prefixFittingColumns(primaryLine, maxColumns: columnBudget))
+            if collapsedLine != primaryLine {
+                appendUnique(Self.prefixFittingColumns(collapsedLine, maxColumns: columnBudget))
+            }
+        }
+        return candidates
+    }
+
+    private static func prefixFittingColumns(_ text: String, maxColumns: Int) -> String {
+        guard maxColumns > 0 else { return "" }
+        var usedColumns = 0
+        var endIndex = text.startIndex
+        var truncated = false
+
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            let ch = text[idx]
+            let width = max(0, ShellScreenLineExtractor.displayColumnWidth(of: String(ch)))
+            if usedColumns + width > maxColumns, endIndex > text.startIndex {
+                truncated = true
+                break
+            }
+            usedColumns += width
+            idx = text.index(after: idx)
+            endIndex = idx
+        }
+
+        var result = String(text[..<endIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
+        // Avoid cutting an ASCII word in half when truncating (keeps match clean and natural).
+        if truncated,
+           endIndex < text.endIndex,
+           let lastChar = result.last, lastChar.isASCII && (lastChar.isLetter || lastChar.isNumber),
+           text[endIndex].isASCII && (text[endIndex].isLetter || text[endIndex].isNumber),
+           let lastSpace = result.lastIndex(of: " ")
+        {
+            let trimmedWord = String(result[..<lastSpace]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if ShellScreenLineExtractor.displayColumnWidth(of: trimmedWord) >= max(8, maxColumns / 2) {
+                result = trimmedWord
+            }
+        }
+        return result
     }
 }
 
@@ -145,6 +214,10 @@ public struct SubagentNode: Identifiable, Equatable, Sendable {
         !isFinished && (status == .running || status == .waitingInput)
     }
 
+    public var isWaitingInput: Bool {
+        !isFinished && status == .waitingInput
+    }
+
     /// Concise detail string shown alongside the subagent's name in the compact left rail.
     public var displayDetail: String? {
         if status == .waitingInput, let activity, !activity.isEmpty {
@@ -175,15 +248,25 @@ public struct SubagentTreeItem: Equatable, Sendable {
 
 public extension Array where Element == SubagentNode {
     /// Produces a stable depth-first flattened tree preserving chronological creation order
-    /// within each parent level and guarding against cycles or dangling parent references.
+    /// within each parent level, safely deduplicating duplicate IDs and recovering multi-node
+    /// parent cycles so no node is ever crashed on or silently dropped.
     func flattenedTreeItems(maxDepth: Int = 3) -> [SubagentTreeItem] {
         guard !isEmpty else { return [] }
-        let byID = Dictionary(uniqueKeysWithValues: map { ($0.id, $0) })
-        var childrenByParent: [String?: [SubagentNode]] = [:]
+        let safeMaxDepth = Swift.max(0, maxDepth)
 
+        // Deduplicate by ID without crashing (later entry wins if duplicate IDs appear).
+        var uniqueByID: [String: SubagentNode] = [:]
+        uniqueByID.reserveCapacity(count)
         for node in self {
+            uniqueByID[node.id] = node
+        }
+        let validIDs = Set(uniqueByID.keys)
+        let uniqueNodes = Array(uniqueByID.values)
+
+        var childrenByParent: [String?: [SubagentNode]] = [:]
+        for node in uniqueNodes {
             let effectiveParent: String?
-            if let pid = node.parentID, pid != node.id, byID[pid] != nil {
+            if let pid = node.parentID, pid != node.id, validIDs.contains(pid) {
                 effectiveParent = pid
             } else {
                 effectiveParent = nil
@@ -191,24 +274,70 @@ public extension Array where Element == SubagentNode {
             childrenByParent[effectiveParent, default: []].append(node)
         }
 
+        let sortOrder: (SubagentNode, SubagentNode) -> Bool = { lhs, rhs in
+            if lhs.startedAt != rhs.startedAt { return lhs.startedAt < rhs.startedAt }
+            return lhs.id < rhs.id
+        }
+
         var result: [SubagentTreeItem] = []
+        result.reserveCapacity(uniqueNodes.count)
         var visited = Set<String>()
+        var lastTopLevelResultIndex: Int?
 
         func walk(parentID: String?, depth: Int) {
-            let siblings = (childrenByParent[parentID] ?? []).sorted { lhs, rhs in
-                if lhs.startedAt != rhs.startedAt { return lhs.startedAt < rhs.startedAt }
-                return lhs.id < rhs.id
-            }
+            let siblings = (childrenByParent[parentID] ?? [])
+                .filter { !visited.contains($0.id) }
+                .sorted(by: sortOrder)
             for (index, child) in siblings.enumerated() {
                 guard visited.insert(child.id).inserted else { continue }
-                let clampedDepth = Swift.min(depth, maxDepth)
+                let clampedDepth = Swift.min(depth, safeMaxDepth)
                 let isLast = (index == siblings.count - 1)
+                if depth == 0 {
+                    lastTopLevelResultIndex = result.count
+                }
                 result.append(SubagentTreeItem(node: child, depth: clampedDepth, isLastSibling: isLast))
                 walk(parentID: child.id, depth: depth + 1)
             }
         }
 
         walk(parentID: nil, depth: 0)
+
+        // Recover any remaining unvisited nodes (e.g. multi-node parent cycles A <-> B)
+        // by breaking each cycle component at its chronologically earliest node at depth 0.
+        if visited.count < uniqueNodes.count {
+            let remaining = uniqueNodes
+                .filter { !visited.contains($0.id) }
+                .sorted(by: sortOrder)
+
+            var cycleRootIndices: [Int] = []
+            for node in remaining {
+                guard visited.insert(node.id).inserted else { continue }
+                let itemIndex = result.count
+                cycleRootIndices.append(itemIndex)
+                result.append(SubagentTreeItem(node: node, depth: 0, isLastSibling: false))
+                walk(parentID: node.id, depth: 1)
+            }
+
+            if !cycleRootIndices.isEmpty {
+                if let prevLastTop = lastTopLevelResultIndex {
+                    let prev = result[prevLastTop]
+                    result[prevLastTop] = SubagentTreeItem(
+                        node: prev.node,
+                        depth: prev.depth,
+                        isLastSibling: false
+                    )
+                }
+                if let finalCycleRoot = cycleRootIndices.last {
+                    let last = result[finalCycleRoot]
+                    result[finalCycleRoot] = SubagentTreeItem(
+                        node: last.node,
+                        depth: last.depth,
+                        isLastSibling: true
+                    )
+                }
+            }
+        }
+
         return result
     }
 }
@@ -250,7 +379,7 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
     public let agentKind: AgentKind
     public let status: AgentStatus
     public let ttyName: String?
-    public let foregroundPid: pid_t?
+    public let foregroundPID: pid_t?
     public let trackedAgentPID: pid_t?
     public let sessionID: String?
     public let transcriptPath: String?
@@ -259,7 +388,23 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
     public let hasUnreadNotification: Bool
     public let subagents: [SubagentNode]
     public let isSubagentTreeExpanded: Bool
+    public let selectedSubagentID: String?
     public let isActive: Bool
+
+    /// Backwards-compatible alias for `foregroundPID`.
+    public var foregroundPid: pid_t? { foregroundPID }
+
+    /// Whether this tab currently requires user attention (waiting input, unread alert, or waiting subagent).
+    public var needsAttention: Bool {
+        status == .waitingInput
+            || hasUnreadNotification
+            || subagents.contains(where: \.isWaitingInput)
+    }
+
+    /// Whether this tab or any of its subagents is actively running.
+    public var isRunningOrActive: Bool {
+        status == .running || subagents.contains(where: \.isActive)
+    }
 
     public init(
         id: UUID,
@@ -270,7 +415,7 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
         agentKind: AgentKind,
         status: AgentStatus,
         ttyName: String? = nil,
-        foregroundPid: pid_t? = nil,
+        foregroundPID: pid_t? = nil,
         trackedAgentPID: pid_t? = nil,
         sessionID: String? = nil,
         transcriptPath: String? = nil,
@@ -279,6 +424,7 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
         hasUnreadNotification: Bool = false,
         subagents: [SubagentNode],
         isSubagentTreeExpanded: Bool,
+        selectedSubagentID: String? = nil,
         isActive: Bool
     ) {
         self.id = id
@@ -289,7 +435,7 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
         self.agentKind = agentKind
         self.status = status
         self.ttyName = ttyName
-        self.foregroundPid = foregroundPid
+        self.foregroundPID = foregroundPID
         self.trackedAgentPID = trackedAgentPID
         self.sessionID = sessionID
         self.transcriptPath = transcriptPath
@@ -298,6 +444,66 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
         self.hasUnreadNotification = hasUnreadNotification
         self.subagents = subagents
         self.isSubagentTreeExpanded = isSubagentTreeExpanded
+        self.selectedSubagentID = selectedSubagentID
         self.isActive = isActive
+    }
+}
+
+/// Abstraction over a tab session so `TabStore` can be unit-tested without spawning real PTYs.
+@MainActor
+public protocol TabSessionProviding: AnyObject, Identifiable where ID == UUID {
+    var id: UUID { get }
+    var workingDirectory: String { get }
+    var resolvedWorkingDirectory: String { get }
+    var projectName: String { get }
+    var gitBranch: String? { get }
+    var agentKind: AgentKind { get }
+    var status: AgentStatus { get }
+    var displayTitle: String { get }
+    var ttyName: String? { get }
+    var foregroundPID: pid_t? { get }
+    var foregroundPid: pid_t? { get }
+    var trackedAgentPID: pid_t? { get }
+    var sessionID: String? { get }
+    var transcriptPath: String? { get }
+    var isResumingSession: Bool { get }
+    var promptHistory: [PromptHistoryEntry] { get }
+    var latestNotification: String? { get }
+    var hasUnreadNotification: Bool { get }
+    var isTabSelected: Bool { get set }
+    var subagents: [SubagentNode] { get }
+    var isSubagentTreeExpanded: Bool { get set }
+    var hasExited: Bool { get }
+    var onChange: ((any TabSessionProviding) -> Void)? { get set }
+    var onExited: ((any TabSessionProviding) -> Void)? { get set }
+
+    func applyHookEvent(_ event: HookEvent)
+    func markNotificationsRead()
+    func markNotificationsRead(notify: Bool)
+    func setSubagentTreeExpanded(_ expanded: Bool, notify: Bool)
+    @discardableResult
+    func jumpToPrompt(id: String) -> Bool
+    @discardableResult
+    func jumpToSubagent(id: String) -> Bool
+    func currentProcessTree() -> [ProcessDescriptor]
+    func terminate()
+}
+
+public extension TabSessionProviding {
+    var foregroundPID: pid_t? { foregroundPid }
+    var foregroundPid: pid_t? { foregroundPID }
+    var isResumingSession: Bool { false }
+
+    func markNotificationsRead(notify _: Bool) {
+        markNotificationsRead()
+    }
+
+    func setSubagentTreeExpanded(_ expanded: Bool, notify _: Bool) {
+        isSubagentTreeExpanded = expanded
+    }
+
+    @discardableResult
+    func jumpToSubagent(id _: String) -> Bool {
+        false
     }
 }

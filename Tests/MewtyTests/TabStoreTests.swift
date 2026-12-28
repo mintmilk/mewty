@@ -268,12 +268,33 @@ struct TabStoreTests {
         #expect(store.shouldConfirmClosing(session: agentTab, ignoreIdleAgents: true) == true)
         #expect(store.shouldConfirmClosing(session: agentTab, ignoreIdleAgents: false) == true)
 
-        // Idle agent prompts only when ignoreIdleAgents is false
+        // Waiting-for-input agent always prompts regardless of ignoreIdleAgents
+        agentTab.status = .waitingInput
+        #expect(store.shouldConfirmClosing(session: agentTab, ignoreIdleAgents: true) == true)
+        #expect(store.shouldConfirmClosing(session: agentTab, ignoreIdleAgents: false) == true)
+
+        // Idle agent with an active subagent always prompts regardless of ignoreIdleAgents
         agentTab.status = .idle
+        agentTab.subagents = [SubagentNode(id: "sub-1", name: "Explore", status: .running)]
+        #expect(store.shouldConfirmClosing(session: agentTab, ignoreIdleAgents: true) == true)
+        #expect(store.shouldConfirmClosing(session: agentTab, ignoreIdleAgents: false) == true)
+
+        // Idle agent with only finished subagents prompts only when ignoreIdleAgents is false
+        agentTab.subagents = [SubagentNode(id: "sub-1", name: "Explore", status: .idle, isFinished: true)]
         #expect(store.shouldConfirmClosing(session: agentTab, ignoreIdleAgents: true) == false)
         #expect(store.shouldConfirmClosing(session: agentTab, ignoreIdleAgents: false) == true)
         #expect(store.hasActiveRunningSessions(ignoreIdleAgents: true) == false)
         #expect(store.hasActiveRunningSessions(ignoreIdleAgents: false) == true)
+
+        // Already-exited agent never prompts
+        agentTab.hasExited = true
+        #expect(store.shouldConfirmClosing(session: agentTab, ignoreIdleAgents: false) == false)
+        agentTab.hasExited = false
+
+        // Safe defaults & v1 -> v2 migration for close confirmation
+        let defaults = MewtySettingsValues()
+        #expect(defaults.confirmBeforeClosingActiveTabs == true)
+        #expect(defaults.ignoreIdleAgentsOnClose == false)
 
         // Syncs isTabSelected cleanly across tabs
         #expect(agentTab.isTabSelected == true)
@@ -281,5 +302,46 @@ struct TabStoreTests {
         store.selectTab(id: shellTab.id)
         #expect(shellTab.isTabSelected == true)
         #expect(agentTab.isTabSelected == false)
+    }
+
+    @Test("MewtySettings migrates legacy v1 close defaults to safe v2 defaults while preserving explicit v2 opt-out")
+    func migratesLegacyCloseDefaultsSafely() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mewty-close-migration-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // 1. Legacy v1 settings file with old defaults -> migrates once to safe v2 defaults
+        let v1URL = tempDir.appendingPathComponent("v1.json")
+        let v1JSON = #"{"confirmBeforeClosingActiveTabs":false,"ignoreIdleAgentsOnClose":true}"#
+        try v1JSON.write(to: v1URL, atomically: true, encoding: .utf8)
+
+        let migrated = MewtySettings(configFileURL: v1URL)
+        #expect(migrated.values.settingsSchemaVersion == MewtySettingsValues.currentSchemaVersion)
+        #expect(migrated.values.confirmBeforeClosingActiveTabs == true)
+        #expect(migrated.values.ignoreIdleAgentsOnClose == false)
+
+        // 2. Explicit user opt-out on v2 stays false across reload
+        migrated.update {
+            $0.confirmBeforeClosingActiveTabs = false
+            $0.ignoreIdleAgentsOnClose = true
+        }
+        let reloaded = MewtySettings(configFileURL: v1URL)
+        #expect(reloaded.values.confirmBeforeClosingActiveTabs == false)
+        #expect(reloaded.values.ignoreIdleAgentsOnClose == true)
+
+        // 3. Close confirmation messages reflect agent status and multi-tab count clearly.
+        let store = TabStore { FakeTabSession(profile: $0) }
+        let claude = store.createTab(profile: .agent(.claude, workingDirectory: "/repo-a")) as! FakeTabSession
+        claude.displayTitle = "repo-a · claude"
+        claude.status = .waitingInput
+        #expect(MainWindowController.closeConfirmationMessage(for: [claude]).contains("waiting for your input"))
+
+        let codex = store.createTab(profile: .agent(.codex, workingDirectory: "/repo-b")) as! FakeTabSession
+        codex.displayTitle = "repo-b · codex"
+        let multiMsg = MainWindowController.closeConfirmationMessage(for: [claude, codex])
+        #expect(multiMsg.contains("2 tabs"))
+        #expect(multiMsg.contains("repo-a · claude"))
+        #expect(multiMsg.contains("repo-b · codex"))
     }
 }
