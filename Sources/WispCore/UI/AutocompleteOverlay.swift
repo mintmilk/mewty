@@ -14,9 +14,13 @@ public struct CursorCellGeometry: Equatable, Sendable {
     /// `nil` falls back to CoreText font-metric baseline centering inside `overlayRect.height`.
     public let baselineFromCellBottom: CGFloat?
 
-    public init(overlayRect: NSRect, baselineFromCellBottom: CGFloat?) {
+    /// 0-based terminal column index of the cursor on its current row (when measurable from Ghostty).
+    public let cursorColumn: Int?
+
+    public init(overlayRect: NSRect, baselineFromCellBottom: CGFloat?, cursorColumn: Int? = nil) {
         self.overlayRect = overlayRect
         self.baselineFromCellBottom = baselineFromCellBottom
+        self.cursorColumn = cursorColumn
     }
 }
 

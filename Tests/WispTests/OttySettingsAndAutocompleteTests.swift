@@ -107,27 +107,58 @@ struct OttySettingsAndAutocompleteTests {
         #expect(db.snapshot.learnedCommands.contains { $0.command == "git status -sb" && $0.count == 2 })
         #expect(!db.snapshot.learnedCommands.contains { $0.command.contains("sk-proj-") })
 
-        // Autocomplete engine suggests inline suffix from learned history, PATH, and built-in subcommands
+        // Single-word dynamic autocomplete: only completes ONE token at a time, adapting to input!
         let engine = ShellAutocompleteEngine(database: db)
-        let gitResult = engine.suggest(for: "git st", workingDirectory: tempDir.path, allowPhoneticPaths: true)
-        #expect(gitResult.inlineSuggestion?.inlineGhostSuffix == "atus -sb")
 
+        // 1st token completes only one word (`sw` -> `ift`, NOT `ift test --filter Otty`)
+        let firstWord = engine.suggest(for: "sw", workingDirectory: tempDir.path, allowPhoneticPaths: false)
+        #expect(firstWord.inlineSuggestion?.inlineGhostSuffix == "ift")
+        #expect(firstWord.candidates.first?.title == "swift")
+
+        // 2nd token completes only one word (`git st` -> `atus`, NOT `atus -sb`)
+        let gitResult = engine.suggest(for: "git st", workingDirectory: tempDir.path, allowPhoneticPaths: true)
+        #expect(gitResult.inlineSuggestion?.inlineGhostSuffix == "atus")
+        #expect(gitResult.candidates.first?.title == "status")
+
+        // Dynamically adapts to subsequent tokens (`git status -` -> `sb`, `swift test --f` -> `ilter`)
+        let gitFlag = engine.suggest(for: "git status -", workingDirectory: tempDir.path, allowPhoneticPaths: false)
+        #expect(gitFlag.inlineSuggestion?.inlineGhostSuffix == "sb")
+
+        let swiftFlag = engine.suggest(for: "swift test --f", workingDirectory: tempDir.path, allowPhoneticPaths: false)
+        #expect(swiftFlag.inlineSuggestion?.inlineGhostSuffix == "ilter")
+
+        // Multi-level built-in single-word subcommands (`docker com` -> `pose`, `docker compose u` -> `p`)
+        let dockerSub = engine.suggest(for: "docker com", workingDirectory: tempDir.path, allowPhoneticPaths: false)
+        #expect(dockerSub.inlineSuggestion?.inlineGhostSuffix == "pose")
+        let dockerUp = engine.suggest(for: "docker compose u", workingDirectory: tempDir.path, allowPhoneticPaths: false)
+        #expect(dockerUp.inlineSuggestion?.inlineGhostSuffix == "p")
+
+        // Path command dynamically prioritizes real CWD entries one path segment at a time
+        let subFolder = tempDir.appendingPathComponent("Sources/WispCore", isDirectory: true)
+        try FileManager.default.createDirectory(at: subFolder, withIntermediateDirectories: true)
+        let cdResult = engine.suggest(for: "cd Sou", workingDirectory: tempDir.path, allowPhoneticPaths: false)
+        #expect(cdResult.inlineSuggestion?.inlineGhostSuffix == "rces/")
+        let cdNested = engine.suggest(for: "cd Sources/Wi", workingDirectory: tempDir.path, allowPhoneticPaths: false)
+        #expect(cdNested.inlineSuggestion?.inlineGhostSuffix == "spCore/")
+
+        // PATH binary completion
         let pathResult = engine.suggest(for: "wisp-cus", workingDirectory: tempDir.path, allowPhoneticPaths: true)
         #expect(pathResult.inlineSuggestion?.inlineGhostSuffix == "tom-cli")
-
-        let dockerResult = engine.suggest(for: "docker com", workingDirectory: tempDir.path, allowPhoneticPaths: false)
-        #expect(dockerResult.inlineSuggestion?.inlineGhostSuffix == "pose up -d")
 
         // Word-by-word acceptance chunks for Option+Right Arrow
         #expect(ShellAutocompleteEngine.nextWordChunk(of: "status --short --branch") == "status ")
         #expect(ShellAutocompleteEngine.nextWordChunk(of: "Sources/WispCore/UI") == "Sources/")
         #expect(ShellAutocompleteEngine.nextWordChunk(of: " --release") == " --release")
 
-        // Shell input line extraction works across macOS default zsh, Starship, RPROMPT, and redirects
+        // Shell input line extraction: default zsh, Starship, RPROMPT, redirects, trailing space via cursorColumn, and mid-line suppression
         #expect(ShellAutocompleteEngine.extractShellInputLine(fromScreenText: "user@mac ~/Wisp ❯ git st") == "git st")
         #expect(ShellAutocompleteEngine.extractShellInputLine(fromScreenText: "Last login: Mon\n(base) linyi@MacBook ~ % git st") == "git st")
         #expect(ShellAutocompleteEngine.extractShellInputLine(fromScreenText: "~/Wisp ❯ swift bu          14:22:05") == "swift bu")
         #expect(ShellAutocompleteEngine.extractShellInputLine(fromScreenText: "(base) linyi@MacBook ~ % echo hello > out.txt") == "echo hello > out.txt")
+        // Ghostty trims trailing blank cells: cursorColumn = lineLen + 1 restores trailing space (`git `)
+        #expect(ShellAutocompleteEngine.extractShellInputLine(fromScreenText: "mac ~ % git", cursorColumn: 12) == "git ")
+        // Mid-line cursor (cursorColumn < lineLen) suppresses ghost text
+        #expect(ShellAutocompleteEngine.extractShellInputLine(fromScreenText: "mac ~ % git status", cursorColumn: 11) == nil)
     }
 
     @Test("WispSettings persists to JSON, resets cleanly, and GhosttyRuntime accepts all overrides")

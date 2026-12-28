@@ -94,6 +94,7 @@ public final class WispTerminalView: AppTerminalView {
         var overlayRect = targetView.convert(windowRect, from: nil)
 
         var exactBaselineFromCellBottom: CGFloat?
+        var resolvedCursorColumn: Int?
 
         if let surface,
            let c0 = surface.readCells(0 ... 0, columns: 2, viewport: true),
@@ -115,6 +116,7 @@ public final class WispTerminalView: AppTerminalView {
             // to the exact column cell left edge using Ghostty's live `firstBaseline.x` grid.
             if cellWidth > 3 {
                 let col = max(0, floor((localRect.minX - c0.firstBaseline.x + 0.001) / cellWidth))
+                resolvedCursorColumn = Int(col)
                 let exactLocalX = c0.firstBaseline.x + col * cellWidth
                 let deltaX = exactLocalX - localRect.minX
                 overlayRect.origin.x += deltaX
@@ -143,7 +145,8 @@ public final class WispTerminalView: AppTerminalView {
 
         return CursorCellGeometry(
             overlayRect: overlayRect,
-            baselineFromCellBottom: exactBaselineFromCellBottom
+            baselineFromCellBottom: exactBaselineFromCellBottom,
+            cursorColumn: resolvedCursorColumn
         )
     }
 

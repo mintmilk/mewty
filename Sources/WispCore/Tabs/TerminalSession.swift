@@ -599,10 +599,13 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         return isShell
     }
 
-    private func readCurrentShellInputLine() -> String? {
+    private func readCurrentShellInputLine(cursorColumn: Int? = nil) -> String? {
         guard let surface = attachedSurface, !isScrolledIntoHistory else { return nil }
         guard let tail = surface.readScreenText(fromRow: activeViewportStartRow()) else { return nil }
-        return ShellAutocompleteEngine.extractShellInputLine(fromScreenText: tail)
+        return ShellAutocompleteEngine.extractShellInputLine(
+            fromScreenText: tail,
+            cursorColumn: cursorColumn
+        )
     }
 
     private func handleAutocompleteKeyIntercept(_ event: NSEvent) -> Bool {
@@ -688,26 +691,27 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         }
 
         // 4. Otty `Tab to Resolve Paths` (pinyin / romaji / typos -> real path)
-        if keyCode == 48, settings.tabToResolvePaths,
-           let inputLine = readCurrentShellInputLine()
-        {
-            let resolved = autocompleteEngine.resolvePathOnTab(
-                inputLine: inputLine,
-                workingDirectory: resolvedWorkingDirectory
-            )
-            if resolved.count == 1, let only = resolved.first {
-                acceptAutocompleteCandidate(only)
-                return true
-            } else if resolved.count > 1, let window = terminalView.window {
-                terminalView.inlineSuggestionOverlay.hide()
-                currentInlineSuggestion = nil
-                candidatePanel.show(
-                    candidates: resolved,
-                    anchoredToScreenRect: terminalView.cursorScreenRect(),
-                    parentWindow: window,
-                    theme: ThemeManager.shared.activeTheme
+        if keyCode == 48, settings.tabToResolvePaths {
+            let geometry = terminalView.cursorCellGeometry(surface: attachedSurface)
+            if let inputLine = readCurrentShellInputLine(cursorColumn: geometry.cursorColumn) {
+                let resolved = autocompleteEngine.resolvePathOnTab(
+                    inputLine: inputLine,
+                    workingDirectory: resolvedWorkingDirectory
                 )
-                return true
+                if resolved.count == 1, let only = resolved.first {
+                    acceptAutocompleteCandidate(only)
+                    return true
+                } else if resolved.count > 1, let window = terminalView.window {
+                    terminalView.inlineSuggestionOverlay.hide()
+                    currentInlineSuggestion = nil
+                    candidatePanel.show(
+                        candidates: resolved,
+                        anchoredToScreenRect: terminalView.cursorScreenRect(),
+                        parentWindow: window,
+                        theme: ThemeManager.shared.activeTheme
+                    )
+                    return true
+                }
             }
         }
 
@@ -718,22 +722,24 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         case .auto, .off: false
         }
         if triggersPanel,
-           let inputLine = readCurrentShellInputLine(),
            let window = terminalView.window
         {
-            let result = autocompleteEngine.suggest(
-                for: inputLine,
-                workingDirectory: resolvedWorkingDirectory,
-                allowPhoneticPaths: settings.tabToResolvePaths
-            )
-            if !result.candidates.isEmpty {
-                candidatePanel.show(
-                    candidates: result.candidates,
-                    anchoredToScreenRect: terminalView.cursorScreenRect(),
-                    parentWindow: window,
-                    theme: ThemeManager.shared.activeTheme
+            let geometry = terminalView.cursorCellGeometry(surface: attachedSurface)
+            if let inputLine = readCurrentShellInputLine(cursorColumn: geometry.cursorColumn) {
+                let result = autocompleteEngine.suggest(
+                    for: inputLine,
+                    workingDirectory: resolvedWorkingDirectory,
+                    allowPhoneticPaths: settings.tabToResolvePaths
                 )
-                return true
+                if !result.candidates.isEmpty {
+                    candidatePanel.show(
+                        candidates: result.candidates,
+                        anchoredToScreenRect: terminalView.cursorScreenRect(),
+                        parentWindow: window,
+                        theme: ThemeManager.shared.activeTheme
+                    )
+                    return true
+                }
             }
         }
 
@@ -796,8 +802,15 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         let settings = WispSettings.shared.values
         guard isForegroundInteractiveShell(),
               !terminalView.hasMarkedText(),
-              !isScrolledIntoHistory,
-              let inputLine = readCurrentShellInputLine(),
+              !isScrolledIntoHistory
+        else {
+            lastAutocompleteInputLine = nil
+            clearAutocompleteUI()
+            return previousLine != nil
+        }
+
+        let geometry = terminalView.cursorCellGeometry(surface: attachedSurface)
+        guard let inputLine = readCurrentShellInputLine(cursorColumn: geometry.cursorColumn),
               !inputLine.trimmingCharacters(in: .whitespaces).isEmpty
         else {
             lastAutocompleteInputLine = nil
@@ -822,7 +835,6 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         {
             currentInlineSuggestion = inline
             let overlayBounds = terminalView.inlineSuggestionOverlay.superview?.bounds ?? terminalView.bounds
-            let geometry = terminalView.cursorCellGeometry(surface: attachedSurface)
             terminalView.inlineSuggestionOverlay.show(
                 suffix: suffix,
                 geometry: geometry,

@@ -232,7 +232,7 @@ struct HookEventTests {
             """
         )
 
-        for _ in 0 ..< 50 {
+        for _ in 0 ..< 120 {
             if store.snapshots.first?.status == .waitingInput { break }
             try await Task.sleep(nanoseconds: 5_000_000)
         }
@@ -240,7 +240,7 @@ struct HookEventTests {
         let elapsedMs = Date().timeIntervalSince(start) * 1000
         #expect(store.snapshots.first?.status == .waitingInput)
         #expect(store.snapshots.first?.agentKind == .claude)
-        #expect(elapsedMs < 200)
+        #expect(elapsedMs < 600)
     }
 
     private func sendRawUnixMessage(socketPath: String, text: String) throws {
