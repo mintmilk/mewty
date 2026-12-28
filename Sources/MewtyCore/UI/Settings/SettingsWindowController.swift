@@ -8,7 +8,7 @@ import QuartzCore
 /// - Zero-rebuild in-place theme switching and in-place search highlighting.
 /// - Zero background CPU when hidden (defers notification refreshes until `present(section:)`).
 @MainActor
-public final class SettingsWindowController: NSWindowController {
+public final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private static let lastSectionDefaultsKey = "dev.mewty.settings.lastSection"
 
     let themeManager: ThemeManager
@@ -42,6 +42,7 @@ public final class SettingsWindowController: NSWindowController {
         shape: .pill
     )
     private let sidebarStack = NSStackView()
+    private let sidebarEmptyLabel = NSTextField(labelWithString: "No matching settings")
     private var sidebarItems: [SettingsSection: SettingsSidebarItemView] = [:]
 
     private let verticalDivider = NSView()
@@ -61,6 +62,7 @@ public final class SettingsWindowController: NSWindowController {
     weak var completionUpdateButton: CapsuleButton?
     weak var advancedCompletionSubtitleLabel: NSTextField?
     weak var customStartDirectoryRow: SettingsRowContainerView?
+    var agentsSectionBinder: AgentsSectionBinder?
 
     private var needsRefreshOnPresent = false
     private var needsThemeSyncOnPresent = false
@@ -124,6 +126,7 @@ public final class SettingsWindowController: NSWindowController {
         window.tabbingMode = .disallowed
 
         super.init(window: window)
+        window.delegate = self
         setupHierarchy(in: window)
 
         let chromeLayout = WindowChromeMetrics.measure(in: window)
@@ -162,14 +165,7 @@ public final class SettingsWindowController: NSWindowController {
                 tabStore?.launchRecipe(recipe)
             },
             onLaunchAgentPair: { [weak tabStore] defaultAgent, cwd in
-                let starter = MewtyRecipe(
-                    name: "Agent + Shell",
-                    tabs: [
-                        RecipeTabItem(workingDirectory: cwd, agentKind: defaultAgent),
-                        RecipeTabItem(workingDirectory: cwd, agentKind: .shell),
-                    ]
-                )
-                tabStore?.launchRecipe(starter)
+                tabStore?.launchRecipe(MewtyRecipe.agentShellStarter(agent: defaultAgent, workingDirectory: cwd))
             },
             onReloadGhosttyConfig: nil,
             onRequestSettingsSync: { [weak tabStore] in
@@ -190,12 +186,15 @@ public final class SettingsWindowController: NSWindowController {
     // MARK: - Presentation & Navigation
 
     public func present(section: SettingsSection? = nil, relativeTo parentWindow: NSWindow? = nil) {
+        let wasHidden = (window?.isVisible != true)
         if let section {
-            selectSection(section)
+            selectSection(section, persist: true, forceRebuild: wasHidden || needsRefreshOnPresent)
             needsRefreshOnPresent = false
         } else if needsRefreshOnPresent {
             rebuildCurrentSectionPreservingScroll()
             needsRefreshOnPresent = false
+        } else if wasHidden, selectedSection == .agents {
+            agentsSectionBinder?.refreshInPlace(settings: settings.values)
         }
 
         let currentTheme = themeManager.activeTheme
@@ -221,10 +220,13 @@ public final class SettingsWindowController: NSWindowController {
     }
 
     public func selectSection(_ section: SettingsSection) {
-        selectSection(section, persist: true)
+        selectSection(section, persist: true, forceRebuild: false)
     }
 
-    private func selectSection(_ section: SettingsSection, persist: Bool) {
+    private func selectSection(_ section: SettingsSection, persist: Bool, forceRebuild: Bool = true) {
+        let isSameSection = (selectedSection == section && !detailStack.arrangedSubviews.isEmpty)
+        window?.commitActiveTextEditor()
+
         selectedSection = section
         if persist {
             UserDefaults.standard.set(section.rawValue, forKey: Self.lastSectionDefaultsKey)
@@ -232,9 +234,17 @@ public final class SettingsWindowController: NSWindowController {
         for (sec, item) in sidebarItems {
             item.isSelected = (sec == section)
         }
+        guard !isSameSection || forceRebuild else { return }
+
         rebuildCurrentSection()
         detailScrollView.contentView.scroll(to: .zero)
         detailScrollView.reflectScrolledClipView(detailScrollView.contentView)
+    }
+
+    // MARK: - NSWindowDelegate
+
+    public func windowWillClose(_: Notification) {
+        window?.commitActiveTextEditor()
     }
 
     // MARK: - In-Place Theme Propagation (Zero Rebuild)
@@ -251,6 +261,7 @@ public final class SettingsWindowController: NSWindowController {
             sidebarContainer.layer?.backgroundColor = nextPalette.sidebarTint.cgColor
             verticalDivider.layer?.backgroundColor = nextPalette.verticalDivider.cgColor
             topBarTitle.textColor = nextPalette.secondaryText.nsColor
+            sidebarEmptyLabel.textColor = nextPalette.tertiaryText.nsColor
         }
 
         topFadeOverlay.applyPalette(nextPalette)
@@ -304,6 +315,7 @@ public final class SettingsWindowController: NSWindowController {
         advancedCompletionSubtitleLabel = nil
         typographyPreviewView = nil
         customStartDirectoryRow = nil
+        agentsSectionBinder = nil
 
         formBuilder.reset(palette: palette, searchQuery: activeSearchQuery)
         formBuilder.addPageTitle(selectedSection.title, to: detailStack)
@@ -325,7 +337,7 @@ public final class SettingsWindowController: NSWindowController {
         updateConditionalRowsVisibility()
     }
 
-    private func rebuildCurrentSectionPreservingScroll() {
+    func rebuildCurrentSectionPreservingScroll() {
         let savedOrigin = detailScrollView.contentView.bounds.origin
         rebuildCurrentSection()
         detailScrollView.contentView.scroll(to: savedOrigin)
@@ -418,8 +430,10 @@ public final class SettingsWindowController: NSWindowController {
             }
         }
 
+        sidebarEmptyLabel.isHidden = (firstMatch != nil)
+
         if let firstMatch, sidebarItems[selectedSection]?.isHidden == true {
-            selectSection(firstMatch, persist: false)
+            selectSection(firstMatch, persist: false, forceRebuild: true)
         } else {
             formBuilder.updateSearchHighlights(query: query)
             updateConditionalRowsVisibility()
@@ -463,6 +477,12 @@ public final class SettingsWindowController: NSWindowController {
             sidebarStack.addArrangedSubview(item)
             item.widthAnchor.constraint(equalTo: sidebarStack.widthAnchor).isActive = true
         }
+
+        sidebarEmptyLabel.font = UITypography.caption
+        sidebarEmptyLabel.alignment = .center
+        sidebarEmptyLabel.isHidden = true
+        sidebarEmptyLabel.translatesAutoresizingMaskIntoConstraints = false
+        sidebarContainer.addSubview(sidebarEmptyLabel)
 
         verticalDivider.wantsLayer = true
         verticalDivider.translatesAutoresizingMaskIntoConstraints = false
@@ -543,6 +563,10 @@ public final class SettingsWindowController: NSWindowController {
             sidebarStack.topAnchor.constraint(equalTo: sidebarSearchField.bottomAnchor, constant: UISpacing.lg),
             sidebarStack.leadingAnchor.constraint(equalTo: sidebarContainer.leadingAnchor, constant: UISpacing.md),
             sidebarStack.trailingAnchor.constraint(equalTo: sidebarContainer.trailingAnchor, constant: -UISpacing.md),
+
+            sidebarEmptyLabel.topAnchor.constraint(equalTo: sidebarSearchField.bottomAnchor, constant: UISpacing.xl),
+            sidebarEmptyLabel.leadingAnchor.constraint(equalTo: sidebarContainer.leadingAnchor, constant: UISpacing.lg),
+            sidebarEmptyLabel.trailingAnchor.constraint(equalTo: sidebarContainer.trailingAnchor, constant: -UISpacing.lg),
 
             verticalDivider.topAnchor.constraint(equalTo: rootView.topAnchor),
             verticalDivider.leadingAnchor.constraint(equalTo: sidebarContainer.trailingAnchor),

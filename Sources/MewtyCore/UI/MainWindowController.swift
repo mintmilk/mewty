@@ -722,14 +722,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
                     self?.tabStore.launchRecipe(recipe)
                 },
                 onLaunchAgentPair: { [weak self] defaultAgent, cwd in
-                    let starter = MewtyRecipe(
-                        name: "Agent + Shell",
-                        tabs: [
-                            RecipeTabItem(workingDirectory: cwd, agentKind: defaultAgent),
-                            RecipeTabItem(workingDirectory: cwd, agentKind: .shell),
-                        ]
-                    )
-                    self?.tabStore.launchRecipe(starter)
+                    self?.tabStore.launchRecipe(MewtyRecipe.agentShellStarter(agent: defaultAgent, workingDirectory: cwd))
                 },
                 onReloadGhosttyConfig: { [weak self] in
                     _ = self?.runtime.reloadUserConfiguration()

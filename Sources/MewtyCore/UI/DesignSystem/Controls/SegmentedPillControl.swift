@@ -172,11 +172,12 @@ public final class SegmentedPillControl: NSView, PaletteUpdatable {
 
     public func select(index: Int, notify: Bool) {
         guard segments.indices.contains(index) else { return }
+        let changed = (selectedIndex != index)
         selectedIndex = index
         for (i, seg) in segments.enumerated() {
             seg.isSelected = (i == index)
         }
-        if notify {
+        if notify && changed {
             onSelectIndex?(index)
         }
     }

@@ -39,6 +39,7 @@ public final class ToggleSwitch: NSSwitch, PaletteUpdatable {
     }
 
     @objc private func handleChanged() {
+        window?.commitActiveTextEditor()
         onToggle?(state == .on)
     }
 }

@@ -88,6 +88,7 @@ public final class CapsulePopUpView: HoverTrackingView, PaletteUpdatable {
     }
 
     public override func mouseDown(with _: NSEvent) {
+        window?.commitActiveTextEditor()
         presentMenu()
     }
 
@@ -118,7 +119,7 @@ public final class CapsulePopUpView: HoverTrackingView, PaletteUpdatable {
 
     @objc private func handleMenuItem(_ sender: NSMenuItem) {
         let idx = sender.tag
-        guard titles.indices.contains(idx) else { return }
+        guard titles.indices.contains(idx), idx != selectedIndex else { return }
         selectedIndex = idx
         titleLabel.stringValue = titles[idx]
         onSelectIndex(idx)

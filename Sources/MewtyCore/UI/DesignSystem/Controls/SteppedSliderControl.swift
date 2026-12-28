@@ -106,6 +106,7 @@ public final class SteppedSliderControl: NSView, PaletteUpdatable {
         }
 
         override func mouseDown(with event: NSEvent) {
+            window?.commitActiveTextEditor()
             isDragging = true
             updateFromEvent(event)
             needsDisplay = true

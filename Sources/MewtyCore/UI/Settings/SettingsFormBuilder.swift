@@ -97,57 +97,63 @@ private final class SettingsInsetDividerView: NSView, PaletteUpdatable {
     }
 }
 
-@MainActor
-private final class SettingsMetricStatusCardView: NSView, PaletteUpdatable {
-    private let isHealthy: Bool
-    private let dotView = StatusDotView(diameter: 8)
-    private let titleLabel: NSTextField
-    private let statusLabel: NSTextField
-    private let detailLabel: NSTextField
+enum SettingsStatusPillTone: Equatable, Sendable {
+    case positive
+    case warning
+    case danger
+    case neutral
 
-    init(title: String, statusText: String, detailText: String, isHealthy: Bool, palette: SurfacePalette) {
-        self.isHealthy = isHealthy
+    func color(in palette: SurfacePalette) -> MewtyColor {
+        switch self {
+        case .positive: palette.success
+        case .warning: palette.warning
+        case .danger: palette.danger
+        case .neutral: palette.tertiaryText
+        }
+    }
+}
+
+@MainActor
+private final class SettingsNoticeBannerView: NSView, PaletteUpdatable {
+    private let tone: SettingsStatusPillTone
+    private let dotView = StatusDotView(diameter: 7)
+    private let titleLabel: NSTextField
+    private let messageLabel: NSTextField
+
+    init(title: String, message: String, tone: SettingsStatusPillTone, palette: SurfacePalette) {
+        self.tone = tone
         self.titleLabel = NSTextField(labelWithString: title)
-        self.statusLabel = NSTextField(labelWithString: statusText)
-        self.detailLabel = NSTextField(labelWithString: detailText)
+        self.messageLabel = NSTextField(wrappingLabelWithString: message)
         super.init(frame: .zero)
 
         wantsLayer = true
-        layer?.cornerRadius = UIRadius.card
+        layer?.cornerRadius = UIRadius.lg
         layer?.borderWidth = 0.75
         translatesAutoresizingMaskIntoConstraints = false
 
-        titleLabel.font = UITypography.cardTitle
+        titleLabel.font = UITypography.controlLabel(weight: .semibold)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        statusLabel.font = UITypography.caption(weight: .semibold)
-        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+        messageLabel.font = UITypography.rowSubtitle
+        messageLabel.maximumNumberOfLines = 2
+        messageLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        detailLabel.font = UITypography.caption
-        detailLabel.lineBreakMode = .byTruncatingMiddle
-        detailLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        addSubview(titleLabel)
         addSubview(dotView)
-        addSubview(statusLabel)
-        addSubview(detailLabel)
+        addSubview(titleLabel)
+        addSubview(messageLabel)
 
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 72),
+            dotView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: UISpacing.lg),
+            dotView.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
 
-            titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: UISpacing.lg),
-            titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: dotView.leadingAnchor, constant: -UISpacing.md),
+            titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: UISpacing.md),
+            titleLabel.leadingAnchor.constraint(equalTo: dotView.trailingAnchor, constant: UISpacing.sm),
+            titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -UISpacing.lg),
 
-            statusLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18),
-            statusLabel.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
-
-            dotView.trailingAnchor.constraint(equalTo: statusLabel.leadingAnchor, constant: -UISpacing.sm),
-            dotView.centerYAnchor.constraint(equalTo: statusLabel.centerYAnchor),
-
-            detailLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 5),
-            detailLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-            detailLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18),
+            messageLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
+            messageLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+            messageLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -UISpacing.lg),
+            messageLabel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -UISpacing.md),
         ])
 
         applyPalette(palette)
@@ -159,39 +165,27 @@ private final class SettingsMetricStatusCardView: NSView, PaletteUpdatable {
     }
 
     func applyPalette(_ palette: SurfacePalette) {
-        let dotColor = (isHealthy ? palette.success : palette.tertiaryText).nsColor
-        dotView.configure(
-            color: dotColor,
-            glowOpacity: isHealthy ? 0.65 : 0,
-            glowRadius: isHealthy ? 4 : 0
-        )
-
+        let tint = tone.color(in: palette)
+        dotView.configure(color: tint.nsColor, glowOpacity: 0.45, glowRadius: 2.5)
         CATransaction.withoutActions {
-            layer?.backgroundColor = palette.cardSurface.cgColor
-            layer?.borderColor = palette.cardBorder.cgColor
-            if !palette.isDark {
-                layer?.shadowColor = NSColor.black.cgColor
-                layer?.shadowOpacity = 0.045
-                layer?.shadowRadius = 8
-                layer?.shadowOffset = CGSize(width: 0, height: -2)
-            } else {
-                layer?.shadowOpacity = 0
-            }
-            statusLabel.textColor = (isHealthy ? palette.success : palette.secondaryText).nsColor
-            titleLabel.textColor = palette.primaryText.nsColor
-            detailLabel.textColor = palette.secondaryText.nsColor
+            layer?.backgroundColor = tint.withAlpha(palette.isDark ? 0.12 : 0.09).cgColor
+            layer?.borderColor = tint.withAlpha(0.28).cgColor
+            titleLabel.textColor = tint.nsColor
+            messageLabel.textColor = palette.secondaryText.nsColor
         }
     }
 }
 
 @MainActor
-private final class SettingsStatusPillView: NSView, PaletteUpdatable {
-    private let active: Bool
+final class SettingsStatusPillView: NSView, PaletteUpdatable {
+    private var tone: SettingsStatusPillTone
+    private var currentPalette: SurfacePalette
     private let dotView = StatusDotView(diameter: 6)
     private let label: NSTextField
 
-    init(text: String, active: Bool, palette: SurfacePalette) {
-        self.active = active
+    init(text: String, tone: SettingsStatusPillTone, palette: SurfacePalette) {
+        self.tone = tone
+        self.currentPalette = palette
         self.label = NSTextField(labelWithString: text)
         super.init(frame: .zero)
 
@@ -223,8 +217,17 @@ private final class SettingsStatusPillView: NSView, PaletteUpdatable {
         fatalError("init(coder:) has not been implemented")
     }
 
+    func update(text: String, tone: SettingsStatusPillTone) {
+        self.tone = tone
+        if label.stringValue != text {
+            label.stringValue = text
+        }
+        applyPalette(currentPalette)
+    }
+
     func applyPalette(_ palette: SurfacePalette) {
-        let tint = active ? palette.success : palette.tertiaryText
+        currentPalette = palette
+        let tint = tone.color(in: palette)
         dotView.configure(color: tint.nsColor)
         CATransaction.withoutActions {
             layer?.backgroundColor = tint.withAlpha(palette.isDark ? 0.16 : 0.12).cgColor
@@ -313,27 +316,29 @@ final class SettingsFormBuilder {
         return card
     }
 
-    func makeMetricStatusCard(
+    func makeNoticeBanner(
         title: String,
-        statusText: String,
-        detailText: String,
-        isHealthy: Bool
+        message: String,
+        tone: SettingsStatusPillTone = .warning
     ) -> NSView {
-        let card = SettingsMetricStatusCardView(
+        let banner = SettingsNoticeBannerView(
             title: title,
-            statusText: statusText,
-            detailText: detailText,
-            isHealthy: isHealthy,
+            message: message,
+            tone: tone,
             palette: palette
         )
-        paletteUpdatables.append(card)
-        return card
+        paletteUpdatables.append(banner)
+        return banner
     }
 
-    func makeStatusPill(text: String, active: Bool) -> NSView {
-        let pill = SettingsStatusPillView(text: text, active: active, palette: palette)
+    func makeStatusPill(text: String, tone: SettingsStatusPillTone) -> SettingsStatusPillView {
+        let pill = SettingsStatusPillView(text: text, tone: tone, palette: palette)
         paletteUpdatables.append(pill)
         return pill
+    }
+
+    func makeStatusPill(text: String, active: Bool) -> SettingsStatusPillView {
+        makeStatusPill(text: text, tone: active ? .positive : .neutral)
     }
 
     func makeEmptyStateRow(message: String) -> NSView {

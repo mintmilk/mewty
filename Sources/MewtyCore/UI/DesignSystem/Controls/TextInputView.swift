@@ -2,8 +2,8 @@ import AppKit
 import Foundation
 import QuartzCore
 
-/// Recessed single-line text input with focus ring, Return-to-commit handling,
-/// and in-place `SurfacePalette` updates.
+/// Recessed single-line text input with focus ring, Return-to-commit / Escape-to-revert
+/// handling, dirty-checked commits, click-to-focus padding, and in-place `SurfacePalette` updates.
 @MainActor
 public final class TextInputView: NSView, NSTextFieldDelegate, PaletteUpdatable {
     public let textField = NSTextField()
@@ -11,11 +11,15 @@ public final class TextInputView: NSView, NSTextFieldDelegate, PaletteUpdatable 
     private var palette: SurfacePalette
     private let placeholderText: String
     private let onCommit: (String) -> Void
+    private var lastCommittedValue: String
     private var isFocused = false
 
     public var stringValue: String {
         get { textField.stringValue }
-        set { textField.stringValue = newValue }
+        set {
+            textField.stringValue = newValue
+            lastCommittedValue = newValue
+        }
     }
 
     public init(
@@ -30,6 +34,7 @@ public final class TextInputView: NSView, NSTextFieldDelegate, PaletteUpdatable 
         self.palette = palette
         self.placeholderText = placeholder
         self.onCommit = onCommit
+        self.lastCommittedValue = value
         super.init(frame: .zero)
 
         wantsLayer = true
@@ -61,6 +66,20 @@ public final class TextInputView: NSView, NSTextFieldDelegate, PaletteUpdatable 
     @available(*, unavailable)
     public required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(textField)
+        super.mouseDown(with: event)
+    }
+
+    public func setValue(_ value: String, notify: Bool = false) {
+        textField.stringValue = value
+        let changed = (value != lastCommittedValue)
+        lastCommittedValue = value
+        if notify && changed {
+            onCommit(value)
+        }
     }
 
     public func applyPalette(_ palette: SurfacePalette) {
@@ -96,11 +115,19 @@ public final class TextInputView: NSView, NSTextFieldDelegate, PaletteUpdatable 
             layer?.borderWidth = 0.75
             layer?.borderColor = palette.inputBorder.cgColor
         }
-        onCommit(textField.stringValue)
+        let current = textField.stringValue
+        guard current != lastCommittedValue else { return }
+        lastCommittedValue = current
+        onCommit(current)
     }
 
     public func control(_: NSControl, textView _: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            window?.makeFirstResponder(nil)
+            return true
+        }
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            textField.stringValue = lastCommittedValue
             window?.makeFirstResponder(nil)
             return true
         }

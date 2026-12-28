@@ -58,7 +58,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
     public var searchKeywords: [String] {
         switch self {
         case .general:
-            ["general", "startup", "quit", "close", "confirm", "idle", "editor", "integration", "window"]
+            ["general", "startup", "quit", "close", "confirm", "idle", "window"]
         case .shell:
             ["shell", "zsh", "bash", "working directory", "cwd", "inherit", "term", "option", "alt", "scrollback"]
         case .controls:
@@ -66,7 +66,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .editor:
             ["editor", "vscode", "cursor", "zed", "xcode", "click", "file", "finder", "highlight", "prompt"]
         case .agents:
-            ["agents", "claude", "codex", "pi", "agy", "hooks", "sleep", "notification", "transcript", "config"]
+            ["agents", "claude", "codex", "pi", "agy", "hooks", "integration", "sleep", "notification", "intervention", "transcript", "config", "directory"]
         case .view:
             ["view", "sidebar", "details", "width", "tabs", "shortcut", "numbers", "title", "status", "indicator", "dot"]
         case .appearance:

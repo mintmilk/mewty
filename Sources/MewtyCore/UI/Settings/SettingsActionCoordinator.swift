@@ -52,6 +52,40 @@ final class SettingsActionCoordinator {
         }
     }
 
+    func pickDirectory(
+        title: String,
+        initialPath: String?,
+        in window: NSWindow?,
+        onSelected: @escaping (String) -> Void
+    ) {
+        let panel = NSOpenPanel()
+        panel.title = title
+        panel.prompt = "Select"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.showsHiddenFiles = true
+
+        if let initialPath, !initialPath.isEmpty {
+            let expanded = PathUtils.expandTilde(initialPath)
+            if FileManager.default.fileExists(atPath: expanded) {
+                panel.directoryURL = URL(fileURLWithPath: expanded, isDirectory: true)
+            }
+        }
+
+        let handleResponse: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK, let url = panel.url else { return }
+            onSelected(PathUtils.abbreviateHome(url.path))
+        }
+
+        if let window {
+            panel.beginSheetModal(for: window, completionHandler: handleResponse)
+        } else {
+            handleResponse(panel.runModal())
+        }
+    }
+
     func openThemesDirectory() {
         let directory = themeManager.primaryUserThemesDirectory()
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

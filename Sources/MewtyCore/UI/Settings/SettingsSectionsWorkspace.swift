@@ -1,6 +1,110 @@
 import AppKit
 import Foundation
 
+// MARK: - In-Place Binder for Settings -> Agents (Zero View Teardown on Edits/Toggles)
+
+@MainActor
+final class AgentsSectionBinder {
+    struct AgentRowRefs {
+        weak var subtitleLabel: NSTextField?
+        weak var statusPill: SettingsStatusPillView?
+        weak var hookButton: CapsuleButton?
+    }
+
+    struct DirectoryRowRefs {
+        let agentKind: AgentKind
+        let defaultPathDisplay: String
+        let envVarName: String
+        weak var input: TextInputView?
+        weak var subtitleLabel: NSTextField?
+        weak var clearButton: IconButton?
+    }
+
+    weak var socketOfflineBanner: NSView?
+    var agentRows: [AgentKind: AgentRowRefs] = [:]
+    var directoryRows: [AgentKind: DirectoryRowRefs] = [:]
+
+    func refreshInPlace(settings values: MewtySettingsValues) {
+        socketOfflineBanner?.isHidden = HookSocketServer.isListening()
+
+        let integrations = AgentIntegrationDescriptor.inspectAll(settings: values)
+        for item in integrations {
+            guard let refs = agentRows[item.agentKind] else { continue }
+            let presentation = Self.presentation(for: item, settingsValues: values)
+            refs.subtitleLabel?.stringValue = presentation.subtitle
+            refs.statusPill?.update(text: item.statusBadgeText, tone: presentation.pillTone)
+            if let hookButton = refs.hookButton {
+                hookButton.setTitle(item.hooksInstalled ? "Uninstall" : "Install Hooks")
+                hookButton.setStyle(item.hooksInstalled ? .destructive : .accent)
+            }
+        }
+
+        for (kind, refs) in directoryRows {
+            let rawValue: String = switch kind {
+            case .claude: values.claudeConfigDir
+            case .codex: values.codexHomeDir
+            default: ""
+            }
+            let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            refs.clearButton?.isHidden = trimmed.isEmpty
+            refs.subtitleLabel?.stringValue = Self.directorySubtitle(
+                rawValue: rawValue,
+                envVarName: refs.envVarName,
+                defaultPathDisplay: refs.defaultPathDisplay,
+                isClaude: kind == .claude
+            )
+        }
+    }
+
+    static func presentation(
+        for item: AgentIntegrationSnapshot,
+        settingsValues: MewtySettingsValues
+    ) -> (subtitle: String, pillTone: SettingsStatusPillTone) {
+        let cliBadge = item.isCLIInstalled ? "CLI detected" : "CLI not on PATH"
+
+        switch item.mechanism {
+        case .lifecycleHooks:
+            let claudeSettingsURL = ClaudeHookInstaller.settingsURL(claudeConfigDir: settingsValues.claudeConfigDir)
+            let displayPath = PathUtils.abbreviateHome(claudeSettingsURL.path)
+            if item.hooksInstalled {
+                return ("Lifecycle hooks active in \(displayPath) · \(cliBadge)", .positive)
+            } else if !item.hookBinaryAvailable {
+                return ("mewty-hook helper not found (build Mewty.app to enable) · \(cliBadge)", .warning)
+            } else {
+                return ("Install hooks in \(displayPath) for instant status & subagent events · \(cliBadge)", .neutral)
+            }
+
+        case .zeroHookTelemetry:
+            if !item.autoDiscoverEnabled {
+                return ("OSC telemetry active; transcript discovery paused · \(item.abbreviatedConfigDirectory)", .neutral)
+            }
+            let tone: SettingsStatusPillTone = item.isCLIInstalled ? .positive : .neutral
+            return ("Zero-hook kqueue transcripts & OSC telemetry · \(item.abbreviatedConfigDirectory) · \(cliBadge)", tone)
+        }
+    }
+
+    static func directorySubtitle(
+        rawValue: String,
+        envVarName: String,
+        defaultPathDisplay: String,
+        isClaude: Bool
+    ) -> String {
+        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return "Overrides \(envVarName) for new sessions (default: \(defaultPathDisplay))"
+        }
+        let expanded = PathUtils.normalize(PathUtils.expandTilde(trimmed))
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir), isDir.boolValue {
+            return "Using \(PathUtils.abbreviateHome(expanded)) (\(envVarName))"
+        }
+        if isClaude {
+            return "Path not found on disk — will be created when installing hooks (\(envVarName))"
+        }
+        return "Directory not found on disk (\(envVarName))"
+    }
+}
+
 // MARK: - Agents, View, Recipes, Key Bindings & Advanced Settings Sections
 
 @MainActor
@@ -9,64 +113,41 @@ extension SettingsWindowController {
     func buildAgentsSection() {
         let v = settings.values
         let agentKinds = AgentKind.codingAgents
-        let claudeSettingsURL = ClaudeHookInstaller.settingsURL(claudeConfigDir: v.claudeConfigDir)
-        let isClaudeHooksInstalled = ClaudeHookInstaller.isInstalled(settingsURL: claudeSettingsURL)
-        let displayClaudeSettingsPath = PathUtils.abbreviateHome(claudeSettingsURL.path)
-        let socketActive = HookSocketServer.isListening()
+        let integrations = AgentIntegrationDescriptor.inspectAll(settings: v)
+        let binder = AgentsSectionBinder()
+        agentsSectionBinder = binder
 
-        // 2-card live health summary strip
-        let summaryStack = NSStackView()
-        summaryStack.orientation = .horizontal
-        summaryStack.distribution = .fillEqually
-        summaryStack.spacing = 12
-        summaryStack.translatesAutoresizingMaskIntoConstraints = false
-
-        summaryStack.addArrangedSubview(formBuilder.makeMetricStatusCard(
-            title: "Claude Code Hooks",
-            statusText: isClaudeHooksInstalled ? "Connected" : "Not Installed",
-            detailText: isClaudeHooksInstalled ? displayClaudeSettingsPath : "Install for instant status",
-            isHealthy: isClaudeHooksInstalled
-        ))
-        summaryStack.addArrangedSubview(formBuilder.makeMetricStatusCard(
-            title: "Local Event Socket",
-            statusText: socketActive ? "Listening" : "Inactive",
-            detailText: "AF_UNIX zero-polling IPC",
-            isHealthy: socketActive
-        ))
-        detailStack.addArrangedSubview(summaryStack)
-        summaryStack.widthAnchor.constraint(equalTo: detailStack.widthAnchor).isActive = true
-        detailStack.setCustomSpacing(UISpacing.xl, after: summaryStack)
-
-        let hookButton = CapsuleButton(
-            title: isClaudeHooksInstalled ? "Uninstall Hooks" : "Install Hooks",
-            palette: palette,
-            style: isClaudeHooksInstalled ? .destructive : .accent
+        // Keep an inline offline notice mounted only when the local IPC socket is offline
+        // (hidden with zero layout footprint when healthy; diagnostics remain in Advanced).
+        let notice = formBuilder.makeNoticeBanner(
+            title: "Local Hook Socket Offline",
+            message: "Instant lifecycle hooks are currently unavailable. Restart Mewty to re-bind the local IPC socket; kqueue transcript tracking continues automatically.",
+            tone: .warning
         )
-        hookButton.onClick = { [weak self] in
-            guard let self else { return }
-            self.actionCoordinator.toggleClaudeHooks(in: self.window) { [weak self] in
-                self?.rebuildCurrentSection()
-            }
-        }
+        notice.isHidden = HookSocketServer.isListening()
+        binder.socketOfflineBanner = notice
+        detailStack.addArrangedSubview(notice)
+        notice.widthAnchor.constraint(equalTo: detailStack.widthAnchor).isActive = true
+        detailStack.setCustomSpacing(UISpacing.lg, after: notice)
 
-        formBuilder.addSubsectionHeading("Coding Agents", to: detailStack)
+        formBuilder.addSubsectionHeading("Behavior", to: detailStack)
         formBuilder.addCard(
             to: detailStack,
             groups: [
                 (
-                    header: "Status & Attention",
+                    header: "Defaults & Attention",
                     rows: [
                         formBuilder.makeSegmentedRow(
                             title: "Default Coding Agent",
-                            subtitle: "Preferred agent CLI for quick agent tabs",
+                            subtitle: "Preferred agent CLI for quick agent tabs (⌘⇧T)",
                             options: agentKinds.map { $0.displayName.capitalized },
                             selectedIndex: agentKinds.firstIndex(of: v.resolvedDefaultAgent) ?? 0
                         ) { [weak self] idx in
                             self?.updateSettings { $0.defaultAgent = agentKinds[idx].rawValue }
                         },
                         formBuilder.makeToggleRow(
-                            title: "Prevent Sleep While Processing",
-                            subtitle: "Keep Mac awake automatically while any coding agent tab is running",
+                            title: "Prevent Sleep While Working",
+                            subtitle: "Keep Mac awake automatically while any coding agent tab is working",
                             helpTooltip: "Holds a lightweight macOS idleSystemSleepDisabled activity assertion strictly while an agent tab is active.",
                             isOn: v.preventSleepWhileProcessing
                         ) { [weak self] on in
@@ -74,62 +155,238 @@ extension SettingsWindowController {
                             self?.onRequestSettingsSync?()
                         },
                         formBuilder.makeToggleRow(
-                            title: "Notify When Waiting for Input",
-                            subtitle: "Play alert sound and bounce dock icon when a background agent needs approval",
+                            title: "Notify When Intervention Needed",
+                            subtitle: "Play alert sound and bounce dock icon when a background agent requires input or approval",
                             isOn: v.notifyWhenWaitingInput
                         ) { [weak self] on in
                             self?.updateSettings { $0.notifyWhenWaitingInput = on }
                         },
                         formBuilder.makeToggleRow(
-                            title: "Auto-Discover Agent Transcripts",
-                            subtitle: "Tail local Claude / Codex / Pi / Agy JSONL transcripts via kqueue for the Prompts quick-jump panel",
+                            title: "Auto-Discover Session Transcripts",
+                            subtitle: "Watch local JSONL transcripts via kqueue for prompt history and subagent trees",
                             isOn: v.autoDiscoverTranscriptPrompts
                         ) { [weak self] on in
-                            self?.updateSettings { $0.autoDiscoverTranscriptPrompts = on }
+                            guard let self else { return }
+                            self.updateSettings { $0.autoDiscoverTranscriptPrompts = on }
+                            self.agentsSectionBinder?.refreshInPlace(settings: self.settings.values)
                         },
-                    ]
-                ),
-                (
-                    header: "Hooks & Config Homes",
-                    rows: [
-                        formBuilder.makeControlRow(
-                            title: "Claude Code Lifecycle Hooks",
-                            subtitle: isClaudeHooksInstalled
-                                ? "Installed in \(displayClaudeSettingsPath) for sub-millisecond state sync"
-                                : "Install hooks in \(displayClaudeSettingsPath) for instant waiting_input, prompt history, and subagent updates",
-                            control: hookButton
-                        ),
-                        formBuilder.makeControlRow(
-                            title: "CLAUDE_CONFIG_DIR",
-                            subtitle: "Optional custom configuration directory passed to new sessions",
-                            control: TextInputView(
-                                value: v.claudeConfigDir,
-                                placeholder: "~/.claude",
-                                width: 196,
-                                palette: palette,
-                                accessibilityLabel: "CLAUDE_CONFIG_DIR"
-                            ) { [weak self] val in
-                                self?.updateSettings { $0.claudeConfigDir = val }
-                                self?.rebuildCurrentSection()
-                            }
-                        ),
-                        formBuilder.makeControlRow(
-                            title: "CODEX_HOME",
-                            subtitle: "Optional custom Codex home directory passed to new sessions",
-                            control: TextInputView(
-                                value: v.codexHomeDir,
-                                placeholder: "~/.codex",
-                                width: 196,
-                                palette: palette,
-                                accessibilityLabel: "CODEX_HOME"
-                            ) { [weak self] val in
-                                self?.updateSettings { $0.codexHomeDir = val }
-                            }
-                        ),
                     ]
                 ),
             ]
         )
+
+        formBuilder.addSubsectionHeading("Integrations", to: detailStack, topGap: true)
+
+        let integrationRows: [NSView] = integrations.map { item in
+            makeAgentIntegrationRow(for: item, settingsValues: v, binder: binder)
+        }
+
+        formBuilder.addCard(
+            to: detailStack,
+            groups: [
+                (
+                    header: "Coding Agents",
+                    rows: integrationRows
+                ),
+                (
+                    header: "Custom Config Directories",
+                    rows: [
+                        makeAgentDirectoryRow(
+                            agentKind: .claude,
+                            title: "Claude Config Directory",
+                            envVarName: "CLAUDE_CONFIG_DIR",
+                            value: v.claudeConfigDir,
+                            placeholder: "~/.claude",
+                            pickerTitle: "Select Claude Config Directory",
+                            binder: binder
+                        ) { [weak self] nextValue in
+                            guard let self else { return }
+                            self.updateSettings { $0.claudeConfigDir = nextValue }
+                            self.agentsSectionBinder?.refreshInPlace(settings: self.settings.values)
+                        },
+                        makeAgentDirectoryRow(
+                            agentKind: .codex,
+                            title: "Codex Home Directory",
+                            envVarName: "CODEX_HOME",
+                            value: v.codexHomeDir,
+                            placeholder: "~/.codex",
+                            pickerTitle: "Select Codex Home Directory",
+                            binder: binder
+                        ) { [weak self] nextValue in
+                            guard let self else { return }
+                            self.updateSettings { $0.codexHomeDir = nextValue }
+                            self.agentsSectionBinder?.refreshInPlace(settings: self.settings.values)
+                        },
+                    ]
+                ),
+            ]
+        )
+    }
+
+    private func makeAgentIntegrationRow(
+        for item: AgentIntegrationSnapshot,
+        settingsValues: MewtySettingsValues,
+        binder: AgentsSectionBinder
+    ) -> NSView {
+        let presentation = AgentsSectionBinder.presentation(for: item, settingsValues: settingsValues)
+
+        switch item.mechanism {
+        case .lifecycleHooks:
+            let statusPill = formBuilder.makeStatusPill(text: item.statusBadgeText, tone: presentation.pillTone)
+            let hookButton = CapsuleButton(
+                title: item.hooksInstalled ? "Uninstall" : "Install Hooks",
+                palette: palette,
+                style: item.hooksInstalled ? .destructive : .accent
+            )
+            hookButton.onClick = { [weak self] in
+                guard let self else { return }
+                self.actionCoordinator.toggleClaudeHooks(in: self.window) { [weak self] in
+                    guard let self else { return }
+                    self.agentsSectionBinder?.refreshInPlace(settings: self.settings.values)
+                }
+            }
+
+            let controls = NSStackView(views: [statusPill, hookButton])
+            controls.orientation = .horizontal
+            controls.alignment = .centerY
+            controls.spacing = UISpacing.sm
+            controls.translatesAutoresizingMaskIntoConstraints = false
+
+            let (row, subtitleLabel) = formBuilder.makeControlRowWithSubtitleRef(
+                title: item.displayTitle,
+                subtitle: presentation.subtitle,
+                helpTooltip: "Claude Code hooks deliver sub-millisecond working, completed, intervention, prompt, and subagent updates over Mewty's local Unix socket.",
+                control: controls
+            )
+            binder.agentRows[item.agentKind] = AgentsSectionBinder.AgentRowRefs(
+                subtitleLabel: subtitleLabel,
+                statusPill: statusPill,
+                hookButton: hookButton
+            )
+            return row
+
+        case .zeroHookTelemetry:
+            let statusPill = formBuilder.makeStatusPill(text: item.statusBadgeText, tone: presentation.pillTone)
+            let (row, subtitleLabel) = formBuilder.makeControlRowWithSubtitleRef(
+                title: item.displayTitle,
+                subtitle: presentation.subtitle,
+                control: statusPill
+            )
+            binder.agentRows[item.agentKind] = AgentsSectionBinder.AgentRowRefs(
+                subtitleLabel: subtitleLabel,
+                statusPill: statusPill,
+                hookButton: nil
+            )
+            return row
+        }
+    }
+
+    private func makeAgentDirectoryRow(
+        agentKind: AgentKind,
+        title: String,
+        envVarName: String,
+        value: String,
+        placeholder: String,
+        pickerTitle: String,
+        binder: AgentsSectionBinder,
+        onCommit: @escaping (String) -> Void
+    ) -> NSView {
+        let initialSubtitle = AgentsSectionBinder.directorySubtitle(
+            rawValue: value,
+            envVarName: envVarName,
+            defaultPathDisplay: placeholder,
+            isClaude: agentKind == .claude
+        )
+
+        let (controls, input, clearButton) = makeDirectoryPickerControl(
+            value: value,
+            placeholder: placeholder,
+            accessibilityLabel: title,
+            pickerTitle: pickerTitle,
+            onCommit: onCommit
+        )
+
+        let (row, subtitleLabel) = formBuilder.makeControlRowWithSubtitleRef(
+            title: title,
+            subtitle: initialSubtitle,
+            control: controls
+        )
+        binder.directoryRows[agentKind] = AgentsSectionBinder.DirectoryRowRefs(
+            agentKind: agentKind,
+            defaultPathDisplay: placeholder,
+            envVarName: envVarName,
+            input: input,
+            subtitleLabel: subtitleLabel,
+            clearButton: clearButton
+        )
+        return row
+    }
+
+    /// Reusable recessed directory input + conditional Clear (`×`) + Browse (`folder`) control
+    /// shared across `Agents` custom directories and `Shell → Custom Start Directory`.
+    func makeDirectoryPickerControl(
+        value: String,
+        placeholder: String,
+        accessibilityLabel: String,
+        pickerTitle: String,
+        onCommit: @escaping (String) -> Void
+    ) -> (container: NSView, input: TextInputView, clearButton: IconButton) {
+        let clearButton = IconButton(
+            symbolName: "xmark",
+            accessibilityDescription: "Reset \(accessibilityLabel) to default",
+            palette: palette,
+            symbolPointSize: 10.5,
+            pillSize: 28,
+            style: .capsule
+        )
+        clearButton.toolTip = "Reset to default (\(placeholder))"
+        clearButton.isHidden = value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        let input = TextInputView(
+            value: value,
+            placeholder: placeholder,
+            width: 172,
+            palette: palette,
+            accessibilityLabel: accessibilityLabel
+        ) { nextValue in
+            clearButton.isHidden = nextValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            onCommit(nextValue)
+        }
+
+        clearButton.onClick = { [weak input, weak clearButton] in
+            clearButton?.isHidden = true
+            input?.setValue("", notify: true)
+        }
+
+        let browseButton = IconButton(
+            symbolName: "folder",
+            accessibilityDescription: "Browse for \(accessibilityLabel)",
+            palette: palette,
+            symbolPointSize: 12,
+            pillSize: 30,
+            style: .capsule
+        )
+        browseButton.toolTip = "Choose directory…"
+        browseButton.onClick = { [weak self, weak input, weak clearButton] in
+            guard let self else { return }
+            let current = input?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let initial = current.isEmpty ? placeholder : current
+            self.actionCoordinator.pickDirectory(
+                title: pickerTitle,
+                initialPath: initial,
+                in: self.window
+            ) { chosen in
+                clearButton?.isHidden = chosen.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                input?.setValue(chosen, notify: true)
+            }
+        }
+
+        let controls = NSStackView(views: [input, clearButton, browseButton])
+        controls.orientation = .horizontal
+        controls.alignment = .centerY
+        controls.spacing = UISpacing.sm
+        controls.translatesAutoresizingMaskIntoConstraints = false
+        return (controls, input, clearButton)
     }
 
     // 6. VIEW
@@ -236,14 +493,7 @@ extension SettingsWindowController {
             if let onLaunchAgentPair = self.onLaunchAgentPair {
                 onLaunchAgentPair(defaultAgent, cwd)
             } else {
-                let starter = MewtyRecipe(
-                    name: "Agent + Shell",
-                    tabs: [
-                        RecipeTabItem(workingDirectory: cwd, agentKind: defaultAgent),
-                        RecipeTabItem(workingDirectory: cwd, agentKind: .shell),
-                    ]
-                )
-                self.onLaunchRecipe?(starter)
+                self.onLaunchRecipe?(MewtyRecipe.agentShellStarter(agent: defaultAgent, workingDirectory: cwd))
             }
         }
 

@@ -38,19 +38,6 @@ extension SettingsWindowController {
                         },
                     ]
                 ),
-                (
-                    header: "External Tools",
-                    rows: [
-                        formBuilder.makeCapsulePopUpRow(
-                            title: "Open With App",
-                            subtitle: "Default app used by the Details Panel Open action",
-                            options: ExternalEditorApp.allCases.map(\.displayTitle),
-                            selectedIndex: ExternalEditorApp.allCases.firstIndex(of: v.externalEditor) ?? 0
-                        ) { [weak self] idx in
-                            self?.updateSettings { $0.externalEditor = ExternalEditorApp.allCases[idx] }
-                        },
-                    ]
-                ),
             ]
         )
     }
@@ -60,18 +47,18 @@ extension SettingsWindowController {
         let v = settings.values
         let scrollbackOptions: [Double] = [5, 10, 25, 50]
 
+        let (customDirControls, _, _) = makeDirectoryPickerControl(
+            value: v.customWorkingDirectory,
+            placeholder: "~/Developer",
+            accessibilityLabel: "Custom Start Directory",
+            pickerTitle: "Select Start Directory"
+        ) { [weak self] val in
+            self?.updateSettings { $0.customWorkingDirectory = val }
+        }
         let customDirRow = formBuilder.makeControlRow(
             title: "Custom Start Directory",
             subtitle: "Used when New Tab Working Directory is set to Custom Path",
-            control: TextInputView(
-                value: v.customWorkingDirectory,
-                placeholder: "~/Developer",
-                width: 196,
-                palette: palette,
-                accessibilityLabel: "Custom Start Directory"
-            ) { [weak self] val in
-                self?.updateSettings { $0.customWorkingDirectory = val }
-            }
+            control: customDirControls
         )
         customStartDirectoryRow = customDirRow
 
