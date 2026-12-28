@@ -11,7 +11,7 @@
     <key>CFBundleIconFile</key>
     <string>Mewty.icns</string>
     <key>CFBundleIdentifier</key>
-    <string>dev.wisp.terminal</string>
+    <string>dev.mewty.terminal</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>

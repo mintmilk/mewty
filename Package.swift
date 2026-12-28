@@ -7,39 +7,39 @@ let package = Package(
         .macOS(.v14),
     ],
     products: [
-        .library(name: "WispCore", targets: ["WispCore"]),
+        .library(name: "MewtyCore", targets: ["MewtyCore"]),
         .executable(name: "Mewty", targets: ["Mewty"]),
-        .executable(name: "wisp-hook", targets: ["WispHook"]),
+        .executable(name: "mewty-hook", targets: ["MewtyHook"]),
     ],
     dependencies: [
         .package(path: "Vendor/libghostty-spm"),
     ],
     targets: [
         .target(
-            name: "WispCore",
+            name: "MewtyCore",
             dependencies: [
                 .product(name: "GhosttyTerminal", package: "libghostty-spm"),
                 .product(name: "GhosttyKit", package: "libghostty-spm"),
             ],
-            path: "Sources/WispCore"
+            path: "Sources/MewtyCore"
         ),
         .executableTarget(
             name: "Mewty",
             dependencies: [
-                "WispCore",
+                "MewtyCore",
             ],
-            path: "Sources/Wisp"
+            path: "Sources/Mewty"
         ),
         .executableTarget(
-            name: "WispHook",
-            path: "Sources/WispHook"
+            name: "MewtyHook",
+            path: "Sources/MewtyHook"
         ),
         .testTarget(
-            name: "WispTests",
+            name: "MewtyTests",
             dependencies: [
-                "WispCore",
+                "MewtyCore",
             ],
-            path: "Tests/WispTests"
+            path: "Tests/MewtyTests"
         ),
     ],
     swiftLanguageModes: [.v6]

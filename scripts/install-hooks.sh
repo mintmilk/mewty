@@ -13,10 +13,10 @@ Usage: scripts/install-hooks.sh [options]
 
 Idempotently installs (or removes) Mewty hook entries in Claude Code's settings.json
 so Claude Code pushes real-time running / waiting_input / idle / subagent events
-to Mewty's local Unix socket ($WISP_SOCKET).
+to Mewty's local Unix socket ($MEWTY_SOCKET).
 
 Options:
-  --hook-bin <path>   Path to the wisp-hook executable (auto-detected if omitted)
+  --hook-bin <path>   Path to the mewty-hook executable (auto-detected if omitted)
   --settings <path>   Claude settings.json path (default: ~/.claude/settings.json)
   --dry-run           Print the resulting hooks config without modifying files
   --uninstall         Remove Mewty hook entries from settings.json
@@ -56,10 +56,10 @@ done
 
 if [[ "$UNINSTALL" -eq 0 && -z "$HOOK_BIN" ]]; then
   for candidate in \
-    "$ROOT_DIR/build/Mewty.app/Contents/Helpers/wisp-hook" \
-    "$ROOT_DIR/.build/release/wisp-hook" \
-    "$ROOT_DIR/.build/debug/wisp-hook" \
-    "$(command -v wisp-hook 2>/dev/null || true)"; do
+    "$ROOT_DIR/build/Mewty.app/Contents/Helpers/mewty-hook" \
+    "$ROOT_DIR/.build/release/mewty-hook" \
+    "$ROOT_DIR/.build/debug/mewty-hook" \
+    "$(command -v mewty-hook 2>/dev/null || true)"; do
     if [[ -n "$candidate" && -x "$candidate" ]]; then
       HOOK_BIN="$candidate"
       break
@@ -67,7 +67,7 @@ if [[ "$UNINSTALL" -eq 0 && -z "$HOOK_BIN" ]]; then
   done
 
   if [[ -z "$HOOK_BIN" ]]; then
-    echo "error: could not locate wisp-hook binary. Build first with ./scripts/bundle-app.sh or pass --hook-bin." >&2
+    echo "error: could not locate mewty-hook binary. Build first with ./scripts/bundle-app.sh or pass --hook-bin." >&2
     exit 1
   fi
 fi
@@ -109,12 +109,12 @@ if hooks is None:
 if not isinstance(hooks, dict):
     raise SystemExit(f"error: 'hooks' in {settings_path} is not a JSON object")
 
-def is_wisp_command(cmd: str) -> bool:
+def is_mewty_command(cmd: str) -> bool:
     if not isinstance(cmd, str):
         return False
-    return os.path.basename(cmd.strip().split()[0]) == "wisp-hook" or "wisp-hook" in cmd
+    return os.path.basename(cmd.strip().split()[0]) == "mewty-hook" or "mewty-hook" in cmd
 
-def prune_wisp_entries(entries):
+def prune_mewty_entries(entries):
     cleaned = []
     for entry in entries:
         if not isinstance(entry, dict):
@@ -124,7 +124,7 @@ def prune_wisp_entries(entries):
         if not isinstance(subhooks, list):
             cleaned.append(entry)
             continue
-        kept = [h for h in subhooks if not (isinstance(h, dict) and is_wisp_command(h.get("command", "")))]
+        kept = [h for h in subhooks if not (isinstance(h, dict) and is_mewty_command(h.get("command", "")))]
         if kept:
             new_entry = dict(entry)
             new_entry["hooks"] = kept
@@ -135,7 +135,7 @@ for event_name in claude_events:
     existing = hooks.get(event_name, [])
     if not isinstance(existing, list):
         existing = []
-    updated = prune_wisp_entries(existing)
+    updated = prune_mewty_entries(existing)
     if not uninstall:
         updated.append({
             "hooks": [
