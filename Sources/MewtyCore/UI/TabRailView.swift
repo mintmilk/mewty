@@ -1,31 +1,12 @@
 import AppKit
 import Foundation
+import QuartzCore
 
-/// Transparent window-drag region placed in the top traffic-light zone of the left rail.
-@MainActor
-private final class RailDragHeaderView: NSView {
-    override var mouseDownCanMoveWindow: Bool { true }
-
-    override func mouseDown(with event: NSEvent) {
-        if event.clickCount == 2 {
-            window?.zoom(nil)
-        }
-    }
-}
-
-/// Flipped clip-content container so tab rows stack naturally from top to bottom.
-@MainActor
-private final class FlippedStackContainerView: NSView {
-    override var isFlipped: Bool { true }
-}
-
-/// Ultra-narrow collapsible Otty-style left conversation rail (`188pt` wide).
-///
-/// Mirrors Otty's hover affordances and theme system:
-/// - Quiet chrome at rest; hovering over the tabs rail reveals `+` (New Tab / Agent menu),
-///   `Bell` (Inbox / Notifications view), and `Hide Sidebar` (`⌘\`) right next to the traffic lights.
-/// - Supports solid colors, translucent tints, and native macOS vibrancy/glass materials.
-/// - Reuses `TabRowView` instances by tab ID so status transitions and theme switches update in place.
+/// Narrow collapsible left conversation rail (`188pt` default width):
+/// - Quiet chrome at rest; hovering reveals `+` (New Tab / Agent menu), `Bell` (Inbox view),
+///   and `Hide Sidebar` (`⌘\`) pixel-aligned with macOS traffic lights.
+/// - Supports solid colors, translucent tints, and native macOS vibrancy/glass via `TranslucentPanelBackdropView`.
+/// - Reuses `TabRowView` and `SubagentRowView` instances by ID and skips stack/spacing work when structure is unchanged.
 @MainActor
 public final class TabRailView: NSView {
     private struct SubagentRowKey: Hashable {
@@ -41,6 +22,7 @@ public final class TabRailView: NSView {
     public static let defaultWidth: CGFloat = 188
 
     public var onSelectTab: ((UUID) -> Void)?
+    public var onSelectSubagent: ((UUID, String) -> Void)?
     public var onCreateTab: ((TabLaunchProfile) -> Void)?
     public var onHideSidebar: (() -> Void)?
     public var onToggleSubagentTree: ((UUID) -> Void)?
@@ -48,21 +30,22 @@ public final class TabRailView: NSView {
     public private(set) var isInboxMode = false
 
     private var theme: MewtyTheme
-    private let backdropView = NSVisualEffectView()
-    private let tintOverlay = NSView()
-    private let dragHeader = RailDragHeaderView()
+    private var displayPreferences: ChromeDisplayPreferences
+
+    private let backdropView = TranslucentPanelBackdropView()
+    private let dragHeader = WindowDragHeaderView()
     private let hoverToolbar = NSStackView()
-    private let addButton: OttyIconButton
-    private let inboxButton: OttyIconButton
-    private let hideSidebarButton: OttyIconButton
-    private let idleAttentionDot = NSView()
+    let addButton: IconButton
+    let inboxButton: IconButton
+    let hideSidebarButton: IconButton
+    private let idleAttentionDot = StatusDotView(diameter: 6)
 
     private let inboxBanner = NSView()
     private let inboxTitleField = NSTextField(labelWithString: "INBOX")
     private let emptyInboxLabel = NSTextField(labelWithString: "All caught up")
 
     private let scrollView = NSScrollView()
-    private let documentContainer = FlippedStackContainerView()
+    private let documentContainer = FlippedView()
     private let stackView = NSStackView()
 
     private var dragHeaderHeightConstraint: NSLayoutConstraint?
@@ -78,26 +61,30 @@ public final class TabRailView: NSView {
     private var isRailHovered = false
     private var trackingArea: NSTrackingArea?
 
-    public init(theme: MewtyTheme) {
+    public init(
+        theme: MewtyTheme,
+        displayPreferences: ChromeDisplayPreferences = .default
+    ) {
         self.theme = theme
-        self.addButton = OttyIconButton(
+        self.displayPreferences = displayPreferences
+        self.addButton = IconButton(
             symbolName: "plus",
             accessibilityDescription: "New Tab",
             theme: theme
         )
-        self.inboxButton = OttyIconButton(
+        self.inboxButton = IconButton(
             symbolName: "bell",
             accessibilityDescription: "Notifications & Inbox",
             theme: theme
         )
-        self.hideSidebarButton = OttyIconButton(
+        self.hideSidebarButton = IconButton(
             symbolName: "sidebar.left",
             accessibilityDescription: "Hide Sidebar",
             theme: theme
         )
         super.init(frame: .zero)
         setup()
-        applyTheme(theme)
+        applyTheme(theme, opacityPercent: displayPreferences.backgroundOpacityPercent)
     }
 
     @available(*, unavailable)
@@ -107,22 +94,16 @@ public final class TabRailView: NSView {
 
     private func setup() {
         wantsLayer = true
+        setAccessibilityIdentifier("tabRail.container")
 
-        backdropView.blendingMode = .behindWindow
-        backdropView.state = .followsWindowActiveState
-        backdropView.isHidden = true
-        backdropView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(backdropView)
-
-        tintOverlay.wantsLayer = true
-        tintOverlay.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(tintOverlay)
 
         dragHeader.translatesAutoresizingMaskIntoConstraints = false
         addSubview(dragHeader)
 
-        // Hover-revealed Otty top controls: `+`, `Bell` (Notifications/Inbox), `Hide Sidebar`
+        // Hover-revealed top controls: `+`, `Bell` (Notifications/Inbox), `Hide Sidebar`.
         updateAddButtonTooltip()
+        addButton.setAccessibilityIdentifier("tabRail.addButton")
         addButton.onClick = { [weak self] in
             self?.onCreateTab?(.shell())
         }
@@ -130,11 +111,13 @@ public final class TabRailView: NSView {
             self?.makeNewTabMenu() ?? NSMenu()
         }
 
+        inboxButton.setAccessibilityIdentifier("tabRail.inboxButton")
         inboxButton.toolTip = "Notifications & Inbox (⌘⇧I)"
         inboxButton.onClick = { [weak self] in
             self?.toggleInboxMode()
         }
 
+        hideSidebarButton.setAccessibilityIdentifier("tabRail.hideSidebarButton")
         hideSidebarButton.toolTip = "Hide Sidebar (⌘\\)"
         hideSidebarButton.onClick = { [weak self] in
             self?.onHideSidebar?()
@@ -151,21 +134,18 @@ public final class TabRailView: NSView {
         dragHeader.addSubview(hoverToolbar)
 
         // Subtle attention dot visible at rest when an agent needs input while hover toolbar is hidden.
-        idleAttentionDot.wantsLayer = true
-        idleAttentionDot.layer?.cornerRadius = 3
         idleAttentionDot.isHidden = true
-        idleAttentionDot.translatesAutoresizingMaskIntoConstraints = false
         dragHeader.addSubview(idleAttentionDot)
 
-        // Inbox mini section header (visible only in Inbox mode)
+        // Inbox mini section header (visible only in Inbox mode).
         inboxBanner.translatesAutoresizingMaskIntoConstraints = false
         inboxBanner.isHidden = true
-        inboxTitleField.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
+        inboxTitleField.font = UITypography.microLabel
         inboxTitleField.translatesAutoresizingMaskIntoConstraints = false
         inboxBanner.addSubview(inboxTitleField)
         addSubview(inboxBanner)
 
-        emptyInboxLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+        emptyInboxLabel.font = UITypography.caption
         emptyInboxLabel.alignment = .center
         emptyInboxLabel.isHidden = true
         emptyInboxLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -209,11 +189,6 @@ public final class TabRailView: NSView {
             backdropView.trailingAnchor.constraint(equalTo: trailingAnchor),
             backdropView.bottomAnchor.constraint(equalTo: bottomAnchor),
 
-            tintOverlay.topAnchor.constraint(equalTo: topAnchor),
-            tintOverlay.leadingAnchor.constraint(equalTo: leadingAnchor),
-            tintOverlay.trailingAnchor.constraint(equalTo: trailingAnchor),
-            tintOverlay.bottomAnchor.constraint(equalTo: bottomAnchor),
-
             dragHeader.topAnchor.constraint(equalTo: topAnchor),
             dragHeader.leadingAnchor.constraint(equalTo: leadingAnchor),
             dragHeader.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -222,8 +197,6 @@ public final class TabRailView: NSView {
             hoverToolbar.trailingAnchor.constraint(equalTo: dragHeader.trailingAnchor, constant: -8),
             toolbarCenterY,
 
-            idleAttentionDot.widthAnchor.constraint(equalToConstant: 6),
-            idleAttentionDot.heightAnchor.constraint(equalToConstant: 6),
             idleAttentionDot.trailingAnchor.constraint(equalTo: dragHeader.trailingAnchor, constant: -14),
             dotCenterY,
 
@@ -260,6 +233,8 @@ public final class TabRailView: NSView {
         idleAttentionDotCenterYConstraint?.constant = layout.trafficLightCenterY
     }
 
+    // MARK: - Testing Accessors
+
     /// Exposes the top-bar `+ / Inbox / Hide Sidebar` stack for layout alignment verification.
     public var headerControlsViewForTesting: NSView { hoverToolbar }
 
@@ -271,37 +246,61 @@ public final class TabRailView: NSView {
         }
     }
 
-    public func applyTheme(_ theme: MewtyTheme, opacityPercent: Int = 100) {
-        self.theme = theme
-        updateAddButtonTooltip()
+    var rowViewsForTesting: [UUID: TabRowView] {
+        rowViewsByID
+    }
 
-        let effectiveOpacity = Double(min(max(opacityPercent, 60), 100)) / 100.0
-        let customOpacityActive = opacityPercent < 100 && !theme.windowMaterial.isTranslucent
-
-        // Only mount a per-sidebar NSVisualEffectView when the sidebar requests vibrancy
-        // and the window itself is NOT already carrying a full-window translucent backdrop.
-        if let sidebarMat = theme.sidebarMaterial.sidebarVisualEffectMaterial,
-           !theme.windowMaterial.isTranslucent,
-           !customOpacityActive
-        {
-            backdropView.material = sidebarMat
-            backdropView.isHidden = false
-            layer?.backgroundColor = NSColor.clear.cgColor
-            tintOverlay.layer?.backgroundColor = theme.sidebarBackground.cgColor
-        } else {
-            backdropView.isHidden = true
-            layer?.backgroundColor = NSColor.clear.cgColor
-            if customOpacityActive && theme.sidebarBackground.alpha > 0.05 {
-                let scaledAlpha = min(theme.sidebarBackground.alpha, max(0.76, effectiveOpacity))
-                tintOverlay.layer?.backgroundColor = theme.sidebarBackground.withAlpha(scaledAlpha).cgColor
-            } else {
-                tintOverlay.layer?.backgroundColor = theme.sidebarBackground.cgColor
-            }
+    var subagentViewsForTesting: [SubagentRowView] {
+        orderedItems.compactMap { item in
+            if case let .subagent(key) = item { return subagentViewsByKey[key] }
+            return nil
         }
+    }
 
-        idleAttentionDot.layer?.backgroundColor = theme.warning.withAlpha(0.95).cgColor
-        inboxTitleField.textColor = theme.tertiary.nsColor
-        emptyInboxLabel.textColor = theme.tertiary.nsColor
+    func subagentRowViewForTesting(tabID: UUID, subagentID: String) -> SubagentRowView? {
+        subagentViewsByKey[SubagentRowKey(tabID: tabID, subagentID: subagentID)]
+    }
+
+    // MARK: - Theme & Preferences
+
+    public func applyDisplayPreferences(_ preferences: ChromeDisplayPreferences) {
+        guard displayPreferences != preferences else { return }
+        let previous = displayPreferences
+        displayPreferences = preferences
+
+        if previous.backgroundOpacityPercent != preferences.backgroundOpacityPercent {
+            backdropView.apply(
+                theme: theme,
+                role: .sidebar,
+                opacityPercent: preferences.backgroundOpacityPercent
+            )
+        }
+        if previous.defaultAgent != preferences.defaultAgent {
+            updateAddButtonTooltip()
+        }
+        if previous.statusIndicatorStyle != preferences.statusIndicatorStyle
+            || previous.showTabShortcutNumbers != preferences.showTabShortcutNumbers
+        {
+            renderRows()
+        }
+    }
+
+    public func applyTheme(_ theme: MewtyTheme, opacityPercent: Int? = nil) {
+        self.theme = theme
+        if let opacityPercent {
+            displayPreferences = displayPreferences.withBackgroundOpacityPercent(opacityPercent)
+        }
+        let resolvedOpacity = displayPreferences.backgroundOpacityPercent
+
+        updateAddButtonTooltip()
+        backdropView.apply(theme: theme, role: .sidebar, opacityPercent: resolvedOpacity)
+
+        CATransaction.withoutActions {
+            layer?.backgroundColor = NSColor.clear.cgColor
+            inboxTitleField.textColor = theme.tertiary.nsColor
+            emptyInboxLabel.textColor = theme.tertiary.nsColor
+        }
+        idleAttentionDot.configure(color: theme.warning.withAlpha(0.95).nsColor)
 
         addButton.applyTheme(theme)
         inboxButton.applyTheme(theme)
@@ -316,9 +315,11 @@ public final class TabRailView: NSView {
     }
 
     private func updateAddButtonTooltip() {
-        let defaultAgent = MewtySettings.shared.values.resolvedDefaultAgent.displayName.capitalized
+        let defaultAgent = displayPreferences.defaultAgent.displayName.capitalized
         addButton.toolTip = "New Tab (⌘T) · ⌘⇧T \(defaultAgent) · Right-click for Agents"
     }
+
+    // MARK: - Inbox Mode & Snapshot Updates
 
     public func toggleInboxMode() {
         setInboxMode(!isInboxMode)
@@ -337,11 +338,7 @@ public final class TabRailView: NSView {
 
     public func update(snapshots: [TabSnapshot]) {
         latestSnapshots = snapshots
-        hasAttentionItems = snapshots.contains { snapshot in
-            snapshot.status == .waitingInput
-                || snapshot.hasUnreadNotification
-                || snapshot.subagents.contains { !$0.isFinished && $0.status == .waitingInput }
-        }
+        hasAttentionItems = snapshots.contains(where: \.needsAttention)
         inboxButton.showsBadgeDot = hasAttentionItems
         renderRows()
         updateHoverToolbarVisibility(animated: false)
@@ -350,15 +347,10 @@ public final class TabRailView: NSView {
     private func renderRows() {
         let visibleSnapshots: [TabSnapshot]
         if isInboxMode {
-            let attention = latestSnapshots.filter { snapshot in
-                snapshot.status == .waitingInput
-                    || snapshot.hasUnreadNotification
-                    || snapshot.subagents.contains { !$0.isFinished && $0.status == .waitingInput }
-            }
+            let attention = latestSnapshots.filter(\.needsAttention)
             let attentionIDs = Set(attention.map(\.id))
             let running = latestSnapshots.filter { snapshot in
-                !attentionIDs.contains(snapshot.id)
-                    && (snapshot.status == .running || snapshot.subagents.contains(where: \.isActive))
+                !attentionIDs.contains(snapshot.id) && snapshot.isRunningOrActive
             }
             visibleSnapshots = attention + running
             emptyInboxLabel.isHidden = !visibleSnapshots.isEmpty
@@ -370,20 +362,22 @@ public final class TabRailView: NSView {
         // Build flattened ordered rail items (TabRow -> expanded SubagentRow tree).
         var nextItems: [RailItemKey] = []
         var subagentItemsByKey: [SubagentRowKey: SubagentTreeItem] = [:]
+        var selectedSubagentByTab: [UUID: String] = [:]
         var validTabIDs = Set<UUID>()
         var validSubagentKeys = Set<SubagentRowKey>()
 
         for snapshot in visibleSnapshots {
             validTabIDs.insert(snapshot.id)
             nextItems.append(.tab(snapshot.id))
+            if let selectedID = snapshot.selectedSubagentID {
+                selectedSubagentByTab[snapshot.id] = selectedID
+            }
 
             guard !snapshot.subagents.isEmpty else { continue }
             let treeItems: [SubagentTreeItem]
             if isInboxMode {
-                let activeOnly = snapshot.subagents.filter {
-                    !$0.isFinished && ($0.status == .waitingInput || $0.status == .running)
-                }
-                treeItems = (snapshot.isSubagentTreeExpanded || activeOnly.contains { $0.status == .waitingInput })
+                let activeOnly = snapshot.subagents.filter(\.isActive)
+                treeItems = (snapshot.isSubagentTreeExpanded || activeOnly.contains(where: \.isWaitingInput))
                     ? activeOnly.flattenedTreeItems()
                     : []
             } else {
@@ -414,6 +408,7 @@ public final class TabRailView: NSView {
             subagentViewsByKey.removeValue(forKey: key)
         }
 
+        // Re-arrange stack & update custom spacing ONLY when item structure actually changed.
         if nextItems != orderedItems {
             for subview in stackView.arrangedSubviews {
                 stackView.removeArrangedSubview(subview)
@@ -428,6 +423,7 @@ public final class TabRailView: NSView {
                         let created = TabRowView(
                             tabID: id,
                             theme: theme,
+                            displayPreferences: displayPreferences,
                             onSelect: { [weak self] selectedID in
                                 self?.onSelectTab?(selectedID)
                             },
@@ -446,7 +442,16 @@ public final class TabRailView: NSView {
                             parentTabID: key.tabID,
                             subagentID: key.subagentID,
                             theme: theme,
-                            onSelectTab: { [weak self] selectedID in
+                            displayPreferences: displayPreferences,
+                            onSelectSubagent: { [weak self] tabID, subagentID in
+                                guard let self else { return }
+                                if let handler = self.onSelectSubagent {
+                                    handler(tabID, subagentID)
+                                } else {
+                                    self.onSelectTab?(tabID)
+                                }
+                            },
+                            onFocusTab: { [weak self] selectedID in
                                 self?.onSelectTab?(selectedID)
                             },
                             onToggleTree: { [weak self] toggledID in
@@ -465,31 +470,31 @@ public final class TabRailView: NSView {
                 }
             }
             orderedItems = nextItems
-        }
 
-        // Update spacing so parent tab + its subagent rows group tightly while keeping breathing room between tabs.
-        for (index, itemKey) in orderedItems.enumerated() {
-            let nextKey = (index + 1 < orderedItems.count) ? orderedItems[index + 1] : nil
-            switch (itemKey, nextKey) {
-            case let (.tab(id), .subagent):
-                if let view = rowViewsByID[id] {
-                    stackView.setCustomSpacing(1, after: view)
-                }
-            case let (.tab(id), _):
-                if let view = rowViewsByID[id] {
-                    stackView.setCustomSpacing(2, after: view)
-                }
-            case let (.subagent(key), .subagent):
-                if let view = subagentViewsByKey[key] {
-                    stackView.setCustomSpacing(0, after: view)
-                }
-            case let (.subagent(key), .tab):
-                if let view = subagentViewsByKey[key] {
-                    stackView.setCustomSpacing(4, after: view)
-                }
-            case let (.subagent(key), nil):
-                if let view = subagentViewsByKey[key] {
-                    stackView.setCustomSpacing(2, after: view)
+            // Group parent tabs tightly with their subagents while keeping breathing room between tabs.
+            for (index, itemKey) in orderedItems.enumerated() {
+                let nextKey = (index + 1 < orderedItems.count) ? orderedItems[index + 1] : nil
+                switch (itemKey, nextKey) {
+                case let (.tab(id), .subagent):
+                    if let view = rowViewsByID[id] {
+                        stackView.setCustomSpacing(1, after: view)
+                    }
+                case let (.tab(id), _):
+                    if let view = rowViewsByID[id] {
+                        stackView.setCustomSpacing(2, after: view)
+                    }
+                case let (.subagent(key), .subagent):
+                    if let view = subagentViewsByKey[key] {
+                        stackView.setCustomSpacing(0, after: view)
+                    }
+                case let (.subagent(key), .tab):
+                    if let view = subagentViewsByKey[key] {
+                        stackView.setCustomSpacing(4, after: view)
+                    }
+                case let (.subagent(key), nil):
+                    if let view = subagentViewsByKey[key] {
+                        stackView.setCustomSpacing(2, after: view)
+                    }
                 }
             }
         }
@@ -497,12 +502,18 @@ public final class TabRailView: NSView {
         for (index, snapshot) in visibleSnapshots.enumerated() {
             rowViewsByID[snapshot.id]?.configure(
                 snapshot: snapshot,
-                oneBasedIndex: index + 1,
-                inboxMode: isInboxMode
+                index: index + 1,
+                isInboxMode: isInboxMode,
+                displayPreferences: displayPreferences
             )
         }
         for (key, item) in subagentItemsByKey {
-            subagentViewsByKey[key]?.configure(item: item)
+            let isSelected = (selectedSubagentByTab[key.tabID] == item.node.id)
+            subagentViewsByKey[key]?.configure(
+                item: item,
+                isSelected: isSelected,
+                displayPreferences: displayPreferences
+            )
         }
     }
 
@@ -513,7 +524,7 @@ public final class TabRailView: NSView {
 
         if animated {
             NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.14
+                ctx.duration = MotionTokens.hoverRevealDuration
                 hoverToolbar.animator().alphaValue = targetAlpha
             }
         } else {
@@ -524,7 +535,11 @@ public final class TabRailView: NSView {
     private func makeNewTabMenu() -> NSMenu {
         let menu = NSMenu()
 
-        let shellItem = NSMenuItem(title: "New Shell Tab", action: #selector(handleNewTabMenuItem(_:)), keyEquivalent: "t")
+        let shellItem = NSMenuItem(
+            title: "New Shell Tab",
+            action: #selector(handleNewTabMenuItem(_:)),
+            keyEquivalent: "t"
+        )
         shellItem.keyEquivalentModifierMask = [.command]
         shellItem.target = self
         shellItem.representedObject = TabLaunchProfile.shell()
@@ -532,9 +547,8 @@ public final class TabRailView: NSView {
 
         menu.addItem(.separator())
 
-        let defaultAgent = MewtySettings.shared.values.resolvedDefaultAgent
-        let allAgents: [AgentKind] = [.claude, .codex, .pi, .agy]
-        let orderedAgents = [defaultAgent] + allAgents.filter { $0 != defaultAgent }
+        let defaultAgent = displayPreferences.defaultAgent
+        let orderedAgents = AgentKind.orderedCodingAgents(defaultFirst: defaultAgent)
 
         for agent in orderedAgents {
             let isDefault = (agent == defaultAgent)
@@ -561,14 +575,32 @@ public final class TabRailView: NSView {
         onCreateTab?(profile)
     }
 
+    // MARK: - Hover Tracking
+
     public override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let trackingArea {
             removeTrackingArea(trackingArea)
         }
+
+        let inside = isCursorCurrentlyInside()
+        if isRailHovered != inside {
+            isRailHovered = inside
+            updateHoverToolbarVisibility(animated: false)
+        }
+
+        var options: NSTrackingArea.Options = [
+            .mouseEnteredAndExited,
+            .activeAlways,
+            .inVisibleRect,
+        ]
+        if inside {
+            options.insert(.assumeInside)
+        }
+
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            options: options,
             owner: self,
             userInfo: nil
         )
@@ -576,12 +608,22 @@ public final class TabRailView: NSView {
         trackingArea = area
     }
 
+    private func isCursorCurrentlyInside() -> Bool {
+        guard let window, !isHiddenOrHasHiddenAncestor, bounds.width > 0, bounds.height > 0 else {
+            return false
+        }
+        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        return bounds.contains(point)
+    }
+
     public override func mouseEntered(with _: NSEvent) {
+        guard !isRailHovered else { return }
         isRailHovered = true
         updateHoverToolbarVisibility(animated: true)
     }
 
     public override func mouseExited(with _: NSEvent) {
+        guard isRailHovered else { return }
         isRailHovered = false
         updateHoverToolbarVisibility(animated: true)
     }

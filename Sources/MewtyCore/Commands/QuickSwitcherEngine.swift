@@ -1,0 +1,468 @@
+import Foundation
+
+// MARK: - Command Palette & Quick Switcher Domain Models
+
+public enum PaletteCommand: String, CaseIterable, Equatable, Sendable {
+    case nextWaitingTab
+    case toggleSubagentTree
+    case toggleSidebar
+    case toggleInbox
+    case toggleDetailsPanel
+    case clearScreen
+    case reloadConfig
+    case openSettings
+    case openThemes
+    case increaseFontSize
+    case decreaseFontSize
+    case resetFontSize
+    case toggleFullScreen
+    case closeActiveTab
+
+    public var title: String {
+        switch self {
+        case .nextWaitingTab: "Jump to Next Waiting Tab"
+        case .toggleSubagentTree: "Toggle Subagent Tree"
+        case .toggleSidebar: "Toggle Left Sidebar"
+        case .toggleInbox: "Toggle Inbox Filter"
+        case .toggleDetailsPanel: "Toggle Details Panel"
+        case .clearScreen: "Clear Screen"
+        case .reloadConfig: "Reload Configuration"
+        case .openSettings: "Open Settings"
+        case .openThemes: "Appearance & Themes"
+        case .increaseFontSize: "Increase Font Size"
+        case .decreaseFontSize: "Decrease Font Size"
+        case .resetFontSize: "Reset Font Size"
+        case .toggleFullScreen: "Toggle Full Screen"
+        case .closeActiveTab: "Close Active Tab"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .nextWaitingTab: "Focus next tab or subagent waiting for input"
+        case .toggleSubagentTree: "Expand or collapse subagents under the active tab"
+        case .toggleSidebar: "Hide or show the conversation rail"
+        case .toggleInbox: "Filter sidebar to attention & running tabs"
+        case .toggleDetailsPanel: "Show or hide right-side Info & Prompts inspector"
+        case .clearScreen: "Ghostty clear_screen on active terminal"
+        case .reloadConfig: "Hot-reload Ghostty config, Mewty settings & themes"
+        case .openSettings: "Configure shell, agents, view & appearance"
+        case .openThemes: "Browse and switch Mewty color themes"
+        case .increaseFontSize: "Zoom active terminal font larger"
+        case .decreaseFontSize: "Zoom active terminal font smaller"
+        case .resetFontSize: "Restore configured terminal font size"
+        case .toggleFullScreen: "Enter or exit macOS native full screen"
+        case .closeActiveTab: "Terminate and close the active tab"
+        }
+    }
+
+    public var shortcutHint: String? {
+        switch self {
+        case .nextWaitingTab: "⌘⇧U"
+        case .toggleSubagentTree: "⌘⇧E"
+        case .toggleSidebar: "⌘\\"
+        case .toggleInbox: "⌘⇧I"
+        case .toggleDetailsPanel: "⌘⇧R"
+        case .clearScreen: "⌘K"
+        case .reloadConfig: "⌘⇧,"
+        case .openSettings: "⌘,"
+        case .openThemes: nil
+        case .increaseFontSize: "⌘+"
+        case .decreaseFontSize: "⌘-"
+        case .resetFontSize: "⌘0"
+        case .toggleFullScreen: "⌘⌃F"
+        case .closeActiveTab: "⌘W"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .nextWaitingTab: "bell.badge"
+        case .toggleSubagentTree: "list.bullet.indent"
+        case .toggleSidebar: "sidebar.left"
+        case .toggleInbox: "tray"
+        case .toggleDetailsPanel: "sidebar.right"
+        case .clearScreen: "sparkles"
+        case .reloadConfig: "arrow.clockwise"
+        case .openSettings: "gearshape"
+        case .openThemes: "paintpalette"
+        case .increaseFontSize: "plus.magnifyingglass"
+        case .decreaseFontSize: "minus.magnifyingglass"
+        case .resetFontSize: "textformat.size"
+        case .toggleFullScreen: "arrow.up.left.and.arrow.down.right"
+        case .closeActiveTab: "xmark.circle"
+        }
+    }
+
+    public var keywords: String {
+        switch self {
+        case .nextWaitingTab: "waiting attention input permission notification next"
+        case .toggleSubagentTree: "subagent tree expand collapse fold children"
+        case .toggleSidebar: "sidebar rail hide show fullscreen zen"
+        case .toggleInbox: "inbox notifications unread filter"
+        case .toggleDetailsPanel: "details inspector info prompts right panel"
+        case .clearScreen: "clear screen scrollback reset ghostty"
+        case .reloadConfig: "reload config ghostty settings theme refresh"
+        case .openSettings: "settings preferences config"
+        case .openThemes: "themes colors appearance palette mewty"
+        case .increaseFontSize: "font zoom bigger larger increase"
+        case .decreaseFontSize: "font zoom smaller decrease"
+        case .resetFontSize: "font zoom reset default size"
+        case .toggleFullScreen: "fullscreen window maximize"
+        case .closeActiveTab: "close tab kill exit"
+        }
+    }
+}
+
+public enum QuickSwitcherAction: Equatable, Sendable {
+    case selectTab(UUID)
+    case selectSubagent(tabID: UUID, subagentID: String)
+    case launchTab(TabLaunchProfile)
+    case runCommand(PaletteCommand)
+}
+
+public struct QuickSwitcherItem: Identifiable, Equatable, Sendable {
+    public enum Category: Int, Equatable, Sendable {
+        case tab = 0
+        case subagent = 1
+        case launch = 2
+        case command = 3
+    }
+
+    public let id: String
+    public let title: String
+    public let subtitle: String?
+    public let category: Category
+    public let status: AgentStatus?
+    public let isFinished: Bool
+    public let isError: Bool
+    public let symbolName: String?
+    public let shortcutHint: String?
+    public let keywords: String
+    public let action: QuickSwitcherAction
+
+    public var isWaitingForInput: Bool {
+        !isFinished && status == .waitingInput
+    }
+
+    public init(
+        id: String,
+        title: String,
+        subtitle: String? = nil,
+        category: Category,
+        status: AgentStatus? = nil,
+        isFinished: Bool = false,
+        isError: Bool = false,
+        symbolName: String? = nil,
+        shortcutHint: String? = nil,
+        keywords: String = "",
+        action: QuickSwitcherAction
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.category = category
+        self.status = status
+        self.isFinished = isFinished
+        self.isError = isError
+        self.symbolName = symbolName
+        self.shortcutHint = shortcutHint
+        self.keywords = keywords
+        self.action = action
+    }
+}
+
+// MARK: - Pure Fuzzy Search & Ranking Engine
+
+/// Stateless, pure-domain fuzzy search engine powering `QuickSwitcherPanel` (`⌘⇧P`).
+///
+/// Supports:
+/// - `!` prefix (or `status:waiting`): filters exclusively to waiting-for-input tabs & subagents
+/// - `>` prefix: Command Palette mode (filters exclusively to commands & agent launchers)
+/// - Word-boundary + subsequence fuzzy matching across tabs, subagents, launchers, and commands
+public enum QuickSwitcherSearchEngine {
+    public static func buildCatalog(
+        snapshots: [TabSnapshot],
+        defaultAgent: AgentKind = .claude
+    ) -> [QuickSwitcherItem] {
+        var items: [QuickSwitcherItem] = []
+
+        // 1. Open Tabs & their Subagents
+        for (index, snapshot) in snapshots.enumerated() {
+            let slotHint: String?
+            if index < 8 {
+                slotHint = "⌘\(index + 1)"
+            } else if index == snapshots.count - 1 {
+                slotHint = "⌘9"
+            } else {
+                slotHint = nil
+            }
+
+            let statusTag: String = switch snapshot.status {
+            case .waitingInput: "waiting attention input"
+            case .running: "running working active"
+            case .idle: "idle ready"
+            }
+            var subParts: [String] = []
+            if snapshot.agentKind != .shell {
+                subParts.append(snapshot.agentKind.displayName)
+            }
+            if let branch = snapshot.gitBranch, !branch.isEmpty {
+                subParts.append(branch)
+            }
+            subParts.append(PathUtils.abbreviateHome(snapshot.workingDirectory))
+
+            items.append(QuickSwitcherItem(
+                id: "tab:\(snapshot.id.uuidString)",
+                title: snapshot.displayTitle,
+                subtitle: subParts.joined(separator: " · "),
+                category: .tab,
+                status: snapshot.status,
+                isFinished: false,
+                isError: false,
+                shortcutHint: slotHint,
+                keywords: "\(snapshot.projectName) \(snapshot.agentKind.displayName) \(snapshot.workingDirectory) \(snapshot.gitBranch ?? "") \(statusTag) \(snapshot.latestNotification ?? "")",
+                action: .selectTab(snapshot.id)
+            ))
+
+            for treeItem in snapshot.subagents.flattenedTreeItems() {
+                let sub = treeItem.node
+                let subStatusTag: String
+                if sub.isError {
+                    subStatusTag = "error failed done"
+                } else if sub.isFinished {
+                    subStatusTag = "done idle finished"
+                } else {
+                    switch sub.status {
+                    case .waitingInput: subStatusTag = "waiting attention input"
+                    case .running: subStatusTag = "running working active"
+                    case .idle: subStatusTag = "idle"
+                    }
+                }
+                let subDetail = [snapshot.displayTitle, sub.displayDetail]
+                    .compactMap { $0 }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " · ")
+
+                items.append(QuickSwitcherItem(
+                    id: "sub:\(snapshot.id.uuidString):\(sub.id)",
+                    title: sub.name,
+                    subtitle: subDetail,
+                    category: .subagent,
+                    status: sub.status,
+                    isFinished: sub.isFinished,
+                    isError: sub.isError,
+                    shortcutHint: nil,
+                    keywords: "subagent \(sub.name) \(sub.task ?? "") \(sub.activity ?? "") \(snapshot.displayTitle) \(snapshot.projectName) \(subStatusTag)",
+                    action: .selectSubagent(tabID: snapshot.id, subagentID: sub.id)
+                ))
+            }
+        }
+
+        // 2. Direct Agent & Shell Launchers
+        let resolvedDefault: AgentKind = AgentKind.codingAgents.contains(defaultAgent) ? defaultAgent : .claude
+        let orderedAgents = AgentKind.orderedCodingAgents(defaultFirst: resolvedDefault)
+        for agent in orderedAgents {
+            let isDefault = (agent == resolvedDefault)
+            let name = agent.displayName.capitalized
+            items.append(QuickSwitcherItem(
+                id: "launch:\(agent.rawValue)",
+                title: "New \(name) Tab",
+                subtitle: "Launch \(agent.displayName) coding agent in active directory",
+                category: .launch,
+                symbolName: "sparkles",
+                shortcutHint: isDefault ? "⌘⇧T" : nil,
+                keywords: "new launch start open agent \(agent.displayName) \(name)",
+                action: .launchTab(.agent(agent))
+            ))
+        }
+        items.append(QuickSwitcherItem(
+            id: "launch:shell",
+            title: "New Shell Tab",
+            subtitle: "Open a new terminal tab",
+            category: .launch,
+            symbolName: "terminal",
+            shortcutHint: "⌘T",
+            keywords: "new launch shell terminal zsh bash tab",
+            action: .launchTab(.shell())
+        ))
+
+        // 3. Ghostty & Mewty Commands
+        for cmd in PaletteCommand.allCases {
+            items.append(QuickSwitcherItem(
+                id: "cmd:\(cmd.rawValue)",
+                title: cmd.title,
+                subtitle: cmd.subtitle,
+                category: .command,
+                symbolName: cmd.symbolName,
+                shortcutHint: cmd.shortcutHint,
+                keywords: "command \(cmd.keywords)",
+                action: .runCommand(cmd)
+            ))
+        }
+
+        return items
+    }
+
+    public static func filter(
+        items: [QuickSwitcherItem],
+        query rawQuery: String
+    ) -> [QuickSwitcherItem] {
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Parse optional prefix mode:
+        // `!` -> waiting-for-input tabs & subagents only
+        // `>` -> commands & launchers only (Command Palette mode)
+        var waitingOnly = false
+        var commandsOnly = false
+        var effectiveQuery = trimmed
+
+        if effectiveQuery.hasPrefix("!") {
+            waitingOnly = true
+            effectiveQuery = String(effectiveQuery.dropFirst()).trimmingCharacters(in: .whitespaces)
+        } else if effectiveQuery.hasPrefix(">") {
+            commandsOnly = true
+            effectiveQuery = String(effectiveQuery.dropFirst()).trimmingCharacters(in: .whitespaces)
+        } else if effectiveQuery.lowercased().hasPrefix("status:waiting") {
+            waitingOnly = true
+            effectiveQuery = String(effectiveQuery.dropFirst("status:waiting".count)).trimmingCharacters(in: .whitespaces)
+        }
+
+        let pool = items.filter { item in
+            if waitingOnly {
+                guard item.category == .tab || item.category == .subagent else { return false }
+                return item.isWaitingForInput
+            }
+            if commandsOnly {
+                return item.category == .command || item.category == .launch
+            }
+            return true
+        }
+
+        if effectiveQuery.isEmpty {
+            return defaultOrder(pool)
+        }
+
+        let tokens = effectiveQuery
+            .lowercased()
+            .split(whereSeparator: \.isWhitespace)
+            .map(String.init)
+        guard !tokens.isEmpty else { return defaultOrder(pool) }
+
+        var scored: [(item: QuickSwitcherItem, score: Int, originalIndex: Int)] = []
+        scored.reserveCapacity(pool.count)
+
+        for (idx, item) in pool.enumerated() {
+            guard let score = scoreItem(item, tokens: tokens) else { continue }
+            scored.append((item, score, idx))
+        }
+
+        return scored
+            .sorted { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                if lhs.item.category.rawValue != rhs.item.category.rawValue {
+                    return lhs.item.category.rawValue < rhs.item.category.rawValue
+                }
+                return lhs.originalIndex < rhs.originalIndex
+            }
+            .map(\.item)
+    }
+
+    private static func defaultOrder(_ items: [QuickSwitcherItem]) -> [QuickSwitcherItem] {
+        // Surface waiting items at the very top while keeping natural order within each bucket.
+        var waiting: [QuickSwitcherItem] = []
+        var rest: [QuickSwitcherItem] = []
+        for item in items {
+            if (item.category == .tab || item.category == .subagent), item.isWaitingForInput {
+                waiting.append(item)
+            } else {
+                rest.append(item)
+            }
+        }
+        return waiting + rest
+    }
+
+    private static func scoreItem(_ item: QuickSwitcherItem, tokens: [String]) -> Int? {
+        let titleLower = item.title.lowercased()
+        let subtitleLower = (item.subtitle ?? "").lowercased()
+        let keywordsLower = item.keywords.lowercased()
+
+        var total = 0
+        for token in tokens {
+            let titleScore = fuzzyScore(query: token, target: titleLower)
+            let subtitleScore = fuzzyScore(query: token, target: subtitleLower)
+            let keywordScore = fuzzyScore(query: token, target: keywordsLower)
+
+            let bestTokenScore: Int?
+            if let t = titleScore {
+                bestTokenScore = t * 3
+            } else if let s = subtitleScore {
+                bestTokenScore = s * 2
+            } else if let k = keywordScore {
+                bestTokenScore = k
+            } else {
+                bestTokenScore = nil
+            }
+
+            guard let matched = bestTokenScore else { return nil }
+            total += matched
+        }
+
+        // Priority tie-breakers: waiting > active tabs > active subagents > launchers > commands.
+        if item.isWaitingForInput {
+            total += 45
+        } else if !item.isFinished && item.status == .running {
+            total += 20
+        }
+        switch item.category {
+        case .tab: total += 24
+        case .subagent: total += item.isFinished ? 4 : 18
+        case .launch: total += 12
+        case .command: total += 8
+        }
+        return total
+    }
+
+    /// Subsequence fuzzy scorer favoring exact prefixes, contiguous runs, and word boundaries.
+    public static func fuzzyScore(query: String, target: String) -> Int? {
+        guard !query.isEmpty, !target.isEmpty else { return nil }
+        if target == query { return 200 }
+        if target.hasPrefix(query) { return 150 + min(query.count * 4, 40) }
+        if let range = target.range(of: query) {
+            let isBoundary = range.lowerBound == target.startIndex
+                || isWordSeparator(target[target.index(before: range.lowerBound)])
+            return (isBoundary ? 120 : 85) + min(query.count * 3, 30)
+        }
+
+        let qChars = Array(query)
+        let tChars = Array(target)
+        var qi = 0
+        var score = 0
+        var consecutive = 0
+        var lastMatchIndex = -2
+
+        for ti in 0 ..< tChars.count where qi < qChars.count {
+            if tChars[ti] == qChars[qi] {
+                score += 12
+                if ti == lastMatchIndex + 1 {
+                    consecutive += 1
+                    score += consecutive * 8
+                } else {
+                    consecutive = 0
+                }
+                if ti == 0 || isWordSeparator(tChars[ti - 1]) {
+                    score += 16
+                }
+                lastMatchIndex = ti
+                qi += 1
+            }
+        }
+
+        guard qi == qChars.count else { return nil }
+        return max(1, score - (tChars.count - qChars.count) / 4)
+    }
+
+    private static func isWordSeparator(_ ch: Character) -> Bool {
+        ch == " " || ch == "-" || ch == "_" || ch == "/" || ch == "." || ch == "·" || ch == ":"
+    }
+}

@@ -1,21 +1,44 @@
 import AppKit
 import Foundation
+import QuartzCore
 
-/// Ultra-compact Otty-style sub-row rendered indented beneath a parent `TabRowView`
-/// inside `TabRailView`, displaying `Main Agent -> Subagent` hierarchy without
-/// encroaching on the main terminal viewport.
+/// Compact sub-row rendered indented beneath a parent `TabRowView` inside `TabRailView`,
+/// displaying `Main Agent -> Subagent` hierarchy without encroaching on the main terminal viewport.
+/// Clicking a row selects the subagent, focuses its parent tab, and jumps to it in the terminal.
 @MainActor
-final class SubagentRowView: NSView {
+final class SubagentRowView: HoverTrackingView {
+    private struct RenderSignature: Equatable {
+        let themeID: String
+        let subagentID: String
+        let name: String
+        let task: String?
+        let activity: String?
+        let status: AgentStatus
+        let isFinished: Bool
+        let isError: Bool
+        let transcriptPath: String?
+        let depth: Int
+        let isLastSibling: Bool
+        let isSelected: Bool
+        let statusIndicatorStyle: TabStatusIndicatorStyle
+    }
+
     let parentTabID: UUID
     let subagentID: String
 
-    private let onSelectTab: (UUID) -> Void
+    private let onSelectSubagent: (UUID, String) -> Void
+    private let onFocusTab: (UUID) -> Void
     private let onToggleTree: (UUID) -> Void
+    private let onCopyTranscriptPath: (String) -> Void
+    private let onRevealTranscriptInFinder: (String) -> Void
+    private let fileExistsCheck: (String) -> Bool
+
     private var theme: MewtyTheme
+    private var displayPreferences: ChromeDisplayPreferences
 
     private let verticalGuide = NSView()
     private let horizontalTick = NSView()
-    private let dotView = NSView()
+    private let dotView = StatusDotView(diameter: 5)
     private let labelField = NSTextField(labelWithString: "")
 
     private var guideLeadingConstraint: NSLayoutConstraint?
@@ -23,34 +46,56 @@ final class SubagentRowView: NSView {
     private var guideBottomToEdgeConstraint: NSLayoutConstraint?
 
     private var currentItem: SubagentTreeItem?
-    private var isHovered = false
-    private var trackingArea: NSTrackingArea?
+    private var lastRenderSignature: RenderSignature?
+    private var isSelectedRow = false
+
+    // Clean internal test accessors.
+    var isSelectedForTesting: Bool { isSelectedRow }
+    var statusDotView: StatusDotView { dotView }
+    var labelTextField: NSTextField { labelField }
 
     init(
         parentTabID: UUID,
         subagentID: String,
         theme: MewtyTheme,
-        onSelectTab: @escaping (UUID) -> Void,
-        onToggleTree: @escaping (UUID) -> Void
+        displayPreferences: ChromeDisplayPreferences = .default,
+        onSelectSubagent: @escaping (UUID, String) -> Void,
+        onFocusTab: ((UUID) -> Void)? = nil,
+        onToggleTree: @escaping (UUID) -> Void,
+        onCopyTranscriptPath: @escaping (String) -> Void = { path in
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(path, forType: .string)
+        },
+        onRevealTranscriptInFinder: @escaping (String) -> Void = { path in
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+        },
+        fileExistsCheck: @escaping (String) -> Bool = { path in
+            FileManager.default.fileExists(atPath: path)
+        }
     ) {
         self.parentTabID = parentTabID
         self.subagentID = subagentID
         self.theme = theme
-        self.onSelectTab = onSelectTab
+        self.displayPreferences = displayPreferences
+        self.onSelectSubagent = onSelectSubagent
+        self.onFocusTab = onFocusTab ?? { tabID in onSelectSubagent(tabID, subagentID) }
         self.onToggleTree = onToggleTree
+        self.onCopyTranscriptPath = onCopyTranscriptPath
+        self.onRevealTranscriptInFinder = onRevealTranscriptInFinder
+        self.fileExistsCheck = fileExistsCheck
         super.init(frame: .zero)
         setupViews()
     }
 
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
     private func setupViews() {
-        wantsLayer = true
         layer?.cornerRadius = min(theme.tabCornerRadius, 5)
         translatesAutoresizingMaskIntoConstraints = false
+        setAccessibilityIdentifier("subagentRow.container")
+
+        onAction = { [weak self] in
+            guard let self else { return }
+            self.onSelectSubagent(self.parentTabID, self.subagentID)
+        }
 
         verticalGuide.wantsLayer = true
         verticalGuide.translatesAutoresizingMaskIntoConstraints = false
@@ -58,10 +103,7 @@ final class SubagentRowView: NSView {
         horizontalTick.wantsLayer = true
         horizontalTick.translatesAutoresizingMaskIntoConstraints = false
 
-        dotView.wantsLayer = true
-        dotView.layer?.cornerRadius = 2.5
-        dotView.layer?.masksToBounds = false
-        dotView.translatesAutoresizingMaskIntoConstraints = false
+        dotView.setAccessibilityIdentifier("subagentRow.dotView")
 
         labelField.lineBreakMode = .byTruncatingTail
         labelField.maximumNumberOfLines = 1
@@ -69,6 +111,7 @@ final class SubagentRowView: NSView {
         labelField.cell?.truncatesLastVisibleLine = true
         labelField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         labelField.translatesAutoresizingMaskIntoConstraints = false
+        labelField.setAccessibilityIdentifier("subagentRow.labelField")
 
         addSubview(verticalGuide)
         addSubview(horizontalTick)
@@ -98,8 +141,6 @@ final class SubagentRowView: NSView {
 
             dotView.leadingAnchor.constraint(equalTo: horizontalTick.trailingAnchor, constant: 4),
             dotView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            dotView.widthAnchor.constraint(equalToConstant: 5),
-            dotView.heightAnchor.constraint(equalToConstant: 5),
 
             labelField.leadingAnchor.constraint(equalTo: dotView.trailingAnchor, constant: 6),
             labelField.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -108,70 +149,100 @@ final class SubagentRowView: NSView {
     }
 
     func applyTheme(_ theme: MewtyTheme) {
+        guard self.theme != theme else { return }
         self.theme = theme
-        layer?.cornerRadius = min(theme.tabCornerRadius, 5)
-        applyVisualStyle()
+        lastRenderSignature = nil
+
+        CATransaction.withoutActions {
+            layer?.cornerRadius = min(theme.tabCornerRadius, 5)
+        }
+        performAppearanceUpdate()
     }
 
-    func configure(item: SubagentTreeItem) {
+    func configure(
+        item: SubagentTreeItem,
+        isSelected: Bool = false,
+        displayPreferences: ChromeDisplayPreferences = .default
+    ) {
+        let node = item.node
+        let signature = RenderSignature(
+            themeID: theme.id,
+            subagentID: node.id,
+            name: node.name,
+            task: node.task,
+            activity: node.activity,
+            status: node.status,
+            isFinished: node.isFinished,
+            isError: node.isError,
+            transcriptPath: node.transcriptPath,
+            depth: item.depth,
+            isLastSibling: item.isLastSibling,
+            isSelected: isSelected,
+            statusIndicatorStyle: displayPreferences.statusIndicatorStyle
+        )
+        guard signature != lastRenderSignature else { return }
+        lastRenderSignature = signature
+
         currentItem = item
+        isSelectedRow = isSelected
+        self.displayPreferences = displayPreferences
+
         let indent = 12.5 + CGFloat(min(max(item.depth, 0), 3)) * 10.0
         guideLeadingConstraint?.constant = indent
 
         guideBottomToCenterConstraint?.isActive = item.isLastSibling
         guideBottomToEdgeConstraint?.isActive = !item.isLastSibling
 
-        toolTip = Self.tooltipText(for: item.node)
-        applyVisualStyle()
+        toolTip = Self.tooltipText(for: node)
+        setAccessibilityLabel(Self.accessibilityDescription(for: node, isSelected: isSelected))
+        performAppearanceUpdate()
     }
 
-    private func applyVisualStyle() {
-        layer?.backgroundColor = isHovered
-            ? theme.tabHoverBackground.cgColor
-            : NSColor.clear.cgColor
+    override func updateAppearance() {
+        if isSelectedRow {
+            layer?.backgroundColor = theme.accent.withAlpha(theme.isDark ? 0.18 : 0.14).cgColor
+            layer?.borderWidth = 1
+            layer?.borderColor = theme.accent.withAlpha(theme.isDark ? 0.36 : 0.28).cgColor
+        } else if isPressed {
+            layer?.backgroundColor = theme.tabActiveBackground
+                .withAlpha(max(0.08, theme.tabActiveBackground.alpha * 0.72))
+                .cgColor
+            layer?.borderWidth = 0
+            layer?.borderColor = nil
+        } else if isHovered {
+            layer?.backgroundColor = theme.tabHoverBackground.cgColor
+            layer?.borderWidth = 0
+            layer?.borderColor = nil
+        } else {
+            layer?.backgroundColor = NSColor.clear.cgColor
+            layer?.borderWidth = 0
+            layer?.borderColor = nil
+        }
 
-        let guideColor = theme.tertiary.withAlpha(theme.isDark ? 0.28 : 0.30).cgColor
+        let guideColor = (isSelectedRow ? theme.accent.withAlpha(0.55) : theme.tertiary.withAlpha(theme.isDark ? 0.28 : 0.30)).cgColor
         verticalGuide.layer?.backgroundColor = guideColor
         horizontalTick.layer?.backgroundColor = guideColor
 
         guard let node = currentItem?.node else { return }
-        let indicatorStyle = MewtySettings.shared.values.statusIndicatorStyle
 
-        let dotColor: NSColor
-        if node.isError {
-            dotColor = theme.danger.withAlpha(0.92).nsColor
-        } else if node.isFinished {
-            dotColor = theme.tertiary.withAlpha(theme.isDark ? 0.40 : 0.48).nsColor
-        } else {
-            dotColor = theme.statusColor(for: node.status)
-        }
-        dotView.layer?.backgroundColor = dotColor.cgColor
+        dotView.configure(
+            subagent: node,
+            theme: theme,
+            indicatorStyle: displayPreferences.statusIndicatorStyle
+        )
 
-        if indicatorStyle == .glowDot && !node.isFinished {
-            switch node.status {
-            case .waitingInput:
-                dotView.layer?.shadowColor = dotColor.cgColor
-                dotView.layer?.shadowOpacity = 0.80
-                dotView.layer?.shadowRadius = 3.2
-                dotView.layer?.shadowOffset = .zero
-            case .running:
-                dotView.layer?.shadowColor = dotColor.cgColor
-                dotView.layer?.shadowOpacity = 0.58
-                dotView.layer?.shadowRadius = 2.6
-                dotView.layer?.shadowOffset = .zero
-            case .idle:
-                dotView.layer?.shadowOpacity = 0
-                dotView.layer?.shadowRadius = 0
-            }
-        } else {
-            dotView.layer?.shadowOpacity = 0
-            dotView.layer?.shadowRadius = 0
-        }
-
-        labelField.attributedStringValue = Self.attributedLabel(for: node, theme: theme)
+        labelField.attributedStringValue = Self.attributedLabel(
+            for: node,
+            isSelected: isSelectedRow,
+            theme: theme
+        )
     }
 
-    private static func attributedLabel(for node: SubagentNode, theme: MewtyTheme) -> NSAttributedString {
+    private static func attributedLabel(
+        for node: SubagentNode,
+        isSelected: Bool,
+        theme: MewtyTheme
+    ) -> NSAttributedString {
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byTruncatingTail
 
@@ -180,12 +251,15 @@ final class SubagentRowView: NSView {
         if !node.isFinished && node.status == .waitingInput {
             nameWeight = .medium
             nameColor = theme.warning.withAlpha(0.96).nsColor
+        } else if node.isError {
+            nameWeight = isSelected ? .medium : .regular
+            nameColor = theme.danger.withAlpha(0.86).nsColor
+        } else if isSelected {
+            nameWeight = .medium
+            nameColor = theme.tabActiveForeground.nsColor
         } else if node.isActive {
             nameWeight = .medium
             nameColor = theme.foreground.withAlpha(0.88).nsColor
-        } else if node.isError {
-            nameWeight = .regular
-            nameColor = theme.danger.withAlpha(0.82).nsColor
         } else {
             nameWeight = .regular
             nameColor = theme.secondary.withAlpha(0.70).nsColor
@@ -194,7 +268,7 @@ final class SubagentRowView: NSView {
         let result = NSMutableAttributedString(
             string: node.name,
             attributes: [
-                .font: NSFont.systemFont(ofSize: 11.2, weight: nameWeight),
+                .font: UITypography.badge(weight: nameWeight),
                 .foregroundColor: nameColor,
                 .paragraphStyle: paragraph,
             ]
@@ -204,14 +278,19 @@ final class SubagentRowView: NSView {
            !detail.isEmpty,
            detail.caseInsensitiveCompare(node.name) != .orderedSame
         {
-            let detailColor: NSColor = node.isActive
-                ? theme.secondary.withAlpha(0.82).nsColor
-                : theme.tertiary.withAlpha(0.75).nsColor
+            let detailColor: NSColor
+            if isSelected {
+                detailColor = theme.tabActiveForeground.withAlpha(0.68).nsColor
+            } else if node.isActive {
+                detailColor = theme.secondary.withAlpha(0.82).nsColor
+            } else {
+                detailColor = theme.tertiary.withAlpha(0.75).nsColor
+            }
             result.append(
                 NSAttributedString(
                     string: " · \(detail)",
                     attributes: [
-                        .font: NSFont.systemFont(ofSize: 10.5, weight: .regular),
+                        .font: UITypography.compactRowSubtitle,
                         .foregroundColor: detailColor,
                         .paragraphStyle: paragraph,
                     ]
@@ -222,21 +301,33 @@ final class SubagentRowView: NSView {
         return result
     }
 
-    private static func tooltipText(for node: SubagentNode) -> String {
-        let stateText: String
+    private static func stateText(for node: SubagentNode) -> String {
         if node.isError {
-            stateText = "error"
-        } else if node.isFinished {
-            stateText = "done"
-        } else {
-            switch node.status {
-            case .running: stateText = "running"
-            case .waitingInput: stateText = "waiting for input"
-            case .idle: stateText = "idle"
-            }
+            return "error"
         }
+        if node.isFinished {
+            return "done"
+        }
+        switch node.status {
+        case .running: return "running"
+        case .waitingInput: return "waiting for input"
+        case .idle: return "idle"
+        }
+    }
 
-        var parts = ["\(node.name) (\(stateText))"]
+    private static func accessibilityDescription(for node: SubagentNode, isSelected: Bool) -> String {
+        var parts = ["Subagent \(node.name)", stateText(for: node)]
+        if let detail = node.displayDetail, !detail.isEmpty {
+            parts.append(detail)
+        }
+        if isSelected {
+            parts.append("selected")
+        }
+        return parts.joined(separator: ", ")
+    }
+
+    private static func tooltipText(for node: SubagentNode) -> String {
+        var parts = ["\(node.name) (\(stateText(for: node)))"]
         if let task = node.task, !task.isEmpty {
             parts.append(task)
         }
@@ -249,52 +340,49 @@ final class SubagentRowView: NSView {
         return parts.joined(separator: "\n")
     }
 
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let trackingArea { removeTrackingArea(trackingArea) }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingArea = area
-    }
-
-    override func mouseEntered(with _: NSEvent) {
-        isHovered = true
-        applyVisualStyle()
-    }
-
-    override func mouseExited(with _: NSEvent) {
-        isHovered = false
-        applyVisualStyle()
-    }
-
-    override func mouseDown(with _: NSEvent) {
-        onSelectTab(parentTabID)
-    }
-
     override func rightMouseDown(with event: NSEvent) {
         let menu = NSMenu()
 
-        let focusItem = NSMenuItem(title: "Focus Tab", action: #selector(handleFocusTab), keyEquivalent: "")
+        let jumpItem = NSMenuItem(
+            title: "Jump to Subagent in Terminal",
+            action: #selector(handleJumpToSubagent),
+            keyEquivalent: ""
+        )
+        jumpItem.target = self
+        menu.addItem(jumpItem)
+
+        let focusItem = NSMenuItem(
+            title: "Focus Tab",
+            action: #selector(handleFocusTab),
+            keyEquivalent: ""
+        )
         focusItem.target = self
         menu.addItem(focusItem)
 
-        let collapseItem = NSMenuItem(title: "Collapse Subagent Tree", action: #selector(handleToggleTree), keyEquivalent: "")
+        let collapseItem = NSMenuItem(
+            title: "Collapse Subagent Tree",
+            action: #selector(handleToggleTree),
+            keyEquivalent: ""
+        )
         collapseItem.target = self
         menu.addItem(collapseItem)
 
         if let path = currentItem?.node.transcriptPath, !path.isEmpty {
             menu.addItem(.separator())
-            let copyItem = NSMenuItem(title: "Copy Transcript Path", action: #selector(handleCopyTranscriptPath), keyEquivalent: "")
+            let copyItem = NSMenuItem(
+                title: "Copy Transcript Path",
+                action: #selector(handleCopyTranscriptPath),
+                keyEquivalent: ""
+            )
             copyItem.target = self
             menu.addItem(copyItem)
 
-            if FileManager.default.fileExists(atPath: path) {
-                let revealItem = NSMenuItem(title: "Reveal Transcript in Finder", action: #selector(handleRevealTranscript), keyEquivalent: "")
+            if fileExistsCheck(path) {
+                let revealItem = NSMenuItem(
+                    title: "Reveal Transcript in Finder",
+                    action: #selector(handleRevealTranscript),
+                    keyEquivalent: ""
+                )
                 revealItem.target = self
                 menu.addItem(revealItem)
             }
@@ -303,8 +391,12 @@ final class SubagentRowView: NSView {
         NSMenu.popUpContextMenu(menu, with: event, for: self)
     }
 
+    @objc private func handleJumpToSubagent() {
+        onSelectSubagent(parentTabID, subagentID)
+    }
+
     @objc private func handleFocusTab() {
-        onSelectTab(parentTabID)
+        onFocusTab(parentTabID)
     }
 
     @objc private func handleToggleTree() {
@@ -312,13 +404,12 @@ final class SubagentRowView: NSView {
     }
 
     @objc private func handleCopyTranscriptPath() {
-        guard let path = currentItem?.node.transcriptPath else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(path, forType: .string)
+        guard let path = currentItem?.node.transcriptPath, !path.isEmpty else { return }
+        onCopyTranscriptPath(path)
     }
 
     @objc private func handleRevealTranscript() {
-        guard let path = currentItem?.node.transcriptPath else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+        guard let path = currentItem?.node.transcriptPath, !path.isEmpty else { return }
+        onRevealTranscriptInFinder(path)
     }
 }

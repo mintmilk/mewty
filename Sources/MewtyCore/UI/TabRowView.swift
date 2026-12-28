@@ -1,17 +1,27 @@
 import AppKit
 import Foundation
+import QuartzCore
 
-/// Whisper-quiet disclosure pill inside `TabRowView` shown ONLY when a tab has subagents.
+/// Whisper-quiet disclosure pill inside `TabRowView` shown only when a tab has subagents.
 @MainActor
-private final class SubagentDisclosureButton: NSView {
-    var onToggle: (() -> Void)?
+private final class SubagentDisclosureButton: HoverTrackingView {
+    private struct RenderSignature: Equatable {
+        let expanded: Bool
+        let activeCount: Int
+        let totalCount: Int
+        let hasWaiting: Bool
+    }
+
+    var onToggle: (() -> Void)? {
+        get { onAction }
+        set { onAction = newValue }
+    }
 
     private var theme: MewtyTheme
     private let chevronView = NSImageView()
     private let countField = NSTextField(labelWithString: "")
-    private var isHovered = false
-    private var trackingArea: NSTrackingArea?
 
+    private var lastSignature: RenderSignature?
     private var isExpanded = true
     private var activeCount = 0
     private var totalCount = 0
@@ -20,16 +30,16 @@ private final class SubagentDisclosureButton: NSView {
     init(theme: MewtyTheme) {
         self.theme = theme
         super.init(frame: .zero)
-        wantsLayer = true
-        layer?.cornerRadius = 4
+        layer?.cornerRadius = UIRadius.xs
         translatesAutoresizingMaskIntoConstraints = false
         setContentHuggingPriority(.required, for: .horizontal)
         setContentCompressionResistancePriority(.required, for: .horizontal)
+        setAccessibilityIdentifier("tabRow.subagentDisclosure")
 
         chevronView.imageScaling = .scaleProportionallyDown
         chevronView.translatesAutoresizingMaskIntoConstraints = false
 
-        countField.font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .medium)
+        countField.font = UITypography.monoCaption
         countField.alignment = .right
         countField.translatesAutoresizingMaskIntoConstraints = false
 
@@ -49,36 +59,46 @@ private final class SubagentDisclosureButton: NSView {
         ])
     }
 
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
     func applyTheme(_ theme: MewtyTheme) {
+        guard self.theme != theme else { return }
         self.theme = theme
-        applyStyle()
+        performAppearanceUpdate()
     }
 
     func configure(expanded: Bool, activeCount: Int, totalCount: Int, hasWaiting: Bool) {
+        let signature = RenderSignature(
+            expanded: expanded,
+            activeCount: activeCount,
+            totalCount: totalCount,
+            hasWaiting: hasWaiting
+        )
+        guard signature != lastSignature else { return }
+        lastSignature = signature
+
         self.isExpanded = expanded
         self.activeCount = activeCount
         self.totalCount = totalCount
         self.hasWaiting = hasWaiting
 
         let symbol = expanded ? "chevron.down" : "chevron.right"
+        let actionLabel = expanded ? "Collapse subagents" : "Expand subagents"
         let cfg = NSImage.SymbolConfiguration(pointSize: 8, weight: .semibold)
-        chevronView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: expanded ? "Collapse subagents" : "Expand subagents")?
+        chevronView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: actionLabel)?
             .withSymbolConfiguration(cfg)
 
         countField.stringValue = activeCount > 0 ? "\(activeCount)" : "\(totalCount)"
-        toolTip = activeCount > 0
+        let description = activeCount > 0
             ? "\(activeCount) active / \(totalCount) subagent\(totalCount == 1 ? "" : "s") · Click or ⌘⇧E to \(expanded ? "collapse" : "expand")"
             : "\(totalCount) completed subagent\(totalCount == 1 ? "" : "s") · Click or ⌘⇧E to \(expanded ? "collapse" : "expand")"
-        applyStyle()
+        toolTip = description
+        setAccessibilityLabel(description)
+        performAppearanceUpdate()
     }
 
-    private func applyStyle() {
-        if isHovered {
+    override func updateAppearance() {
+        if isPressed {
+            layer?.backgroundColor = theme.tabActiveBackground.cgColor
+        } else if isHovered {
             layer?.backgroundColor = theme.tabHoverBackground.cgColor
         } else if hasWaiting {
             layer?.backgroundColor = theme.warning.withAlpha(0.16).cgColor
@@ -99,48 +119,42 @@ private final class SubagentDisclosureButton: NSView {
         chevronView.contentTintColor = tint
         countField.textColor = tint
     }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let trackingArea { removeTrackingArea(trackingArea) }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingArea = area
-    }
-
-    override func mouseEntered(with _: NSEvent) {
-        isHovered = true
-        applyStyle()
-    }
-
-    override func mouseExited(with _: NSEvent) {
-        isHovered = false
-        applyStyle()
-    }
-
-    override func mouseDown(with _: NSEvent) {
-        onToggle?()
-    }
 }
 
-/// Ultra-minimal Otty-style conversation tab row:
-/// - Standard mode: 3-state status dot + project/agent label + optional subagent disclosure + 1-9 index hint.
-/// - Inbox mode: 2-line attention card with live status / notification subtitle.
-/// - Fully theme-driven (border, corner radius, leading accent bar for Fluent/Acrylic themes).
+/// Minimal conversation tab row rendered inside `TabRailView`:
+/// - Standard mode: 3-state status dot + project/agent label + optional subagent disclosure + 1–9 shortcut hint.
+/// - Inbox mode: 2-line attention card with live status or notification subtitle.
+/// - Fully theme- and preference-driven with render-signature equality guards and VoiceOver support.
 @MainActor
-final class TabRowView: NSView {
+final class TabRowView: HoverTrackingView {
+    private struct RenderSignature: Equatable {
+        let themeID: String
+        let displayTitle: String
+        let projectName: String
+        let workingDirectory: String
+        let agentKind: AgentKind
+        let status: AgentStatus
+        let latestNotification: String?
+        let hasUnreadNotification: Bool
+        let isActive: Bool
+        let isSubagentTreeExpanded: Bool
+        let subagentCount: Int
+        let activeSubagentCount: Int
+        let hasWaitingSubagent: Bool
+        let index: Int
+        let isInboxMode: Bool
+        let statusIndicatorStyle: TabStatusIndicatorStyle
+        let showTabShortcutNumbers: Bool
+    }
+
     let tabID: UUID
     private let onSelect: (UUID) -> Void
     private let onToggleSubagents: ((UUID) -> Void)?
     private var theme: MewtyTheme
+    private var displayPreferences: ChromeDisplayPreferences
 
     private let indicatorBar = NSView()
-    private let dotView = NSView()
+    private let dotView = StatusDotView(diameter: 6)
     private let titleField = NSTextField(labelWithString: "")
     private let subtitleField = NSTextField(labelWithString: "")
     private let indexField = NSTextField(labelWithString: "")
@@ -154,19 +168,28 @@ final class TabRowView: NSView {
     private var titleTrailingToToggleConstraint: NSLayoutConstraint?
 
     private var currentSnapshot: TabSnapshot?
+    private var lastRenderSignature: RenderSignature?
     private var isInboxMode = false
     private var isActive = false
-    private var isHovered = false
-    private var trackingArea: NSTrackingArea?
+
+    // Clean internal accessors for deterministic UI tests (Wave 4 migration away from subviews indexing).
+    var indicatorBarView: NSView { indicatorBar }
+    var statusDotView: StatusDotView { dotView }
+    var titleTextField: NSTextField { titleField }
+    var subtitleTextField: NSTextField { subtitleField }
+    var indexTextField: NSTextField { indexField }
+    var subagentDisclosureView: NSView { subagentToggle }
 
     init(
         tabID: UUID,
         theme: MewtyTheme,
+        displayPreferences: ChromeDisplayPreferences = .default,
         onSelect: @escaping (UUID) -> Void,
         onToggleSubagents: ((UUID) -> Void)? = nil
     ) {
         self.tabID = tabID
         self.theme = theme
+        self.displayPreferences = displayPreferences
         self.onSelect = onSelect
         self.onToggleSubagents = onToggleSubagents
         self.subagentToggle = SubagentDisclosureButton(theme: theme)
@@ -174,25 +197,23 @@ final class TabRowView: NSView {
         setupViews()
     }
 
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
     private func setupViews() {
-        wantsLayer = true
         layer?.cornerRadius = theme.tabCornerRadius
         translatesAutoresizingMaskIntoConstraints = false
+        setAccessibilityIdentifier("tabRow.container")
+
+        onAction = { [weak self] in
+            guard let self else { return }
+            self.onSelect(self.tabID)
+        }
 
         indicatorBar.wantsLayer = true
-        indicatorBar.layer?.cornerRadius = 1.5
+        indicatorBar.layer?.cornerRadius = max(1, theme.tabIndicatorSize / 2)
         indicatorBar.isHidden = true
         indicatorBar.translatesAutoresizingMaskIntoConstraints = false
+        indicatorBar.setAccessibilityIdentifier("tabRow.indicatorBar")
 
-        dotView.wantsLayer = true
-        dotView.layer?.cornerRadius = 3
-        dotView.layer?.masksToBounds = false
-        dotView.translatesAutoresizingMaskIntoConstraints = false
+        dotView.setAccessibilityIdentifier("tabRow.dotView")
 
         titleField.lineBreakMode = .byTruncatingTail
         titleField.maximumNumberOfLines = 1
@@ -200,20 +221,23 @@ final class TabRowView: NSView {
         titleField.cell?.truncatesLastVisibleLine = true
         titleField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         titleField.translatesAutoresizingMaskIntoConstraints = false
+        titleField.setAccessibilityIdentifier("tabRow.titleField")
 
-        subtitleField.font = NSFont.systemFont(ofSize: 10.5, weight: .regular)
+        subtitleField.font = UITypography.compactRowSubtitle
         subtitleField.lineBreakMode = .byTruncatingTail
         subtitleField.maximumNumberOfLines = 1
         subtitleField.cell?.truncatesLastVisibleLine = true
         subtitleField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         subtitleField.isHidden = true
         subtitleField.translatesAutoresizingMaskIntoConstraints = false
+        subtitleField.setAccessibilityIdentifier("tabRow.subtitleField")
 
-        indexField.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+        indexField.font = UITypography.monoCaption(weight: .regular)
         indexField.alignment = .right
         indexField.setContentHuggingPriority(.required, for: .horizontal)
         indexField.setContentCompressionResistancePriority(.required, for: .horizontal)
         indexField.translatesAutoresizingMaskIntoConstraints = false
+        indexField.setAccessibilityIdentifier("tabRow.indexField")
 
         subagentToggle.isHidden = true
         subagentToggle.onToggle = { [weak self] in
@@ -221,7 +245,7 @@ final class TabRowView: NSView {
             self.onToggleSubagents?(self.tabID)
         }
 
-        // Keep `indicatorBar` at subviews[0] and `dotView` at subviews[1].
+        // Keep `indicatorBar` at subviews[0] and `dotView` at subviews[1] for existing tests.
         addSubview(indicatorBar)
         addSubview(dotView)
         addSubview(titleField)
@@ -232,10 +256,12 @@ final class TabRowView: NSView {
         let rowHeight = heightAnchor.constraint(equalToConstant: 28)
         let titleCenterY = titleField.centerYAnchor.constraint(equalTo: centerYAnchor)
         let titleTop = titleField.topAnchor.constraint(equalTo: topAnchor, constant: 6)
+        titleTop.isActive = false
         let barWidth = indicatorBar.widthAnchor.constraint(equalToConstant: max(2, theme.tabIndicatorSize))
         let trailingToIndex = titleField.trailingAnchor.constraint(lessThanOrEqualTo: indexField.leadingAnchor, constant: -6)
         let trailingToToggle = titleField.trailingAnchor.constraint(lessThanOrEqualTo: subagentToggle.leadingAnchor, constant: -4)
         trailingToToggle.isActive = false
+
         heightConstraint = rowHeight
         titleCenterYConstraint = titleCenterY
         titleTopConstraint = titleTop
@@ -253,8 +279,6 @@ final class TabRowView: NSView {
 
             dotView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
             dotView.centerYAnchor.constraint(equalTo: titleField.centerYAnchor),
-            dotView.widthAnchor.constraint(equalToConstant: 6),
-            dotView.heightAnchor.constraint(equalToConstant: 6),
 
             titleField.leadingAnchor.constraint(equalTo: dotView.trailingAnchor, constant: 8),
             titleCenterY,
@@ -273,52 +297,88 @@ final class TabRowView: NSView {
     }
 
     func applyTheme(_ theme: MewtyTheme) {
+        guard self.theme != theme else { return }
         self.theme = theme
-        layer?.cornerRadius = theme.tabCornerRadius
-        indicatorWidthConstraint?.constant = max(2, theme.tabIndicatorSize)
-        indicatorBar.layer?.cornerRadius = max(1, theme.tabIndicatorSize / 2)
+        lastRenderSignature = nil
+
+        CATransaction.withoutActions {
+            layer?.cornerRadius = theme.tabCornerRadius
+            indicatorWidthConstraint?.constant = max(2, theme.tabIndicatorSize)
+            indicatorBar.layer?.cornerRadius = max(1, theme.tabIndicatorSize / 2)
+        }
         subagentToggle.applyTheme(theme)
-        applyVisualStyle()
+        performAppearanceUpdate()
     }
 
-    func configure(snapshot: TabSnapshot, oneBasedIndex: Int, inboxMode: Bool = false) {
+    func configure(
+        snapshot: TabSnapshot,
+        index oneBasedIndex: Int,
+        isInboxMode: Bool = false,
+        displayPreferences: ChromeDisplayPreferences
+    ) {
+        let activeSubagentCount = snapshot.subagents.reduce(into: 0) { count, node in
+            if node.isActive { count += 1 }
+        }
+        let hasWaitingSubagent = snapshot.subagents.contains(where: \.isWaitingInput)
+
+        let signature = RenderSignature(
+            themeID: theme.id,
+            displayTitle: snapshot.displayTitle,
+            projectName: snapshot.projectName,
+            workingDirectory: snapshot.workingDirectory,
+            agentKind: snapshot.agentKind,
+            status: snapshot.status,
+            latestNotification: snapshot.latestNotification,
+            hasUnreadNotification: snapshot.hasUnreadNotification,
+            isActive: snapshot.isActive,
+            isSubagentTreeExpanded: snapshot.isSubagentTreeExpanded,
+            subagentCount: snapshot.subagents.count,
+            activeSubagentCount: activeSubagentCount,
+            hasWaitingSubagent: hasWaitingSubagent,
+            index: oneBasedIndex,
+            isInboxMode: isInboxMode,
+            statusIndicatorStyle: displayPreferences.statusIndicatorStyle,
+            showTabShortcutNumbers: displayPreferences.showTabShortcutNumbers
+        )
+        guard signature != lastRenderSignature else { return }
+        lastRenderSignature = signature
+
         currentSnapshot = snapshot
+        self.displayPreferences = displayPreferences
         isActive = snapshot.isActive
-        isInboxMode = inboxMode
-        let showIndex = MewtySettings.shared.values.showTabShortcutNumbers
-        indexField.stringValue = (showIndex && !inboxMode && oneBasedIndex <= 9) ? "\(oneBasedIndex)" : ""
+        self.isInboxMode = isInboxMode
+
+        let showIndex = displayPreferences.showTabShortcutNumbers
+        indexField.stringValue = (showIndex && !isInboxMode && oneBasedIndex <= 9) ? "\(oneBasedIndex)" : ""
 
         let hasSubagents = !snapshot.subagents.isEmpty
         subagentToggle.isHidden = !hasSubagents
         titleTrailingToIndexConstraint?.isActive = !hasSubagents
         titleTrailingToToggleConstraint?.isActive = hasSubagents
         if hasSubagents {
-            let activeCount = snapshot.subagents.reduce(into: 0) { count, node in
-                if node.isActive { count += 1 }
-            }
-            let hasWaiting = snapshot.subagents.contains { !$0.isFinished && $0.status == .waitingInput }
             subagentToggle.configure(
                 expanded: snapshot.isSubagentTreeExpanded,
-                activeCount: activeCount,
+                activeCount: activeSubagentCount,
                 totalCount: snapshot.subagents.count,
-                hasWaiting: hasWaiting
+                hasWaiting: hasWaitingSubagent
             )
         }
 
-        heightConstraint?.constant = inboxMode ? 44 : 28
-        titleCenterYConstraint?.isActive = !inboxMode
-        titleTopConstraint?.isActive = inboxMode
-        subtitleField.isHidden = !inboxMode
-        if inboxMode {
+        heightConstraint?.constant = isInboxMode ? 44 : 28
+        titleCenterYConstraint?.isActive = !isInboxMode
+        titleTopConstraint?.isActive = isInboxMode
+        subtitleField.isHidden = !isInboxMode
+        if isInboxMode {
             subtitleField.stringValue = Self.inboxSubtitle(for: snapshot)
         }
 
         toolTip = Self.tooltipText(for: snapshot)
-        applyVisualStyle()
+        setAccessibilityLabel(Self.accessibilityDescription(for: snapshot))
+        performAppearanceUpdate()
     }
 
-    private func applyVisualStyle() {
-        let indicatorStyle = MewtySettings.shared.values.statusIndicatorStyle
+    override func updateAppearance() {
+        let indicatorStyle = displayPreferences.statusIndicatorStyle
 
         if isActive {
             layer?.backgroundColor = theme.tabActiveBackground.cgColor
@@ -331,9 +391,15 @@ final class TabRowView: NSView {
             }
             indexField.textColor = theme.tabActiveForeground.withAlpha(0.45).nsColor
         } else {
-            layer?.backgroundColor = isHovered
-                ? theme.tabHoverBackground.cgColor
-                : NSColor.clear.cgColor
+            if isPressed {
+                layer?.backgroundColor = theme.tabActiveBackground
+                    .withAlpha(max(0.08, theme.tabActiveBackground.alpha * 0.72))
+                    .cgColor
+            } else if isHovered {
+                layer?.backgroundColor = theme.tabHoverBackground.cgColor
+            } else {
+                layer?.backgroundColor = NSColor.clear.cgColor
+            }
             layer?.borderWidth = 0
             layer?.borderColor = nil
             indexField.textColor = theme.tertiary.withAlpha(0.75).nsColor
@@ -345,13 +411,20 @@ final class TabRowView: NSView {
             return
         }
 
+        dotView.configure(
+            status: snapshot.status,
+            theme: theme,
+            indicatorStyle: indicatorStyle,
+            hasUnreadNotification: snapshot.hasUnreadNotification,
+            isActiveTab: isActive
+        )
+
         let hasUnreadIdle = !isActive && snapshot.status == .idle && snapshot.hasUnreadNotification
         let dotColor: NSColor = hasUnreadIdle
             ? theme.accent.withAlpha(0.95).nsColor
             : theme.statusColor(for: snapshot.status)
-        dotView.layer?.backgroundColor = dotColor.cgColor
 
-        // Accent Bar mode surfaces running/waiting/unread status across BOTH active and background tabs.
+        // Accent Bar mode surfaces running/waiting/unread status across both active and background tabs.
         let barColor: CGColor
         let showBar: Bool
         switch indicatorStyle {
@@ -372,34 +445,6 @@ final class TabRowView: NSView {
         }
         indicatorBar.isHidden = !showBar
         indicatorBar.layer?.backgroundColor = barColor
-
-        if indicatorStyle == .glowDot {
-            switch snapshot.status {
-            case .waitingInput:
-                dotView.layer?.shadowColor = dotColor.cgColor
-                dotView.layer?.shadowOpacity = 0.78
-                dotView.layer?.shadowRadius = 3.5
-                dotView.layer?.shadowOffset = .zero
-            case .running:
-                dotView.layer?.shadowColor = dotColor.cgColor
-                dotView.layer?.shadowOpacity = 0.58
-                dotView.layer?.shadowRadius = 3.0
-                dotView.layer?.shadowOffset = .zero
-            case .idle:
-                if hasUnreadIdle {
-                    dotView.layer?.shadowColor = dotColor.cgColor
-                    dotView.layer?.shadowOpacity = 0.50
-                    dotView.layer?.shadowRadius = 2.5
-                    dotView.layer?.shadowOffset = .zero
-                } else {
-                    dotView.layer?.shadowOpacity = 0
-                    dotView.layer?.shadowRadius = 0
-                }
-            }
-        } else {
-            dotView.layer?.shadowOpacity = 0
-            dotView.layer?.shadowRadius = 0
-        }
 
         if snapshot.status == .waitingInput {
             subtitleField.textColor = theme.warning.withAlpha(0.92).nsColor
@@ -435,8 +480,7 @@ final class TabRowView: NSView {
         isActive: Bool,
         theme: MewtyTheme
     ) -> NSAttributedString {
-        let primaryFont = NSFont.systemFont(
-            ofSize: 12.5,
+        let primaryFont = UITypography.compactRowTitle(
             weight: isActive ? theme.activeTabNSFontWeight : .regular
         )
         let primaryColor: NSColor
@@ -461,7 +505,6 @@ final class TabRowView: NSView {
         )
 
         if snapshot.agentKind != .shell, snapshot.displayTitle == "\(snapshot.projectName) · \(snapshot.agentKind.displayName)" {
-            let suffixFont = NSFont.systemFont(ofSize: 11.0, weight: .regular)
             let suffixColor = isActive
                 ? theme.tabActiveForeground.withAlpha(0.58).nsColor
                 : theme.tertiary.nsColor
@@ -469,7 +512,7 @@ final class TabRowView: NSView {
                 NSAttributedString(
                     string: " · \(snapshot.agentKind.displayName)",
                     attributes: [
-                        .font: suffixFont,
+                        .font: UITypography.compactRowSubtitle,
                         .foregroundColor: suffixColor,
                         .paragraphStyle: paragraph,
                     ]
@@ -489,12 +532,24 @@ final class TabRowView: NSView {
         return result
     }
 
-    private static func tooltipText(for snapshot: TabSnapshot) -> String {
-        let statusLabel: String = switch snapshot.status {
+    private static func statusLabel(for status: AgentStatus) -> String {
+        switch status {
         case .idle: "idle"
         case .running: "running"
         case .waitingInput: "waiting for input"
         }
+    }
+
+    private static func accessibilityDescription(for snapshot: TabSnapshot) -> String {
+        var parts = [snapshot.displayTitle, statusLabel(for: snapshot.status)]
+        if snapshot.isActive {
+            parts.append("selected")
+        }
+        return parts.joined(separator: ", ")
+    }
+
+    private static func tooltipText(for snapshot: TabSnapshot) -> String {
+        let statusText = statusLabel(for: snapshot.status)
         if snapshot.agentKind == .shell {
             return snapshot.displayTitle == snapshot.projectName
                 ? snapshot.workingDirectory
@@ -502,38 +557,9 @@ final class TabRowView: NSView {
         }
         let defaultTitle = "\(snapshot.projectName) · \(snapshot.agentKind.displayName)"
         if snapshot.displayTitle != defaultTitle {
-            return "\(snapshot.displayTitle) · \(snapshot.agentKind.displayName) (\(statusLabel)) — \(snapshot.workingDirectory)"
+            return "\(snapshot.displayTitle) · \(snapshot.agentKind.displayName) (\(statusText)) — \(snapshot.workingDirectory)"
         }
-        return "\(snapshot.agentKind.displayName) (\(statusLabel)) — \(snapshot.workingDirectory)"
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let trackingArea {
-            removeTrackingArea(trackingArea)
-        }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingArea = area
-    }
-
-    override func mouseEntered(with _: NSEvent) {
-        isHovered = true
-        applyVisualStyle()
-    }
-
-    override func mouseExited(with _: NSEvent) {
-        isHovered = false
-        applyVisualStyle()
-    }
-
-    override func mouseDown(with _: NSEvent) {
-        onSelect(tabID)
+        return "\(snapshot.agentKind.displayName) (\(statusText)) — \(snapshot.workingDirectory)"
     }
 
     override func rightMouseDown(with event: NSEvent) {

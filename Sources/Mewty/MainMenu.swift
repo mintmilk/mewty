@@ -2,41 +2,36 @@ import AppKit
 import MewtyCore
 
 @MainActor
-final class AppMenuActions: NSObject, NSMenuDelegate {
-    static let shared = AppMenuActions()
-
-    var onOpenSettings: ((SettingsSection?) -> Void)?
+final class TabsMenuDelegate: NSObject, NSMenuDelegate {
+    private let settings: MewtySettings
     weak var defaultAgentMenuItem: NSMenuItem?
 
-    @objc func handleOpenSettings() {
-        onOpenSettings?(nil)
-    }
-
-    @objc func handleOpenAppearanceSettings() {
-        onOpenSettings?(.appearance)
+    init(settings: MewtySettings = .shared) {
+        self.settings = settings
+        super.init()
     }
 
     func menuNeedsUpdate(_: NSMenu) {
-        let name = MewtySettings.shared.values.resolvedDefaultAgent.displayName.capitalized
+        let name = settings.values.resolvedDefaultAgent.displayName.capitalized
         defaultAgentMenuItem?.title = "New Default Agent Tab (\(name))"
     }
 }
 
 @MainActor
 enum MainMenu {
-    static func make() -> NSMenu {
+    static func make(settings: MewtySettings = .shared) -> (menu: NSMenu, delegate: TabsMenuDelegate) {
         let mainMenu = NSMenu()
+        let delegate = TabsMenuDelegate(settings: settings)
 
-        // App Menu (`Mewty → Settings… ⌘,` matching Otty)
+        // App Menu (`Mewty -> Settings… ⌘,`, routed via Responder Chain to MainWindowController / AppDelegate)
         let appItem = NSMenuItem()
         let appMenu = NSMenu(title: "Mewty")
 
         let settingsItem = NSMenuItem(
             title: "Settings…",
-            action: #selector(AppMenuActions.handleOpenSettings),
+            action: #selector(MainWindowController.openGeneralSettings(_:)),
             keyEquivalent: ","
         )
-        settingsItem.target = AppMenuActions.shared
         appMenu.addItem(settingsItem)
 
         let reloadConfigItem = NSMenuItem(
@@ -64,7 +59,7 @@ enum MainMenu {
         // Tabs / File Menu
         let tabsItem = NSMenuItem()
         let tabsMenu = NSMenu(title: "Tabs")
-        tabsMenu.delegate = AppMenuActions.shared
+        tabsMenu.delegate = delegate
 
         let commandPalette = NSMenuItem(
             title: "Command Palette…",
@@ -77,22 +72,27 @@ enum MainMenu {
         tabsMenu.addItem(.separator())
         tabsMenu.addItem(withTitle: "New Tab", action: #selector(MainWindowController.newTab(_:)), keyEquivalent: "t")
 
-        let defaultAgentName = MewtySettings.shared.values.resolvedDefaultAgent.displayName.capitalized
+        let defaultAgentName = settings.values.resolvedDefaultAgent.displayName.capitalized
         let defaultAgentTab = NSMenuItem(
             title: "New Default Agent Tab (\(defaultAgentName))",
             action: #selector(MainWindowController.newDefaultAgentTab(_:)),
-            keyEquivalent: "T"
+            keyEquivalent: "t"
         )
         defaultAgentTab.keyEquivalentModifierMask = [.command, .shift]
-        AppMenuActions.shared.defaultAgentMenuItem = defaultAgentTab
+        delegate.defaultAgentMenuItem = defaultAgentTab
         tabsMenu.addItem(defaultAgentTab)
 
         let agentSubmenuItem = NSMenuItem(title: "New Agent Tab", action: nil, keyEquivalent: "")
         let agentSubmenu = NSMenu(title: "New Agent Tab")
-        agentSubmenu.addItem(withTitle: "Claude", action: #selector(MainWindowController.newClaudeTab(_:)), keyEquivalent: "")
-        agentSubmenu.addItem(withTitle: "Codex", action: #selector(MainWindowController.newCodexTab(_:)), keyEquivalent: "")
-        agentSubmenu.addItem(withTitle: "Pi", action: #selector(MainWindowController.newPiTab(_:)), keyEquivalent: "")
-        agentSubmenu.addItem(withTitle: "Agy", action: #selector(MainWindowController.newAgyTab(_:)), keyEquivalent: "")
+        for agent in AgentKind.codingAgents {
+            let item = NSMenuItem(
+                title: agent.displayName.capitalized,
+                action: #selector(MainWindowController.newAgentTabFromMenuItem(_:)),
+                keyEquivalent: ""
+            )
+            item.representedObject = agent.rawValue
+            agentSubmenu.addItem(item)
+        }
         agentSubmenuItem.submenu = agentSubmenu
         tabsMenu.addItem(agentSubmenuItem)
 
@@ -184,10 +184,9 @@ enum MainMenu {
         tabsMenu.addItem(.separator())
         let themesItem = NSMenuItem(
             title: "Appearance & Themes…",
-            action: #selector(AppMenuActions.handleOpenAppearanceSettings),
+            action: #selector(MainWindowController.openAppearanceSettings(_:)),
             keyEquivalent: ""
         )
-        themesItem.target = AppMenuActions.shared
         tabsMenu.addItem(themesItem)
 
         tabsItem.submenu = tabsMenu
@@ -224,6 +223,6 @@ enum MainMenu {
         mainMenu.addItem(windowItem)
 
         NSApp.windowsMenu = windowMenu
-        return mainMenu
+        return (mainMenu, delegate)
     }
 }

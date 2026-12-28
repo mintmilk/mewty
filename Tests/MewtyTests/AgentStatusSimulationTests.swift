@@ -195,10 +195,9 @@ struct AgentStatusSimulationTests {
         stage.applyTheme(opaqueTheme, opacityPercent: 80)
         #expect(stage.layer?.backgroundColor?.alpha == 0.0)
 
-        // Inner cardClipHost (inside cardShadowHost = subviews[1], right below headerView) must also be clear
-        let cardShadowHost = stage.subviews[1]
-        let cardClipHost = cardShadowHost.subviews.first
-        #expect(cardClipHost?.layer?.backgroundColor?.alpha == 0.0)
+        // Inner cardClipHost must also be clear
+        let cardClipHost = stage.cardClipHostForTesting
+        #expect(cardClipHost.layer?.backgroundColor?.alpha == 0.0)
     }
 
     @Test("Agent OSC titles sanitize spinner/ready prefixes and sync into both left tab and right stage header")
@@ -359,9 +358,6 @@ struct AgentStatusSimulationTests {
     @Test("TabRowView renders Glow Dot, Minimal Dot, and Accent Bar across active and background agent states")
     @MainActor
     func tabRowViewRendersAllIndicatorStyles() {
-        let originalStyle = MewtySettings.shared.values.statusIndicatorStyle
-        defer { MewtySettings.shared.update { $0.statusIndicatorStyle = originalStyle } }
-
         let theme = ThemeManager.fallbackOneDark
         let tabID = UUID()
         let row = TabRowView(tabID: tabID, theme: theme, onSelect: { _ in })
@@ -378,23 +374,24 @@ struct AgentStatusSimulationTests {
             isActive: false
         )
 
+        let indicatorBar = row.indicatorBarView
+        let dotView = row.statusDotView
+
         // 1. Accent Bar shows left bar even on inactive running tab
-        MewtySettings.shared.update { $0.statusIndicatorStyle = .accentBar }
-        row.configure(snapshot: bgRunning, oneBasedIndex: 1)
-        let indicatorBar = row.subviews[0]
-        let dotView = row.subviews[1]
+        let accentPrefs = ChromeDisplayPreferences(statusIndicatorStyle: .accentBar)
+        row.configure(snapshot: bgRunning, index: 1, isInboxMode: false, displayPreferences: accentPrefs)
         #expect(indicatorBar.isHidden == false)
         #expect(dotView.layer?.shadowOpacity == 0)
 
         // 2. Glow Dot hides left bar (on non-bar themes) and glows the running dot
-        MewtySettings.shared.update { $0.statusIndicatorStyle = .glowDot }
-        row.configure(snapshot: bgRunning, oneBasedIndex: 1)
+        let glowPrefs = ChromeDisplayPreferences(statusIndicatorStyle: .glowDot)
+        row.configure(snapshot: bgRunning, index: 1, isInboxMode: false, displayPreferences: glowPrefs)
         #expect(indicatorBar.isHidden == true)
         #expect((dotView.layer?.shadowOpacity ?? 0) > 0.4)
 
         // 3. Minimal Dot disables glow
-        MewtySettings.shared.update { $0.statusIndicatorStyle = .minimalDot }
-        row.configure(snapshot: bgRunning, oneBasedIndex: 1)
+        let minimalPrefs = ChromeDisplayPreferences(statusIndicatorStyle: .minimalDot)
+        row.configure(snapshot: bgRunning, index: 1, isInboxMode: false, displayPreferences: minimalPrefs)
         #expect(indicatorBar.isHidden == true)
         #expect(dotView.layer?.shadowOpacity == 0)
     }
