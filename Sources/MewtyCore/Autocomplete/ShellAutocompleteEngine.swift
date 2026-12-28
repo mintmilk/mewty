@@ -46,79 +46,30 @@ public struct AutocompleteResult: Equatable, Sendable {
     }
 }
 
-/// Pure, event-driven **single-word / single-path-segment** dynamic autocomplete engine.
-/// Completes only ONE token or path segment at a time and dynamically adapts to the
-/// command prefix and live working directory as each character is typed.
+/// Pure, event-driven **single-word / single-path-segment** dynamic autocomplete orchestrator.
+/// Coordinates `ShellTokenizer`, `BuiltInCommandCatalog`, `CompletionDatabase`, `PathResolver`,
+/// and `ShellScreenLineExtractor`.
 @MainActor
 public final class ShellAutocompleteEngine {
-    /// Commands whose non-flag arguments are primarily filesystem paths in the current directory.
-    private static let pathPrimaryCommands: Set<String> = [
-        "cd", "ls", "ll", "la", "open", "cat", "less", "bat", "head", "tail",
-        "vim", "nvim", "vi", "nano", "code", "cursor", "zed",
-        "rm", "cp", "mv", "mkdir", "rmdir", "touch", "stat", "file", "du", "tree",
-        "chmod", "chown", "source",
-    ]
+    private struct AggregatedHistoryToken: Sendable {
+        var token: String
+        var totalCount: Int
+        var frecencyScore: Double
+        var latestUsed: Date
+        var exactCase: Bool
+    }
 
-    /// Multi-level curated single-token subcommands & flags keyed by normalized preceding tokens.
-    private static let builtInNextTokens: [String: [String]] = [
-        "git": [
-            "status", "diff", "commit", "add", "checkout", "switch",
-            "branch", "pull", "push", "log", "stash", "rebase",
-            "merge", "reset", "fetch", "cherry-pick", "show", "tag", "clone",
-        ],
-        "git commit": ["-m", "--amend", "--no-edit", "-a", "--fixup"],
-        "git log": ["--oneline", "-n", "--stat", "--graph", "--all"],
-        "git diff": ["--staged", "--cached", "--stat", "--name-only"],
-        "git push": ["origin", "-u", "--force-with-lease", "--tags"],
-        "git pull": ["--rebase", "origin"],
-        "git stash": ["pop", "list", "apply", "drop", "push"],
-        "git reset": ["--soft", "--hard", "HEAD~1"],
-        "git branch": ["-a", "-d", "-D", "-m"],
-        "git checkout": ["-b", "-"],
-        "git switch": ["-c", "-"],
-
-        "swift": ["build", "test", "run", "package", "format"],
-        "swift build": ["-c", "--release", "--show-bin-path"],
-        "swift test": ["--filter", "--parallel", "--list-tests"],
-        "swift package": ["update", "resolve", "clean", "reset", "init", "show-dependencies"],
-
-        "docker": ["ps", "compose", "images", "exec", "build", "logs", "stop", "rm", "run", "pull"],
-        "docker compose": ["up", "down", "logs", "ps", "build", "restart", "exec"],
-        "docker compose up": ["-d", "--build", "--force-recreate"],
-        "docker compose logs": ["-f", "--tail"],
-        "docker exec": ["-it"],
-
-        "npm": ["run", "install", "ci", "test", "exec", "init", "publish", "update"],
-        "npm run": ["dev", "build", "test", "lint", "start", "typecheck"],
-        "pnpm": ["dev", "build", "test", "install", "add", "remove", "run", "dlx", "exec"],
-        "yarn": ["dev", "build", "test", "install", "add", "remove", "run"],
-
-        "cargo": ["build", "run", "test", "check", "clippy", "fmt", "add", "update", "clean"],
-        "cargo build": ["--release"],
-        "cargo test": ["--release", "--nocapture"],
-
-        "brew": ["install", "uninstall", "upgrade", "update", "search", "list", "info", "services", "cleanup"],
-        "brew services": ["list", "start", "stop", "restart"],
-
-        "gh": ["pr", "issue", "repo", "auth", "run", "workflow"],
-        "gh pr": ["list", "create", "view", "checkout", "merge", "diff", "checks"],
-        "gh issue": ["list", "create", "view", "close"],
-        "gh repo": ["view", "clone", "create"],
-
-        "kubectl": ["get", "describe", "logs", "apply", "delete", "exec", "config"],
-        "kubectl get": ["pods", "svc", "nodes", "deployments", "ingress", "ns"],
-        "kubectl logs": ["-f", "--tail"],
-
-        "conda": ["activate", "deactivate", "env", "install", "create", "list", "remove"],
-        "conda env": ["list", "create", "remove", "export"],
-        "pixi": ["run", "shell", "add", "install", "update", "list", "init"],
-        "uv": ["run", "sync", "add", "venv", "pip", "python", "tool"],
-        "uv pip": ["install", "uninstall", "list", "freeze"],
-
-        "claude": ["--resume", "--continue", "--model", "mcp", "--print"],
-        "claude mcp": ["list", "add", "remove"],
-        "codex": ["--resume", "--model", "exec", "login"],
-    ]
+    private struct SuggestionPlan: Sendable {
+        let context: ShellInputContext
+        let isFirstToken: Bool
+        let looksLikeFirstTokenPath: Bool
+        let isPathPrimary: Bool
+        let needsPathResolution: Bool
+        let needsDirectoryValidation: Bool
+        let historyTokens: [AggregatedHistoryToken]
+        let pathCommands: [String]
+        let builtInCandidates: [AutocompleteCandidate]
+    }
 
     private let database: CompletionDatabase
 
@@ -127,178 +78,131 @@ public final class ShellAutocompleteEngine {
     }
 
     /// Computes ranked **single-word / single-path-segment** candidates and a concise
-    /// faded inline ghost suffix that dynamically adapts to what has been typed so far.
+    /// faded inline ghost suffix synchronously.
     public func suggest(
         for inputLine: String,
         workingDirectory: String,
         allowPhoneticPaths: Bool,
         limit: Int = 8
     ) -> AutocompleteResult {
-        let trimmedLeading = inputLine.drop(while: \.isWhitespace)
-        let line = String(trimmedLeading)
-        guard !line.isEmpty else { return .empty }
-
-        let context = splitInputContext(line)
-        var candidates: [AutocompleteCandidate] = []
-        var seenTitles = Set<String>()
-
-        func appendUnique(_ candidate: AutocompleteCandidate) {
-            let key = candidate.title.lowercased()
-            guard seenTitles.insert(key).inserted else { return }
-            candidates.append(candidate)
+        guard limit > 0, let plan = buildSuggestionPlan(for: inputLine, limit: limit) else {
+            return .empty
         }
 
-        // Case A: First token (command name or path executable like `./scripts/...`)
-        if context.precedingPrefix.isEmpty {
-            let token = context.currentToken
-            let looksLikePath = token.contains("/") || token.hasPrefix(".") || token.hasPrefix("~")
+        let pathMatches: [ResolvedPathMatch] = plan.needsPathResolution
+            ? PathResolver.resolve(
+                token: plan.context.currentToken,
+                workingDirectory: workingDirectory,
+                allowFuzzyAndPhonetic: allowPhoneticPaths,
+                limit: max(limit, 12)
+            )
+            : []
 
-            if looksLikePath {
-                for match in livePathCandidates(
-                    token: token,
-                    workingDirectory: workingDirectory,
-                    allowPhonetic: allowPhoneticPaths,
-                    limit: limit
-                ) {
-                    appendUnique(match)
-                }
-                for hist in historyNextTokenCandidates(
-                    precedingPrefix: "",
-                    currentToken: token,
-                    workingDirectory: workingDirectory,
-                    validatePathExistence: false,
-                    limit: limit
-                ) {
-                    appendUnique(hist)
-                }
-            } else {
-                // 1. Most frequently/recently used 1st-word commands from personal history
-                for hist in historyNextTokenCandidates(
-                    precedingPrefix: "",
-                    currentToken: token,
-                    workingDirectory: workingDirectory,
-                    validatePathExistence: false,
-                    limit: limit
-                ) {
-                    appendUnique(hist)
-                }
-                // 2. $PATH executables, aliases, and shell builtins
-                for cmd in database.matchingPathCommands(prefix: token, limit: limit) {
-                    let (bs, insert, ghost) = computeTokenReplacement(typedToken: token, resolvedInsert: cmd)
-                    guard !insert.isEmpty else { continue }
-                    appendUnique(
-                        AutocompleteCandidate(
-                            title: cmd,
-                            detail: "command",
-                            kind: .command,
-                            replaceBackspaces: bs,
-                            insertText: insert,
-                            inlineGhostSuffix: ghost
-                        )
-                    )
-                }
-            }
-        } else {
-            // Case B: 2nd+ token dynamically conditioned on `context.precedingPrefix`
-            let isPathPrimary = Self.pathPrimaryCommands.contains(context.commandHead)
-                && !context.currentToken.hasPrefix("-")
+        let validEntryNames: Set<String>? = plan.needsDirectoryValidation
+            ? PathResolver.targetDirectoryPath(
+                for: plan.context.currentToken,
+                workingDirectory: workingDirectory
+            ).flatMap { PathResolver.cachedDirectoryEntryNames(for: $0) }
+            : nil
 
-            if isPathPrimary {
-                // For `cd`, `ls`, `cat`, `open`, `code`, etc.: live filesystem paths in CWD first,
-                // boosted by personal history; filter out stale history paths that don't exist here.
-                let historyBoosts = historyTokenWeights(
-                    precedingPrefix: context.precedingPrefix,
-                    currentToken: context.currentToken
-                )
-                let livePaths = livePathCandidates(
-                    token: context.currentToken,
-                    workingDirectory: workingDirectory,
-                    allowPhonetic: allowPhoneticPaths,
-                    historyBoosts: historyBoosts,
-                    limit: limit
-                )
-                for pathCandidate in livePaths {
-                    appendUnique(pathCandidate)
-                }
-                for hist in historyNextTokenCandidates(
-                    precedingPrefix: context.precedingPrefix,
-                    currentToken: context.currentToken,
-                    workingDirectory: workingDirectory,
-                    validatePathExistence: true,
-                    limit: limit
-                ) {
-                    appendUnique(hist)
-                }
-            } else {
-                // 1. History-conditioned next single token (aggregated across all matching runs!)
-                for hist in historyNextTokenCandidates(
-                    precedingPrefix: context.precedingPrefix,
-                    currentToken: context.currentToken,
-                    workingDirectory: workingDirectory,
-                    validatePathExistence: false,
-                    limit: limit
-                ) {
-                    appendUnique(hist)
-                }
-                // 2. Curated multi-level single-word subcommands & flags (e.g. `git `, `docker compose `)
-                for sub in builtInNextTokenCandidates(
-                    precedingTokensKey: context.normalizedPrecedingKey,
-                    currentToken: context.currentToken,
-                    limit: limit
-                ) {
-                    appendUnique(sub)
-                }
-                // 3. Live filesystem path single-segment completion for non-flag args (e.g. `git add Sou`)
-                if !context.currentToken.isEmpty && !context.currentToken.hasPrefix("-") {
-                    for pathCandidate in livePathCandidates(
-                        token: context.currentToken,
-                        workingDirectory: workingDirectory,
-                        allowPhonetic: allowPhoneticPaths,
-                        limit: limit
-                    ) {
-                        appendUnique(pathCandidate)
-                    }
-                }
-            }
-        }
-
-        let capped = Array(candidates.prefix(limit))
-        let inline = capped.first { $0.inlineGhostSuffix != nil && !($0.inlineGhostSuffix?.isEmpty ?? true) }
-        return AutocompleteResult(inlineSuggestion: inline, candidates: capped)
+        return assembleResult(
+            plan: plan,
+            pathMatches: pathMatches,
+            validEntryNames: validEntryNames,
+            workingDirectory: workingDirectory,
+            limit: limit
+        )
     }
 
-    /// Dedicated path resolver for Otty's `Tab to Resolve Paths`:
+    /// Asynchronous variant of `suggest(...)` that runs filesystem path resolution and
+    /// phonetic/fuzzy matching off `@MainActor`.
+    public func suggestAsync(
+        for inputLine: String,
+        workingDirectory: String,
+        allowPhoneticPaths: Bool,
+        limit: Int = 8
+    ) async -> AutocompleteResult {
+        guard limit > 0, let plan = buildSuggestionPlan(for: inputLine, limit: limit) else {
+            return .empty
+        }
+
+        let pathMatches: [ResolvedPathMatch]
+        let validEntryNames: Set<String>?
+
+        if plan.needsPathResolution || plan.needsDirectoryValidation {
+            let token = plan.context.currentToken
+            let resolveLimit = max(limit, 12)
+            let shouldResolve = plan.needsPathResolution
+            let shouldValidate = plan.needsDirectoryValidation
+
+            let offMainResult = await Task.detached(priority: .userInitiated) {
+                let resolved: [ResolvedPathMatch] = shouldResolve
+                    ? PathResolver.resolve(
+                        token: token,
+                        workingDirectory: workingDirectory,
+                        allowFuzzyAndPhonetic: allowPhoneticPaths,
+                        limit: resolveLimit
+                    )
+                    : []
+                let entryNames: Set<String>? = shouldValidate
+                    ? PathResolver.targetDirectoryPath(
+                        for: token,
+                        workingDirectory: workingDirectory
+                    ).flatMap { PathResolver.cachedDirectoryEntryNames(for: $0) }
+                    : nil
+                return (resolved, entryNames)
+            }.value
+
+            if Task.isCancelled {
+                return .empty
+            }
+            pathMatches = offMainResult.0
+            validEntryNames = offMainResult.1
+        } else {
+            pathMatches = []
+            validEntryNames = nil
+        }
+
+        return assembleResult(
+            plan: plan,
+            pathMatches: pathMatches,
+            validEntryNames: validEntryNames,
+            workingDirectory: workingDirectory,
+            limit: limit
+        )
+    }
+
+    /// Dedicated path resolver for Mewty's `Tab to Resolve Paths`:
     /// activates when no literal prefix match exists and a phonetic/typo path match is found.
+    /// Performs a single `PathResolver.resolve` pass and inspects the top match's tier.
     public func resolvePathOnTab(
         inputLine: String,
         workingDirectory: String
     ) -> [AutocompleteCandidate] {
-        guard let lastToken = extractLastTokenForPath(from: inputLine), !lastToken.isEmpty else {
+        guard let lastToken = ShellTokenizer.extractLastTokenForPath(from: inputLine),
+              !lastToken.isEmpty
+        else {
             return []
         }
 
-        // If a literal prefix match exists, let the native shell handle normal Tab completion.
-        let literalMatches = PathResolver.resolve(
+        let matches = PathResolver.resolve(
             token: lastToken,
             workingDirectory: workingDirectory,
-            allowFuzzyAndPhonetic: false,
-            limit: 1
-        )
-        if !literalMatches.isEmpty {
-            return []
-        }
-
-        return livePathCandidates(
-            token: lastToken,
-            workingDirectory: workingDirectory,
-            allowPhonetic: true,
+            allowFuzzyAndPhonetic: true,
             limit: 6
         )
+
+        // Exact prefix matches always sort first (`tierRank == 4`); let native shell Tab handle them.
+        if matches.first?.matchKind == .exactPrefix {
+            return []
+        }
+
+        return buildPathCandidates(from: matches, typedToken: lastToken, historyBoosts: [:], limit: 6)
     }
 
     /// Extracts the next word chunk (including trailing separator like space or `/`) from
     /// an inline ghost suffix for `⌥→` word-by-word acceptance.
-    public static func nextWordChunk(of suffix: String) -> String {
+    public nonisolated static func nextWordChunk(of suffix: String) -> String {
         guard !suffix.isEmpty else { return "" }
         var idx = suffix.startIndex
         while idx < suffix.endIndex, suffix[idx].isWhitespace {
@@ -322,140 +226,285 @@ public final class ShellAutocompleteEngine {
         return String(suffix[..<idx])
     }
 
-    // MARK: - Single-Token Aggregation & Context Helpers
-
-    private struct InputContext {
-        let precedingPrefix: String
-        let currentToken: String
-        let commandHead: String
-        let normalizedPrecedingKey: String
-    }
-
-    private func splitInputContext(_ line: String) -> InputContext {
-        let commandHead = line.split(whereSeparator: \.isWhitespace).first.map { String($0).lowercased() } ?? ""
-
-        if line.last?.isWhitespace == true {
-            let key = line
-                .split(whereSeparator: \.isWhitespace)
-                .map { String($0).lowercased() }
-                .joined(separator: " ")
-            return InputContext(
-                precedingPrefix: line,
-                currentToken: "",
-                commandHead: commandHead,
-                normalizedPrecedingKey: key
-            )
-        }
-
-        if let lastSpace = line.lastIndex(where: \.isWhitespace) {
-            let prefixEnd = line.index(after: lastSpace)
-            let preceding = String(line[..<prefixEnd])
-            let current = String(line[prefixEnd...])
-            let key = preceding
-                .split(whereSeparator: \.isWhitespace)
-                .map { String($0).lowercased() }
-                .joined(separator: " ")
-            return InputContext(
-                precedingPrefix: preceding,
-                currentToken: current,
-                commandHead: commandHead,
-                normalizedPrecedingKey: key
-            )
-        }
-
-        return InputContext(
-            precedingPrefix: "",
-            currentToken: line,
-            commandHead: "",
-            normalizedPrecedingKey: ""
+    /// Forwards to `ShellScreenLineExtractor.extractShellInputLine(...)` for backwards compatibility.
+    public nonisolated static func extractShellInputLine(
+        fromScreenText text: String,
+        cursorColumn: Int? = nil
+    ) -> String? {
+        ShellScreenLineExtractor.extractShellInputLine(
+            fromScreenText: text,
+            cursorColumn: cursorColumn
         )
     }
 
-    private func historyTokenWeights(
-        precedingPrefix: String,
-        currentToken: String
-    ) -> [String: Int] {
-        let query = precedingPrefix + currentToken
-        guard !query.isEmpty else { return [:] }
-        var weights: [String: Int] = [:]
-        for entry in database.matchingLearnedCommands(prefix: query, limit: 64) {
-            guard let token = Self.extractNextSingleToken(
-                from: entry.command,
-                precedingPrefix: precedingPrefix,
-                currentToken: currentToken
-            ) else { continue }
-            weights[token.lowercased(), default: 0] += max(1, entry.count)
+    // MARK: - Planning & Assembly
+
+    private func buildSuggestionPlan(for inputLine: String, limit: Int) -> SuggestionPlan? {
+        let trimmedLeading = inputLine.drop(while: \.isWhitespace)
+        let line = String(trimmedLeading)
+        guard !line.isEmpty else { return nil }
+
+        let context = ShellTokenizer.parse(line)
+        let isFirstToken = context.effectivePrecedingTokens.isEmpty
+        if isFirstToken && context.currentToken.isEmpty {
+            return nil
         }
-        return weights
+
+        let token = context.currentToken
+        let looksLikeFirstTokenPath = isFirstToken
+            && (token.contains("/") || token.hasPrefix(".") || token.hasPrefix("~"))
+        let isPathPrimary = !isFirstToken
+            && BuiltInCommandCatalog.pathPrimaryCommands.contains(context.commandHead)
+            && !token.hasPrefix("-")
+
+        // Single database history query per keystroke, preserving frecency scores.
+        let historyTokens = aggregateHistoryNextTokens(
+            precedingPrefix: context.historyPrecedingPrefix,
+            currentToken: token
+        )
+
+        let pathCommands: [String] = (isFirstToken && !looksLikeFirstTokenPath)
+            ? database.matchingPathCommands(prefix: token, limit: limit)
+            : []
+
+        let builtInCandidates: [AutocompleteCandidate] = (!isFirstToken && !isPathPrimary)
+            ? builtInNextTokenCandidates(
+                precedingTokensKey: context.normalizedPrecedingKey,
+                currentToken: token,
+                limit: limit
+            )
+            : []
+
+        let needsPathResolution = looksLikeFirstTokenPath
+            || isPathPrimary
+            || (!isFirstToken && !token.isEmpty && !token.hasPrefix("-"))
+        let needsDirectoryValidation = isPathPrimary
+
+        return SuggestionPlan(
+            context: context,
+            isFirstToken: isFirstToken,
+            looksLikeFirstTokenPath: looksLikeFirstTokenPath,
+            isPathPrimary: isPathPrimary,
+            needsPathResolution: needsPathResolution,
+            needsDirectoryValidation: needsDirectoryValidation,
+            historyTokens: historyTokens,
+            pathCommands: pathCommands,
+            builtInCandidates: builtInCandidates
+        )
     }
 
-    /// Aggregates learned history commands by their NEXT SINGLE WORD / PATH SEGMENT
-    /// conditioned on `precedingPrefix + currentToken`.
-    private func historyNextTokenCandidates(
-        precedingPrefix: String,
-        currentToken: String,
+    private func assembleResult(
+        plan: SuggestionPlan,
+        pathMatches: [ResolvedPathMatch],
+        validEntryNames: Set<String>?,
         workingDirectory: String,
-        validatePathExistence: Bool,
         limit: Int
-    ) -> [AutocompleteCandidate] {
+    ) -> AutocompleteResult {
+        var candidates: [AutocompleteCandidate] = []
+        var seenKeys = Set<String>()
+
+        func appendUnique(_ candidate: AutocompleteCandidate) {
+            let key = Self.normalizedDedupeKey(for: candidate.title)
+            guard seenKeys.insert(key).inserted else { return }
+            candidates.append(candidate)
+        }
+
+        let token = plan.context.currentToken
+
+        if plan.isFirstToken {
+            if plan.looksLikeFirstTokenPath {
+                for pathCandidate in buildPathCandidates(
+                    from: pathMatches,
+                    typedToken: token,
+                    historyBoosts: [:],
+                    limit: limit
+                ) {
+                    appendUnique(pathCandidate)
+                }
+                for hist in buildHistoryCandidates(
+                    from: plan.historyTokens,
+                    typedToken: token,
+                    validEntryNames: nil,
+                    workingDirectory: workingDirectory,
+                    validatePathExistence: false,
+                    limit: limit
+                ) {
+                    appendUnique(hist)
+                }
+            } else {
+                for hist in buildHistoryCandidates(
+                    from: plan.historyTokens,
+                    typedToken: token,
+                    validEntryNames: nil,
+                    workingDirectory: workingDirectory,
+                    validatePathExistence: false,
+                    limit: limit
+                ) {
+                    appendUnique(hist)
+                }
+                for cmd in plan.pathCommands {
+                    let (bs, insert, ghost) = computeTokenReplacement(typedToken: token, resolvedInsert: cmd)
+                    guard !insert.isEmpty else { continue }
+                    appendUnique(
+                        AutocompleteCandidate(
+                            title: cmd,
+                            detail: "command",
+                            kind: .command,
+                            replaceBackspaces: bs,
+                            insertText: insert,
+                            inlineGhostSuffix: ghost
+                        )
+                    )
+                }
+            }
+        } else if plan.isPathPrimary {
+            // Derive normalized history boosts from the single aggregated history pass.
+            var historyBoosts: [String: Double] = [:]
+            for item in plan.historyTokens {
+                let key = Self.normalizedDedupeKey(for: item.token)
+                historyBoosts[key, default: 0] += item.frecencyScore
+            }
+
+            for pathCandidate in buildPathCandidates(
+                from: pathMatches,
+                typedToken: token,
+                historyBoosts: historyBoosts,
+                limit: limit
+            ) {
+                appendUnique(pathCandidate)
+            }
+            for hist in buildHistoryCandidates(
+                from: plan.historyTokens,
+                typedToken: token,
+                validEntryNames: validEntryNames,
+                workingDirectory: workingDirectory,
+                validatePathExistence: true,
+                limit: limit
+            ) {
+                appendUnique(hist)
+            }
+        } else {
+            for hist in buildHistoryCandidates(
+                from: plan.historyTokens,
+                typedToken: token,
+                validEntryNames: nil,
+                workingDirectory: workingDirectory,
+                validatePathExistence: false,
+                limit: limit
+            ) {
+                appendUnique(hist)
+            }
+            for sub in plan.builtInCandidates {
+                appendUnique(sub)
+            }
+            if !pathMatches.isEmpty {
+                for pathCandidate in buildPathCandidates(
+                    from: pathMatches,
+                    typedToken: token,
+                    historyBoosts: [:],
+                    limit: limit
+                ) {
+                    appendUnique(pathCandidate)
+                }
+            }
+        }
+
+        let capped = Array(candidates.prefix(limit))
+        // Keep inline ghost strictly consistent with the top-ranked candidate.
+        let inline: AutocompleteCandidate?
+        if let top = capped.first,
+           let suffix = top.inlineGhostSuffix,
+           !suffix.isEmpty
+        {
+            inline = top
+        } else {
+            inline = nil
+        }
+
+        return AutocompleteResult(inlineSuggestion: inline, candidates: capped)
+    }
+
+    // MARK: - Single-Token Aggregation & Ranking
+
+    private func aggregateHistoryNextTokens(
+        precedingPrefix: String,
+        currentToken: String
+    ) -> [AggregatedHistoryToken] {
         let query = precedingPrefix + currentToken
         guard !query.isEmpty else { return [] }
 
-        struct AggregatedToken {
-            var token: String
-            var totalCount: Int
-            var latestUsed: Date
-            var exactCase: Bool
-        }
+        let now = Date().timeIntervalSince1970
+        var buckets: [String: AggregatedHistoryToken] = [:]
 
-        var buckets: [String: AggregatedToken] = [:]
         for entry in database.matchingLearnedCommands(prefix: query, limit: 80) {
-            guard let nextToken = Self.extractNextSingleToken(
+            guard let nextToken = ShellTokenizer.extractNextSingleToken(
                 from: entry.command,
                 precedingPrefix: precedingPrefix,
                 currentToken: currentToken
             ) else { continue }
 
-            // Avoid suggesting stale folder/file names from other directories for `cd`/`ls`/etc.
-            if validatePathExistence && !nextToken.hasPrefix("-") {
-                if !pathTokenExists(nextToken, workingDirectory: workingDirectory) {
-                    continue
-                }
-            }
-
-            let key = nextToken.lowercased()
+            let key = Self.normalizedDedupeKey(for: nextToken)
             let exact = currentToken.isEmpty || nextToken.hasPrefix(currentToken)
+            let entryFrecency = CompletionDatabase.frecencyScore(entry: entry, nowEpoch: now)
+
             if var existing = buckets[key] {
                 existing.totalCount += max(1, entry.count)
+                existing.frecencyScore += entryFrecency
                 if entry.lastUsed > existing.latestUsed {
                     existing.latestUsed = entry.lastUsed
                 }
-                if exact && !existing.exactCase {
+                if (exact && !existing.exactCase)
+                    || (nextToken.hasSuffix("/") && !existing.token.hasSuffix("/"))
+                {
                     existing.token = nextToken
-                    existing.exactCase = true
+                    existing.exactCase = existing.exactCase || exact
                 }
                 buckets[key] = existing
             } else {
-                buckets[key] = AggregatedToken(
+                buckets[key] = AggregatedHistoryToken(
                     token: nextToken,
                     totalCount: max(1, entry.count),
+                    frecencyScore: entryFrecency,
                     latestUsed: entry.lastUsed,
                     exactCase: exact
                 )
             }
         }
 
-        let sorted = buckets.values.sorted { lhs, rhs in
+        return buckets.values.sorted { lhs, rhs in
             if lhs.exactCase != rhs.exactCase { return lhs.exactCase }
-            if lhs.totalCount != rhs.totalCount { return lhs.totalCount > rhs.totalCount }
+            if abs(lhs.frecencyScore - rhs.frecencyScore) > 0.001 {
+                return lhs.frecencyScore > rhs.frecencyScore
+            }
             if lhs.latestUsed != rhs.latestUsed { return lhs.latestUsed > rhs.latestUsed }
             return lhs.token.count < rhs.token.count
         }
+    }
 
+    private func buildHistoryCandidates(
+        from aggregated: [AggregatedHistoryToken],
+        typedToken: String,
+        validEntryNames: Set<String>?,
+        workingDirectory: String,
+        validatePathExistence: Bool,
+        limit: Int
+    ) -> [AutocompleteCandidate] {
         var results: [AutocompleteCandidate] = []
-        for item in sorted.prefix(limit) {
+
+        for item in aggregated {
+            if validatePathExistence && !item.token.hasPrefix("-") {
+                if !isHistoryPathValid(
+                    item.token,
+                    typedToken: typedToken,
+                    validEntryNames: validEntryNames,
+                    workingDirectory: workingDirectory
+                ) {
+                    continue
+                }
+            }
+
             let (bs, insert, ghost) = computeTokenReplacement(
-                typedToken: currentToken,
+                typedToken: typedToken,
                 resolvedInsert: item.token
             )
             guard !insert.isEmpty else { continue }
@@ -470,6 +519,7 @@ public final class ShellAutocompleteEngine {
                     inlineGhostSuffix: ghost
                 )
             )
+            if results.count >= limit { break }
         }
         return results
     }
@@ -479,9 +529,9 @@ public final class ShellAutocompleteEngine {
         currentToken: String,
         limit: Int
     ) -> [AutocompleteCandidate] {
-        guard !precedingTokensKey.isEmpty,
-              let options = Self.builtInNextTokens[precedingTokensKey]
-        else { return [] }
+        guard !precedingTokensKey.isEmpty else { return [] }
+        let options = BuiltInCommandCatalog.nextTokens(forNormalizedPrecedingKey: precedingTokensKey)
+        guard !options.isEmpty else { return [] }
 
         let lower = currentToken.lowercased()
         var results: [AutocompleteCandidate] = []
@@ -511,36 +561,40 @@ public final class ShellAutocompleteEngine {
         return results
     }
 
-    private func livePathCandidates(
-        token: String,
-        workingDirectory: String,
-        allowPhonetic: Bool,
-        historyBoosts: [String: Int] = [:],
+    private func buildPathCandidates(
+        from matches: [ResolvedPathMatch],
+        typedToken: String,
+        historyBoosts: [String: Double],
         limit: Int
     ) -> [AutocompleteCandidate] {
-        let matches = PathResolver.resolve(
-            token: token,
-            workingDirectory: workingDirectory,
-            allowFuzzyAndPhonetic: allowPhonetic,
-            limit: max(limit, 12)
-        )
         let ranked: [ResolvedPathMatch]
         if historyBoosts.isEmpty {
             ranked = matches
         } else {
+            // Preserve strict match-tier ordering (`exactPrefix` > `pinyinOrRomaji` > `typo` > `subsequence`)
+            // and apply history frecency boosts only within the same tier.
             ranked = matches.sorted { lhs, rhs in
-                let lBoost = historyBoosts[lhs.insertText.lowercased()] ?? 0
-                let rBoost = historyBoosts[rhs.insertText.lowercased()] ?? 0
-                if lBoost != rBoost { return lBoost > rBoost }
+                if lhs.matchKind.tierRank != rhs.matchKind.tierRank {
+                    return lhs.matchKind.tierRank > rhs.matchKind.tierRank
+                }
+                let lBoost = historyBoosts[Self.normalizedDedupeKey(for: lhs.insertText)]
+                    ?? historyBoosts[Self.normalizedDedupeKey(for: lhs.displayName)]
+                    ?? 0
+                let rBoost = historyBoosts[Self.normalizedDedupeKey(for: rhs.insertText)]
+                    ?? historyBoosts[Self.normalizedDedupeKey(for: rhs.displayName)]
+                    ?? 0
+                if abs(lBoost - rBoost) > 0.001 {
+                    return lBoost > rBoost
+                }
                 if lhs.score != rhs.score { return lhs.score > rhs.score }
-                return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+                return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
             }
         }
 
         var results: [AutocompleteCandidate] = []
         for match in ranked.prefix(limit) {
             let (bs, insert, ghost) = computeTokenReplacement(
-                typedToken: token,
+                typedToken: typedToken,
                 resolvedInsert: match.insertText
             )
             guard !insert.isEmpty else { continue }
@@ -564,80 +618,69 @@ public final class ShellAutocompleteEngine {
         return results
     }
 
-    /// Extracts strictly ONE word (or ONE path segment up to the next `/`) completing
-    /// `currentToken` from `fullCommand` after `precedingPrefix`.
-    nonisolated static func extractNextSingleToken(
-        from fullCommand: String,
-        precedingPrefix: String,
-        currentToken: String
-    ) -> String? {
-        let expected = precedingPrefix + currentToken
-        guard fullCommand.count > expected.count,
-              fullCommand.lowercased().hasPrefix(expected.lowercased())
-        else { return nil }
-
-        // Slice starting at the beginning of the target token inside `fullCommand`
-        let tokenStartIdx = fullCommand.index(fullCommand.startIndex, offsetBy: precedingPrefix.count)
-        var slice = fullCommand[tokenStartIdx...]
-        if currentToken.isEmpty {
-            slice = slice.drop(while: \.isWhitespace)
-        }
-        guard !slice.isEmpty else { return nil }
-
-        // Stop at the end of this single whitespace-delimited word
-        let tokenEnd = slice.firstIndex(where: \.isWhitespace) ?? slice.endIndex
-        let rawToken = String(slice[..<tokenEnd])
-        guard rawToken.count > currentToken.count else { return nil }
-
-        // Skip old quoted free-text arguments (e.g. past commit messages) unless user started a quote
-        if (rawToken.hasPrefix("\"") || rawToken.hasPrefix("'"))
-            && !(currentToken.hasPrefix("\"") || currentToken.hasPrefix("'"))
+    /// Validates a history path token in O(1) against the already-cached directory entry set
+    /// instead of issuing synchronous `FileManager.fileExists` syscalls per history candidate.
+    private func isHistoryPathValid(
+        _ historyToken: String,
+        typedToken: String,
+        validEntryNames: Set<String>?,
+        workingDirectory: String
+    ) -> Bool {
+        var stripped = historyToken
+        if (stripped.hasPrefix("\"") && stripped.hasSuffix("\""))
+            || (stripped.hasPrefix("'") && stripped.hasSuffix("'")),
+            stripped.count >= 2
         {
-            return nil
+            stripped = String(stripped.dropFirst().dropLast())
+        } else if stripped.hasPrefix("\"") || stripped.hasPrefix("'") {
+            stripped = String(stripped.dropFirst())
+        }
+        let unescaped = PathResolver.unescapeShellToken(stripped)
+        let withoutTrailingSlash = (unescaped.count > 1 && unescaped.hasSuffix("/"))
+            ? String(unescaped.dropLast())
+            : unescaped
+        guard !withoutTrailingSlash.isEmpty else { return false }
+
+        if withoutTrailingSlash == "/" || withoutTrailingSlash == "~"
+            || withoutTrailingSlash == "." || withoutTrailingSlash == ".."
+        {
+            return true
         }
 
-        // If the remaining suffix crosses a `/`, cap to ONE path segment (`Sources/` -> `MewtyCore/`)
-        let afterTypedIdx = rawToken.index(rawToken.startIndex, offsetBy: currentToken.count)
-        let remainingSuffix = rawToken[afterTypedIdx...]
-        if let slashIdx = remainingSuffix.firstIndex(of: "/") {
-            let segEnd = rawToken.index(after: slashIdx)
-            let segment = String(rawToken[..<segEnd])
-            return segment.count > currentToken.count ? segment : nil
+        // Fast path: check directly against the already-loaded target directory entry set.
+        if let validEntryNames {
+            let sameTargetDir: Bool = {
+                if typedToken.contains("/") {
+                    return true
+                }
+                return !withoutTrailingSlash.contains("/")
+            }()
+            if sameTargetDir {
+                let leafName = (withoutTrailingSlash as NSString).lastPathComponent
+                return validEntryNames.contains(leafName)
+            }
         }
-        return rawToken
-    }
 
-    private func pathTokenExists(_ token: String, workingDirectory: String) -> Bool {
-        let cleaned = token.hasSuffix("/") ? String(token.dropLast()) : token
-        guard !cleaned.isEmpty else { return false }
-        let resolved: String
-        if cleaned.hasPrefix("~/") || cleaned == "~" {
-            resolved = (cleaned as NSString).expandingTildeInPath
-        } else if cleaned.hasPrefix("/") {
-            resolved = cleaned
+        // Fallback for cross-directory history paths (e.g. `cd /tmp/` when `typedToken` is empty):
+        // validate via `PathResolver`'s cached parent directory entry set (still zero uncached syscalls).
+        let expanded: String
+        if withoutTrailingSlash.hasPrefix("~/") {
+            expanded = PathUtils.expandTilde(withoutTrailingSlash)
+        } else if withoutTrailingSlash.hasPrefix("/") {
+            expanded = withoutTrailingSlash
         } else {
-            resolved = (workingDirectory as NSString).appendingPathComponent(cleaned)
-        }
-        return FileManager.default.fileExists(atPath: resolved)
-    }
-
-    private func extractLastTokenForPath(from line: String) -> String? {
-        guard !line.isEmpty else { return nil }
-        if line.last?.isWhitespace == true {
-            let firstWord = line.split(whereSeparator: \.isWhitespace).first.map { String($0).lowercased() } ?? ""
-            return Self.pathPrimaryCommands.contains(firstWord) ? "" : nil
+            let normalizedCWD = PathUtils.normalize(workingDirectory)
+            guard !normalizedCWD.isEmpty else { return false }
+            expanded = (normalizedCWD as NSString).appendingPathComponent(withoutTrailingSlash)
         }
 
-        if let lastSpace = line.lastIndex(where: \.isWhitespace) {
-            let token = String(line[line.index(after: lastSpace)...])
-            if token.hasPrefix("-") { return nil }
-            return token
+        let url = URL(fileURLWithPath: expanded)
+        let parentPath = url.deletingLastPathComponent().path
+        let leafName = url.lastPathComponent
+        guard let parentEntries = PathResolver.cachedDirectoryEntryNames(for: parentPath) else {
+            return false
         }
-
-        if line.contains("/") || line.hasPrefix(".") || line.hasPrefix("~") {
-            return line
-        }
-        return nil
+        return parentEntries.contains(leafName)
     }
 
     private func computeTokenReplacement(
@@ -651,105 +694,14 @@ public final class ShellAutocompleteEngine {
             let suffix = String(resolvedInsert.dropFirst(typedToken.count))
             return (0, suffix, suffix.isEmpty ? nil : suffix)
         }
-        if resolvedInsert.lowercased().hasPrefix(typedToken.lowercased()) {
-            return (typedToken.count, resolvedInsert, nil)
-        }
         return (typedToken.count, resolvedInsert, nil)
     }
 
-    /// Extracts the currently typed shell command text from the last non-empty screen line
-    /// right after a recognizable shell prompt marker, while:
-    /// - stripping any right-aligned `RPROMPT` separated by wide whitespace padding,
-    /// - restoring a trailing space (e.g. `git `, `cd `) when Ghostty trims trailing blank cells
-    ///   using `cursorColumn`, and
-    /// - returning `nil` when `cursorColumn` is before the end of the line (mid-line edit).
-    public static func extractShellInputLine(
-        fromScreenText text: String,
-        cursorColumn: Int? = nil
-    ) -> String? {
-        let normalized = text
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\u{00A0}", with: " ")
-        let lines = normalized
-            .split(separator: "\n", omittingEmptySubsequences: false)
-            .map(String.init)
-
-        guard let lastNonEmpty = lines.last(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) else {
-            return nil
+    private nonisolated static func normalizedDedupeKey(for raw: String) -> String {
+        var key = PathResolver.unescapeShellToken(raw)
+        if key.count > 1 && key.hasSuffix("/") {
+            key.removeLast()
         }
-        var line = lastNonEmpty.replacingOccurrences(of: "\r", with: "")
-
-        let primaryMarkers = [
-            "❯ ", "➜ ", "› ", "» ", "→ ", "λ ", "▶ ",
-            "% ", "$ ", "# ",
-        ]
-        var markerRange: Range<String.Index>?
-        for marker in primaryMarkers {
-            if let range = line.range(of: marker) {
-                if markerRange == nil || range.lowerBound < markerRange!.lowerBound {
-                    markerRange = range
-                }
-            }
-        }
-        if markerRange == nil, line.hasPrefix("> ") {
-            markerRange = line.startIndex ..< line.index(line.startIndex, offsetBy: 2)
-        }
-        guard let markerRange else { return nil }
-
-        // Strip right-aligned RPROMPT (e.g. Starship / p10k clock/git badge after >= 4 spaces)
-        // from the user-input portion of the line before computing display width.
-        var input = String(line[markerRange.upperBound...])
-        if let rpromptGap = input.range(of: "    ") {
-            let afterGap = input[rpromptGap.upperBound...].trimmingCharacters(in: .whitespaces)
-            if !afterGap.isEmpty {
-                input = String(input[..<rpromptGap.lowerBound])
-                line = String(line[..<markerRange.upperBound]) + input
-            } else {
-                let beforeGap = String(input[..<rpromptGap.lowerBound])
-                input = beforeGap.isEmpty ? "" : (beforeGap + " ")
-                line = String(line[..<markerRange.upperBound]) + input
-            }
-        }
-        while input.hasSuffix("  ") {
-            input.removeLast()
-        }
-
-        if let cursorColumn {
-            let trimmedLine = String(line.reversed().drop(while: \.isWhitespace).reversed())
-            let visibleLineColumns = displayColumnWidth(of: trimmedLine)
-
-            // Cursor moved left into existing text (mid-line editing) -> suppress ghost text
-            if cursorColumn < visibleLineColumns {
-                return nil
-            }
-            // Ghostty trims trailing blank cells from readScreenText; if cursor sits strictly
-            // past the last visible character, the user typed a trailing space (e.g. `git `, `cd `).
-            if cursorColumn > visibleLineColumns && (cursorColumn - visibleLineColumns) <= 4 {
-                if !input.hasSuffix(" ") {
-                    input += " "
-                }
-            }
-        }
-
-        return input.isEmpty ? nil : input
-    }
-
-    private static func displayColumnWidth(of text: String) -> Int {
-        text.reduce(0) { sum, ch in
-            guard let scalar = ch.unicodeScalars.first else { return sum + 1 }
-            let v = scalar.value
-            if (0x1100 ... 0x115F).contains(v)
-                || (0x2E80 ... 0xA4CF).contains(v)
-                || (0xAC00 ... 0xD7A3).contains(v)
-                || (0xF900 ... 0xFAFF).contains(v)
-                || (0xFE10 ... 0xFE6F).contains(v)
-                || (0xFF00 ... 0xFF60).contains(v)
-                || (0xFFE0 ... 0xFFE6).contains(v)
-                || (0x20000 ... 0x3FFFF).contains(v)
-            {
-                return sum + 2
-            }
-            return sum + 1
-        }
+        return key.lowercased()
     }
 }
