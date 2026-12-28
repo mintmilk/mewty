@@ -2,10 +2,11 @@ import AppKit
 import WispCore
 
 @MainActor
-final class AppMenuActions: NSObject {
+final class AppMenuActions: NSObject, NSMenuDelegate {
     static let shared = AppMenuActions()
 
     var onOpenSettings: ((SettingsSection?) -> Void)?
+    weak var defaultAgentMenuItem: NSMenuItem?
 
     @objc func handleOpenSettings() {
         onOpenSettings?(nil)
@@ -13,6 +14,11 @@ final class AppMenuActions: NSObject {
 
     @objc func handleOpenAppearanceSettings() {
         onOpenSettings?(.appearance)
+    }
+
+    func menuNeedsUpdate(_: NSMenu) {
+        let name = WispSettings.shared.values.resolvedDefaultAgent.displayName.capitalized
+        defaultAgentMenuItem?.title = "New Default Agent Tab (\(name))"
     }
 }
 
@@ -50,8 +56,19 @@ enum MainMenu {
         // Tabs / File Menu
         let tabsItem = NSMenuItem()
         let tabsMenu = NSMenu(title: "Tabs")
+        tabsMenu.delegate = AppMenuActions.shared
 
         tabsMenu.addItem(withTitle: "New Tab", action: #selector(MainWindowController.newTab(_:)), keyEquivalent: "t")
+
+        let defaultAgentName = WispSettings.shared.values.resolvedDefaultAgent.displayName.capitalized
+        let defaultAgentTab = NSMenuItem(
+            title: "New Default Agent Tab (\(defaultAgentName))",
+            action: #selector(MainWindowController.newDefaultAgentTab(_:)),
+            keyEquivalent: "T"
+        )
+        defaultAgentTab.keyEquivalentModifierMask = [.command, .shift]
+        AppMenuActions.shared.defaultAgentMenuItem = defaultAgentTab
+        tabsMenu.addItem(defaultAgentTab)
 
         let agentSubmenuItem = NSMenuItem(title: "New Agent Tab", action: nil, keyEquivalent: "")
         let agentSubmenu = NSMenu(title: "New Agent Tab")

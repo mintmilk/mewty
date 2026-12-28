@@ -21,6 +21,7 @@ private final class FakeTabSession: TabSessionProviding {
     var promptHistory: [PromptHistoryEntry] = []
     var latestNotification: String?
     var hasUnreadNotification: Bool = false
+    var isTabSelected: Bool = false
     var subagents: [SubagentNode] = []
     var isSubagentTreeExpanded: Bool = true
     var hasExited: Bool = false
@@ -249,5 +250,36 @@ struct TabStoreTests {
         #expect(store.activeTabID == a.id)
         #expect(a.hasUnreadNotification == false)
         #expect(a.jumpedPromptIDs == [promptID])
+    }
+
+    @Test("Evaluates per-tab close confirmation rules honoring ignoreIdleAgents")
+    func evaluatesPerTabCloseConfirmation() {
+        let store = TabStore { FakeTabSession(profile: $0) }
+        let shellTab = store.createTab(profile: .shell(workingDirectory: "/a")) as! FakeTabSession
+        let agentTab = store.createTab(profile: .agent(.claude, workingDirectory: "/b")) as! FakeTabSession
+
+        // Idle shell never prompts
+        shellTab.status = .idle
+        #expect(store.shouldConfirmClosing(session: shellTab, ignoreIdleAgents: true) == false)
+        #expect(store.shouldConfirmClosing(session: shellTab, ignoreIdleAgents: false) == false)
+
+        // Running agent always prompts
+        agentTab.status = .running
+        #expect(store.shouldConfirmClosing(session: agentTab, ignoreIdleAgents: true) == true)
+        #expect(store.shouldConfirmClosing(session: agentTab, ignoreIdleAgents: false) == true)
+
+        // Idle agent prompts only when ignoreIdleAgents is false
+        agentTab.status = .idle
+        #expect(store.shouldConfirmClosing(session: agentTab, ignoreIdleAgents: true) == false)
+        #expect(store.shouldConfirmClosing(session: agentTab, ignoreIdleAgents: false) == true)
+        #expect(store.hasActiveRunningSessions(ignoreIdleAgents: true) == false)
+        #expect(store.hasActiveRunningSessions(ignoreIdleAgents: false) == true)
+
+        // Syncs isTabSelected cleanly across tabs
+        #expect(agentTab.isTabSelected == true)
+        #expect(shellTab.isTabSelected == false)
+        store.selectTab(id: shellTab.id)
+        #expect(shellTab.isTabSelected == true)
+        #expect(agentTab.isTabSelected == false)
     }
 }

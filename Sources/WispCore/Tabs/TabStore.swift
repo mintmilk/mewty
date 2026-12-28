@@ -105,6 +105,7 @@ public final class TabStore {
 
         sessions.append(session)
         activeTabID = session.id
+        syncSelectionFlags()
         syncSleepPrevention()
         onChange?()
         return session
@@ -117,17 +118,20 @@ public final class TabStore {
         }
     }
 
-    /// Returns whether closing the window should warn the user based on Otty's close rules.
-    public func hasActiveRunningSessions(ignoreIdleAgents: Bool) -> Bool {
-        for session in sessions {
-            if session.status == .running {
-                return true
-            }
-            if !ignoreIdleAgents && session.agentKind != .shell {
-                return true
-            }
+    /// Returns whether closing a single tab should prompt the user based on Otty's close rules.
+    public func shouldConfirmClosing(session: any TabSessionProviding, ignoreIdleAgents: Bool) -> Bool {
+        if session.status == .running {
+            return true
+        }
+        if !ignoreIdleAgents && session.agentKind != .shell {
+            return true
         }
         return false
+    }
+
+    /// Returns whether closing the window should warn the user based on Otty's close rules.
+    public func hasActiveRunningSessions(ignoreIdleAgents: Bool) -> Bool {
+        sessions.contains { shouldConfirmClosing(session: $0, ignoreIdleAgents: ignoreIdleAgents) }
     }
 
     /// Acquires or releases macOS `idleSystemSleepDisabled` activity whenever any tab is running
@@ -151,6 +155,7 @@ public final class TabStore {
         guard let target = sessions.first(where: { $0.id == id }) else { return }
         let wasActive = (activeTabID == id)
         activeTabID = id
+        syncSelectionFlags()
         let hadUnread = target.hasUnreadNotification
         target.markNotificationsRead()
         if !wasActive || hadUnread {
@@ -327,11 +332,18 @@ public final class TabStore {
                 activeTabID = sessions[nextIndex].id
             }
         }
+        syncSelectionFlags()
 
         syncSleepPrevention()
         onChange?()
         if sessions.isEmpty {
             onLastTabClosed?()
+        }
+    }
+
+    private func syncSelectionFlags() {
+        for session in sessions {
+            session.isTabSelected = (session.id == activeTabID)
         }
     }
 }

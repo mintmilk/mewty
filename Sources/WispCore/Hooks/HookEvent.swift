@@ -117,11 +117,17 @@ public struct HookEvent: Equatable, Sendable {
     public static func decode(dictionary dict: [String: Any]) -> HookEvent? {
         let version = intValue(dict["v"]) ?? 1
         let tabID = stringValue(dict["tab_id"]).flatMap { UUID(uuidString: $0) }
-        let sessionID = stringValue(dict["session_id"]) ?? stringValue(dict["thread-id"]) ?? stringValue(dict["thread_id"])
+        let sessionID = stringValue(dict["session_id"])
+            ?? stringValue(dict["conversationId"])
+            ?? stringValue(dict["thread-id"])
+            ?? stringValue(dict["thread_id"])
         let transcriptPath = stringValue(dict["transcript_path"])
+            ?? stringValue(dict["transcriptPath"])
         let cwd = stringValue(dict["cwd"])
+            ?? (dict["workspacePaths"] as? [String])?.first.flatMap { stringValue($0) }
         let pid = intValue(dict["pid"]).flatMap { $0 > 0 ? pid_t($0) : nil }
         let prompt = stringValue(dict["prompt"])
+            ?? stringValue(dict["lastUserInput"])
         let notificationTitle = stringValue(dict["title"])
         let notificationMessage = stringValue(dict["message"])
 
@@ -130,7 +136,8 @@ public struct HookEvent: Equatable, Sendable {
         // Resolve event kind with priority:
         // 1. Explicit Wisp `event` field
         // 2. Claude Code `hook_event_name`
-        // 3. Codex CLI `type` (e.g. `agent-turn-complete`)
+        // 3. Antigravity (`agy`) camelCase `hookEventName`
+        // 4. Codex CLI `type` (e.g. `agent-turn-complete`)
         let resolvedEvent: HookEventKind?
         if let rawEvent = stringValue(dict["event"]), let mapped = mapWispEvent(rawEvent) {
             resolvedEvent = mapped
@@ -139,6 +146,11 @@ public struct HookEvent: Equatable, Sendable {
             resolvedEvent = mapClaudeHookEvent(claudeEvent, notificationType: notificationType)
             if agent == nil {
                 agent = .claude
+            }
+        } else if let agyEvent = stringValue(dict["hookEventName"]) {
+            resolvedEvent = mapAgyHookEvent(agyEvent)
+            if agent == nil {
+                agent = .agy
             }
         } else if let codexType = stringValue(dict["type"]), let mapped = mapCodexEvent(codexType) {
             resolvedEvent = mapped
@@ -237,6 +249,19 @@ public struct HookEvent: Equatable, Sendable {
             return .running
         default:
             return nil
+        }
+    }
+
+    private static func mapAgyHookEvent(_ raw: String) -> HookEventKind? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "SessionStart":
+            return .idle
+        case "PreInvocation", "PostInvocation", "PreToolUse", "PostToolUse":
+            return .running
+        case "Stop":
+            return .idle
+        default:
+            return mapWispEvent(raw)
         }
     }
 

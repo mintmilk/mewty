@@ -63,6 +63,7 @@ public enum PromptTranscriptReader {
     public static func discoverLatestTranscript(
         agentKind: AgentKind,
         workingDirectory: String,
+        claudeConfigDir: String? = nil,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         maxAgeSeconds: TimeInterval = 60 * 60 * 24 * 7
     ) -> URL? {
@@ -72,7 +73,14 @@ public enum PromptTranscriptReader {
         switch agentKind {
         case .claude:
             let encoded = encodeClaudeProjectDir(workingDirectory)
-            searchDir = homeDirectory.appendingPathComponent(".claude/projects/\(encoded)", isDirectory: true)
+            let trimmedClaudeDir = claudeConfigDir?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !trimmedClaudeDir.isEmpty {
+                let expanded = (trimmedClaudeDir as NSString).expandingTildeInPath
+                searchDir = URL(fileURLWithPath: expanded, isDirectory: true)
+                    .appendingPathComponent("projects/\(encoded)", isDirectory: true)
+            } else {
+                searchDir = homeDirectory.appendingPathComponent(".claude/projects/\(encoded)", isDirectory: true)
+            }
         case .pi:
             let encoded = encodePiProjectDir(workingDirectory)
             searchDir = homeDirectory.appendingPathComponent(".pi/agent/sessions/\(encoded)", isDirectory: true)

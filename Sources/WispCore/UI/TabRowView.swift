@@ -147,9 +147,6 @@ final class TabRowView: NSView {
 
     private func applyVisualStyle() {
         let indicatorStyle = WispSettings.shared.values.statusIndicatorStyle
-        let showBar = isActive && (theme.tabIndicator == .bar || indicatorStyle == .accentBar)
-        indicatorBar.isHidden = !showBar
-        indicatorBar.layer?.backgroundColor = theme.tabIndicatorColor.cgColor
 
         if isActive {
             layer?.backgroundColor = theme.tabActiveBackground.cgColor
@@ -170,15 +167,63 @@ final class TabRowView: NSView {
             indexField.textColor = theme.tertiary.withAlpha(0.75).nsColor
         }
 
-        guard let snapshot = currentSnapshot else { return }
+        guard let snapshot = currentSnapshot else {
+            indicatorBar.isHidden = !(isActive && (theme.tabIndicator == .bar || indicatorStyle == .accentBar))
+            indicatorBar.layer?.backgroundColor = theme.tabIndicatorColor.cgColor
+            return
+        }
 
-        let dotColor = theme.statusColor(for: snapshot.status)
+        let hasUnreadIdle = !isActive && snapshot.status == .idle && snapshot.hasUnreadNotification
+        let dotColor: NSColor = hasUnreadIdle
+            ? theme.accent.withAlpha(0.95).nsColor
+            : theme.statusColor(for: snapshot.status)
         dotView.layer?.backgroundColor = dotColor.cgColor
-        if snapshot.status == .waitingInput && indicatorStyle == .glowDot {
-            dotView.layer?.shadowColor = dotColor.cgColor
-            dotView.layer?.shadowOpacity = 0.65
-            dotView.layer?.shadowRadius = 3.0
-            dotView.layer?.shadowOffset = .zero
+
+        // Accent Bar mode surfaces running/waiting/unread status across BOTH active and background tabs.
+        let barColor: CGColor
+        let showBar: Bool
+        switch indicatorStyle {
+        case .accentBar:
+            if snapshot.status == .waitingInput || snapshot.status == .running || hasUnreadIdle {
+                showBar = true
+                barColor = dotColor.cgColor
+            } else if isActive {
+                showBar = true
+                barColor = theme.tabIndicatorColor.cgColor
+            } else {
+                showBar = false
+                barColor = theme.tabIndicatorColor.cgColor
+            }
+        case .glowDot, .minimalDot:
+            showBar = isActive && theme.tabIndicator == .bar
+            barColor = theme.tabIndicatorColor.cgColor
+        }
+        indicatorBar.isHidden = !showBar
+        indicatorBar.layer?.backgroundColor = barColor
+
+        if indicatorStyle == .glowDot {
+            switch snapshot.status {
+            case .waitingInput:
+                dotView.layer?.shadowColor = dotColor.cgColor
+                dotView.layer?.shadowOpacity = 0.78
+                dotView.layer?.shadowRadius = 3.5
+                dotView.layer?.shadowOffset = .zero
+            case .running:
+                dotView.layer?.shadowColor = dotColor.cgColor
+                dotView.layer?.shadowOpacity = 0.58
+                dotView.layer?.shadowRadius = 3.0
+                dotView.layer?.shadowOffset = .zero
+            case .idle:
+                if hasUnreadIdle {
+                    dotView.layer?.shadowColor = dotColor.cgColor
+                    dotView.layer?.shadowOpacity = 0.50
+                    dotView.layer?.shadowRadius = 2.5
+                    dotView.layer?.shadowOffset = .zero
+                } else {
+                    dotView.layer?.shadowOpacity = 0
+                    dotView.layer?.shadowRadius = 0
+                }
+            }
         } else {
             dotView.layer?.shadowOpacity = 0
             dotView.layer?.shadowRadius = 0
@@ -225,7 +270,7 @@ final class TabRowView: NSView {
         let primaryColor: NSColor
         if isActive {
             primaryColor = theme.tabActiveForeground.nsColor
-        } else if snapshot.status == .waitingInput {
+        } else if snapshot.status == .waitingInput || snapshot.hasUnreadNotification {
             primaryColor = theme.foreground.withAlpha(0.92).nsColor
         } else {
             primaryColor = theme.tabForeground.nsColor
@@ -279,7 +324,13 @@ final class TabRowView: NSView {
         case .waitingInput: "waiting for input"
         }
         if snapshot.agentKind == .shell {
-            return snapshot.workingDirectory
+            return snapshot.displayTitle == snapshot.projectName
+                ? snapshot.workingDirectory
+                : "\(snapshot.displayTitle) — \(snapshot.workingDirectory)"
+        }
+        let defaultTitle = "\(snapshot.projectName) · \(snapshot.agentKind.displayName)"
+        if snapshot.displayTitle != defaultTitle {
+            return "\(snapshot.displayTitle) · \(snapshot.agentKind.displayName) (\(statusLabel)) — \(snapshot.workingDirectory)"
         }
         return "\(snapshot.agentKind.displayName) (\(statusLabel)) — \(snapshot.workingDirectory)"
     }

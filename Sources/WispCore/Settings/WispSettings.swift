@@ -346,6 +346,14 @@ public final class WispSettings {
         }
     }
 
+    /// Writes the current settings JSON if the file does not yet exist on disk
+    /// (so `Reveal in Finder` always works even before the first edit).
+    public func ensureConfigFileExists() {
+        if !FileManager.default.fileExists(atPath: configFileURL.path) {
+            save()
+        }
+    }
+
     private func save() {
         let dir = configFileURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

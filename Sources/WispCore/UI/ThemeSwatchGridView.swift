@@ -492,6 +492,19 @@ public final class ThemeSwatchGridView: NSView, NSTextFieldDelegate {
         fatalError("init(coder:) has not been implemented")
     }
 
+    public var filterState: (modeIndex: Int, query: String) {
+        (currentFilter.rawValue, searchField.stringValue)
+    }
+
+    public func restoreFilterState(modeIndex: Int, query: String) {
+        if let mode = ModeFilter(rawValue: modeIndex) {
+            currentFilter = mode
+            filterSegment.select(index: modeIndex, notify: false)
+        }
+        searchField.stringValue = query
+        rebuildCards()
+    }
+
     public func applyTheme(_ theme: WispTheme) {
         palette = SettingsPalette(theme: theme)
 

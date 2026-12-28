@@ -167,6 +167,8 @@ public final class SettingsWindowController: NSWindowController, NSTextFieldDele
     private let topBarBadge: OttyAppBadgeView
     private let topBarTitle = NSTextField(labelWithString: "Settings")
     private let topFadeOverlay = SettingsTopFadeOverlayView()
+    private var topDragBarHeightConstraint: NSLayoutConstraint?
+    private var topTitleStackCenterYConstraint: NSLayoutConstraint?
 
     private let detailScrollView = NSScrollView()
     private let detailDocument = SettingsFlippedView()
@@ -209,15 +211,16 @@ public final class SettingsWindowController: NSWindowController, NSTextFieldDele
             defer: false
         )
         window.title = "Settings"
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.toolbar = nil
+        WindowChromeMetrics.applyAppleCompactTitlebar(to: window, toolbarIdentifier: "WispSettingsToolbar")
         window.minSize = NSSize(width: 740, height: 520)
         window.isReleasedWhenClosed = false
         window.tabbingMode = .disallowed
 
         super.init(window: window)
         setupHierarchy(in: window)
+        let chromeLayout = WindowChromeMetrics.measure(in: window)
+        topDragBarHeightConstraint?.constant = chromeLayout.headerHeight
+        topTitleStackCenterYConstraint?.constant = chromeLayout.trafficLightCenterY
         applyTheme(themeManager.activeTheme)
         selectSection(selectedSection, persist: false)
 
@@ -392,6 +395,13 @@ public final class SettingsWindowController: NSWindowController, NSTextFieldDele
         let sidebarWidth: CGFloat = 222
         let preferredContentWidth = detailStack.widthAnchor.constraint(equalToConstant: 680)
         preferredContentWidth.priority = .defaultHigh
+        let topBarHeight = topDragBar.heightAnchor.constraint(equalToConstant: WindowChromeMetrics.defaultHeaderHeight)
+        let topTitleCenterY = topTitleStack.centerYAnchor.constraint(
+            equalTo: topDragBar.topAnchor,
+            constant: WindowChromeMetrics.defaultTrafficLightCenterY
+        )
+        topDragBarHeightConstraint = topBarHeight
+        topTitleStackCenterYConstraint = topTitleCenterY
 
         NSLayoutConstraint.activate([
             sidebarBackdrop.topAnchor.constraint(equalTo: rootView.topAnchor),
@@ -404,7 +414,7 @@ public final class SettingsWindowController: NSWindowController, NSTextFieldDele
             sidebarContainer.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
             sidebarContainer.widthAnchor.constraint(equalToConstant: sidebarWidth),
 
-            sidebarSearchBox.topAnchor.constraint(equalTo: sidebarContainer.topAnchor, constant: 46),
+            sidebarSearchBox.topAnchor.constraint(equalTo: sidebarContainer.topAnchor, constant: 48),
             sidebarSearchBox.leadingAnchor.constraint(equalTo: sidebarContainer.leadingAnchor, constant: 12),
             sidebarSearchBox.trailingAnchor.constraint(equalTo: sidebarContainer.trailingAnchor, constant: -12),
             sidebarSearchBox.heightAnchor.constraint(equalToConstant: 30),
@@ -437,10 +447,10 @@ public final class SettingsWindowController: NSWindowController, NSTextFieldDele
             topDragBar.topAnchor.constraint(equalTo: detailContainer.topAnchor),
             topDragBar.leadingAnchor.constraint(equalTo: detailContainer.leadingAnchor),
             topDragBar.trailingAnchor.constraint(equalTo: detailContainer.trailingAnchor),
-            topDragBar.heightAnchor.constraint(equalToConstant: 44),
+            topBarHeight,
 
             topTitleStack.centerXAnchor.constraint(equalTo: topDragBar.centerXAnchor),
-            topTitleStack.centerYAnchor.constraint(equalTo: topDragBar.centerYAnchor, constant: 1),
+            topTitleCenterY,
 
             detailScrollView.topAnchor.constraint(equalTo: topDragBar.bottomAnchor),
             detailScrollView.leadingAnchor.constraint(equalTo: detailContainer.leadingAnchor),
@@ -499,9 +509,16 @@ public final class SettingsWindowController: NSWindowController, NSTextFieldDele
         }
 
         let savedOrigin = detailScrollView.contentView.bounds.origin
+        let savedThemeFilter = (selectedSection == .appearance) ? themeSwatchGrid?.filterState : nil
         if selectedSection == .appearance, let swatchGrid = themeSwatchGrid {
             swatchGrid.applyTheme(theme)
             rebuildCurrentSection()
+            if let savedThemeFilter {
+                themeSwatchGrid?.restoreFilterState(
+                    modeIndex: savedThemeFilter.modeIndex,
+                    query: savedThemeFilter.query
+                )
+            }
         } else {
             rebuildCurrentSection()
         }
@@ -658,53 +675,61 @@ public final class SettingsWindowController: NSWindowController, NSTextFieldDele
         let v = settings.values
         let scrollbackOptions: [Double] = [5, 10, 25, 50]
 
+        var startupRows: [NSView] = [
+            makeControlRow(
+                title: "Shell Program",
+                subtitle: "Leave blank to use your login shell (\(TerminalSession.loginShellPath()))",
+                control: OttyTextInputView(
+                    value: v.customShellPath,
+                    placeholder: "/bin/zsh",
+                    width: 196,
+                    palette: palette
+                ) { [weak self] val in
+                    self?.settings.update { $0.customShellPath = val }
+                }
+            ),
+            makeCapsulePopUpRow(
+                title: "New Tab Working Directory",
+                subtitle: "Where newly opened tabs start",
+                options: WorkingDirectoryInheritance.allCases.map(\.displayTitle),
+                selectedIndex: WorkingDirectoryInheritance.allCases.firstIndex(of: v.workingDirectoryMode) ?? 0
+            ) { [weak self] idx in
+                self?.settings.update { $0.workingDirectoryMode = WorkingDirectoryInheritance.allCases[idx] }
+                self?.rebuildCurrentSection()
+            },
+        ]
+        if v.workingDirectoryMode == .customPath || !activeSearchQuery.isEmpty {
+            startupRows.append(
+                makeControlRow(
+                    title: "Custom Start Directory",
+                    subtitle: "Used when New Tab Working Directory is set to Custom Path",
+                    control: OttyTextInputView(
+                        value: v.customWorkingDirectory,
+                        placeholder: "~/Developer",
+                        width: 196,
+                        palette: palette
+                    ) { [weak self] val in
+                        self?.settings.update { $0.customWorkingDirectory = val }
+                    }
+                )
+            )
+        }
+        startupRows.append(
+            makeSegmentedRow(
+                title: "Terminal Identity ($TERM)",
+                subtitle: "Advertised terminal capability string for new sessions",
+                options: ["xterm-ghostty", "xterm-256color"],
+                selectedIndex: v.termValue == "xterm-256color" ? 1 : 0
+            ) { [weak self] idx in
+                self?.settings.update { $0.termValue = idx == 1 ? "xterm-256color" : "xterm-ghostty" }
+            }
+        )
+
         addSubsectionHeading("Environment")
         addCard(groups: [
             (
                 header: "Session Startup",
-                rows: [
-                    makeControlRow(
-                        title: "Shell Program",
-                        subtitle: "Leave blank to use your login shell (\(TerminalSession.loginShellPath()))",
-                        control: OttyTextInputView(
-                            value: v.customShellPath,
-                            placeholder: "/bin/zsh",
-                            width: 196,
-                            palette: palette
-                        ) { [weak self] val in
-                            self?.settings.update { $0.customShellPath = val }
-                        }
-                    ),
-                    makeCapsulePopUpRow(
-                        title: "New Tab Working Directory",
-                        subtitle: "Where newly opened tabs start",
-                        options: WorkingDirectoryInheritance.allCases.map(\.displayTitle),
-                        selectedIndex: WorkingDirectoryInheritance.allCases.firstIndex(of: v.workingDirectoryMode) ?? 0
-                    ) { [weak self] idx in
-                        self?.settings.update { $0.workingDirectoryMode = WorkingDirectoryInheritance.allCases[idx] }
-                        self?.rebuildCurrentSection()
-                    },
-                    makeControlRow(
-                        title: "Custom Start Directory",
-                        subtitle: "Used when New Tab Working Directory is set to Custom Path",
-                        control: OttyTextInputView(
-                            value: v.customWorkingDirectory,
-                            placeholder: "~/Developer",
-                            width: 196,
-                            palette: palette
-                        ) { [weak self] val in
-                            self?.settings.update { $0.customWorkingDirectory = val }
-                        }
-                    ),
-                    makeSegmentedRow(
-                        title: "Terminal Identity ($TERM)",
-                        subtitle: "Advertised terminal capability string for new sessions",
-                        options: ["xterm-ghostty", "xterm-256color"],
-                        selectedIndex: v.termValue == "xterm-256color" ? 1 : 0
-                    ) { [weak self] idx in
-                        self?.settings.update { $0.termValue = idx == 1 ? "xterm-256color" : "xterm-ghostty" }
-                    },
-                ]
+                rows: startupRows
             ),
             (
                 header: "Terminal Behavior",
@@ -894,7 +919,12 @@ public final class SettingsWindowController: NSWindowController, NSTextFieldDele
     private func buildAgentsSection() {
         let v = settings.values
         let agentKinds: [AgentKind] = [.claude, .codex, .pi, .agy]
-        let isClaudeHooksInstalled = ClaudeHookInstaller.isInstalled()
+        let claudeSettingsURL = ClaudeHookInstaller.settingsURL(claudeConfigDir: v.claudeConfigDir)
+        let isClaudeHooksInstalled = ClaudeHookInstaller.isInstalled(settingsURL: claudeSettingsURL)
+        let displayClaudeSettingsPath = claudeSettingsURL.path.replacingOccurrences(
+            of: NSHomeDirectory(),
+            with: "~"
+        )
         let socketActive = FileManager.default.fileExists(atPath: HookSocketServer.defaultSocketPath())
 
         // Sleek 2-pill live health summary strip at top of Agents
@@ -907,7 +937,7 @@ public final class SettingsWindowController: NSWindowController, NSTextFieldDele
         summaryStack.addArrangedSubview(makeMetricStatusCard(
             title: "Claude Code Hooks",
             statusText: isClaudeHooksInstalled ? "Connected" : "Not Installed",
-            detailText: isClaudeHooksInstalled ? "~/.claude/settings.json" : "Install for instant status",
+            detailText: isClaudeHooksInstalled ? displayClaudeSettingsPath : "Install for instant status",
             isHealthy: isClaudeHooksInstalled
         ))
         summaryStack.addArrangedSubview(makeMetricStatusCard(
@@ -926,12 +956,14 @@ public final class SettingsWindowController: NSWindowController, NSTextFieldDele
             style: isClaudeHooksInstalled ? .destructive : .accent
         )
         hookButton.onClick = { [weak self] in
-            if ClaudeHookInstaller.isInstalled() {
-                ClaudeHookInstaller.uninstall()
+            guard let self else { return }
+            let targetURL = ClaudeHookInstaller.settingsURL(claudeConfigDir: self.settings.values.claudeConfigDir)
+            if ClaudeHookInstaller.isInstalled(settingsURL: targetURL) {
+                ClaudeHookInstaller.uninstall(settingsURL: targetURL)
             } else {
-                ClaudeHookInstaller.install()
+                ClaudeHookInstaller.install(settingsURL: targetURL)
             }
-            self?.rebuildCurrentSection()
+            self.rebuildCurrentSection()
         }
 
         addSubsectionHeading("Coding Agents")
@@ -978,8 +1010,8 @@ public final class SettingsWindowController: NSWindowController, NSTextFieldDele
                     makeControlRow(
                         title: "Claude Code Lifecycle Hooks",
                         subtitle: isClaudeHooksInstalled
-                            ? "Installed in ~/.claude/settings.json for sub-millisecond state sync"
-                            : "Install hooks for instant waiting_input, prompt history, and subagent updates",
+                            ? "Installed in \(displayClaudeSettingsPath) for sub-millisecond state sync"
+                            : "Install hooks in \(displayClaudeSettingsPath) for instant waiting_input, prompt history, and subagent updates",
                         control: hookButton
                     ),
                     makeControlRow(
@@ -992,6 +1024,7 @@ public final class SettingsWindowController: NSWindowController, NSTextFieldDele
                             palette: palette
                         ) { [weak self] val in
                             self?.settings.update { $0.claudeConfigDir = val }
+                            self?.rebuildCurrentSection()
                         }
                     ),
                     makeControlRow(
@@ -1068,7 +1101,7 @@ public final class SettingsWindowController: NSWindowController, NSTextFieldDele
                     },
                     makeToggleRow(
                         title: "Programs Can Set the Title",
-                        subtitle: "Allow running programs (OSC 2) to override the Git project name in tabs",
+                        subtitle: "Allow shell programs (OSC 2) to override the Git project name in tabs (coding agent titles always sync)",
                         isOn: v.allowProgramsToSetTitle
                     ) { [weak self] on in
                         self?.settings.update { $0.allowProgramsToSetTitle = on }
@@ -1343,11 +1376,13 @@ public final class SettingsWindowController: NSWindowController, NSTextFieldDele
 
     // 9. KEY BINDINGS
     private func buildKeyBindingsSection() {
+        let defaultAgentName = settings.values.resolvedDefaultAgent.displayName.capitalized
         let bindings: [(group: String, items: [(String, String, String)])] = [
             (
                 "Tabs & Navigation",
                 [
                     ("New Tab", "Open a new shell tab", "⌘T"),
+                    ("New Default Agent Tab", "Launch a new \(defaultAgentName) coding agent tab", "⌘⇧T"),
                     ("Close Tab", "Close the active terminal tab", "⌘W"),
                     ("Switch Tab 1–9", "Jump directly to a tab by index", "⌘1 – ⌘9"),
                     ("Previous / Next Tab", "Cycle through open tabs", "⌘⇧[ / ⌘⇧]"),
@@ -1367,6 +1402,7 @@ public final class SettingsWindowController: NSWindowController, NSTextFieldDele
                 "Shell Autocomplete",
                 [
                     ("Accept Suggestion", "Insert faded inline ghost text or selected candidate", settings.values.acceptSuggestionKey.displayTitle),
+                    ("Accept Next Word", "Accept only the next word chunk of the inline preview", "⌥→"),
                     ("Candidate Panel", "Open ranked command and path suggestions", settings.values.candidatePanelTrigger.displayTitle),
                     ("Resolve Path (Pinyin / Typo)", "Resolve non-literal path when enabled", "Tab"),
                 ]
@@ -1394,15 +1430,23 @@ public final class SettingsWindowController: NSWindowController, NSTextFieldDele
     private func buildAdvancedSection() {
         let revealConfigBtn = OttyCapsuleButton(title: "Reveal", palette: palette, style: .secondary)
         revealConfigBtn.onClick = { [weak self] in
-            guard let url = self?.settings.configFileURL else { return }
-            NSWorkspace.shared.activateFileViewerSelecting([url])
+            guard let self else { return }
+            self.settings.ensureConfigFileExists()
+            NSWorkspace.shared.activateFileViewerSelecting([self.settings.configFileURL])
         }
 
         let openThemesBtn = OttyCapsuleButton(title: "Open Folder", palette: palette, style: .secondary)
         openThemesBtn.onClick = {
-            let url = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(".config/otty/themes", isDirectory: true)
-            NSWorkspace.shared.open(url)
+            let fm = FileManager.default
+            let home = fm.homeDirectoryForCurrentUser
+            let ottyDir = home.appendingPathComponent(".config/otty/themes", isDirectory: true)
+            if fm.fileExists(atPath: ottyDir.path) {
+                NSWorkspace.shared.open(ottyDir)
+            } else {
+                let wispDir = home.appendingPathComponent(".config/wisp/themes", isDirectory: true)
+                try? fm.createDirectory(at: wispDir, withIntermediateDirectories: true)
+                NSWorkspace.shared.open(wispDir)
+            }
         }
 
         let clearHistoryBtn = OttyCapsuleButton(title: "Clear", palette: palette, style: .destructive)

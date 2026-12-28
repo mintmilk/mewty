@@ -54,6 +54,9 @@ public final class TabRailView: NSView {
     private let documentContainer = FlippedStackContainerView()
     private let stackView = NSStackView()
 
+    private var dragHeaderHeightConstraint: NSLayoutConstraint?
+    private var hoverToolbarCenterYConstraint: NSLayoutConstraint?
+    private var idleAttentionDotCenterYConstraint: NSLayoutConstraint?
     private var inboxBannerHeightConstraint: NSLayoutConstraint?
     private var rowViewsByID: [UUID: TabRowView] = [:]
     private var rowWidthConstraints: [UUID: NSLayoutConstraint] = [:]
@@ -107,7 +110,7 @@ public final class TabRailView: NSView {
         addSubview(dragHeader)
 
         // Hover-revealed Otty top controls: `+`, `Bell` (Notifications/Inbox), `Hide Sidebar`
-        addButton.toolTip = "New Tab (⌘T) · Right-click for Agent"
+        updateAddButtonTooltip()
         addButton.onClick = { [weak self] in
             self?.onCreateTab?(.shell())
         }
@@ -173,7 +176,19 @@ public final class TabRailView: NSView {
         stackView.translatesAutoresizingMaskIntoConstraints = false
         documentContainer.addSubview(stackView)
 
+        let dragHeight = dragHeader.heightAnchor.constraint(equalToConstant: WindowChromeMetrics.defaultHeaderHeight)
+        let toolbarCenterY = hoverToolbar.centerYAnchor.constraint(
+            equalTo: dragHeader.topAnchor,
+            constant: WindowChromeMetrics.defaultTrafficLightCenterY
+        )
+        let dotCenterY = idleAttentionDot.centerYAnchor.constraint(
+            equalTo: dragHeader.topAnchor,
+            constant: WindowChromeMetrics.defaultTrafficLightCenterY
+        )
         let bannerHeight = inboxBanner.heightAnchor.constraint(equalToConstant: 0)
+        dragHeaderHeightConstraint = dragHeight
+        hoverToolbarCenterYConstraint = toolbarCenterY
+        idleAttentionDotCenterYConstraint = dotCenterY
         inboxBannerHeightConstraint = bannerHeight
 
         NSLayoutConstraint.activate([
@@ -190,15 +205,15 @@ public final class TabRailView: NSView {
             dragHeader.topAnchor.constraint(equalTo: topAnchor),
             dragHeader.leadingAnchor.constraint(equalTo: leadingAnchor),
             dragHeader.trailingAnchor.constraint(equalTo: trailingAnchor),
-            dragHeader.heightAnchor.constraint(equalToConstant: 38),
+            dragHeight,
 
             hoverToolbar.trailingAnchor.constraint(equalTo: dragHeader.trailingAnchor, constant: -8),
-            hoverToolbar.centerYAnchor.constraint(equalTo: dragHeader.centerYAnchor, constant: 1),
+            toolbarCenterY,
 
             idleAttentionDot.widthAnchor.constraint(equalToConstant: 6),
             idleAttentionDot.heightAnchor.constraint(equalToConstant: 6),
             idleAttentionDot.trailingAnchor.constraint(equalTo: dragHeader.trailingAnchor, constant: -14),
-            idleAttentionDot.centerYAnchor.constraint(equalTo: dragHeader.centerYAnchor, constant: 1),
+            dotCenterY,
 
             inboxBanner.topAnchor.constraint(equalTo: dragHeader.bottomAnchor),
             inboxBanner.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -227,12 +242,28 @@ public final class TabRailView: NSView {
         ])
     }
 
-    public func applyTheme(_ theme: WispTheme) {
+    public func applyChromeLayout(_ layout: WindowChromeMetrics.Layout) {
+        dragHeaderHeightConstraint?.constant = layout.headerHeight
+        hoverToolbarCenterYConstraint?.constant = layout.trafficLightCenterY
+        idleAttentionDotCenterYConstraint?.constant = layout.trafficLightCenterY
+    }
+
+    /// Exposes the top-bar `+ / Inbox / Hide Sidebar` stack for layout alignment verification.
+    public var headerControlsViewForTesting: NSView { hoverToolbar }
+
+    public func applyTheme(_ theme: WispTheme, opacityPercent: Int = 100) {
         self.theme = theme
+        updateAddButtonTooltip()
+
+        let effectiveOpacity = Double(min(max(opacityPercent, 60), 100)) / 100.0
+        let customOpacityActive = opacityPercent < 100 && !theme.windowMaterial.isTranslucent
 
         // Only mount a per-sidebar NSVisualEffectView when the sidebar requests vibrancy
         // and the window itself is NOT already carrying a full-window translucent backdrop.
-        if let sidebarMat = theme.sidebarMaterial.sidebarVisualEffectMaterial, !theme.windowMaterial.isTranslucent {
+        if let sidebarMat = theme.sidebarMaterial.sidebarVisualEffectMaterial,
+           !theme.windowMaterial.isTranslucent,
+           !customOpacityActive
+        {
             backdropView.material = sidebarMat
             backdropView.isHidden = false
             layer?.backgroundColor = NSColor.clear.cgColor
@@ -240,7 +271,12 @@ public final class TabRailView: NSView {
         } else {
             backdropView.isHidden = true
             layer?.backgroundColor = NSColor.clear.cgColor
-            tintOverlay.layer?.backgroundColor = theme.sidebarBackground.cgColor
+            if customOpacityActive && theme.sidebarBackground.alpha > 0.05 {
+                let scaledAlpha = min(theme.sidebarBackground.alpha, max(0.76, effectiveOpacity))
+                tintOverlay.layer?.backgroundColor = theme.sidebarBackground.withAlpha(scaledAlpha).cgColor
+            } else {
+                tintOverlay.layer?.backgroundColor = theme.sidebarBackground.cgColor
+            }
         }
 
         idleAttentionDot.layer?.backgroundColor = theme.warning.withAlpha(0.95).cgColor
@@ -254,6 +290,11 @@ public final class TabRailView: NSView {
         for row in rowViewsByID.values {
             row.applyTheme(theme)
         }
+    }
+
+    private func updateAddButtonTooltip() {
+        let defaultAgent = WispSettings.shared.values.resolvedDefaultAgent.displayName.capitalized
+        addButton.toolTip = "New Tab (⌘T) · ⌘⇧T \(defaultAgent) · Right-click for Agents"
     }
 
     public func toggleInboxMode() {
@@ -354,18 +395,34 @@ public final class TabRailView: NSView {
 
     private func makeNewTabMenu() -> NSMenu {
         let menu = NSMenu()
-        let items: [(String, TabLaunchProfile)] = [
-            ("New Shell Tab", .shell()),
-            ("Claude", .agent(.claude)),
-            ("Codex", .agent(.codex)),
-            ("Pi", .agent(.pi)),
-            ("Agy", .agent(.agy)),
-        ]
-        for (index, entry) in items.enumerated() {
-            if index == 1 { menu.addItem(.separator()) }
-            let item = NSMenuItem(title: entry.0, action: #selector(handleNewTabMenuItem(_:)), keyEquivalent: "")
+
+        let shellItem = NSMenuItem(title: "New Shell Tab", action: #selector(handleNewTabMenuItem(_:)), keyEquivalent: "t")
+        shellItem.keyEquivalentModifierMask = [.command]
+        shellItem.target = self
+        shellItem.representedObject = TabLaunchProfile.shell()
+        menu.addItem(shellItem)
+
+        menu.addItem(.separator())
+
+        let defaultAgent = WispSettings.shared.values.resolvedDefaultAgent
+        let allAgents: [AgentKind] = [.claude, .codex, .pi, .agy]
+        let orderedAgents = [defaultAgent] + allAgents.filter { $0 != defaultAgent }
+
+        for agent in orderedAgents {
+            let isDefault = (agent == defaultAgent)
+            let title = isDefault
+                ? "\(agent.displayName.capitalized) (Default)"
+                : agent.displayName.capitalized
+            let item = NSMenuItem(
+                title: title,
+                action: #selector(handleNewTabMenuItem(_:)),
+                keyEquivalent: isDefault ? "T" : ""
+            )
+            if isDefault {
+                item.keyEquivalentModifierMask = [.command, .shift]
+            }
             item.target = self
-            item.representedObject = entry.1
+            item.representedObject = TabLaunchProfile.agent(agent)
             menu.addItem(item)
         }
         return menu

@@ -1013,6 +1013,14 @@ final class OttyTextInputView: NSView, NSTextFieldDelegate {
         layer?.borderColor = palette.inputBorder.cgColor
         onCommit(textField.stringValue)
     }
+
+    func control(_: NSControl, textView _: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            window?.makeFirstResponder(nil)
+            return true
+        }
+        return false
+    }
 }
 
 // MARK: - Interactive `?` Help Popover Badge

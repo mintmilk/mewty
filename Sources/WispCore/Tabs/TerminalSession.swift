@@ -22,6 +22,7 @@ public protocol TabSessionProviding: AnyObject, Identifiable where ID == UUID {
     var promptHistory: [PromptHistoryEntry] { get }
     var latestNotification: String? { get }
     var hasUnreadNotification: Bool { get }
+    var isTabSelected: Bool { get set }
     var subagents: [SubagentNode] { get }
     var isSubagentTreeExpanded: Bool { get set }
     var hasExited: Bool { get }
@@ -50,12 +51,14 @@ public final class TerminalSession: NSObject, TabSessionProviding {
     public private(set) var agentKind: AgentKind
     public private(set) var status: AgentStatus
     public private(set) var oscTitle: String?
+    public private(set) var agentTitle: String?
     public private(set) var trackedAgentPID: pid_t?
     public private(set) var sessionID: String?
     public private(set) var transcriptPath: String?
     public private(set) var promptHistory: [PromptHistoryEntry] = []
     public private(set) var latestNotification: String?
     public private(set) var hasUnreadNotification: Bool = false
+    public var isTabSelected: Bool = false
     public private(set) var subagents: [SubagentNode] = []
     public var isSubagentTreeExpanded: Bool = true
     public private(set) var hasExited: Bool = false
@@ -71,16 +74,21 @@ public final class TerminalSession: NSObject, TabSessionProviding {
     private weak var attachedSurface: TerminalSurface?
     private var lastScrollbar: TerminalScrollbar?
     private var titleOverride: String?
+    private var titleBeforeLastCommand: String?
     private var reportedWorkingDirectory: String?
     private var hasActiveHookSignal = false
+    private var hasProgressSignal = false
+    private var titleHadActiveSpinner = false
     private var isTerminating = false
     private var pendingInspectTask: Task<Void, Never>?
-    private var followUpInspectTask: Task<Void, Never>?
+    private var screenRecheckTask: Task<Void, Never>?
+    private var activeTurnObserverTask: Task<Void, Never>?
     private var pendingSearchJumpNeedle: String?
     private var clearSearchHighlightTask: Task<Void, Never>?
     private var autocompleteTask: Task<Void, Never>?
     private var currentInlineSuggestion: AutocompleteCandidate?
     private var lastAutocompleteInputLine: String?
+    private var lastSubmittedPromptText: String?
     private var verifiedShellPID: pid_t = 0
 
     public var foregroundPid: pid_t? {
@@ -113,13 +121,20 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         return NSHomeDirectory()
     }
 
-    /// Minimal Otty-style tab label: Git root or directory basename, plus agent tag when active,
-    /// optionally honoring OSC terminal titles when `Programs Can Set the Title` is enabled.
+    /// Tab and stage header title:
+    /// 1. Explicit user/recipe override
+    /// 2. Live agent-returned OSC 0/2 title (cleaned of redundant leading spinner glyphs)
+    /// 3. Shell program OSC 0/2 title when `Programs Can Set the Title` is enabled
+    /// 4. Project name (with `· agent` tag when an agent is active without a custom title yet)
     public var displayTitle: String {
         if let titleOverride, !titleOverride.isEmpty {
             return titleOverride
         }
-        if WispSettings.shared.values.allowProgramsToSetTitle,
+        if agentKind != .shell, let agentTitle, !agentTitle.isEmpty {
+            return agentTitle
+        }
+        if agentKind == .shell,
+           WispSettings.shared.values.allowProgramsToSetTitle,
            let oscTitle, !oscTitle.isEmpty
         {
             return oscTitle
@@ -143,7 +158,9 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         self.gitBranch = GitInfoReader.read(for: launchCwd)?.branch
         self.launchAgentKind = profile.agentKind
         self.agentKind = profile.agentKind
-        self.status = profile.agentKind == .shell ? .idle : .running
+        // Start idle until the agent actually begins a turn (via Hook, OSC 9;4, spinner title,
+        // or user prompt submission) so fresh agent tabs sitting at their prompt aren't stuck green.
+        self.status = .idle
         self.titleOverride = profile.titleOverride
 
         let view = WispTerminalView(frame: NSRect(x: 0, y: 0, width: 960, height: 640))
@@ -154,14 +171,10 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         view.delegate = self
         view.onWillSubmitReturnKey = { [weak self] in
             self?.clearAutocompleteUI()
-            self?.capturePromptFromVisibleScreen()
+            self?.lastSubmittedPromptText = self?.capturePromptFromVisibleScreen()
         }
         view.onSubmitReturnKey = { [weak self] in
-            // Event-driven 1-shot inspection after Enter (with one bounded follow-up in case
-            // an agent binary takes a few hundred ms to exec after shell dispatch).
-            self?.verifiedShellPID = 0
-            self?.lastAutocompleteInputLine = nil
-            self?.scheduleForegroundInspection(delayMs: 150, followUpDelayMs: 650)
+            self?.handleSubmitReturnKey()
         }
         view.onInterceptKeyDown = { [weak self] event in
             self?.handleAutocompleteKeyIntercept(event) ?? false
@@ -329,12 +342,22 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         switch event.event {
         case .running:
             hasActiveHookSignal = true
+            stopZeroHookTurnTracking()
             if status != .running {
                 status = .running
                 changed = true
             }
+            if hasUnreadNotification {
+                hasUnreadNotification = false
+                changed = true
+            }
+            if event.notificationMessage == nil && event.notificationTitle == nil && latestNotification != nil {
+                latestNotification = nil
+                changed = true
+            }
         case .waitingInput:
             hasActiveHookSignal = true
+            stopZeroHookTurnTracking()
             let wasWaiting = (status == .waitingInput)
             if status != .waitingInput {
                 status = .waitingInput
@@ -343,25 +366,42 @@ public final class TerminalSession: NSObject, TabSessionProviding {
             if latestNotification == nil {
                 latestNotification = "Waiting for input"
             }
-            if !hasUnreadNotification {
+            let shouldMarkUnread = !isTabSelected || !(NSApp?.isActive ?? false)
+            if shouldMarkUnread && !hasUnreadNotification {
                 hasUnreadNotification = true
                 changed = true
             }
-            if !wasWaiting, WispSettings.shared.values.notifyWhenWaitingInput, !NSApp.isActive {
+            if !wasWaiting, WispSettings.shared.values.notifyWhenWaitingInput, !(NSApp?.isActive ?? false) {
                 NSSound.beep()
-                NSApp.requestUserAttention(.informationalRequest)
+                NSApp?.requestUserAttention(.informationalRequest)
             }
         case .idle:
             hasActiveHookSignal = true
+            stopZeroHookTurnTracking()
             if status != .idle {
                 status = .idle
                 changed = true
             }
+            if isTabSelected && (NSApp?.isActive ?? false) && hasUnreadNotification {
+                hasUnreadNotification = false
+                changed = true
+            }
         case .sessionEnd:
             hasActiveHookSignal = false
+            hasProgressSignal = false
+            titleHadActiveSpinner = false
+            stopZeroHookTurnTracking()
             transcriptWatcher.stop()
             sessionID = nil
             transcriptPath = nil
+            if hasUnreadNotification {
+                hasUnreadNotification = false
+                changed = true
+            }
+            if latestNotification != nil {
+                latestNotification = nil
+                changed = true
+            }
             if status != .idle {
                 status = .idle
                 changed = true
@@ -371,6 +411,7 @@ public final class TerminalSession: NSObject, TabSessionProviding {
             }
         case .subagentStart:
             hasActiveHookSignal = true
+            stopZeroHookTurnTracking()
             if let subPayload = event.subagent, upsertSubagent(from: subPayload, defaultStatus: .running) {
                 changed = true
             }
@@ -401,35 +442,38 @@ public final class TerminalSession: NSObject, TabSessionProviding {
 
     // MARK: - Event-Driven Foreground Process Inspection (Zero Polling)
 
-    /// Schedules a single debounced `libproc` inspection (plus an optional single follow-up
-    /// if no agent process has appeared yet). Never creates a repeating timer.
+    /// Schedules a bounded sequence of debounced `libproc` inspections (stopping early
+    /// as soon as an agent PID is discovered). Never creates a repeating timer.
     public func scheduleForegroundInspection(delayMs: UInt64 = 150, followUpDelayMs: UInt64? = nil) {
-        guard !hasExited, !isTerminating else { return }
+        var delays: [UInt64] = [delayMs]
+        if let followUpDelayMs {
+            delays.append(followUpDelayMs)
+        }
+        scheduleForegroundInspection(delaysMs: delays)
+    }
+
+    public func scheduleForegroundInspection(delaysMs: [UInt64]) {
+        guard !hasExited, !isTerminating, !delaysMs.isEmpty else { return }
 
         pendingInspectTask?.cancel()
-        followUpInspectTask?.cancel()
-        followUpInspectTask = nil
-
         pendingInspectTask = Task { [weak self] in
-            if delayMs > 0 {
-                try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
-            }
-            guard !Task.isCancelled, let self else { return }
-            self.inspectForegroundNow()
-
-            if let followUpDelayMs, self.trackedAgentPID == nil, !self.hasExited, !self.isTerminating {
-                self.followUpInspectTask = Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: followUpDelayMs * 1_000_000)
-                    guard !Task.isCancelled, let self else { return }
-                    self.inspectForegroundNow()
+            for (index, waitMs) in delaysMs.enumerated() {
+                if waitMs > 0 {
+                    try? await Task.sleep(nanoseconds: waitMs * 1_000_000)
+                }
+                guard !Task.isCancelled, let self, !self.hasExited, !self.isTerminating else { return }
+                self.inspectForegroundNow()
+                if index > 0 || delaysMs.count > 1, self.trackedAgentPID != nil {
+                    return
                 }
             }
         }
     }
 
     /// Runs a single synchronous `libproc` + `KERN_PROCARGS2` check (< 0.1ms) and fuses
-    /// any newly discovered agent/CWD into tab state without clobbering active Hook signals.
-    public func inspectForegroundNow() {
+    /// any newly discovered agent/CWD into tab state without clobbering active Hook or
+    /// native OSC telemetry signals.
+    public func inspectForegroundNow(triggeredByCommandFinished: Bool = false) {
         guard !hasExited, !isTerminating else { return }
         guard let fg = terminalView.foregroundPid else { return }
         guard let inspection = ProcessInspector.inspectForeground(pgidOrPID: fg) else { return }
@@ -454,7 +498,37 @@ public final class TerminalSession: NSObject, TabSessionProviding {
 
             if replacedPreviousAgent {
                 hasActiveHookSignal = false
+                hasProgressSignal = false
+                titleHadActiveSpinner = false
+                agentTitle = nil
+                stopZeroHookTurnTracking()
                 transcriptWatcher.stop()
+            }
+
+            // If the agent emitted its initial OSC title right before libproc attached,
+            // promote it into `agentTitle` and run title telemetry so neither title nor status is missed.
+            if agentTitle == nil,
+               let latestOsc = oscTitle,
+               latestOsc != titleBeforeLastCommand
+            {
+                if let cleaned = AgentStatusTelemetry.sanitizedAgentTitle(latestOsc, agentKind: detectedAgent) {
+                    agentTitle = cleaned
+                    changed = true
+                }
+                if !hasActiveHookSignal && !hasProgressSignal {
+                    let signal = AgentStatusTelemetry.classifyTitle(latestOsc, previouslyHadSpinner: titleHadActiveSpinner)
+                    titleHadActiveSpinner = signal.hasActiveSpinner
+                    if let nextStatus = signal.status {
+                        if applyTelemetryStatus(
+                            nextStatus,
+                            notification: nil,
+                            markUnreadWhenUnfocused: nextStatus == .waitingInput,
+                            notifyChange: false
+                        ) {
+                            changed = true
+                        }
+                    }
+                }
             }
 
             if let newPID {
@@ -473,28 +547,45 @@ public final class TerminalSession: NSObject, TabSessionProviding {
                     startTranscriptWatcherIfNeeded(path: knownPath, agentKind: detectedAgent)
                 } else if let discovered = PromptTranscriptReader.discoverLatestTranscript(
                     agentKind: detectedAgent,
-                    workingDirectory: workingDirectory
+                    workingDirectory: workingDirectory,
+                    claudeConfigDir: WispSettings.shared.values.claudeConfigDir
                 ) {
                     transcriptPath = discovered.path
                     startTranscriptWatcherIfNeeded(path: discovered.path, agentKind: detectedAgent)
                 }
             }
 
-            // Fallback signal: when no Hook has taken ownership for this agent run, mark running.
-            if !hasActiveHookSignal, status != .running {
-                status = .running
-                changed = true
+            // Without Hooks or OSC 9;4 / title spinner ownership, inspect the visible screen
+            // once instead of blindly marking `.running` (so idle agents at their prompt stay idle,
+            // trust/permission prompts show amber `.waitingInput`, and active turns show `.running`).
+            if !hasActiveHookSignal && !hasProgressSignal && !titleHadActiveSpinner {
+                if let tail = attachedSurface?.readScreenText(fromRow: activeViewportStartRow()),
+                   let inferred = AgentStatusTelemetry.classifyScreenTail(tail, agentKind: detectedAgent)
+                {
+                    if applyTelemetryStatus(
+                        inferred,
+                        notification: nil,
+                        markUnreadWhenUnfocused: inferred == .waitingInput,
+                        notifyChange: false
+                    ) {
+                        changed = true
+                    }
+                    if inferred == .running {
+                        startActiveTurnObserverIfNeeded()
+                    }
+                }
             }
         } else if let watchedPID = trackedAgentPID, !ProcessInspector.isProcessAlive(pid: watchedPID) {
             handleWatchedAgentExit(pid: watchedPID)
             return
-        } else if trackedAgentPID == nil && launchAgentKind == .shell && !hasActiveHookSignal {
-            if agentKind != .shell {
-                agentKind = .shell
+        } else if triggeredByCommandFinished && launchAgentKind == .shell {
+            // Shell prompt returned (OSC 133;D) and foreground process is back to shell:
+            // clean up any prior agent state even if a Hook skipped SessionEnd.
+            if resetAgentStateToShell() {
                 changed = true
             }
-            if status != .idle {
-                status = .idle
+        } else if trackedAgentPID == nil && launchAgentKind == .shell && !hasActiveHookSignal {
+            if resetAgentStateToShell() {
                 changed = true
             }
         }
@@ -504,18 +595,297 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         }
     }
 
+    /// Public entry point for deterministic telemetry simulation tests (no hooks required).
+    @discardableResult
+    public func applySimulatedScreenTail(_ screenTail: String) -> Bool {
+        guard !hasExited, !isTerminating, agentKind != .shell else { return false }
+        guard !hasActiveHookSignal && !hasProgressSignal else { return false }
+        guard let inferred = AgentStatusTelemetry.classifyScreenTail(screenTail, agentKind: agentKind) else {
+            return false
+        }
+        return applyTelemetryStatus(
+            inferred,
+            notification: nil,
+            markUnreadWhenUnfocused: inferred == .waitingInput,
+            notifyChange: true
+        )
+    }
+
+    private func handleSubmitReturnKey() {
+        verifiedShellPID = 0
+        lastAutocompleteInputLine = nil
+        let submitted = lastSubmittedPromptText
+        lastSubmittedPromptText = nil
+        if agentKind == .shell {
+            titleBeforeLastCommand = oscTitle
+        }
+
+        if agentKind != .shell {
+            var changed = false
+            if hasUnreadNotification {
+                hasUnreadNotification = false
+                changed = true
+            }
+
+            if !hasActiveHookSignal && !hasProgressSignal {
+                if status == .waitingInput {
+                    // User responded to a permission / approval prompt: recheck screen promptly.
+                    scheduleZeroHookScreenRecheck(delaysMs: [180, 650])
+                } else if let submitted, !submitted.isEmpty, !AgentStatusTelemetry.isExitCommand(submitted) {
+                    if applyTelemetryStatus(.running, notification: nil, markUnreadWhenUnfocused: false, notifyChange: false) {
+                        changed = true
+                    }
+                    startActiveTurnObserverIfNeeded()
+                } else {
+                    scheduleZeroHookScreenRecheck(delaysMs: [200, 750])
+                }
+            }
+
+            if changed {
+                onChange?(self)
+            }
+        }
+
+        // Bounded cold-start inspection (handles slow `.zshrc` + heavy agent binaries like `agy`).
+        if trackedAgentPID == nil {
+            scheduleForegroundInspection(delaysMs: [150, 500, 1200, 2500])
+        } else {
+            scheduleForegroundInspection(delaysMs: [150])
+        }
+    }
+
+    @discardableResult
+    private func applyTelemetryStatus(
+        _ nextStatus: AgentStatus,
+        notification: String?,
+        markUnreadWhenUnfocused: Bool,
+        notifyChange: Bool
+    ) -> Bool {
+        var changed = false
+
+        switch nextStatus {
+        case .running:
+            if status != .running {
+                status = .running
+                changed = true
+            }
+            if hasUnreadNotification {
+                hasUnreadNotification = false
+                changed = true
+            }
+            if latestNotification != nil {
+                latestNotification = nil
+                changed = true
+            }
+        case .waitingInput:
+            stopZeroHookTurnTracking()
+            let wasWaiting = (status == .waitingInput)
+            if status != .waitingInput {
+                status = .waitingInput
+                changed = true
+            }
+            let resolvedNote = notification ?? latestNotification ?? "Waiting for input"
+            if latestNotification != resolvedNote {
+                latestNotification = resolvedNote
+                changed = true
+            }
+            let isUnfocused = !isTabSelected || !(NSApp?.isActive ?? false)
+            if markUnreadWhenUnfocused && isUnfocused && !hasUnreadNotification {
+                hasUnreadNotification = true
+                changed = true
+            }
+            if !wasWaiting, WispSettings.shared.values.notifyWhenWaitingInput, !(NSApp?.isActive ?? false) {
+                NSSound.beep()
+                NSApp?.requestUserAttention(.informationalRequest)
+            }
+        case .idle:
+            stopZeroHookTurnTracking()
+            if status != .idle {
+                status = .idle
+                changed = true
+            }
+            if let notification, !notification.isEmpty, latestNotification != notification {
+                latestNotification = notification
+                changed = true
+            }
+            let isUnfocused = !isTabSelected || !(NSApp?.isActive ?? false)
+            if markUnreadWhenUnfocused && isUnfocused && !hasUnreadNotification {
+                hasUnreadNotification = true
+                changed = true
+            } else if !isUnfocused && hasUnreadNotification {
+                hasUnreadNotification = false
+                changed = true
+            }
+        }
+
+        if changed && notifyChange {
+            onChange?(self)
+        }
+        return changed
+    }
+
+    private func scheduleZeroHookScreenRecheck(delaysMs: [UInt64]) {
+        guard !hasExited, !isTerminating, agentKind != .shell else { return }
+        guard !hasActiveHookSignal && !hasProgressSignal else { return }
+        screenRecheckTask?.cancel()
+        screenRecheckTask = Task { [weak self] in
+            for waitMs in delaysMs {
+                if waitMs > 0 {
+                    try? await Task.sleep(nanoseconds: waitMs * 1_000_000)
+                }
+                guard !Task.isCancelled, let self, !self.hasExited, !self.isTerminating else { return }
+                guard !self.hasActiveHookSignal && !self.hasProgressSignal && self.agentKind != .shell else { return }
+                self.recheckScreenTailForZeroHookStatus()
+            }
+        }
+    }
+
+    /// Self-terminating observer active ONLY during an in-flight non-hook, non-OSC-9;4 agent turn
+    /// (`status == .running`). Stops immediately as soon as the turn finishes or pauses -> 0% idle CPU.
+    private func startActiveTurnObserverIfNeeded() {
+        guard !hasExited, !isTerminating, agentKind != .shell, status == .running else { return }
+        guard !hasActiveHookSignal && !hasProgressSignal else { return }
+        guard activeTurnObserverTask == nil else { return }
+
+        activeTurnObserverTask = Task { [weak self] in
+            // Initial brief grace period so the agent begins rendering its turn before inspecting.
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            var consecutiveIdleReads = 0
+
+            while !Task.isCancelled {
+                guard let self, !self.hasExited, !self.isTerminating else { return }
+                guard self.agentKind != .shell,
+                      self.status == .running,
+                      !self.hasActiveHookSignal,
+                      !self.hasProgressSignal
+                else {
+                    self.activeTurnObserverTask = nil
+                    return
+                }
+
+                if let tail = self.attachedSurface?.readScreenText(fromRow: self.activeViewportStartRow()),
+                   let inferred = AgentStatusTelemetry.classifyScreenTail(tail, agentKind: self.agentKind)
+                {
+                    switch inferred {
+                    case .waitingInput:
+                        self.activeTurnObserverTask = nil
+                        self.applyTelemetryStatus(.waitingInput, notification: nil, markUnreadWhenUnfocused: true, notifyChange: true)
+                        return
+                    case .idle:
+                        consecutiveIdleReads += 1
+                        // Require 2 consecutive idle reads (~1.2s apart) so brief pauses between
+                        // tool calls don't prematurely flicker back to idle.
+                        if consecutiveIdleReads >= 2 {
+                            self.activeTurnObserverTask = nil
+                            self.applyTelemetryStatus(.idle, notification: nil, markUnreadWhenUnfocused: true, notifyChange: true)
+                            return
+                        }
+                    case .running:
+                        consecutiveIdleReads = 0
+                    }
+                } else {
+                    consecutiveIdleReads = 0
+                }
+
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+            }
+        }
+    }
+
+    private func recheckScreenTailForZeroHookStatus() {
+        guard !hasExited, !isTerminating, agentKind != .shell else { return }
+        guard !hasActiveHookSignal && !hasProgressSignal else { return }
+        guard let tail = attachedSurface?.readScreenText(fromRow: activeViewportStartRow()),
+              let inferred = AgentStatusTelemetry.classifyScreenTail(tail, agentKind: agentKind)
+        else { return }
+
+        applyTelemetryStatus(
+            inferred,
+            notification: nil,
+            markUnreadWhenUnfocused: inferred == .waitingInput,
+            notifyChange: true
+        )
+        if inferred == .running {
+            startActiveTurnObserverIfNeeded()
+        }
+    }
+
+    private func stopZeroHookTurnTracking() {
+        screenRecheckTask?.cancel()
+        screenRecheckTask = nil
+        activeTurnObserverTask?.cancel()
+        activeTurnObserverTask = nil
+    }
+
+    @discardableResult
+    private func resetAgentStateToShell() -> Bool {
+        var changed = false
+        exitWatcher.stop()
+        transcriptWatcher.stop()
+        stopZeroHookTurnTracking()
+        trackedAgentPID = nil
+        hasActiveHookSignal = false
+        hasProgressSignal = false
+        titleHadActiveSpinner = false
+        sessionID = nil
+        transcriptPath = nil
+
+        if agentTitle != nil {
+            agentTitle = nil
+            changed = true
+        }
+        if oscTitle != nil {
+            oscTitle = nil
+            changed = true
+        }
+        titleBeforeLastCommand = nil
+
+        if agentKind != .shell {
+            agentKind = .shell
+            changed = true
+        }
+        if status != .idle {
+            status = .idle
+            changed = true
+        }
+        if hasUnreadNotification {
+            hasUnreadNotification = false
+            changed = true
+        }
+        if latestNotification != nil {
+            latestNotification = nil
+            changed = true
+        }
+        if markAllSubagentsIdle() {
+            changed = true
+        }
+        return changed
+    }
+
     private func handleWatchedAgentExit(pid: pid_t) {
         guard !hasExited, !isTerminating else { return }
         guard trackedAgentPID == nil || trackedAgentPID == pid else { return }
 
         exitWatcher.stop()
         transcriptWatcher.stop()
+        stopZeroHookTurnTracking()
         trackedAgentPID = nil
         hasActiveHookSignal = false
+        hasProgressSignal = false
+        titleHadActiveSpinner = false
         sessionID = nil
         transcriptPath = nil
 
         var changed = false
+        if agentTitle != nil {
+            agentTitle = nil
+            changed = true
+        }
+        if launchAgentKind == .shell && oscTitle != nil {
+            oscTitle = nil
+            changed = true
+        }
+        titleBeforeLastCommand = nil
         let fallbackKind: AgentKind = launchAgentKind == .shell ? .shell : launchAgentKind
         if agentKind != fallbackKind {
             agentKind = fallbackKind
@@ -523,6 +893,14 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         }
         if status != .idle {
             status = .idle
+            changed = true
+        }
+        if hasUnreadNotification {
+            hasUnreadNotification = false
+            changed = true
+        }
+        if latestNotification != nil {
+            latestNotification = nil
             changed = true
         }
         if markAllSubagentsIdle() {
@@ -534,7 +912,7 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         }
 
         // Refresh shell CWD once after the foreground agent exits.
-        scheduleForegroundInspection(delayMs: 80, followUpDelayMs: nil)
+        scheduleForegroundInspection(delaysMs: [80])
     }
 
     private func startTranscriptWatcherIfNeeded(path: String, agentKind: AgentKind) {
@@ -557,12 +935,13 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         return sb.offset + sb.len < sb.total
     }
 
-    private func capturePromptFromVisibleScreen() {
-        guard !hasExited, !isTerminating, let surface = attachedSurface else { return }
+    @discardableResult
+    private func capturePromptFromVisibleScreen() -> String? {
+        guard !hasExited, !isTerminating, let surface = attachedSurface else { return nil }
         guard let screenTail = surface.readScreenText(fromRow: activeViewportStartRow()),
               let promptText = Self.extractInputPrompt(fromScreenTail: screenTail, agentKind: agentKind)
         else {
-            return
+            return nil
         }
 
         // On-device learning for shell commands (respecting On-device Learning & Skip Secrets).
@@ -580,6 +959,7 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         if mergePromptEntries([entry]) {
             onChange?(self)
         }
+        return promptText
     }
 
     // MARK: - Shell Autocomplete (Inline Suggestion, Candidate Panel, Tab Path Resolution)
@@ -748,6 +1128,27 @@ public final class TerminalSession: NSObject, TabSessionProviding {
 
     private func handleAutocompletePostKey(_ event: NSEvent) {
         guard !hasExited, !isTerminating else { return }
+
+        // Handle zero-hook agent key feedback (interrupting a turn via Esc/Ctrl+C or
+        // answering a permission prompt) before bailing out of shell autocomplete.
+        if agentKind != .shell {
+            clearAutocompleteUI()
+            if hasUnreadNotification {
+                markNotificationsRead()
+            }
+            if !hasActiveHookSignal && !hasProgressSignal {
+                let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                let isEsc = event.keyCode == 53
+                let isCtrlC = modifiers.contains(.control) && event.charactersIgnoringModifiers?.lowercased() == "c"
+                if status == .waitingInput {
+                    scheduleZeroHookScreenRecheck(delaysMs: [180, 650])
+                } else if status == .running && (isEsc || isCtrlC) {
+                    scheduleZeroHookScreenRecheck(delaysMs: [250, 850])
+                }
+            }
+            return
+        }
+
         let settings = WispSettings.shared.values
         guard settings.inlineSuggestionEnabled || settings.candidatePanelTrigger == .auto || candidatePanel.isVisible else {
             clearAutocompleteUI()
@@ -1029,8 +1430,7 @@ public final class TerminalSession: NSObject, TabSessionProviding {
     private func cancelPendingInspections() {
         pendingInspectTask?.cancel()
         pendingInspectTask = nil
-        followUpInspectTask?.cancel()
-        followUpInspectTask = nil
+        stopZeroHookTurnTracking()
     }
 
     @discardableResult
@@ -1144,7 +1544,8 @@ public final class TerminalSession: NSObject, TabSessionProviding {
     /// For direct Agent launches, wraps in an interactive login shell so user PATH
     /// entries like `~/.local/bin` are available when launched from a GUI `.app`.
     public static func resolvedLaunchCommand(for profile: TabLaunchProfile) -> String? {
-        let customShell = WispSettings.shared.values.customShellPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawCustomShell = WispSettings.shared.values.customShellPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let customShell = rawCustomShell.isEmpty ? "" : (rawCustomShell as NSString).expandingTildeInPath
         guard let rawCommand = profile.command?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawCommand.isEmpty
         else {
@@ -1191,9 +1592,9 @@ public final class TerminalSession: NSObject, TabSessionProviding {
 extension TerminalSession: TerminalSurfaceLifecycleDelegate {
     public func terminalDidAttachSurface(_ surface: TerminalSurface) {
         attachedSurface = surface
-        // One-shot discovery shortly after PTY startup so directly launched agents attach
-        // kqueue NOTE_EXIT and initial shell CWD is synced.
-        scheduleForegroundInspection(delayMs: 200, followUpDelayMs: 800)
+        // Bounded cold-start discovery after PTY startup so directly launched agents attach
+        // kqueue NOTE_EXIT even after slower login profiles (e.g. conda init in ~/.zshrc).
+        scheduleForegroundInspection(delaysMs: [200, 700, 1500, 2800])
     }
 
     public func terminalDidDetachSurface() {
@@ -1210,6 +1611,31 @@ extension TerminalSession: TerminalSurfaceScrollbarDelegate {
         if isScrolledIntoHistory {
             clearAutocompleteUI()
         }
+        if agentKind != .shell && status == .running && !hasActiveHookSignal && !hasProgressSignal {
+            scheduleZeroHookScreenRecheck(delaysMs: [500])
+        }
+    }
+}
+
+extension TerminalSession: TerminalSurfaceProgressReportDelegate {
+    public func terminalDidReportProgress(state: TerminalProgressState, percent _: Int?) {
+        guard !hasExited, !isTerminating else { return }
+        hasProgressSignal = true
+        stopZeroHookTurnTracking()
+
+        if trackedAgentPID == nil {
+            scheduleForegroundInspection(delaysMs: [80, 400])
+        }
+
+        guard !hasActiveHookSignal else { return }
+        let nextStatus = AgentStatusTelemetry.status(forProgressState: state)
+        let note: String? = (state == .error) ? "Agent reported an error" : nil
+        applyTelemetryStatus(
+            nextStatus,
+            notification: note,
+            markUnreadWhenUnfocused: nextStatus == .waitingInput,
+            notifyChange: true
+        )
     }
 }
 
@@ -1247,14 +1673,44 @@ extension TerminalSession: TerminalSurfaceTitleDelegate {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, oscTitle != trimmed else { return }
         oscTitle = trimmed
-        if WispSettings.shared.values.allowProgramsToSetTitle {
-            onChange?(self)
+
+        var changed = (agentKind == .shell && WispSettings.shared.values.allowProgramsToSetTitle)
+
+        // Trigger bounded discovery if an agent hasn't been attached to kqueue yet.
+        if trackedAgentPID == nil {
+            scheduleForegroundInspection(delaysMs: [120, 600])
         }
 
-        // Only trigger a debounced 1-shot inspection when we are not already tracking an
-        // agent PID via kqueue NOTE_EXIT (prevents spinner title frames from waking libproc).
-        if trackedAgentPID == nil {
-            scheduleForegroundInspection(delayMs: 120, followUpDelayMs: nil)
+        // Sync live agent-returned title into both the left tab rail and the right stage header.
+        if agentKind != .shell {
+            let nextAgentTitle = AgentStatusTelemetry.sanitizedAgentTitle(trimmed, agentKind: agentKind)
+            if let nextAgentTitle, agentTitle != nextAgentTitle {
+                agentTitle = nextAgentTitle
+                changed = true
+            }
+        }
+
+        // Native OSC 0/2 title telemetry (e.g. Claude Code Braille spinner `⠋` vs ready `✳`).
+        if !hasActiveHookSignal && !hasProgressSignal && (agentKind != .shell || trackedAgentPID != nil) {
+            let signal = AgentStatusTelemetry.classifyTitle(trimmed, previouslyHadSpinner: titleHadActiveSpinner)
+            titleHadActiveSpinner = signal.hasActiveSpinner
+            if let nextStatus = signal.status {
+                if applyTelemetryStatus(
+                    nextStatus,
+                    notification: nil,
+                    markUnreadWhenUnfocused: nextStatus == .waitingInput,
+                    notifyChange: false
+                ) {
+                    changed = true
+                }
+                if nextStatus == .running && !signal.hasActiveSpinner {
+                    startActiveTurnObserverIfNeeded()
+                }
+            }
+        }
+
+        if changed {
+            onChange?(self)
         }
     }
 }
@@ -1267,7 +1723,7 @@ extension TerminalSession: TerminalSurfacePwdDelegate {
             onChange?(self)
         }
         if trackedAgentPID == nil {
-            scheduleForegroundInspection(delayMs: 100, followUpDelayMs: nil)
+            scheduleForegroundInspection(delaysMs: [100])
         }
     }
 }
@@ -1278,8 +1734,13 @@ extension TerminalSession: TerminalSurfaceCommandFinishedDelegate {
         lastAutocompleteInputLine = nil
         clearAutocompleteUI()
         // Shell prompt returned after a command finished: inspect once to ensure any exited
-        // agent cleanly returns to `.idle` even if a Hook event was dropped.
-        scheduleForegroundInspection(delayMs: 40, followUpDelayMs: nil)
+        // agent cleanly returns to `.shell` / `.idle` even if a Hook skipped SessionEnd.
+        pendingInspectTask?.cancel()
+        pendingInspectTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 40_000_000)
+            guard !Task.isCancelled, let self, !self.hasExited, !self.isTerminating else { return }
+            self.inspectForegroundNow(triggeredByCommandFinished: true)
+        }
     }
 }
 
@@ -1299,22 +1760,117 @@ extension TerminalSession: TerminalSurfaceCloseDelegate {
 extension TerminalSession: TerminalSurfaceBellDelegate {
     public func terminalDidRingBell() {
         NSSound.beep()
-        if !NSApp.isActive {
-            NSApp.requestUserAttention(.informationalRequest)
+        if !(NSApp?.isActive ?? false) {
+            NSApp?.requestUserAttention(.informationalRequest)
+        }
+
+        guard !hasExited, !isTerminating, !hasActiveHookSignal, agentKind != .shell else { return }
+        if let tail = attachedSurface?.readScreenText(fromRow: activeViewportStartRow()),
+           let inferred = AgentStatusTelemetry.classifyScreenTail(tail, agentKind: agentKind)
+        {
+            if inferred == .waitingInput || inferred == .idle {
+                applyTelemetryStatus(
+                    inferred,
+                    notification: inferred == .waitingInput ? "Waiting for input" : nil,
+                    markUnreadWhenUnfocused: true,
+                    notifyChange: true
+                )
+            }
+        } else if status == .running {
+            applyTelemetryStatus(
+                .waitingInput,
+                notification: "Attention requested",
+                markUnreadWhenUnfocused: true,
+                notifyChange: true
+            )
         }
     }
 }
 
 extension TerminalSession: TerminalSurfaceDesktopNotificationDelegate {
     public func terminalDidRequestDesktopNotification(title: String, body: String) {
+        guard !hasExited, !isTerminating else { return }
         let summary = [title, body]
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .joined(separator: " — ")
         guard !summary.isEmpty else { return }
+
+        if trackedAgentPID == nil {
+            scheduleForegroundInspection(delaysMs: [80])
+        }
+
+        if !hasActiveHookSignal && (agentKind != .shell || trackedAgentPID != nil) {
+            let inferred = AgentStatusTelemetry.classifyNotification(title: title, body: body)
+            applyTelemetryStatus(
+                inferred,
+                notification: summary,
+                markUnreadWhenUnfocused: true,
+                notifyChange: true
+            )
+            return
+        }
+
         latestNotification = summary
-        hasUnreadNotification = true
+        if !isTabSelected || !(NSApp?.isActive ?? false) {
+            hasUnreadNotification = true
+        }
         onChange?(self)
+    }
+}
+
+extension TerminalSession: TerminalSurfaceClipboardConfirmationDelegate {
+    public func terminalDidRequestClipboardConfirmation(_ request: TerminalClipboardConfirmationRequest) {
+        guard !hasExited, !isTerminating else {
+            request.respond(allow: false)
+            return
+        }
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+
+        let contents = request.contents
+        let lines = contents.replacingOccurrences(of: "\r\n", with: "\n")
+            .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        let lineCount = max(1, lines.count)
+
+        switch request.kind {
+        case .paste:
+            alert.messageText = "Paste Protected Text?"
+            alert.informativeText = "This clipboard payload contains \(lineCount) \(lineCount == 1 ? "line" : "lines") (\(contents.count) characters) and may execute commands immediately."
+            alert.addButton(withTitle: "Paste")
+            alert.addButton(withTitle: "Cancel")
+        case .osc52Read:
+            alert.messageText = "Allow Terminal to Read Clipboard?"
+            alert.informativeText = "A program inside this terminal requested read access to your macOS clipboard."
+            alert.addButton(withTitle: "Allow")
+            alert.addButton(withTitle: "Deny")
+        case .osc52Write:
+            alert.messageText = "Allow Terminal to Write Clipboard?"
+            alert.informativeText = "A program inside this terminal wants to copy \(contents.count) characters to your clipboard."
+            alert.addButton(withTitle: "Allow")
+            alert.addButton(withTitle: "Deny")
+        }
+
+        if !contents.isEmpty {
+            let previewLines = lines.prefix(6).map(String.init).joined(separator: "\n")
+            let clipped = previewLines.count > 320
+                ? String(previewLines.prefix(320)) + "…"
+                : (lines.count > 6 ? previewLines + "\n…" : previewLines)
+            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 340, height: 84))
+            scroll.hasVerticalScroller = true
+            scroll.borderType = .bezelBorder
+            let textView = NSTextView(frame: scroll.bounds)
+            textView.isEditable = false
+            textView.isSelectable = true
+            textView.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+            textView.string = clipped
+            scroll.documentView = textView
+            alert.accessoryView = scroll
+        }
+
+        let allowed = (alert.runModal() == .alertFirstButtonReturn)
+        request.respond(allow: allowed)
     }
 }
 

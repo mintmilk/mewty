@@ -7,21 +7,388 @@ private final class ClickThroughOverlayHostView: NSView {
     override func hitTest(_: NSPoint) -> NSView? { nil }
 }
 
+/// Slim invisible click-through hover sensor along the right edge of the terminal viewport
+/// so moving the cursor to the right edge also reveals the aligned right-sidebar toggle button.
+@MainActor
+private final class RightEdgeHoverSensorView: NSView {
+    var onHoverChanged: ((Bool) -> Void)?
+    private var trackingArea: NSTrackingArea?
+
+    override func hitTest(_: NSPoint) -> NSView? { nil }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with _: NSEvent) {
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with _: NSEvent) {
+        onHoverChanged?(false)
+    }
+}
+
+/// Integrated minimal Otty-style header bar across the top of the terminal stage:
+/// - Exact same height & vertical centerline as macOS official `.unifiedCompact` traffic lights.
+/// - Displays the active tab / agent title (synced live with agent-returned OSC 0/2 titles) + status dot.
+/// - Hosts the hover-revealed `Show Left Sidebar` button (when left rail is collapsed) and
+///   `Show Details Panel` button (when right panel is hidden), both pixel-aligned with the traffic lights.
+/// - Supports window dragging and double-click zoom.
+@MainActor
+public final class StageHeaderView: NSView {
+    public var onShowLeftSidebar: (() -> Void)?
+    public var onToggleDetailsPanel: (() -> Void)?
+
+    public private(set) var currentTitleText: String = ""
+
+    private var theme: WispTheme
+    private var chromeLayout = WindowChromeMetrics.Layout()
+    private var isLeftSidebarCollapsed = false
+    private var isDetailsPanelVisible = false
+    private var isHeaderHovered = false
+    private var isRightEdgeHovered = false
+    private var currentSnapshot: TabSnapshot?
+    private var trackingArea: NSTrackingArea?
+
+    private let showLeftSidebarButton: OttyIconButton
+    private let toggleDetailsButton: OttyIconButton
+    private let titleStack = NSStackView()
+    private let statusDot = NSView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let agentSuffixLabel = NSTextField(labelWithString: "")
+    private let bottomDivider = NSView()
+
+    private var heightConstraint: NSLayoutConstraint?
+    private var leftButtonLeadingConstraint: NSLayoutConstraint?
+    private var leftButtonCenterYConstraint: NSLayoutConstraint?
+    private var titleCenterYConstraint: NSLayoutConstraint?
+    private var titleLeadingMinConstraint: NSLayoutConstraint?
+    private var rightButtonCenterYConstraint: NSLayoutConstraint?
+
+    public override var mouseDownCanMoveWindow: Bool { true }
+
+    public init(theme: WispTheme) {
+        self.theme = theme
+        self.showLeftSidebarButton = OttyIconButton(
+            symbolName: "sidebar.left",
+            accessibilityDescription: "Show Sidebar",
+            theme: theme
+        )
+        self.toggleDetailsButton = OttyIconButton(
+            symbolName: "sidebar.right",
+            accessibilityDescription: "Toggle Details Panel",
+            theme: theme
+        )
+        super.init(frame: .zero)
+        setup()
+        applyTheme(theme)
+    }
+
+    @available(*, unavailable)
+    public required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func setup() {
+        wantsLayer = true
+        translatesAutoresizingMaskIntoConstraints = false
+
+        showLeftSidebarButton.toolTip = "Show Sidebar (⌘\\)"
+        showLeftSidebarButton.isHidden = true
+        showLeftSidebarButton.alphaValue = 0
+        showLeftSidebarButton.onClick = { [weak self] in
+            self?.onShowLeftSidebar?()
+        }
+        addSubview(showLeftSidebarButton)
+
+        toggleDetailsButton.toolTip = "Show Details Panel (⌘⇧R)"
+        toggleDetailsButton.alphaValue = 0
+        toggleDetailsButton.onClick = { [weak self] in
+            self?.onToggleDetailsPanel?()
+        }
+        addSubview(toggleDetailsButton)
+
+        statusDot.wantsLayer = true
+        statusDot.layer?.cornerRadius = 3
+        statusDot.layer?.masksToBounds = false
+        statusDot.translatesAutoresizingMaskIntoConstraints = false
+
+        titleLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.maximumNumberOfLines = 1
+        titleLabel.allowsDefaultTighteningForTruncation = true
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        agentSuffixLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+        agentSuffixLabel.lineBreakMode = .byClipping
+        agentSuffixLabel.maximumNumberOfLines = 1
+        agentSuffixLabel.setContentHuggingPriority(.required, for: .horizontal)
+        agentSuffixLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        agentSuffixLabel.isHidden = true
+        agentSuffixLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        titleStack.orientation = .horizontal
+        titleStack.alignment = .centerY
+        titleStack.spacing = 6
+        titleStack.translatesAutoresizingMaskIntoConstraints = false
+        titleStack.addArrangedSubview(statusDot)
+        titleStack.addArrangedSubview(titleLabel)
+        titleStack.addArrangedSubview(agentSuffixLabel)
+        addSubview(titleStack)
+
+        bottomDivider.wantsLayer = true
+        bottomDivider.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(bottomDivider)
+
+        let height = heightAnchor.constraint(equalToConstant: chromeLayout.headerHeight)
+        let leftLeading = showLeftSidebarButton.leadingAnchor.constraint(
+            equalTo: leadingAnchor,
+            constant: chromeLayout.trafficLightsMaxX + 10
+        )
+        let leftCenterY = showLeftSidebarButton.centerYAnchor.constraint(
+            equalTo: topAnchor,
+            constant: chromeLayout.trafficLightCenterY
+        )
+        let titleCenterY = titleStack.centerYAnchor.constraint(
+            equalTo: topAnchor,
+            constant: chromeLayout.trafficLightCenterY
+        )
+        let titleLeadingMin = titleStack.leadingAnchor.constraint(
+            greaterThanOrEqualTo: leadingAnchor,
+            constant: 16
+        )
+        let rightCenterY = toggleDetailsButton.centerYAnchor.constraint(
+            equalTo: topAnchor,
+            constant: chromeLayout.trafficLightCenterY
+        )
+
+        let titleCenterX = titleStack.centerXAnchor.constraint(equalTo: centerXAnchor)
+        titleCenterX.priority = .defaultHigh
+
+        heightConstraint = height
+        leftButtonLeadingConstraint = leftLeading
+        leftButtonCenterYConstraint = leftCenterY
+        titleCenterYConstraint = titleCenterY
+        titleLeadingMinConstraint = titleLeadingMin
+        rightButtonCenterYConstraint = rightCenterY
+
+        NSLayoutConstraint.activate([
+            height,
+
+            leftLeading,
+            leftCenterY,
+
+            statusDot.widthAnchor.constraint(equalToConstant: 6),
+            statusDot.heightAnchor.constraint(equalToConstant: 6),
+
+            titleCenterX,
+            titleCenterY,
+            titleLeadingMin,
+            titleStack.trailingAnchor.constraint(lessThanOrEqualTo: toggleDetailsButton.leadingAnchor, constant: -10),
+
+            toggleDetailsButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            rightCenterY,
+
+            bottomDivider.leadingAnchor.constraint(equalTo: leadingAnchor),
+            bottomDivider.trailingAnchor.constraint(equalTo: trailingAnchor),
+            bottomDivider.bottomAnchor.constraint(equalTo: bottomAnchor),
+            bottomDivider.heightAnchor.constraint(equalToConstant: 1),
+        ])
+    }
+
+    public func applyChromeLayout(_ layout: WindowChromeMetrics.Layout) {
+        chromeLayout = layout
+        heightConstraint?.constant = layout.headerHeight
+        leftButtonLeadingConstraint?.constant = layout.trafficLightsMaxX + 10
+        leftButtonCenterYConstraint?.constant = layout.trafficLightCenterY
+        titleCenterYConstraint?.constant = layout.trafficLightCenterY
+        rightButtonCenterYConstraint?.constant = layout.trafficLightCenterY
+        updateTitleLeadingClearance()
+    }
+
+    /// Exposes header subviews for exact pixel-alignment verification against macOS traffic lights.
+    public var leftSidebarButtonForTesting: NSView { showLeftSidebarButton }
+    public var rightSidebarButtonForTesting: NSView { toggleDetailsButton }
+    public var titleContainerForTesting: NSView { titleStack }
+
+    public func setSidebarStates(leftCollapsed: Bool, detailsVisible: Bool) {
+        isLeftSidebarCollapsed = leftCollapsed
+        isDetailsPanelVisible = detailsVisible
+        showLeftSidebarButton.isHidden = !leftCollapsed
+        toggleDetailsButton.isHidden = detailsVisible
+        if detailsVisible {
+            isRightEdgeHovered = false
+        }
+        updateTitleLeadingClearance()
+        updateButtonVisibility(animated: false)
+    }
+
+    public func setRightEdgeHovered(_ hovered: Bool) {
+        guard isRightEdgeHovered != hovered else { return }
+        isRightEdgeHovered = hovered
+        updateButtonVisibility(animated: true)
+    }
+
+    public func update(snapshot: TabSnapshot?) {
+        currentSnapshot = snapshot
+        guard let snapshot else {
+            currentTitleText = "Wisp"
+            titleLabel.stringValue = "Wisp"
+            agentSuffixLabel.isHidden = true
+            statusDot.isHidden = true
+            toolTip = nil
+            return
+        }
+
+        statusDot.isHidden = false
+        currentTitleText = snapshot.displayTitle
+        titleLabel.stringValue = snapshot.displayTitle
+
+        // Show subtle `· agent` tag when displaying a custom agent-returned title that does not
+        // already contain the agent name (e.g. `Fix sidebar layout · claude`).
+        let showSeparateAgentTag = snapshot.agentKind != .shell
+            && !snapshot.displayTitle.lowercased().contains(snapshot.agentKind.displayName.lowercased())
+        if showSeparateAgentTag {
+            agentSuffixLabel.stringValue = "· \(snapshot.agentKind.displayName)"
+            agentSuffixLabel.isHidden = false
+        } else {
+            agentSuffixLabel.stringValue = ""
+            agentSuffixLabel.isHidden = true
+        }
+
+        toolTip = "\(snapshot.displayTitle) — \(snapshot.workingDirectory)"
+        applyStatusStyle(for: snapshot)
+    }
+
+    public func applyTheme(_ theme: WispTheme, opacityPercent: Int = 100) {
+        self.theme = theme
+        let isCard = theme.container.isCard
+        let customOpacityActive = opacityPercent < 100 && !theme.terminalBackgroundIsTransparent
+
+        if isCard || theme.windowMaterial.isTranslucent || theme.terminalBackgroundIsTransparent || customOpacityActive {
+            layer?.backgroundColor = NSColor.clear.cgColor
+        } else {
+            layer?.backgroundColor = theme.terminalBackground.cgColor
+        }
+
+        // Whisper-thin divider matching DetailsPanelView's top hairline on flush themes;
+        // hidden on Floating Card themes where the card floats cleanly below the transparent titlebar.
+        bottomDivider.isHidden = isCard
+        bottomDivider.layer?.backgroundColor = (theme.detailsDividerColor ?? theme.panelBorder)
+            .withAlpha(theme.isDark ? 0.55 : 0.75)
+            .cgColor
+
+        titleLabel.textColor = theme.foreground.withAlpha(0.84).nsColor
+        agentSuffixLabel.textColor = theme.tertiary.nsColor
+        showLeftSidebarButton.applyTheme(theme)
+        toggleDetailsButton.applyTheme(theme)
+
+        if let snapshot = currentSnapshot {
+            applyStatusStyle(for: snapshot)
+        }
+    }
+
+    private func applyStatusStyle(for snapshot: TabSnapshot) {
+        let dotColor = theme.statusColor(for: snapshot.status)
+        statusDot.layer?.backgroundColor = dotColor.cgColor
+
+        let style = WispSettings.shared.values.statusIndicatorStyle
+        if style == .glowDot && (snapshot.status == .running || snapshot.status == .waitingInput) {
+            statusDot.layer?.shadowColor = dotColor.cgColor
+            statusDot.layer?.shadowOpacity = snapshot.status == .waitingInput ? 0.72 : 0.55
+            statusDot.layer?.shadowRadius = 3.0
+            statusDot.layer?.shadowOffset = .zero
+        } else {
+            statusDot.layer?.shadowOpacity = 0
+            statusDot.layer?.shadowRadius = 0
+        }
+    }
+
+    private func updateTitleLeadingClearance() {
+        // When the left sidebar is collapsed, keep clear of traffic lights + Show Sidebar button.
+        let minLeading: CGFloat = isLeftSidebarCollapsed
+            ? (chromeLayout.trafficLightsMaxX + 10 + 24 + 10)
+            : 16
+        titleLeadingMinConstraint?.constant = minLeading
+    }
+
+    private func updateButtonVisibility(animated: Bool) {
+        let showLeftAlpha: CGFloat = (isLeftSidebarCollapsed && isHeaderHovered) ? 1.0 : 0.0
+        let showRightAlpha: CGFloat = (!isDetailsPanelVisible && (isHeaderHovered || isRightEdgeHovered)) ? 1.0 : 0.0
+
+        if animated {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.14
+                showLeftSidebarButton.animator().alphaValue = showLeftAlpha
+                toggleDetailsButton.animator().alphaValue = showRightAlpha
+            }
+        } else {
+            showLeftSidebarButton.alphaValue = showLeftAlpha
+            toggleDetailsButton.alphaValue = showRightAlpha
+        }
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2 {
+            window?.zoom(nil)
+        }
+    }
+
+    public override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    public override func mouseEntered(with _: NSEvent) {
+        isHeaderHovered = true
+        updateButtonVisibility(animated: true)
+    }
+
+    public override func mouseExited(with _: NSEvent) {
+        isHeaderHovered = false
+        updateButtonVisibility(animated: true)
+    }
+}
+
 /// Pure AppKit host keeping every open tab's `WispTerminalView` attached to the window
 /// hierarchy so `libghostty` keeps draining background PTY I/O, while pausing Metal
 /// rendering (`setSurfaceVisible(false)`) on all hidden tabs.
 ///
-/// Hosts a dedicated non-Metal `overlayHostView` strictly above `terminalHostView` so
-/// grey inline autocomplete ghost text composites cleanly on top of Ghostty's `CAMetalLayer`.
-///
-/// Also supports Otty `[container]` card styling (e.g. `Floating Card` rounded shadowed
-/// viewport inset over a frosted glass window) and transparent glass terminal surfaces.
+/// Hosts:
+/// - Top `StageHeaderView` (aligned to Apple's official traffic lights, displaying the active
+///   tab/agent title and left/right sidebar toggle buttons)
+/// - Dedicated non-Metal `overlayHostView` strictly above `terminalHostView` so grey inline
+///   autocomplete ghost text composites cleanly on top of Ghostty's `CAMetalLayer`.
+/// - Otty `[container]` card styling (e.g. `Floating Card` rounded shadowed viewport) and
+///   transparent glass / background-opacity terminal surfaces.
 @MainActor
 public final class TerminalStageView: NSView {
+    public let headerView: StageHeaderView
+
     private let cardShadowHost = NSView()
     private let cardClipHost = NSView()
     private let terminalHostView = NSView()
     private let overlayHostView = ClickThroughOverlayHostView()
+    private let rightEdgeHoverSensor = RightEdgeHoverSensorView()
 
     private var cardTopConstraint: NSLayoutConstraint?
     private var cardLeadingConstraint: NSLayoutConstraint?
@@ -30,10 +397,10 @@ public final class TerminalStageView: NSView {
 
     private var mountedViews: [UUID: WispTerminalView] = [:]
     private var activeTabID: UUID?
-    private var collapsedTopInset: CGFloat = 0
     private var currentTheme: WispTheme?
 
-    public override init(frame frameRect: NSRect) {
+    public init(frame frameRect: NSRect = .zero, theme: WispTheme = ThemeManager.shared.activeTheme) {
+        self.headerView = StageHeaderView(theme: theme)
         super.init(frame: frameRect)
         wantsLayer = true
         setupCardHierarchy()
@@ -55,6 +422,8 @@ public final class TerminalStageView: NSView {
     }
 
     private func setupCardHierarchy() {
+        addSubview(headerView)
+
         cardShadowHost.wantsLayer = true
         cardShadowHost.layer?.masksToBounds = false
         cardShadowHost.translatesAutoresizingMaskIntoConstraints = false
@@ -74,7 +443,13 @@ public final class TerminalStageView: NSView {
         overlayHostView.translatesAutoresizingMaskIntoConstraints = false
         cardClipHost.addSubview(overlayHostView)
 
-        let top = cardShadowHost.topAnchor.constraint(equalTo: topAnchor)
+        rightEdgeHoverSensor.translatesAutoresizingMaskIntoConstraints = false
+        rightEdgeHoverSensor.onHoverChanged = { [weak self] hovered in
+            self?.headerView.setRightEdgeHovered(hovered)
+        }
+        addSubview(rightEdgeHoverSensor)
+
+        let top = cardShadowHost.topAnchor.constraint(equalTo: headerView.bottomAnchor)
         let leading = cardShadowHost.leadingAnchor.constraint(equalTo: leadingAnchor)
         let trailing = cardShadowHost.trailingAnchor.constraint(equalTo: trailingAnchor)
         let bottom = cardShadowHost.bottomAnchor.constraint(equalTo: bottomAnchor)
@@ -84,6 +459,10 @@ public final class TerminalStageView: NSView {
         cardBottomConstraint = bottom
 
         NSLayoutConstraint.activate([
+            headerView.topAnchor.constraint(equalTo: topAnchor),
+            headerView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            headerView.trailingAnchor.constraint(equalTo: trailingAnchor),
+
             top,
             leading,
             trailing,
@@ -103,30 +482,49 @@ public final class TerminalStageView: NSView {
             overlayHostView.leadingAnchor.constraint(equalTo: cardClipHost.leadingAnchor),
             overlayHostView.trailingAnchor.constraint(equalTo: cardClipHost.trailingAnchor),
             overlayHostView.bottomAnchor.constraint(equalTo: cardClipHost.bottomAnchor),
+
+            rightEdgeHoverSensor.topAnchor.constraint(equalTo: headerView.bottomAnchor),
+            rightEdgeHoverSensor.trailingAnchor.constraint(equalTo: trailingAnchor),
+            rightEdgeHoverSensor.bottomAnchor.constraint(equalTo: bottomAnchor),
+            rightEdgeHoverSensor.widthAnchor.constraint(equalToConstant: 18),
         ])
     }
 
-    public func setTopInset(_ inset: CGFloat) {
-        guard collapsedTopInset != inset else { return }
-        collapsedTopInset = inset
-        applyContainerLayout()
+    public func applyChromeLayout(_ layout: WindowChromeMetrics.Layout) {
+        headerView.applyChromeLayout(layout)
     }
 
-    public func applyTheme(_ theme: WispTheme) {
+    public func setSidebarStates(leftCollapsed: Bool, detailsVisible: Bool) {
+        headerView.setSidebarStates(leftCollapsed: leftCollapsed, detailsVisible: detailsVisible)
+        rightEdgeHoverSensor.isHidden = detailsVisible
+    }
+
+    public func updateHeader(snapshot: TabSnapshot?) {
+        headerView.update(snapshot: snapshot)
+    }
+
+    public func applyTheme(_ theme: WispTheme, opacityPercent: Int = 100) {
         currentTheme = theme
 
-        // Stage backdrop: transparent when window carries vibrancy/glass; solid window bg otherwise.
-        if theme.windowMaterial.isTranslucent {
+        let customOpacityActive = opacityPercent < 100 && !theme.terminalBackgroundIsTransparent
+        let effectiveAlpha = Double(min(max(opacityPercent, 60), 100)) / 100.0
+
+        // Stage backdrop: transparent when window carries vibrancy/glass or user reduced opacity;
+        // solid window bg otherwise.
+        if theme.windowMaterial.isTranslucent || customOpacityActive {
             layer?.backgroundColor = NSColor.clear.cgColor
         } else {
             layer?.backgroundColor = theme.windowBackground.cgColor
         }
 
+        headerView.applyTheme(theme, opacityPercent: opacityPercent)
+
         let container = theme.container
         let isCard = container.isCard
 
-        // Terminal container fill
-        if theme.terminalBackgroundIsTransparent {
+        // Terminal container fill: MUST be clear when opacity < 100% so Ghostty's Metal
+        // `background-opacity` actually renders translucency through the window!
+        if theme.terminalBackgroundIsTransparent || customOpacityActive {
             cardClipHost.layer?.backgroundColor = NSColor.clear.cgColor
         } else if let explicitBg = container.background {
             cardClipHost.layer?.backgroundColor = explicitBg.cgColor
@@ -146,7 +544,10 @@ public final class TerminalStageView: NSView {
         // Shadow on outer host so inner corner clip never clips the shadow
         if isCard && container.hasShadow {
             cardShadowHost.layer?.cornerRadius = container.cornerRadius
-            cardShadowHost.layer?.backgroundColor = (container.background ?? theme.terminalBackground).cgColor
+            let baseShadowBg = container.background ?? theme.terminalBackground
+            cardShadowHost.layer?.backgroundColor = customOpacityActive
+                ? baseShadowBg.withAlpha(min(baseShadowBg.alpha, effectiveAlpha)).cgColor
+                : baseShadowBg.cgColor
             cardShadowHost.layer?.shadowColor = NSColor.black.cgColor
             cardShadowHost.layer?.shadowOpacity = theme.isDark ? 0.36 : 0.14
             cardShadowHost.layer?.shadowRadius = 7
@@ -163,12 +564,8 @@ public final class TerminalStageView: NSView {
     private func applyContainerLayout() {
         let isCard = currentTheme?.container.isCard ?? false
         let margin = currentTheme?.container.margin ?? .zero
-        // Ensure traffic-light breathing room when left rail is collapsed; for card themes
-        // keep balanced top spacing since Wisp's stage reaches the top edge of the window.
-        let baseTop: CGFloat = isCard ? max(12, margin.top) : margin.top
-        let topOffset: CGFloat = collapsedTopInset > 0
-            ? max(collapsedTopInset, baseTop)
-            : baseTop
+        // HeaderView already occupies the 40pt titlebar zone; card themes add gentle breathing room below it.
+        let topOffset: CGFloat = isCard ? max(4, margin.top) : 0
         cardTopConstraint?.constant = topOffset
         cardLeadingConstraint?.constant = margin.left
         cardTrailingConstraint?.constant = -margin.right

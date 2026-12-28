@@ -1,219 +1,11 @@
 import AppKit
 import Foundation
 
-/// Minimal top drag strip active only when the left rail is collapsed so the user can
-/// drag/zoom the window and hover near the traffic lights to reveal a Show Sidebar button.
-@MainActor
-private final class CollapsedTopDragStrip: NSView {
-    var onShowLeftSidebar: (() -> Void)?
-
-    private let showSidebarButton: OttyIconButton
-    private var trackingArea: NSTrackingArea?
-
-    override var mouseDownCanMoveWindow: Bool { true }
-
-    init(theme: WispTheme) {
-        self.showSidebarButton = OttyIconButton(
-            symbolName: "sidebar.left",
-            accessibilityDescription: "Show Sidebar",
-            theme: theme
-        )
-        super.init(frame: .zero)
-        setup()
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    private func setup() {
-        showSidebarButton.toolTip = "Show Sidebar (⌘\\)"
-        showSidebarButton.alphaValue = 0
-        showSidebarButton.onClick = { [weak self] in
-            self?.onShowLeftSidebar?()
-        }
-        addSubview(showSidebarButton)
-
-        NSLayoutConstraint.activate([
-            showSidebarButton.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 78),
-            showSidebarButton.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 2),
-        ])
-    }
-
-    func applyTheme(_ theme: WispTheme) {
-        showSidebarButton.applyTheme(theme)
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        if event.clickCount == 2 {
-            window?.zoom(nil)
-        }
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let trackingArea { removeTrackingArea(trackingArea) }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingArea = area
-    }
-
-    override func mouseEntered(with _: NSEvent) {
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.14
-            showSidebarButton.animator().alphaValue = 1.0
-        }
-    }
-
-    override func mouseExited(with _: NSEvent) {
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.14
-            showSidebarButton.animator().alphaValue = 0.0
-        }
-    }
-}
-
-/// Click-through hover zone on the right edge & top-right corner of the terminal stage.
-/// Mirrors Otty: invisible at rest, smoothly reveals a translucent `Toggle Details Panel`
-/// button when the cursor hovers over the right side / top-right header, without ever
-/// blocking terminal text selection or clicks outside the pill itself.
-@MainActor
-private final class RightSidebarHoverTriggerView: NSView {
-    var onToggleDetailsPanel: (() -> Void)?
-
-    private let toggleButton: OttyIconButton
-    private let pillBacking = NSView()
-    private var topRightTrackingArea: NSTrackingArea?
-    private var rightEdgeTrackingArea: NSTrackingArea?
-    private var hoverCount = 0
-
-    init(theme: WispTheme) {
-        self.toggleButton = OttyIconButton(
-            symbolName: "sidebar.right",
-            accessibilityDescription: "Toggle Details Panel",
-            theme: theme,
-            symbolPointSize: 12,
-            pillSize: 26
-        )
-        super.init(frame: .zero)
-        setup()
-        applyTheme(theme)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    private func setup() {
-        translatesAutoresizingMaskIntoConstraints = false
-
-        pillBacking.wantsLayer = true
-        pillBacking.layer?.cornerRadius = 6
-        pillBacking.layer?.borderWidth = 1
-        pillBacking.alphaValue = 0
-        pillBacking.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(pillBacking)
-
-        toggleButton.toolTip = "Show Details Panel (⌘⇧R)"
-        toggleButton.onClick = { [weak self] in
-            self?.onToggleDetailsPanel?()
-        }
-        pillBacking.addSubview(toggleButton)
-
-        NSLayoutConstraint.activate([
-            pillBacking.topAnchor.constraint(equalTo: topAnchor, constant: 7),
-            pillBacking.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-            pillBacking.widthAnchor.constraint(equalToConstant: 26),
-            pillBacking.heightAnchor.constraint(equalToConstant: 26),
-
-            toggleButton.centerXAnchor.constraint(equalTo: pillBacking.centerXAnchor),
-            toggleButton.centerYAnchor.constraint(equalTo: pillBacking.centerYAnchor),
-        ])
-    }
-
-    func applyTheme(_ theme: WispTheme) {
-        pillBacking.layer?.backgroundColor = theme.panelSurface.withAlpha(0.88).cgColor
-        pillBacking.layer?.borderColor = theme.panelBorder.cgColor
-        toggleButton.applyTheme(theme)
-    }
-
-    func resetHover() {
-        hoverCount = 0
-        pillBacking.alphaValue = 0
-    }
-
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        guard !isHidden, pillBacking.alphaValue > 0.05 else { return nil }
-        let local = convert(point, from: superview)
-        guard pillBacking.frame.contains(local) else { return nil }
-        return super.hitTest(point)
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let topRightTrackingArea { removeTrackingArea(topRightTrackingArea) }
-        if let rightEdgeTrackingArea { removeTrackingArea(rightEdgeTrackingArea) }
-
-        let topRightRect = NSRect(
-            x: max(0, bounds.width - 96),
-            y: max(0, bounds.height - 42),
-            width: min(96, bounds.width),
-            height: min(42, bounds.height)
-        )
-        let topArea = NSTrackingArea(
-            rect: topRightRect,
-            options: [.mouseEnteredAndExited, .activeAlways],
-            owner: self,
-            userInfo: ["zone": "top"]
-        )
-
-        let edgeRect = NSRect(
-            x: max(0, bounds.width - 18),
-            y: 0,
-            width: min(18, bounds.width),
-            height: max(0, bounds.height - 42)
-        )
-        let edgeArea = NSTrackingArea(
-            rect: edgeRect,
-            options: [.mouseEnteredAndExited, .activeAlways],
-            owner: self,
-            userInfo: ["zone": "edge"]
-        )
-
-        addTrackingArea(topArea)
-        addTrackingArea(edgeArea)
-        topRightTrackingArea = topArea
-        rightEdgeTrackingArea = edgeArea
-    }
-
-    override func mouseEntered(with _: NSEvent) {
-        hoverCount += 1
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.14
-            pillBacking.animator().alphaValue = 1.0
-        }
-    }
-
-    override func mouseExited(with _: NSEvent) {
-        hoverCount = max(0, hoverCount - 1)
-        guard hoverCount == 0 else { return }
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.16
-            pillBacking.animator().alphaValue = 0.0
-        }
-    }
-}
-
 /// Primary Otty-style borderless-titlebar AppKit window controller hosting:
+/// - Native Apple `.unifiedCompact` traffic lights aligned across all three columns
 /// - Left collapsible conversation rail (`TabRailView`, hover `+` / Inbox / Hide)
-/// - Center pure-AppKit `TerminalStageView` (supporting flush, glass, and `Floating Card`)
+/// - Center pure-AppKit `TerminalStageView` with integrated `StageHeaderView` (active tab/agent
+///   title + sidebar toggle buttons) and flush/glass/`Floating Card` viewport support
 /// - Right hover-toggleable `DetailsPanelView` (`Info` + `Prompts` quick-jump, `⌘⇧R`)
 /// - Unified Otty-style `SettingsWindowController` (`⌘,`, including `Appearance → Themes`)
 @MainActor
@@ -225,13 +17,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     private let runtime: GhosttyRuntime
     private let rootView = NSView()
     private let windowBackdropView = NSVisualEffectView()
-    private let railView: TabRailView
+    public let railView: TabRailView
     private let leftDividerView = NSView()
-    private let stageView = TerminalStageView()
+    public let stageView: TerminalStageView
     private let rightDividerView = NSView()
-    private let detailsPanelView: DetailsPanelView
-    private let collapsedDragStrip: CollapsedTopDragStrip
-    private let rightHoverTrigger: RightSidebarHoverTriggerView
+    public let detailsPanelView: DetailsPanelView
     private var settingsWindowController: SettingsWindowController?
 
     private var railWidthConstraint: NSLayoutConstraint?
@@ -240,6 +30,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var detailsWidthConstraint: NSLayoutConstraint?
     private var isSidebarCollapsed = false
     private var isDetailsPanelVisible = false
+    private var bypassNextWindowCloseConfirmation = false
 
     public init(
         tabStore: TabStore = TabStore(),
@@ -254,9 +45,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
         let initialTheme = themeManager.activeTheme
         self.railView = TabRailView(theme: initialTheme)
+        self.stageView = TerminalStageView(theme: initialTheme)
         self.detailsPanelView = DetailsPanelView(theme: initialTheme)
-        self.collapsedDragStrip = CollapsedTopDragStrip(theme: initialTheme)
-        self.rightHoverTrigger = RightSidebarHoverTriggerView(theme: initialTheme)
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1120, height: 720),
@@ -265,9 +55,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             defer: false
         )
         window.title = "Wisp"
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.toolbar = nil
+        WindowChromeMetrics.applyAppleCompactTitlebar(to: window, toolbarIdentifier: "WispMainToolbar")
         window.isMovableByWindowBackground = false
         window.contentMinSize = NSSize(width: 560, height: 360)
         window.tabbingMode = .disallowed
@@ -276,6 +64,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         window.delegate = self
 
         setupContentHierarchy(in: window)
+        syncWindowChromeMetrics()
         bindStore()
         applyInitialPanelVisibility()
         applyTheme(initialTheme, syncGhostty: false)
@@ -304,6 +93,16 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     deinit {
         NotificationCenter.default.removeObserver(self)
+    }
+
+    /// Reads exact live traffic-light geometry from the OS titlebar and applies it identically
+    /// to the left rail, center stage header, and right details panel (0.0pt vertical offset).
+    public func syncWindowChromeMetrics() {
+        guard let window else { return }
+        let layout = WindowChromeMetrics.measure(in: window)
+        railView.applyChromeLayout(layout)
+        stageView.applyChromeLayout(layout)
+        detailsPanelView.applyChromeLayout(layout)
     }
 
     @objc private func handleThemeDidChange(_: Notification) {
@@ -349,17 +148,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         detailsPanelView.isHidden = true
         detailsPanelView.translatesAutoresizingMaskIntoConstraints = false
 
-        collapsedDragStrip.translatesAutoresizingMaskIntoConstraints = false
-        collapsedDragStrip.isHidden = true
-
         rootView.addSubview(windowBackdropView)
         rootView.addSubview(railView)
         rootView.addSubview(leftDividerView)
         rootView.addSubview(stageView)
         rootView.addSubview(rightDividerView)
         rootView.addSubview(detailsPanelView)
-        rootView.addSubview(collapsedDragStrip)
-        rootView.addSubview(rightHoverTrigger)
 
         let railWidth = railView.widthAnchor.constraint(equalToConstant: CGFloat(settings.values.sidebarWidth))
         let leftDivWidth = leftDividerView.widthAnchor.constraint(equalToConstant: 1)
@@ -401,16 +195,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             detailsPanelView.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
             detailsPanelView.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
             detailsWidth,
-
-            collapsedDragStrip.topAnchor.constraint(equalTo: rootView.topAnchor),
-            collapsedDragStrip.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
-            collapsedDragStrip.trailingAnchor.constraint(equalTo: stageView.trailingAnchor),
-            collapsedDragStrip.heightAnchor.constraint(equalToConstant: 32),
-
-            rightHoverTrigger.topAnchor.constraint(equalTo: stageView.topAnchor),
-            rightHoverTrigger.trailingAnchor.constraint(equalTo: stageView.trailingAnchor),
-            rightHoverTrigger.bottomAnchor.constraint(equalTo: stageView.bottomAnchor),
-            rightHoverTrigger.widthAnchor.constraint(equalToConstant: 96),
         ])
 
         window.contentView = rootView
@@ -422,15 +206,13 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             isSidebarCollapsed = true
             railView.isHidden = true
             railWidthConstraint?.constant = 0
-            collapsedDragStrip.isHidden = false
-            stageView.setTopInset(30)
         }
         if v.showDetailsPanelOnLaunch {
             isDetailsPanelVisible = true
             detailsPanelView.isHidden = false
             detailsWidthConstraint?.constant = CGFloat(v.detailsPanelWidth)
-            rightHoverTrigger.isHidden = true
         }
+        stageView.setSidebarStates(leftCollapsed: isSidebarCollapsed, detailsVisible: isDetailsPanelVisible)
     }
 
     private func bindStore() {
@@ -444,11 +226,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             self?.toggleSidebar(nil)
         }
 
-        collapsedDragStrip.onShowLeftSidebar = { [weak self] in
+        stageView.headerView.onShowLeftSidebar = { [weak self] in
             self?.toggleSidebar(nil)
         }
-
-        rightHoverTrigger.onToggleDetailsPanel = { [weak self] in
+        stageView.headerView.onToggleDetailsPanel = { [weak self] in
             self?.toggleDetailsPanel(nil)
         }
 
@@ -484,7 +265,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             runtime.applyTheme(theme)
         }
 
-        let needsTranslucency = theme.usesAnyTranslucency || settings.values.backgroundOpacityPercent < 100
+        let opacityPercent = settings.values.backgroundOpacityPercent
+        let needsTranslucency = theme.usesAnyTranslucency || opacityPercent < 100
 
         if let window {
             window.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
@@ -501,6 +283,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             windowBackdropView.material = winMaterial
             windowBackdropView.isHidden = false
             rootView.layer?.backgroundColor = NSColor.clear.cgColor
+        } else if opacityPercent < 100 {
+            // Enable genuine macOS behind-window frosted glass when Background Opacity < 100%
+            // on opaque themes so Ghostty's translucent Metal surface blends cleanly.
+            windowBackdropView.material = .underWindowBackground
+            windowBackdropView.isHidden = false
+            rootView.layer?.backgroundColor = NSColor.clear.cgColor
         } else {
             windowBackdropView.isHidden = true
             rootView.layer?.backgroundColor = needsTranslucency
@@ -510,11 +298,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
         updateDividerVisibility(for: theme)
 
-        railView.applyTheme(theme)
-        stageView.applyTheme(theme)
-        detailsPanelView.applyTheme(theme)
-        collapsedDragStrip.applyTheme(theme)
-        rightHoverTrigger.applyTheme(theme)
+        railView.applyTheme(theme, opacityPercent: opacityPercent)
+        stageView.applyTheme(theme, opacityPercent: opacityPercent)
+        detailsPanelView.applyTheme(theme, opacityPercent: opacityPercent)
 
         window?.contentView?.layoutSubtreeIfNeeded()
         tabStore.activeTerminalSession?.terminalView.fitToSize()
@@ -538,7 +324,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private func renderState() {
         let snapshots = tabStore.snapshots
+        let activeSnapshot = snapshots.first(where: \.isActive)
         railView.update(snapshots: snapshots)
+        stageView.updateHeader(snapshot: activeSnapshot)
         stageView.sync(sessions: tabStore.terminalSessions, activeID: tabStore.activeTabID)
 
         if let active = tabStore.activeSession {
@@ -583,6 +371,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         tabStore.createTab(profile: .shell())
     }
 
+    @objc public func newDefaultAgentTab(_: Any?) {
+        let agent = settings.values.resolvedDefaultAgent
+        tabStore.createTab(profile: .agent(agent))
+    }
+
     @objc public func newClaudeTab(_: Any?) {
         tabStore.createTab(profile: .agent(.claude))
     }
@@ -600,6 +393,23 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc public func closeActiveTab(_: Any?) {
+        guard let active = tabStore.activeSession else { return }
+        let v = settings.values
+        if v.confirmBeforeClosingActiveTabs,
+           tabStore.shouldConfirmClosing(session: active, ignoreIdleAgents: v.ignoreIdleAgentsOnClose)
+        {
+            let alert = NSAlert()
+            alert.messageText = "Close Active Tab?"
+            alert.informativeText = "\"\(active.displayTitle)\" still has a running command or coding agent."
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "Close Tab")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+            if tabStore.sessions.count == 1 {
+                bypassNextWindowCloseConfirmation = true
+            }
+        }
         tabStore.closeActiveTab()
     }
 
@@ -630,9 +440,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         isSidebarCollapsed.toggle()
         railView.isHidden = isSidebarCollapsed
         railWidthConstraint?.constant = isSidebarCollapsed ? 0 : CGFloat(settings.values.sidebarWidth)
-        collapsedDragStrip.isHidden = !isSidebarCollapsed
+        stageView.setSidebarStates(leftCollapsed: isSidebarCollapsed, detailsVisible: isDetailsPanelVisible)
         updateDividerVisibility(for: themeManager.activeTheme)
-        stageView.setTopInset(isSidebarCollapsed ? 30 : 0)
         window?.contentView?.layoutSubtreeIfNeeded()
         tabStore.activeTerminalSession?.terminalView.fitToSize()
     }
@@ -655,11 +464,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         isDetailsPanelVisible = visible
         detailsPanelView.isHidden = !visible
         detailsWidthConstraint?.constant = visible ? CGFloat(settings.values.detailsPanelWidth) : 0
-        rightHoverTrigger.isHidden = visible
+        stageView.setSidebarStates(leftCollapsed: isSidebarCollapsed, detailsVisible: visible)
         updateDividerVisibility(for: themeManager.activeTheme)
-        if !visible {
-            rightHoverTrigger.resetHover()
-        } else {
+        if visible {
             refreshDetailsPanel()
         }
         window?.contentView?.layoutSubtreeIfNeeded()
@@ -671,7 +478,16 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     // MARK: - NSWindowDelegate
 
+    public func windowDidBecomeKey(_: Notification) {
+        syncWindowChromeMetrics()
+        tabStore.activeSession?.markNotificationsRead()
+    }
+
     public func windowShouldClose(_: NSWindow) -> Bool {
+        if bypassNextWindowCloseConfirmation {
+            bypassNextWindowCloseConfirmation = false
+            return true
+        }
         let v = settings.values
         guard v.confirmBeforeClosingActiveTabs,
               tabStore.hasActiveRunningSessions(ignoreIdleAgents: v.ignoreIdleAgentsOnClose)

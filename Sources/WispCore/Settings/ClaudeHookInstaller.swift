@@ -19,7 +19,17 @@ public enum ClaudeHookInstaller {
     ]
 
     public static var defaultSettingsURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
+        settingsURL(claudeConfigDir: nil)
+    }
+
+    public static func settingsURL(claudeConfigDir: String?) -> URL {
+        let trimmed = claudeConfigDir?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmed.isEmpty {
+            let expanded = (trimmed as NSString).expandingTildeInPath
+            return URL(fileURLWithPath: expanded, isDirectory: true)
+                .appendingPathComponent("settings.json")
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".claude/settings.json")
     }
 
@@ -68,7 +78,8 @@ public enum ClaudeHookInstaller {
         var root = loadRootDict(at: settingsURL)
         var hooks = (root["hooks"] as? [String: Any]) ?? [:]
 
-        let command = "\(hookBinaryPath) --agent claude"
+        let quotedBin = hookBinaryPath.contains(" ") ? "\"\(hookBinaryPath)\"" : hookBinaryPath
+        let command = "\(quotedBin) --agent claude"
         let wispGroup: [String: Any] = [
             "hooks": [
                 [
@@ -128,7 +139,7 @@ public enum ClaudeHookInstaller {
             )
             let data = try JSONSerialization.data(
                 withJSONObject: root,
-                options: [.prettyPrinted, .sortedKeys]
+                options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
             )
             try data.write(to: url, options: .atomic)
             return true

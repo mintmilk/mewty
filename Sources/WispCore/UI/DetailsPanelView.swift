@@ -320,7 +320,13 @@ private final class DetailsFileRowView: NSView {
         wantsLayer = true
         layer?.cornerRadius = 4
         translatesAutoresizingMaskIntoConstraints = false
-        toolTip = "\(fullPath) — Click to copy path, double-click to reveal in Finder"
+        let settings = WispSettings.shared.values
+        let clickHint: String = switch settings.clickFileBehavior {
+        case .copyPath: "Click to copy path"
+        case .openInEditor: "Click to open in \(settings.externalEditor.displayTitle)"
+        case .revealInFinder: "Click to reveal in Finder"
+        }
+        toolTip = "\(fullPath) — \(clickHint), double-click to reveal in Finder"
 
         let cfg = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .regular)
         iconView.image = NSImage(
@@ -616,6 +622,9 @@ public final class DetailsPanelView: NSView, NSTextFieldDelegate {
     private var lastSelectedPromptID: String?
     private var lastRenderedPromptsSignature: String = ""
     private var lastRenderedInfoSignature: String = ""
+    private var dragHeaderHeightConstraint: NSLayoutConstraint?
+    private var tabStackCenterYConstraint: NSLayoutConstraint?
+    private var hideButtonCenterYConstraint: NSLayoutConstraint?
     private var isPanelHovered = false
     private var trackingArea: NSTrackingArea?
 
@@ -743,6 +752,19 @@ public final class DetailsPanelView: NSView, NSTextFieldDelegate {
         emptyPromptsLabel.translatesAutoresizingMaskIntoConstraints = false
         promptsContainer.addSubview(emptyPromptsLabel)
 
+        let dragHeight = dragHeader.heightAnchor.constraint(equalToConstant: WindowChromeMetrics.defaultHeaderHeight)
+        let tabsCenterY = tabStack.centerYAnchor.constraint(
+            equalTo: dragHeader.topAnchor,
+            constant: WindowChromeMetrics.defaultTrafficLightCenterY
+        )
+        let hideCenterY = hideButton.centerYAnchor.constraint(
+            equalTo: dragHeader.topAnchor,
+            constant: WindowChromeMetrics.defaultTrafficLightCenterY
+        )
+        dragHeaderHeightConstraint = dragHeight
+        tabStackCenterYConstraint = tabsCenterY
+        hideButtonCenterYConstraint = hideCenterY
+
         NSLayoutConstraint.activate([
             backdropView.topAnchor.constraint(equalTo: topAnchor),
             backdropView.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -757,13 +779,13 @@ public final class DetailsPanelView: NSView, NSTextFieldDelegate {
             dragHeader.topAnchor.constraint(equalTo: topAnchor),
             dragHeader.leadingAnchor.constraint(equalTo: leadingAnchor),
             dragHeader.trailingAnchor.constraint(equalTo: trailingAnchor),
-            dragHeader.heightAnchor.constraint(equalToConstant: 38),
+            dragHeight,
 
             tabStack.leadingAnchor.constraint(equalTo: dragHeader.leadingAnchor, constant: 8),
-            tabStack.centerYAnchor.constraint(equalTo: dragHeader.centerYAnchor, constant: 1),
+            tabsCenterY,
 
             hideButton.trailingAnchor.constraint(equalTo: dragHeader.trailingAnchor, constant: -8),
-            hideButton.centerYAnchor.constraint(equalTo: dragHeader.centerYAnchor, constant: 1),
+            hideCenterY,
 
             headerDivider.topAnchor.constraint(equalTo: dragHeader.bottomAnchor),
             headerDivider.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -823,10 +845,25 @@ public final class DetailsPanelView: NSView, NSTextFieldDelegate {
         ])
     }
 
-    public func applyTheme(_ theme: WispTheme) {
+    public func applyChromeLayout(_ layout: WindowChromeMetrics.Layout) {
+        dragHeaderHeightConstraint?.constant = layout.headerHeight
+        tabStackCenterYConstraint?.constant = layout.trafficLightCenterY
+        hideButtonCenterYConstraint?.constant = layout.trafficLightCenterY
+    }
+
+    /// Exposes the top-right hide sidebar button for layout alignment verification.
+    public var headerHideButtonForTesting: NSView { hideButton }
+
+    public func applyTheme(_ theme: WispTheme, opacityPercent: Int = 100) {
         self.theme = theme
 
-        if let detailsMat = theme.detailsMaterial.sidebarVisualEffectMaterial, !theme.windowMaterial.isTranslucent {
+        let effectiveOpacity = Double(min(max(opacityPercent, 60), 100)) / 100.0
+        let customOpacityActive = opacityPercent < 100 && !theme.windowMaterial.isTranslucent
+
+        if let detailsMat = theme.detailsMaterial.sidebarVisualEffectMaterial,
+           !theme.windowMaterial.isTranslucent,
+           !customOpacityActive
+        {
             backdropView.material = detailsMat
             backdropView.isHidden = false
             layer?.backgroundColor = NSColor.clear.cgColor
@@ -834,7 +871,12 @@ public final class DetailsPanelView: NSView, NSTextFieldDelegate {
         } else {
             backdropView.isHidden = true
             layer?.backgroundColor = NSColor.clear.cgColor
-            tintOverlay.layer?.backgroundColor = theme.detailsBackground.cgColor
+            if customOpacityActive && theme.detailsBackground.alpha > 0.05 {
+                let scaledAlpha = min(theme.detailsBackground.alpha, max(0.76, effectiveOpacity))
+                tintOverlay.layer?.backgroundColor = theme.detailsBackground.withAlpha(scaledAlpha).cgColor
+            } else {
+                tintOverlay.layer?.backgroundColor = theme.detailsBackground.cgColor
+            }
         }
 
         headerDivider.layer?.backgroundColor = (theme.detailsDividerColor ?? theme.panelBorder).cgColor

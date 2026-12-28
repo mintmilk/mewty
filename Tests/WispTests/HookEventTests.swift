@@ -119,6 +119,29 @@ struct HookEventTests {
         #expect(codex?.sessionID == "th-1")
         #expect(codex?.cwd == "/Users/dev/Wisp")
 
+        // Antigravity (`agy`) camelCase hook payloads (simulated, without touching user config)
+        let agyPreInvoke = HookEvent.decode(from: """
+        {
+          "hookEventName": "PreInvocation",
+          "conversationId": "conv-123",
+          "transcriptPath": "/tmp/agy/transcript.jsonl",
+          "cwd": "/Users/dev/Wisp",
+          "lastUserInput": "Fix tab status indicators"
+        }
+        """)
+        #expect(agyPreInvoke?.agent == .agy)
+        #expect(agyPreInvoke?.event == .running)
+        #expect(agyPreInvoke?.sessionID == "conv-123")
+        #expect(agyPreInvoke?.transcriptPath == "/tmp/agy/transcript.jsonl")
+        #expect(agyPreInvoke?.cwd == "/Users/dev/Wisp")
+        #expect(agyPreInvoke?.prompt == "Fix tab status indicators")
+
+        let agyStop = HookEvent.decode(from: """
+        {"hookEventName":"Stop","conversationId":"conv-123","terminationReason":"NO_TOOL_CALL"}
+        """)
+        #expect(agyStop?.agent == .agy)
+        #expect(agyStop?.event == .idle)
+
         #expect(HookEvent.decode(from: "not json") == nil)
         #expect(HookEvent.decode(from: "{}") == nil)
         #expect(HookEvent.decode(from: #"{"event":"unknown_thing"}"#) == nil)
@@ -189,6 +212,7 @@ struct HookEventTests {
             var promptHistory: [PromptHistoryEntry] = []
             var latestNotification: String?
             var hasUnreadNotification = false
+            var isTabSelected = false
             var subagents: [SubagentNode] = []
             var isSubagentTreeExpanded = true
             var hasExited = false
