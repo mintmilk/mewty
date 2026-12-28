@@ -1,6 +1,6 @@
 # Mewty — Architecture & Implementation Plan
 
-Mewty 沿用原有的 `dev.wisp.terminal` 标识、`~/.config/wisp/` 配置目录、`wisp-hook` 和 `WISP_*` 环境变量，保留现有偏好、历史记录和 Agent 集成。应用入口仍在 `Sources/Wisp/`，运行 `scripts/bundle-app.sh` 后打开 `build/Mewty.app`。
+运行 `scripts/bundle-app.sh` 构建应用，使用 `open build/Mewty.app` 启动。应用标识为 `dev.mewty.terminal`。设置、补全记录、配方和主题保存在 `~/.config/mewty/`。
 
 > macOS 原生极简多 Agent 终端（Otty 风格）：纯 Swift + AppKit + `libghostty`，零前端框架、零 Zig 本地编译链、零高频轮询。
 
@@ -38,8 +38,8 @@ Mewty 沿用原有的 `dev.wisp.terminal` 标识、`~/.config/wisp/` 配置目�
 因此最小构建闭环为：
 1. `Package.swift` 定义两个可执行 Target：
    - `Mewty`（AppKit GUI 主程序，依赖 `GhosttyTerminal` + `GhosttyKit`）
-   - `wisp-hook`（极小纯 Foundation/Darwin CLI，**不链接** AppKit/GhosttyKit，启动 `< 3ms`，供 Agent Hooks 向 Unix Socket 发事件）
-2. `scripts/bundle-app.sh`：执行 `swift build` → 组装 `build/Mewty.app/Contents/{MacOS/Mewty, Helpers/wisp-hook, Resources/Mewty.icns, Resources/GhosttyKit_GhosttyTerminal.bundle, Info.plist}` → Ad-hoc 签名（无 Sandbox Entitlement），保证正常获焦、菜单栏、`⌘Tab` 与 Shell Integration 生效。
+   - `mewty-hook`（极小纯 Foundation/Darwin CLI，**不链接** AppKit/GhosttyKit，启动 `< 3ms`，供 Agent Hooks 向 Unix Socket 发事件）
+2. `scripts/bundle-app.sh`：执行 `swift build` → 组装 `build/Mewty.app/Contents/{MacOS/Mewty, Helpers/mewty-hook, Resources/Mewty.icns, Resources/GhosttyKit_GhosttyTerminal.bundle, Info.plist}` → Ad-hoc 签名（无 Sandbox Entitlement），保证正常获焦、菜单栏、`⌘Tab` 与 Shell Integration 生效。
 
 ### 2.3 单实例共享 `TerminalController` + 纯 AppKit 多标签托管
 
@@ -53,15 +53,15 @@ Mewty 沿用原有的 `dev.wisp.terminal` 标识、`~/.config/wisp/` 配置目�
          backend: .exec,
          workingDirectory: launchCwd,
          envVars: [
-             "WISP_TAB_ID": tab.id.uuidString,
-             "WISP_SOCKET": HookSocketServer.socketPath,
+             "MEWTY_TAB_ID": tab.id.uuidString,
+             "MEWTY_SOCKET": HookSocketServer.socketPath,
              "TERM_PROGRAM": "Mewty",
              "COLORTERM": "truecolor",
          ],
          command: launchCommand // nil 表示默认登录 Shell，或直启 "claude" / "pi" / ...
      )
      ```
-   - 注入 `WISP_TAB_ID` 与 `WISP_SOCKET` 让 Tab 内的任何 Agent Hook 都能 O(1) 精准回传到所属 Tab。
+   - 每个标签页通过 `MEWTY_TAB_ID` 标识自己，通过 `MEWTY_SOCKET` 接收 Agent 事件。找到 `mewty-hook` 时，终端会把它的路径写入 `MEWTY_HOOK_BIN`。
 
 2. **纯 AppKit 多 Tab 容器（`TerminalStageView`）**
    - 所有存活 Tab 的 `AppTerminalView` 均保持挂载在窗口内的 `TerminalStageView` 上（`window != nil`），保证 `TerminalController` 的 `wakeupObserver` 持续排空后台 Tab 的 PTY IO 队列，防止后台 Agent 写满管道阻塞。
@@ -101,62 +101,35 @@ Mewty 沿用原有的 `dev.wisp.terminal` 标识、`~/.config/wisp/` 配置目�
 ## 3. 目录结构设计
 
 ```text
-Wisp/
-├── Package.swift                      # SwiftPM: WispCore (lib), Mewty (app), wisp-hook (CLI), WispTests
+mewty/
+├── Package.swift                      # SwiftPM: MewtyCore (lib), Mewty (app), mewty-hook (CLI), MewtyTests
 ├── spec.md
 ├── ARCHITECTURE.md
 ├── Vendor/
 │   └── libghostty-spm/                # git submodule (pinned tag 2.2.2026122402)
 ├── scripts/
-│   ├── bundle-app.sh                  # swift build -> build/Mewty.app（含 Resources + Info.plist）
-│   └── install-hooks.sh               # 可选：为 claude / codex / pi / agy 写入轻量 hook 配置
+│   ├── bundle-app.sh                  # 编译、组装并签名 build/Mewty.app
+│   ├── install-hooks.sh               # 安装或移除 Claude Code 的 mewty-hook
+│   └── test.sh                        # 运行 Swift Testing 测试
 ├── Resources/
-│   └── Info.plist                     # Bundle ID、LSMinimumSystemVersion、非沙盒配置
+│   ├── Info.plist                     # dev.mewty.terminal
+│   ├── Mewty.svg                      # 黑猫图标矢量源文件
+│   └── Mewty.icns                     # macOS 多尺寸图标
 ├── Sources/
-│   ├── WispHook/                      # 独立极简 CLI（零 AppKit/GhosttyKit 依赖，<3ms 启动）
-│   │   └── main.swift                 # 读取 stdin JSON + $WISP_TAB_ID/$WISP_SOCKET -> 写 Unix Socket
-│   └── Wisp/
-│       ├── App/
-│       │   ├── main.swift             # NSApplication 入口（.regular 策略）
-│       │   ├── AppDelegate.swift      # 启动 GhosttyRuntime、HookSocketServer、主窗口与菜单
-│       │   └── MainMenu.swift         # AppKit NSMenu（⌘T/⌘W/⌘1–9/⌘K/⌘⇧E/⌘\ 等全键盘路由）
-│       ├── Ghostty/
-│       │   ├── GhosttyRuntime.swift   # 全局单 TerminalController 管理
-│       │   ├── GhosttyConfigLoader.swift # 本机 Ghostty 配置发现、预检过滤、定向 unbind
-│       │   └── WispTerminalView.swift # AppTerminalView 轻量薄子类（仅截获 Enter 触发一次性检查）
-│       ├── Tabs/
-│       │   ├── TabModels.swift        # TabID、AgentKind、AgentStatus(3态)、SubagentNode、TabState
-│       │   ├── TabStore.swift         # @MainActor 单一事实源，驱动 UI 与状态合并
-│       │   └── TerminalSession.swift  # 单个 Tab 生命周期：AppTerminalView + Delegate + kqueue 绑定
-│       ├── Discovery/
-│       │   ├── ProcessInspector.swift # libproc + KERN_PROCARGS2：进程树、Agent 识别、权威 CWD
-│       │   ├── ProcessExitWatcher.swift # DispatchSourceProcess (kqueue NOTE_EXIT) 零轮询退出监听
-│       │   └── AgentClassifier.swift  # 识别 claude / codex / pi / agy 及项目名提取（git root/basename）
-│       ├── Hooks/
-│       │   ├── HookEvent.swift        # NDJSON 事件协议定义与容错解码
-│       │   └── HookSocketServer.swift # AF_UNIX SOCK_STREAM + DispatchSourceRead 非阻塞服务端
-│       ├── Subagents/
-│       │   ├── LogTailWatcher.swift   # DispatchSourceFileSystemObject (kqueue EVFILT_VNODE) 增量 tail
-│       │   ├── SubagentTracker.swift  # 融合 Hook 与 JSONL 增量流，维护 Main -> Subagent 树
-│       │   └── Adapters/
-│       │       ├── AgentLogAdapter.swift    # 可插拔协议
-│       │       ├── ClaudeLogAdapter.swift   # ~/.claude/projects/.../<sid>/subagents/agent-*.jsonl
-│       │       ├── PiLogAdapter.swift       # ~/.pi/agent/sessions/.../*.jsonl
-│       │       ├── CodexLogAdapter.swift    # ~/.codex/sessions/.../*.jsonl
-│       │       └── AgyLogAdapter.swift      # ~/.gemini/antigravity-cli/brain/.../transcript.jsonl
-│       └── UI/
-│           ├── MainWindowController.swift   # 无标题栏 .fullSizeContentView 窗口与键盘协调
-│           ├── TerminalStageView.swift      # 纯 AppKit 多 AppTerminalView 切换与显隐控制
-│           ├── TabRailView.swift            # Otty 极简极窄侧边/顶部对话标签栏 + 3 态指示点 + 折叠树
-│           ├── TabRowView.swift             # 单行极简渲染（项目名 + 3 态点 + Subagent 子项）
-│           └── QuickSwitcherPanel.swift     # ⌘K 浮动 NSPanel（模糊搜索 Tab / Subagent / 直启 Agent）
+│   ├── Mewty/                         # main.swift、AppDelegate.swift、MainMenu.swift
+│   ├── MewtyHook/                     # mewty-hook，向本地 Unix Socket 转发 Agent 事件
+│   └── MewtyCore/
+│       ├── Autocomplete/              # 补全、路径匹配与命令历史
+│       ├── Discovery/                 # 进程检测、Agent 状态与对话记录
+│       ├── Ghostty/                   # 共享终端控制器、配置和 MewtyTerminalView
+│       ├── Hooks/                     # HookEvent、HookSocketServer
+│       ├── Settings/                  # MewtySettings、配方与 Claude Hook 安装
+│       ├── Subagents/                 # 日志增量监听、适配器与任务树
+│       ├── Tabs/                      # TabStore、TerminalSession、TabModels
+│       ├── Theme/                     # MewtyTheme、主题解析和切换
+│       └── UI/                        # 主窗口、侧栏、设置与命令面板
 └── Tests/
-    └── WispTests/
-        ├── GhosttyConfigLoaderTests.swift
-        ├── AgentClassifierTests.swift
-        ├── HookEventTests.swift
-        ├── LogTailWatcherTests.swift
-        └── TabStoreTests.swift
+    └── MewtyTests/
 ```
 
 ---
@@ -168,7 +141,7 @@ Wisp/
 ```mermaid
 flowchart LR
     subgraph Terminal["Tab PTY (libghostty .exec)"]
-        Shell["Shell / Agent CLI\n(env: WISP_TAB_ID, WISP_SOCKET)"]
+        Shell["Shell / Agent CLI\n(env: MEWTY_TAB_ID, MEWTY_SOCKET)"]
         OSC["OSC 7 (CWD)\nOSC 133 (Cmd Done)\nOSC 2 (Title)"]
     end
 
@@ -189,7 +162,7 @@ flowchart LR
         Palette["QuickSwitcherPanel (⌘K)"]
     end
 
-    Shell -->|"wisp-hook NDJSON"| Sock
+    Shell -->|"mewty-hook NDJSON"| Sock
     Shell -->|"追加写入 .jsonl"| LogTail
     OSC -->|"TerminalSurfaceDelegate"| ProcInspect
     Shell -.->|"Enter 防抖 / 进程退出"| ProcWatch
@@ -217,7 +190,7 @@ flowchart LR
 
 ### 4.3 Unix Socket Hook 协议（NDJSON）
 
-- **Socket 路径**：`/tmp/wisp-<uid>.sock`（权限 `0600`，长度远小于 macOS `sun_path` 104 字节上限，启动时清理陈旧句柄），并通过 `WISP_SOCKET` 环境变量透传到每个 Tab。
+- **Socket 路径**：`/tmp/mewty-<uid>.sock`（权限 `0600`，长度远小于 macOS `sun_path` 104 字节上限，启动时清理陈旧句柄），并通过 `MEWTY_SOCKET` 环境变量透传到每个 Tab。
 - **单行 JSON 格式**：
   ```json
   {
@@ -227,7 +200,7 @@ flowchart LR
     "event": "running | waiting_input | idle | subagent_start | subagent_stop | session_end",
     "session_id": "abc123",
     "transcript_path": "/Users/.../.claude/projects/.../abc123.jsonl",
-    "cwd": "/Users/.../Wisp",
+    "cwd": "/Users/.../mewty",
     "subagent": {
       "id": "agent-adad2916",
       "name": "Explore",
@@ -237,7 +210,7 @@ flowchart LR
     }
   }
   ```
-- **健壮性**：若 `tab_id` 缺失（如手动在外部配置触发），服务端可按 `cwd` + `pid` 匹配活跃 Tab；`wisp-hook` 在 Socket 不存在时静默 `exit 0`，绝不阻塞用户正常的终端 CLI 体验。
+- **健壮性**：若 `tab_id` 缺失（如手动在外部配置触发），服务端可按 `cwd` + `pid` 匹配活跃 Tab；`mewty-hook` 在 Socket 不存在时静默 `exit 0`，绝不阻塞用户正常的终端 CLI 体验。
 
 ---
 
@@ -278,13 +251,13 @@ flowchart LR
      - 响应 `OSC 7` / `OSC 133` / `OSC 2` / Enter 防抖一次性触发 `libproc` + `KERN_PROCARGS2`；
      - 识别 `claude` / `codex` / `pi` / `agy`，提取 Git 仓库根目录名或目录 basename；
      - 识别到 Agent PID 即挂 `kqueue NOTE_EXIT`，退出瞬间复原 `.idle`。
-  3. `HookSocketServer` + `WispHook`（`wisp-hook` CLI）+ `scripts/install-hooks.sh`：
-     - 启动 `/tmp/wisp-<uid>.sock` 并通过 `WISP_SOCKET` + `WISP_TAB_ID` 注入 Tab；
+  3. `HookSocketServer` + `MewtyHook`（`mewty-hook` CLI）+ `scripts/install-hooks.sh`：
+     - 启动 `/tmp/mewty-<uid>.sock` 并通过 `MEWTY_SOCKET` + `MEWTY_TAB_ID` 注入 Tab；
      - 实现 Claude Code（`PreToolUse` / `Notification` / `Stop` / `SessionStart`）及通用 JSON Hook 协议接入，驱动 3 态指示点毫秒级切换。
   4. 单元测试：`AgentClassifierTests`、`HookEventTests`、`TabStoreTests`。
 - **验证标准**：
   - 在 Tab 中 `cd` 切换目录，标签项目名即时更新；输入 `claude` 或 `pi` 自动识别为对应 Agent。
-  - 用 `echo '{"tab_id":"...","event":"waiting_input"}' | wisp-hook` 或真实 Claude Hook 触发，指示点在 `< 20ms` 内切换 `running` / `waiting_input` / `idle`。
+  - 用 `echo '{"tab_id":"...","event":"waiting_input"}' | mewty-hook` 或真实 Claude Hook 触发，指示点在 `< 20ms` 内切换 `running` / `waiting_input` / `idle`。
   - 空闲放置 60 秒，`Activity Monitor` / `top` 下 Mewty CPU 占用 `≈ 0.0%`。
 
 ### Phase 3：Subagent 发现（Hooks + kqueue 增量日志）与极简折叠树 UI
