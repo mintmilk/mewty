@@ -9,6 +9,7 @@ let package = Package(
     products: [
         .library(name: "WispCore", targets: ["WispCore"]),
         .executable(name: "Wisp", targets: ["Wisp"]),
+        .executable(name: "wisp-hook", targets: ["WispHook"]),
     ],
     dependencies: [
         .package(path: "Vendor/libghostty-spm"),
@@ -28,6 +29,10 @@ let package = Package(
                 "WispCore",
             ],
             path: "Sources/Wisp"
+        ),
+        .executableTarget(
+            name: "WispHook",
+            path: "Sources/WispHook"
         ),
         .testTarget(
             name: "WispTests",

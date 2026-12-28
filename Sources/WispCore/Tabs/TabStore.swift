@@ -1,6 +1,7 @@
+import Darwin
 import Foundation
 
-/// Single source of truth for open terminal/agent tabs and active selection.
+/// Single source of truth for open terminal/agent tabs, active selection, and Hook event routing.
 @MainActor
 public final class TabStore {
     public typealias SessionFactory = @MainActor (TabLaunchProfile) -> any TabSessionProviding
@@ -12,11 +13,23 @@ public final class TabStore {
     public var onLastTabClosed: (() -> Void)?
 
     private let sessionFactory: SessionFactory
+    private let settings: WispSettings
+    private var sleepAssertionActivity: NSObjectProtocol?
 
-    public init(sessionFactory: @escaping SessionFactory = { profile in
-        TerminalSession(profile: profile)
-    }) {
+    public init(
+        settings: WispSettings = .shared,
+        sessionFactory: @escaping SessionFactory = { profile in
+            TerminalSession(profile: profile)
+        }
+    ) {
+        self.settings = settings
         self.sessionFactory = sessionFactory
+    }
+
+    public convenience init(socketPath: String?, settings: WispSettings = .shared) {
+        self.init(settings: settings, sessionFactory: { profile in
+            TerminalSession(profile: profile, socketPath: socketPath)
+        })
     }
 
     public var activeSession: (any TabSessionProviding)? {
@@ -37,9 +50,19 @@ public final class TabStore {
             TabSnapshot(
                 id: session.id,
                 displayTitle: session.displayTitle,
+                projectName: session.projectName,
                 workingDirectory: session.workingDirectory,
+                gitBranch: session.gitBranch,
                 agentKind: session.agentKind,
                 status: session.status,
+                ttyName: session.ttyName,
+                foregroundPid: session.foregroundPid,
+                trackedAgentPID: session.trackedAgentPID,
+                sessionID: session.sessionID,
+                transcriptPath: session.transcriptPath,
+                promptHistory: session.promptHistory,
+                latestNotification: session.latestNotification,
+                hasUnreadNotification: session.hasUnreadNotification,
                 subagents: session.subagents,
                 isSubagentTreeExpanded: session.isSubagentTreeExpanded,
                 isActive: session.id == activeTabID
@@ -47,15 +70,33 @@ public final class TabStore {
         }
     }
 
+    /// Number of tabs currently needing user attention (waiting for input or unread alert).
+    public var attentionCount: Int {
+        sessions.reduce(into: 0) { count, session in
+            if session.status == .waitingInput || session.hasUnreadNotification {
+                count += 1
+            }
+        }
+    }
+
     @discardableResult
     public func createTab(profile: TabLaunchProfile = .shell()) -> any TabSessionProviding {
         var resolved = profile
         if resolved.workingDirectory == nil {
-            resolved.workingDirectory = activeSession?.resolvedWorkingDirectory
+            switch settings.values.workingDirectoryMode {
+            case .inheritActiveTab:
+                resolved.workingDirectory = activeSession?.resolvedWorkingDirectory
+            case .homeDirectory:
+                resolved.workingDirectory = NSHomeDirectory()
+            case .customPath:
+                let custom = (settings.values.customWorkingDirectory as NSString).expandingTildeInPath
+                resolved.workingDirectory = custom.isEmpty ? NSHomeDirectory() : custom
+            }
         }
 
         let session = sessionFactory(resolved)
         session.onChange = { [weak self] _ in
+            self?.syncSleepPrevention()
             self?.onChange?()
         }
         session.onExited = { [weak self] exitedSession in
@@ -64,14 +105,66 @@ public final class TabStore {
 
         sessions.append(session)
         activeTabID = session.id
+        syncSleepPrevention()
         onChange?()
         return session
     }
 
+    /// Launches every tab defined inside a saved Workspace Recipe.
+    public func launchRecipe(_ recipe: WispRecipe) {
+        for item in recipe.tabs {
+            createTab(profile: item.makeLaunchProfile())
+        }
+    }
+
+    /// Returns whether closing the window should warn the user based on Otty's close rules.
+    public func hasActiveRunningSessions(ignoreIdleAgents: Bool) -> Bool {
+        for session in sessions {
+            if session.status == .running {
+                return true
+            }
+            if !ignoreIdleAgents && session.agentKind != .shell {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Acquires or releases macOS `idleSystemSleepDisabled` activity whenever any tab is running
+    /// and `Prevent Sleep While Processing` is enabled (zero polling).
+    public func syncSleepPrevention() {
+        let shouldPrevent = settings.values.preventSleepWhileProcessing
+            && sessions.contains(where: { $0.status == .running })
+
+        if shouldPrevent && sleepAssertionActivity == nil {
+            sleepAssertionActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.idleSystemSleepDisabled],
+                reason: "Wisp coding agent is processing"
+            )
+        } else if !shouldPrevent, let activity = sleepAssertionActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            sleepAssertionActivity = nil
+        }
+    }
+
     public func selectTab(id: UUID) {
-        guard activeTabID != id, sessions.contains(where: { $0.id == id }) else { return }
+        guard let target = sessions.first(where: { $0.id == id }) else { return }
+        let wasActive = (activeTabID == id)
         activeTabID = id
-        onChange?()
+        let hadUnread = target.hasUnreadNotification
+        target.markNotificationsRead()
+        if !wasActive || hadUnread {
+            onChange?()
+        }
+    }
+
+    @discardableResult
+    public func jumpToPrompt(tabID: UUID, promptID: String) -> Bool {
+        guard let target = sessions.first(where: { $0.id == tabID }) else { return false }
+        if activeTabID != tabID {
+            selectTab(id: tabID)
+        }
+        return target.jumpToPrompt(id: promptID)
     }
 
     /// 1-based index selection (`⌘1` through `⌘9`).
@@ -98,6 +191,40 @@ public final class TabStore {
         selectTab(id: sessions[prevIndex].id)
     }
 
+    /// Jumps to the next tab currently waiting for user input (`⌘⇧U`).
+    @discardableResult
+    public func selectNextWaitingTab() -> Bool {
+        guard !sessions.isEmpty else { return false }
+        let startIndex: Int
+        if let activeTabID, let current = sessions.firstIndex(where: { $0.id == activeTabID }) {
+            startIndex = (current + 1) % sessions.count
+        } else {
+            startIndex = 0
+        }
+
+        for offset in 0 ..< sessions.count {
+            let candidate = sessions[(startIndex + offset) % sessions.count]
+            if candidate.status == .waitingInput {
+                selectTab(id: candidate.id)
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Routes a decoded Hook event to its owning tab using:
+    /// 1. Exact `tab_id` match (O(1) via injected `WISP_TAB_ID`), or
+    /// 2. Fallback match by `pid` (tracked agent / foreground process ancestry), or
+    /// 3. Fallback match by `cwd` (preferring active tab and matching agent kind).
+    @discardableResult
+    public func handleHookEvent(_ event: HookEvent) -> UUID? {
+        guard let target = resolveTargetSession(for: event) else {
+            return nil
+        }
+        target.applyHookEvent(event)
+        return target.id
+    }
+
     public func closeActiveTab() {
         guard let activeTabID else { return }
         closeTab(id: activeTabID)
@@ -122,7 +249,65 @@ public final class TabStore {
             session.onExited = nil
             session.terminate()
         }
+        syncSleepPrevention()
         onChange?()
+    }
+
+    // MARK: - Private Routing Helpers
+
+    private func resolveTargetSession(for event: HookEvent) -> (any TabSessionProviding)? {
+        if let tabID = event.tabID {
+            return sessions.first { $0.id == tabID }
+        }
+
+        if let pid = event.pid, pid > 1 {
+            if let direct = sessions.first(where: { $0.trackedAgentPID == pid || $0.foregroundPid == pid }) {
+                return direct
+            }
+            if let ancestorMatch = sessions.first(where: { session in
+                if let tracked = session.trackedAgentPID, ProcessInspector.isDescendant(pid: pid, of: tracked) {
+                    return true
+                }
+                if let fg = session.foregroundPid, ProcessInspector.isDescendant(pid: pid, of: fg) {
+                    return true
+                }
+                return false
+            }) {
+                return ancestorMatch
+            }
+        }
+
+        if let rawCwd = event.cwd, !rawCwd.isEmpty {
+            let normalizedCwd = Self.normalizePath(rawCwd)
+            let cwdMatches = sessions.filter {
+                Self.normalizePath($0.workingDirectory) == normalizedCwd
+                    || Self.normalizePath($0.resolvedWorkingDirectory) == normalizedCwd
+            }
+            if !cwdMatches.isEmpty {
+                if let eventAgent = event.agent,
+                   let agentAndActive = cwdMatches.first(where: { $0.agentKind == eventAgent && $0.id == activeTabID }) {
+                    return agentAndActive
+                }
+                if let eventAgent = event.agent,
+                   let agentMatch = cwdMatches.first(where: { $0.agentKind == eventAgent }) {
+                    return agentMatch
+                }
+                if let activeMatch = cwdMatches.first(where: { $0.id == activeTabID }) {
+                    return activeMatch
+                }
+                return cwdMatches.first
+            }
+        }
+
+        return nil
+    }
+
+    private static func normalizePath(_ path: String) -> String {
+        var normalized = path
+        while normalized.count > 1 && normalized.hasSuffix("/") {
+            normalized.removeLast()
+        }
+        return normalized
     }
 
     private func removeSession(id: UUID, terminateSession: Bool) {
@@ -143,6 +328,7 @@ public final class TabStore {
             }
         }
 
+        syncSleepPrevention()
         onChange?()
         if sessions.isEmpty {
             onLastTabClosed?()

@@ -14,22 +14,16 @@ public final class GhosttyRuntime {
     public let controller: TerminalController
     public private(set) var loadedConfigFiles: [URL]
     public private(set) var droppedConfigLines: [GhosttyDroppedConfigLine]
+    public private(set) var currentTheme: WispTheme
+    public private(set) var currentSettings: WispSettingsValues
 
     public var backgroundColor: NSColor {
-        let c = controller.backgroundColor
-        return NSColor(
-            srgbRed: CGFloat(c.red) / 255.0,
-            green: CGFloat(c.green) / 255.0,
-            blue: CGFloat(c.blue) / 255.0,
-            alpha: 1.0
-        )
+        currentTheme.terminalBackground.nsColor
     }
 
     /// Relative luminance heuristic so window chrome matches the terminal's theme polarity.
     public var isDarkBackground: Bool {
-        let c = controller.backgroundColor
-        let luminance = (0.2126 * Double(c.red) + 0.7152 * Double(c.green) + 0.0722 * Double(c.blue)) / 255.0
-        return luminance < 0.5
+        currentTheme.isDark
     }
 
     private init() {
@@ -37,12 +31,20 @@ public final class GhosttyRuntime {
         loadedConfigFiles = initial.loadedUserFiles
         droppedConfigLines = []
 
-        // Pass an empty `TerminalTheme()` so Ghostty's own defaults and the user's
-        // local Ghostty color config are never overwritten by `TerminalTheme.default`.
+        let initialTheme = ThemeManager.shared.activeTheme
+        let initialSettings = WispSettings.shared.values
+        currentTheme = initialTheme
+        currentSettings = initialSettings
+
+        let themeConfig = initialTheme.makeGhosttyConfiguration(
+            opacityOverridePercent: initialSettings.backgroundOpacityPercent
+        )
+        let terminalTheme = TerminalTheme(light: themeConfig, dark: themeConfig)
+
         let ctrl = TerminalController(
             configSource: .generated(initial.mergedConfig),
-            theme: TerminalTheme(),
-            terminalConfiguration: TerminalConfiguration()
+            theme: terminalTheme,
+            terminalConfiguration: initialSettings.makeGhosttyOverrides()
         )
 
         if let issue = ctrl.lastConfigurationIssue {
@@ -62,8 +64,39 @@ public final class GhosttyRuntime {
         syncColorSchemeWithSystem()
     }
 
+    /// Hot-reloads terminal colors, 16-color palette, cursor/selection, and opacity across
+    /// all open Ghostty surfaces without restarting any shell or agent session.
+    public func applyTheme(_ theme: WispTheme) {
+        currentTheme = theme
+        let cfg = theme.makeGhosttyConfiguration(
+            opacityOverridePercent: currentSettings.backgroundOpacityPercent
+        )
+        let terminalTheme = TerminalTheme(light: cfg, dark: cfg)
+        _ = controller.setTheme(terminalTheme)
+        if let issue = controller.lastConfigurationIssue {
+            Self.logger.warning("Theme \(theme.name, privacy: .public) reported Ghostty diagnostic: \(issue, privacy: .public)")
+        }
+        syncColorSchemeWithSystem()
+    }
+
+    /// Hot-reloads font, cursor, padding, scrollback, clipboard, and opacity settings live.
+    public func applySettings(_ settings: WispSettingsValues) {
+        let opacityChanged = currentSettings.backgroundOpacityPercent != settings.backgroundOpacityPercent
+        currentSettings = settings
+        _ = controller.setTerminalConfiguration(settings.makeGhosttyOverrides())
+        if opacityChanged {
+            let cfg = currentTheme.makeGhosttyConfiguration(
+                opacityOverridePercent: settings.backgroundOpacityPercent
+            )
+            _ = controller.setTheme(TerminalTheme(light: cfg, dark: cfg))
+        }
+        if let issue = controller.lastConfigurationIssue {
+            Self.logger.warning("Settings update reported Ghostty diagnostic: \(issue, privacy: .public)")
+        }
+    }
+
     public func syncColorSchemeWithSystem() {
-        let scheme: TerminalColorScheme = isDarkBackground ? .dark : .light
+        let scheme: TerminalColorScheme = currentTheme.isDark ? .dark : .light
         controller.setColorScheme(scheme)
     }
 }

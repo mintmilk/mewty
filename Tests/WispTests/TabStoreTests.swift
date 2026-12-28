@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import WispCore
@@ -7,13 +8,25 @@ private final class FakeTabSession: TabSessionProviding {
     let id: UUID
     var workingDirectory: String
     var resolvedWorkingDirectory: String
+    var projectName: String
+    var gitBranch: String?
     var agentKind: AgentKind
     var status: AgentStatus
     var displayTitle: String
+    var ttyName: String?
+    var foregroundPid: pid_t?
+    var trackedAgentPID: pid_t?
+    var sessionID: String?
+    var transcriptPath: String?
+    var promptHistory: [PromptHistoryEntry] = []
+    var latestNotification: String?
+    var hasUnreadNotification: Bool = false
     var subagents: [SubagentNode] = []
     var isSubagentTreeExpanded: Bool = true
     var hasExited: Bool = false
     var terminateCallCount: Int = 0
+    var appliedEvents: [HookEvent] = []
+    var jumpedPromptIDs: [String] = []
 
     var onChange: ((any TabSessionProviding) -> Void)?
     var onExited: ((any TabSessionProviding) -> Void)?
@@ -23,10 +36,58 @@ private final class FakeTabSession: TabSessionProviding {
         let dir = profile.workingDirectory ?? "/tmp/default"
         self.workingDirectory = dir
         self.resolvedWorkingDirectory = dir
+        self.projectName = (dir as NSString).lastPathComponent
         self.agentKind = profile.agentKind
         self.status = profile.agentKind == .shell ? .idle : .running
         self.displayTitle = profile.titleOverride ?? (dir as NSString).lastPathComponent
     }
+
+    func applyHookEvent(_ event: HookEvent) {
+        appliedEvents.append(event)
+        if let agent = event.agent, agent != .shell {
+            agentKind = agent
+        }
+        if let sid = event.sessionID {
+            sessionID = sid
+        }
+        if let path = event.transcriptPath {
+            transcriptPath = path
+        }
+        if let prompt = event.prompt {
+            promptHistory.append(PromptHistoryEntry(text: prompt, source: .hook, agentKind: agentKind))
+        }
+        switch event.event {
+        case .running:
+            status = .running
+        case .waitingInput:
+            status = .waitingInput
+            hasUnreadNotification = true
+            latestNotification = event.notificationMessage ?? "Waiting for input"
+        case .idle, .sessionEnd:
+            status = .idle
+        case .subagentStart:
+            if let sub = event.subagent {
+                subagents.append(SubagentNode(id: sub.id, name: sub.name ?? sub.id, task: sub.task, status: .running))
+            }
+            if status == .idle { status = .running }
+        case .subagentStop:
+            if let sub = event.subagent, let idx = subagents.firstIndex(where: { $0.id == sub.id }) {
+                subagents[idx].status = .idle
+            }
+        }
+        onChange?(self)
+    }
+
+    func markNotificationsRead() {
+        hasUnreadNotification = false
+    }
+
+    func jumpToPrompt(id: String) -> Bool {
+        jumpedPromptIDs.append(id)
+        return promptHistory.contains { $0.id == id }
+    }
+
+    func currentProcessTree() -> [ProcessDescriptor] { [] }
 
     func terminate() {
         terminateCallCount += 1
@@ -118,5 +179,75 @@ struct TabStoreTests {
 
         store.toggleSubagentTree(for: tab.id)
         #expect(tab.isSubagentTreeExpanded == false)
+    }
+
+    @Test("Routes Hook events by tab_id, PID fallback, and CWD fallback")
+    func routesHookEventsAcrossFallbackTiers() {
+        let store = TabStore { FakeTabSession(profile: $0) }
+        let tabA = store.createTab(profile: .shell(workingDirectory: "/Users/dev/alpha")) as! FakeTabSession
+        let tabB = store.createTab(profile: .agent(.claude, workingDirectory: "/Users/dev/beta")) as! FakeTabSession
+        tabA.trackedAgentPID = 7001
+
+        // 1. Exact tab_id match
+        let exact = HookEvent(tabID: tabA.id, agent: .pi, event: .waitingInput, sessionID: "s1")
+        let exactMatched = store.handleHookEvent(exact)
+        #expect(exactMatched == tabA.id)
+        #expect(tabA.status == .waitingInput)
+        #expect(tabA.agentKind == .pi)
+        #expect(tabA.sessionID == "s1")
+
+        // 2. PID fallback when tab_id is omitted
+        let byPID = HookEvent(tabID: nil, agent: .pi, event: .idle, pid: 7001)
+        let pidMatched = store.handleHookEvent(byPID)
+        #expect(pidMatched == tabA.id)
+        #expect(tabA.status == .idle)
+
+        // 3. CWD fallback when both tab_id and matching PID are absent
+        let byCWD = HookEvent(tabID: nil, agent: .claude, event: .waitingInput, cwd: "/Users/dev/beta/")
+        let cwdMatched = store.handleHookEvent(byCWD)
+        #expect(cwdMatched == tabB.id)
+        #expect(tabB.status == .waitingInput)
+    }
+
+    @Test("Cycles through waiting_input tabs with selectNextWaitingTab")
+    func selectsNextWaitingTab() {
+        let store = TabStore { FakeTabSession(profile: $0) }
+        let a = store.createTab(profile: .shell(workingDirectory: "/a")) as! FakeTabSession
+        let b = store.createTab(profile: .shell(workingDirectory: "/b")) as! FakeTabSession
+        let c = store.createTab(profile: .shell(workingDirectory: "/c")) as! FakeTabSession
+
+        a.status = .waitingInput
+        b.status = .running
+        c.status = .waitingInput
+
+        store.selectTab(id: b.id)
+        #expect(store.selectNextWaitingTab() == true)
+        #expect(store.activeTabID == c.id)
+
+        #expect(store.selectNextWaitingTab() == true)
+        #expect(store.activeTabID == a.id)
+    }
+
+    @Test("Tracks prompt history via Hook, clears unread on selection, and routes quick jump")
+    func tracksPromptsAttentionAndJump() {
+        let store = TabStore { FakeTabSession(profile: $0) }
+        let a = store.createTab(profile: .agent(.claude, workingDirectory: "/a")) as! FakeTabSession
+        let b = store.createTab(profile: .shell(workingDirectory: "/b")) as! FakeTabSession
+
+        // Prompt arrives for background tab A
+        store.handleHookEvent(HookEvent(tabID: a.id, agent: .claude, event: .running, prompt: "Inspect Otty docs"))
+        store.handleHookEvent(HookEvent(tabID: a.id, agent: .claude, event: .waitingInput, notificationMessage: "Allow tool?"))
+
+        #expect(store.activeTabID == b.id)
+        #expect(store.attentionCount == 1)
+        #expect(a.promptHistory.count == 1)
+        let promptID = a.promptHistory[0].id
+
+        // Jumping to prompt on background tab activates it, clears unread, and invokes jumpToPrompt
+        let jumped = store.jumpToPrompt(tabID: a.id, promptID: promptID)
+        #expect(jumped == true)
+        #expect(store.activeTabID == a.id)
+        #expect(a.hasUnreadNotification == false)
+        #expect(a.jumpedPromptIDs == [promptID])
     }
 }

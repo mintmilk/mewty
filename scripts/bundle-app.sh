@@ -14,18 +14,21 @@ esac
 
 cd "$ROOT_DIR"
 
-echo "==> Building Wisp ($CONFIG)..."
+echo "==> Building Wisp and wisp-hook ($CONFIG)..."
 swift build -c "$CONFIG" --product Wisp
+swift build -c "$CONFIG" --product wisp-hook
 
 BIN_DIR="$(swift build -c "$CONFIG" --show-bin-path)"
 EXECUTABLE="$BIN_DIR/Wisp"
+HOOK_EXECUTABLE="$BIN_DIR/wisp-hook"
 APP_DIR="$ROOT_DIR/build/Wisp.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 
 rm -rf "$APP_DIR"
-mkdir -p "$CONTENTS_DIR/MacOS" "$CONTENTS_DIR/Resources"
+mkdir -p "$CONTENTS_DIR/MacOS" "$CONTENTS_DIR/Helpers" "$CONTENTS_DIR/Resources"
 
 cp "$EXECUTABLE" "$CONTENTS_DIR/MacOS/Wisp"
+cp "$HOOK_EXECUTABLE" "$CONTENTS_DIR/Helpers/wisp-hook"
 cp "$ROOT_DIR/Resources/Info.plist" "$CONTENTS_DIR/Info.plist"
 
 # Copy GhosttyTerminal's bundled shell-integration and terminfo resources so

@@ -47,10 +47,13 @@ public enum GhosttyConfigLoader {
         "super+8=unbind",
         "super+9=unbind",
         "super+shift+e=unbind",
+        "super+shift+r=unbind",
+        "super+shift+i=unbind",
         "super+backslash=unbind",
         "super+shift+[=unbind",
         "super+shift+]=unbind",
         "super+shift+u=unbind",
+        "super+,=unbind",
     ]
 
     /// Gentle Wisp defaults applied *before* user config so user preferences always win.

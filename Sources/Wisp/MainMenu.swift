@@ -2,13 +2,38 @@ import AppKit
 import WispCore
 
 @MainActor
+final class AppMenuActions: NSObject {
+    static let shared = AppMenuActions()
+
+    var onOpenSettings: ((SettingsSection?) -> Void)?
+
+    @objc func handleOpenSettings() {
+        onOpenSettings?(nil)
+    }
+
+    @objc func handleOpenAppearanceSettings() {
+        onOpenSettings?(.appearance)
+    }
+}
+
+@MainActor
 enum MainMenu {
     static func make() -> NSMenu {
         let mainMenu = NSMenu()
 
-        // App Menu
+        // App Menu (`Wisp → Settings… ⌘,` matching Otty)
         let appItem = NSMenuItem()
         let appMenu = NSMenu(title: "Wisp")
+
+        let settingsItem = NSMenuItem(
+            title: "Settings…",
+            action: #selector(AppMenuActions.handleOpenSettings),
+            keyEquivalent: ","
+        )
+        settingsItem.target = AppMenuActions.shared
+        appMenu.addItem(settingsItem)
+
+        appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Hide Wisp", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let hideOthers = NSMenuItem(
             title: "Hide Others",
@@ -57,6 +82,14 @@ enum MainMenu {
         nextTab.keyEquivalentModifierMask = [.command, .shift]
         tabsMenu.addItem(nextTab)
 
+        let nextWaitingTab = NSMenuItem(
+            title: "Next Waiting Tab",
+            action: #selector(MainWindowController.selectNextWaitingTab(_:)),
+            keyEquivalent: "u"
+        )
+        nextWaitingTab.keyEquivalentModifierMask = [.command, .shift]
+        tabsMenu.addItem(nextWaitingTab)
+
         tabsMenu.addItem(.separator())
         for index in 1 ... 9 {
             let item = NSMenuItem(
@@ -70,6 +103,34 @@ enum MainMenu {
 
         tabsMenu.addItem(.separator())
         tabsMenu.addItem(withTitle: "Toggle Sidebar", action: #selector(MainWindowController.toggleSidebar(_:)), keyEquivalent: "\\")
+
+        let inboxItem = NSMenuItem(
+            title: "Toggle Inbox",
+            action: #selector(MainWindowController.toggleInbox(_:)),
+            keyEquivalent: "i"
+        )
+        inboxItem.keyEquivalentModifierMask = [.command, .shift]
+        tabsMenu.addItem(inboxItem)
+
+        let detailsItem = NSMenuItem(
+            title: "Toggle Details Panel",
+            action: #selector(MainWindowController.toggleDetailsPanel(_:)),
+            keyEquivalent: "r"
+        )
+        detailsItem.keyEquivalentModifierMask = [.command, .shift]
+        tabsMenu.addItem(detailsItem)
+
+        tabsMenu.addItem(withTitle: "Details: Info", action: #selector(MainWindowController.showDetailsInfo(_:)), keyEquivalent: "")
+        tabsMenu.addItem(withTitle: "Details: Prompts", action: #selector(MainWindowController.showDetailsPrompts(_:)), keyEquivalent: "")
+
+        tabsMenu.addItem(.separator())
+        let themesItem = NSMenuItem(
+            title: "Appearance & Themes…",
+            action: #selector(AppMenuActions.handleOpenAppearanceSettings),
+            keyEquivalent: ""
+        )
+        themesItem.target = AppMenuActions.shared
+        tabsMenu.addItem(themesItem)
 
         tabsItem.submenu = tabsMenu
         mainMenu.addItem(tabsItem)
