@@ -100,21 +100,22 @@ final class ThemeMiniPreviewView: NSView {
             ctx.setFillColor(t.tabIndicatorColor.cgColor)
             ctx.fill(CGRect(x: activeRowRect.minX + 1.5, y: activeRowRect.minY + 2.5, width: 1.8, height: 6.5))
         }
-        ctx.setFillColor(t.success.cgColor)
+        ctx.setFillColor(t.warning.cgColor)
         ctx.fillEllipse(in: CGRect(x: activeRowRect.minX + 5.5, y: activeRowRect.midY - 1.6, width: 3.2, height: 3.2))
         ctx.setFillColor(t.tabActiveForeground.withAlpha(0.88).cgColor)
         ctx.fill(CGRect(x: activeRowRect.minX + 11.5, y: activeRowRect.midY - 1.2, width: 18, height: 2.4))
 
-        // Inactive tab rows
+        // Inactive tab rows (red = needs intervention, green = completed)
         let row2Y = rect.height - 42
-        ctx.setFillColor(t.warning.cgColor)
+        ctx.setFillColor(t.danger.cgColor)
         ctx.fillEllipse(in: CGRect(x: 10.5, y: row2Y + 4, width: 3.2, height: 3.2))
         ctx.setFillColor(t.tabForeground.withAlpha(0.60).cgColor)
         ctx.fill(CGRect(x: 16.5, y: row2Y + 4.4, width: 15, height: 2.2))
 
         let row3Y = rect.height - 55
-        ctx.setFillColor(t.tertiary.withAlpha(0.65).cgColor)
+        ctx.setFillColor(t.success.withAlpha(0.90).cgColor)
         ctx.fillEllipse(in: CGRect(x: 10.5, y: row3Y + 4, width: 3.2, height: 3.2))
+        ctx.setFillColor(t.tabForeground.withAlpha(0.55).cgColor)
         ctx.fill(CGRect(x: 16.5, y: row3Y + 4.4, width: 19, height: 2.2))
 
         // Sidebar divider

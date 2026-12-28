@@ -653,9 +653,9 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
     public var success: MewtyColor { semantic.success }
     public var warning: MewtyColor { semantic.warning }
     public var danger: MewtyColor { semantic.danger }
-    public var statusRunning: MewtyColor { semantic.success }
-    public var statusWaiting: MewtyColor { semantic.warning }
-    public var statusIdle: MewtyColor { semantic.tertiary }
+    public var statusRunning: MewtyColor { semantic.warning }
+    public var statusWaiting: MewtyColor { semantic.danger }
+    public var statusIdle: MewtyColor { semantic.success }
 
     public var tabForeground: MewtyColor { tabs.foreground }
     public var tabActiveBackground: MewtyColor { tabs.activeBackground }
@@ -706,30 +706,46 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
 
     // MARK: - Semantic Status Dot Colors
 
-    /// Platform-independent status dot color derived from the theme's semantic tokens.
+    /// Platform-independent status dot color derived from the theme's semantic tokens:
+    /// - `.running`: warm yellow (`warning`) — actively working
+    /// - `.idle`: calm green (`success`) — completed / ready
+    /// - `.waitingInput`: crisp red (`danger`) — needs user intervention
     public func dotColor(for status: AgentStatus) -> MewtyColor {
         switch status {
-        case .idle:
-            return tertiary.withAlpha(isDark ? 0.48 : 0.55)
         case .running:
-            return success.withAlpha(0.95)
+            return warning.withAlpha(0.96)
+        case .idle:
+            return success.withAlpha(isDark ? 0.90 : 0.92)
         case .waitingInput:
-            return warning.withAlpha(0.98)
+            return danger.withAlpha(0.98)
         }
     }
 
+    /// Tab-aware status dot color: plain idle `.shell` tabs stay quiet neutral gray while
+    /// coding agent tabs use the full 3-state semaphore (yellow working, green completed,
+    /// red needs intervention).
+    public func dotColor(for status: AgentStatus, agentKind: AgentKind) -> MewtyColor {
+        if agentKind == .shell && status == .idle {
+            return tertiary.withAlpha(isDark ? 0.48 : 0.55)
+        }
+        return dotColor(for: status)
+    }
+
     /// Unified subagent status dot color shared across the left rail, details inspector,
-    /// and command palette.
+    /// and command palette:
+    /// - error or `.waitingInput`: red (`danger`)
+    /// - `.running`: yellow (`warning`)
+    /// - finished or `.idle`: green (`success`)
     public func subagentDotColor(
         isFinished: Bool,
         isError: Bool,
         status: AgentStatus
     ) -> MewtyColor {
         if isError {
-            return danger.withAlpha(0.92)
+            return danger.withAlpha(0.96)
         }
         if isFinished {
-            return tertiary.withAlpha(isDark ? 0.42 : 0.50)
+            return success.withAlpha(isDark ? 0.88 : 0.90)
         }
         return dotColor(for: status)
     }

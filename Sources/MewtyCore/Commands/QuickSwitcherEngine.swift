@@ -133,6 +133,7 @@ public struct QuickSwitcherItem: Identifiable, Equatable, Sendable {
     public let title: String
     public let subtitle: String?
     public let category: Category
+    public let agentKind: AgentKind?
     public let status: AgentStatus?
     public let isFinished: Bool
     public let isError: Bool
@@ -150,6 +151,7 @@ public struct QuickSwitcherItem: Identifiable, Equatable, Sendable {
         title: String,
         subtitle: String? = nil,
         category: Category,
+        agentKind: AgentKind? = nil,
         status: AgentStatus? = nil,
         isFinished: Bool = false,
         isError: Bool = false,
@@ -162,6 +164,7 @@ public struct QuickSwitcherItem: Identifiable, Equatable, Sendable {
         self.title = title
         self.subtitle = subtitle
         self.category = category
+        self.agentKind = agentKind
         self.status = status
         self.isFinished = isFinished
         self.isError = isError
@@ -217,6 +220,7 @@ public enum QuickSwitcherSearchEngine {
                 title: snapshot.displayTitle,
                 subtitle: subParts.joined(separator: " · "),
                 category: .tab,
+                agentKind: snapshot.agentKind,
                 status: snapshot.status,
                 isFinished: false,
                 isError: false,

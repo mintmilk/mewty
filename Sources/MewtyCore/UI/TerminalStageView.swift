@@ -328,7 +328,8 @@ public final class StageHeaderView: WindowDragHeaderView {
             theme: theme,
             indicatorStyle: displayPreferences.statusIndicatorStyle,
             hasUnreadNotification: false,
-            isActiveTab: true
+            isActiveTab: true,
+            agentKind: snapshot.agentKind
         )
     }
 

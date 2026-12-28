@@ -101,18 +101,22 @@ private final class SubagentDisclosureButton: HoverTrackingView {
         } else if isHovered {
             layer?.backgroundColor = theme.tabHoverBackground.cgColor
         } else if hasWaiting {
-            layer?.backgroundColor = theme.warning.withAlpha(0.16).cgColor
+            layer?.backgroundColor = theme.danger.withAlpha(0.16).cgColor
         } else if activeCount > 0 {
-            layer?.backgroundColor = theme.success.withAlpha(0.12).cgColor
+            layer?.backgroundColor = theme.warning.withAlpha(0.15).cgColor
+        } else if totalCount > 0 {
+            layer?.backgroundColor = theme.success.withAlpha(0.11).cgColor
         } else {
             layer?.backgroundColor = NSColor.clear.cgColor
         }
 
         let tint: NSColor
         if hasWaiting {
-            tint = theme.warning.withAlpha(0.96).nsColor
+            tint = theme.danger.withAlpha(0.96).nsColor
         } else if activeCount > 0 {
-            tint = theme.success.withAlpha(0.92).nsColor
+            tint = theme.warning.withAlpha(0.94).nsColor
+        } else if totalCount > 0 {
+            tint = theme.success.withAlpha(0.86).nsColor
         } else {
             tint = theme.tertiary.withAlpha(0.85).nsColor
         }
@@ -416,13 +420,12 @@ final class TabRowView: HoverTrackingView {
             theme: theme,
             indicatorStyle: indicatorStyle,
             hasUnreadNotification: snapshot.hasUnreadNotification,
-            isActiveTab: isActive
+            isActiveTab: isActive,
+            agentKind: snapshot.agentKind
         )
 
         let hasUnreadIdle = !isActive && snapshot.status == .idle && snapshot.hasUnreadNotification
-        let dotColor: NSColor = hasUnreadIdle
-            ? theme.accent.withAlpha(0.95).nsColor
-            : theme.statusColor(for: snapshot.status)
+        let dotColor: NSColor = theme.statusColor(for: snapshot.status, agentKind: snapshot.agentKind)
 
         // Accent Bar mode surfaces running/waiting/unread status across both active and background tabs.
         let barColor: CGColor
@@ -447,6 +450,8 @@ final class TabRowView: HoverTrackingView {
         indicatorBar.layer?.backgroundColor = barColor
 
         if snapshot.status == .waitingInput {
+            subtitleField.textColor = theme.danger.withAlpha(0.94).nsColor
+        } else if snapshot.status == .running {
             subtitleField.textColor = theme.warning.withAlpha(0.92).nsColor
         } else if isActive {
             subtitleField.textColor = theme.tabActiveForeground.withAlpha(0.68).nsColor

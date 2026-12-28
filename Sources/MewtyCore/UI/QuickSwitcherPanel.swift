@@ -198,12 +198,20 @@ private final class QuickSwitcherRowView: HoverTrackingView {
         }
 
         if let item = currentItem, let status = item.status {
-            let dotColor = theme.subagentDotColor(
-                isFinished: item.isFinished,
-                isError: item.isError,
-                status: status
-            ).nsColor
-            dotView.configure(color: dotColor)
+            let isBreathing: Bool
+            let dotColor: NSColor
+            if item.category == .tab, let agentKind = item.agentKind {
+                dotColor = theme.statusColor(for: status, agentKind: agentKind)
+                isBreathing = (status == .running)
+            } else {
+                dotColor = theme.subagentDotColor(
+                    isFinished: item.isFinished,
+                    isError: item.isError,
+                    status: status
+                ).nsColor
+                isBreathing = !item.isFinished && !item.isError && status == .running
+            }
+            dotView.configure(color: dotColor, breathing: isBreathing)
         }
     }
 }

@@ -143,7 +143,7 @@ public final class IconButton: HoverTrackingView, PaletteUpdatable {
     public override func updateAppearance() {
         switch colorSource {
         case let .theme(theme):
-            badgeDot.layer?.backgroundColor = theme.warning.withAlpha(0.98).cgColor
+            badgeDot.layer?.backgroundColor = theme.danger.withAlpha(0.98).cgColor
             switch style {
             case .ghost:
                 if isPressed {
@@ -174,7 +174,7 @@ public final class IconButton: HoverTrackingView, PaletteUpdatable {
             }
 
         case let .palette(palette):
-            badgeDot.layer?.backgroundColor = palette.warning.withAlpha(0.98).cgColor
+            badgeDot.layer?.backgroundColor = palette.danger.withAlpha(0.98).cgColor
             switch style {
             case .ghost:
                 if isPressed {

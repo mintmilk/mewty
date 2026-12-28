@@ -250,7 +250,7 @@ final class SubagentRowView: HoverTrackingView {
         let nameColor: NSColor
         if !node.isFinished && node.status == .waitingInput {
             nameWeight = .medium
-            nameColor = theme.warning.withAlpha(0.96).nsColor
+            nameColor = theme.danger.withAlpha(0.96).nsColor
         } else if node.isError {
             nameWeight = isSelected ? .medium : .regular
             nameColor = theme.danger.withAlpha(0.86).nsColor

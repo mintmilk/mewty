@@ -300,7 +300,7 @@ public final class TabRailView: NSView {
             inboxTitleField.textColor = theme.tertiary.nsColor
             emptyInboxLabel.textColor = theme.tertiary.nsColor
         }
-        idleAttentionDot.configure(color: theme.warning.withAlpha(0.95).nsColor)
+        idleAttentionDot.configure(color: theme.danger.withAlpha(0.96).nsColor)
 
         addButton.applyTheme(theme)
         inboxButton.applyTheme(theme)

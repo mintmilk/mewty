@@ -741,7 +741,8 @@ public final class DetailsInfoTabView: NSView {
                 theme: theme,
                 indicatorStyle: indicatorStyle,
                 hasUnreadNotification: snapshot.hasUnreadNotification,
-                isActiveTab: snapshot.isActive
+                isActiveTab: snapshot.isActive,
+                agentKind: snapshot.agentKind
             )
         }
 
@@ -794,9 +795,9 @@ public final class DetailsInfoTabView: NSView {
         // 2. Session & Status
         sessionSection.isHidden = false
         let statusText: String = switch snapshot.status {
-        case .idle: "Idle"
-        case .running: "Running"
-        case .waitingInput: "Waiting for input"
+        case .idle: snapshot.agentKind == .shell ? "Idle" : "Done"
+        case .running: "Working"
+        case .waitingInput: "Needs attention"
         }
         statusLabel.stringValue = "\(snapshot.agentKind.displayName) · \(statusText)"
         statusDot.configure(
@@ -804,7 +805,8 @@ public final class DetailsInfoTabView: NSView {
             theme: theme,
             indicatorStyle: settingsValues.statusIndicatorStyle,
             hasUnreadNotification: snapshot.hasUnreadNotification,
-            isActiveTab: snapshot.isActive
+            isActiveTab: snapshot.isActive,
+            agentKind: snapshot.agentKind
         )
 
         if let tty = snapshot.ttyName, !tty.isEmpty {

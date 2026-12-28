@@ -26,6 +26,17 @@ public extension NSStackView {
     }
 }
 
+@MainActor
+public extension NSWindow {
+    /// Commits any active `NSTextField` field editor (`NSTextView`) before an interactive
+    /// control action or window close runs so pending text edits are never lost.
+    func commitActiveTextEditor() {
+        if firstResponder is NSTextView {
+            makeFirstResponder(nil)
+        }
+    }
+}
+
 // MARK: - Hover & Click Tracking Base View
 
 /// Base class encapsulating `NSTrackingArea` lifecycle, hover/press states, standard macOS
@@ -158,6 +169,7 @@ open class HoverTrackingView: NSView {
             super.mouseDown(with: event)
             return
         }
+        window?.commitActiveTextEditor()
         isPressed = true
         performAppearanceUpdate()
     }
@@ -342,9 +354,22 @@ public final class TranslucentPanelBackdropView: NSView {
 
 /// Shared 3-state status dot supporting `.glowDot`, `.minimalDot`, and `.accentBar`
 /// rendering across the tab rail, subagent tree, stage header, and Settings diagnostics.
+///
+/// Active `.running` dots animate with a slow, GPU-composited CoreAnimation breath
+/// (`3.6s` full cycle, respecting Reduce Motion and window attachment).
 @MainActor
 public final class StatusDotView: NSView {
+    public static let breathingAnimationKey = "mewty.statusDot.breathing"
+
+    /// Half-cycle duration in seconds (`autoreverses = true` yields a calm 3.6s full breath).
+    public static let breathingHalfCycleDuration: CFTimeInterval = 1.8
+
     public let diameter: CGFloat
+
+    /// Whether this dot is configured to breathe slowly (true for active `.running` states).
+    public private(set) var isBreathing: Bool = false
+
+    private var configuredGlowOpacity: Float = 0
 
     public init(diameter: CGFloat = 6) {
         self.diameter = diameter
@@ -365,7 +390,39 @@ public final class StatusDotView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    public func configure(color: NSColor, glowOpacity: Float = 0, glowRadius: CGFloat = 0) {
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncBreathingAnimation(forceRestart: false)
+    }
+
+    public override var isHidden: Bool {
+        didSet {
+            guard isHidden != oldValue else { return }
+            syncBreathingAnimation(forceRestart: false)
+        }
+    }
+
+    public override func viewDidHide() {
+        super.viewDidHide()
+        layer?.removeAnimation(forKey: Self.breathingAnimationKey)
+    }
+
+    public override func viewDidUnhide() {
+        super.viewDidUnhide()
+        syncBreathingAnimation(forceRestart: false)
+    }
+
+    public func configure(
+        color: NSColor,
+        glowOpacity: Float = 0,
+        glowRadius: CGFloat = 0,
+        breathing: Bool = false
+    ) {
+        let glowChanged = abs(configuredGlowOpacity - glowOpacity) > 0.001
+        let breathingChanged = (isBreathing != breathing)
+        configuredGlowOpacity = glowOpacity
+        isBreathing = breathing
+
         CATransaction.withoutActions {
             layer?.backgroundColor = color.cgColor
             if glowOpacity > 0 && glowRadius > 0 {
@@ -378,6 +435,12 @@ public final class StatusDotView: NSView {
                 layer?.shadowRadius = 0
             }
         }
+
+        if breathingChanged || (breathing && glowChanged) {
+            syncBreathingAnimation(forceRestart: glowChanged)
+        } else if !breathing {
+            layer?.removeAnimation(forKey: Self.breathingAnimationKey)
+        }
     }
 
     public func configure(
@@ -385,27 +448,35 @@ public final class StatusDotView: NSView {
         theme: MewtyTheme,
         indicatorStyle: TabStatusIndicatorStyle = .glowDot,
         hasUnreadNotification: Bool = false,
-        isActiveTab: Bool = false
+        isActiveTab: Bool = false,
+        agentKind: AgentKind? = nil
     ) {
+        let isPlainIdleShell = (agentKind == .shell && status == .idle)
         let hasUnreadIdle = !isActiveTab && status == .idle && hasUnreadNotification
-        let dotColor: NSColor = hasUnreadIdle
-            ? theme.accent.withAlpha(0.95).nsColor
-            : theme.statusColor(for: status)
+        let dotColor: NSColor
+        if let agentKind {
+            dotColor = theme.statusColor(for: status, agentKind: agentKind)
+        } else {
+            dotColor = theme.statusColor(for: status)
+        }
 
         let glowOpacity: Float
         let glowRadius: CGFloat
         if indicatorStyle == .glowDot {
             switch status {
             case .waitingInput:
-                glowOpacity = 0.78
+                glowOpacity = 0.80
                 glowRadius = 3.5
             case .running:
-                glowOpacity = 0.58
-                glowRadius = 3.0
+                glowOpacity = 0.65
+                glowRadius = 3.2
             case .idle:
                 if hasUnreadIdle {
-                    glowOpacity = 0.50
-                    glowRadius = 2.5
+                    glowOpacity = 0.55
+                    glowRadius = 2.8
+                } else if !isPlainIdleShell {
+                    glowOpacity = 0.28
+                    glowRadius = 2.0
                 } else {
                     glowOpacity = 0
                     glowRadius = 0
@@ -416,7 +487,12 @@ public final class StatusDotView: NSView {
             glowRadius = 0
         }
 
-        configure(color: dotColor, glowOpacity: glowOpacity, glowRadius: glowRadius)
+        configure(
+            color: dotColor,
+            glowOpacity: glowOpacity,
+            glowRadius: glowRadius,
+            breathing: status == .running
+        )
     }
 
     public func configure(
@@ -425,18 +501,18 @@ public final class StatusDotView: NSView {
         indicatorStyle: TabStatusIndicatorStyle = .glowDot
     ) {
         let dotColor = theme.subagentStatusColor(for: subagent)
+        let isActiveRunning = !subagent.isFinished && !subagent.isError && subagent.status == .running
         let glowOpacity: Float
         let glowRadius: CGFloat
 
-        if indicatorStyle == .glowDot && !subagent.isFinished {
-            switch subagent.status {
-            case .waitingInput:
+        if indicatorStyle == .glowDot {
+            if subagent.isError || (!subagent.isFinished && subagent.status == .waitingInput) {
                 glowOpacity = 0.80
                 glowRadius = 3.2
-            case .running:
-                glowOpacity = 0.58
-                glowRadius = 2.6
-            case .idle:
+            } else if isActiveRunning {
+                glowOpacity = 0.65
+                glowRadius = 2.8
+            } else {
                 glowOpacity = 0
                 glowRadius = 0
             }
@@ -445,7 +521,53 @@ public final class StatusDotView: NSView {
             glowRadius = 0
         }
 
-        configure(color: dotColor, glowOpacity: glowOpacity, glowRadius: glowRadius)
+        configure(
+            color: dotColor,
+            glowOpacity: glowOpacity,
+            glowRadius: glowRadius,
+            breathing: isActiveRunning
+        )
+    }
+
+    private func syncBreathingAnimation(forceRestart: Bool) {
+        guard let layer else { return }
+
+        let shouldAnimate = isBreathing
+            && !isHidden
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+
+        guard shouldAnimate else {
+            layer.removeAnimation(forKey: Self.breathingAnimationKey)
+            return
+        }
+
+        if !forceRestart, layer.animation(forKey: Self.breathingAnimationKey) != nil {
+            return
+        }
+
+        let timing = CAMediaTimingFunction(name: .easeInEaseOut)
+
+        let opacityAnim = CABasicAnimation(keyPath: "opacity")
+        opacityAnim.fromValue = 1.0
+        opacityAnim.toValue = 0.34
+
+        var animations: [CAAnimation] = [opacityAnim]
+        if configuredGlowOpacity > 0 {
+            let shadowAnim = CABasicAnimation(keyPath: "shadowOpacity")
+            shadowAnim.fromValue = configuredGlowOpacity
+            shadowAnim.toValue = configuredGlowOpacity * 0.22
+            animations.append(shadowAnim)
+        }
+
+        let group = CAAnimationGroup()
+        group.animations = animations
+        group.duration = Self.breathingHalfCycleDuration
+        group.autoreverses = true
+        group.repeatCount = .infinity
+        group.timingFunction = timing
+        group.isRemovedOnCompletion = false
+
+        layer.add(group, forKey: Self.breathingAnimationKey)
     }
 }
 

@@ -38,8 +38,9 @@ public enum AgentKind: String, CaseIterable, Equatable, Sendable {
     }
 }
 
-/// Three-state indicator matching Mewty's minimal aesthetics:
-/// idle (dim), running (active green), waitingInput (warm amber).
+/// Three-state indicator matching Mewty's semaphore aesthetics:
+/// running (yellow, slow breathing), idle/done (green for completed agents; quiet gray for plain shell),
+/// waitingInput (red, needs user intervention).
 public enum AgentStatus: String, Equatable, Sendable {
     case idle
     case running

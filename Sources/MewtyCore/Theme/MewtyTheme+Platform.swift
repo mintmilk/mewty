@@ -50,9 +50,15 @@ public extension MewtyTheme {
         }
     }
 
-    /// Status dot `NSColor` using the theme's own semantic tokens (`success`, `warning`, `tertiary`).
+    /// Status dot `NSColor` using the theme's semantic tokens (yellow working, green done, red intervention).
     func statusColor(for status: AgentStatus) -> NSColor {
         dotColor(for: status).nsColor
+    }
+
+    /// Tab-aware status dot `NSColor` keeping idle plain shell tabs quiet while coding agents
+    /// render green when completed, yellow when working, and red when intervention is needed.
+    func statusColor(for status: AgentStatus, agentKind: AgentKind) -> NSColor {
+        dotColor(for: status, agentKind: agentKind).nsColor
     }
 
     /// Subagent status dot `NSColor` matching `subagentDotColor(for:)`.
