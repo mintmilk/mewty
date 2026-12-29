@@ -231,8 +231,8 @@ open class HoverTrackingView: NSView {
 
     private func currentWindowCursorState() -> (pointInWindow: NSPoint, isKeyWindow: Bool)? {
         guard let window else { return nil }
-        if let override = Self.testCursorOverrides[ObjectIdentifier(window)] {
-            return (override.pointInWindow, override.isKeyWindow)
+        if let override = Self.cursorOverrideForTesting(in: window) {
+            return override
         }
         return (window.mouseLocationOutsideOfEventStream, window.isKeyWindow)
     }
