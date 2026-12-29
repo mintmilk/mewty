@@ -43,8 +43,8 @@ ln -sf "$PWD/build/Mewty.app/Contents/Resources/mew" "$HOME/.local/bin/mew"
 ### 2.2 无损继承本机 Ghostty 配置
 
 1. **配置加载**：`GhosttyConfigLoader` 按原版 Ghostty macOS 顺序合并 `~/.config/ghostty/config(.ghostty)` 与 `~/Library/Application Support/com.mitchellh.ghostty/config(.ghostty)`，递归展开 `config-file`；通过 `GhosttyKit` 预检并仅剔除产生诊断错误的行，避免单行不兼容导致整份配置被丢弃。
-2. **精确叠加**：`GhosttyRuntime` 按 `本机用户配置 -> 当前实色 MewtyTheme -> 用户在 Mewty Settings 中显式修改过的键 (customizedGhosttyKeys)` 叠加生效；未在 Mewty 中修改的项（如字体、行高、终端能力）无损继承用户本机 Ghostty 配置。
-3. **定向解绑宿主快捷键**：保留原版 Ghostty 的终端快捷键（`⌘K` 清屏、`⌘=`/`⌘-`/`⌘0` 缩放、`⌘↑`/`⌘↓` 跳提示符、`⌘C`/`⌘V`/`⌘A`），仅在尾部 `unbind` 由 Mewty 宿主窗口/标签栏接管的快捷键（`⌘T`、`⌘⇧T`、`⌘W`、`⌘⇧W`、`⌘N`、`⌘1–9`、`⌘⇧P`、`⌘⇧E`、`⌘⇧R`、`⌘⇧I`、`⌘⇧U`、`⌘\`、`⌘,`、`⌘⇧,`、`⌘⌃F`、`⌃⇥`/`⌃⇧⇥`）。
+2. **精确叠加**：`GhosttyRuntime` 按 `本机用户配置 -> 当前实色 MewtyTheme -> 用户在 Mewty Settings 中显式修改过的键 (customizedGhosttyKeys)` 叠加生效；未在 Mewty 中修改的项（如字体、行高、终端能力）无损继承用户本机 Ghostty 配置。与 Ghostty 对应的设置在 `GhosttySetting` 里各占一行。
+3. **定向解绑宿主快捷键**：保留原版 Ghostty 的终端快捷键（`⌘K` 清屏、`⌘=`/`⌘-`/`⌘0` 缩放、`⌘↑`/`⌘↓` 跳提示符、`⌘C`/`⌘V`/`⌘A`），仅在尾部 `unbind` 由 Mewty 宿主窗口/标签栏接管的快捷键（`⌘T`、`⌘⇧T`、`⌘W`、`⌘⇧W`、`⌘N`、`⌘1–9`、`⌘⇧P`、`⌘⇧E`、`⌘⇧R`、`⌘⇧I`、`⌘⇧U`、`⌘\`、`⌘,`、`⌘⇧,`、`⌘⌃F`、`⌃⇥`/`⌃⇧⇥`）。快捷键只在 `Shortcut` 里定义，菜单、命令面板、提示文字、设置页与解绑列表都从那里取。
 
 ---
 
@@ -67,14 +67,14 @@ mewty/
 ├── Sources/
 │   ├── Mewty/                          # main.swift, AppDelegate.swift, MainMenu.swift
 │   └── MewtyCore/
-│       ├── Commands/                   # QuickSwitcherEngine（⌘⇧P 模糊检索与命令目录）
+│       ├── Commands/                   # QuickSwitcherEngine（⌘⇧P 模糊检索与命令目录）, Shortcut
 │       ├── Discovery/                  # AgentDescriptor, AgentClassifier, AgentStatusTelemetry,
 │       │                               # ForegroundProbe, ProcessInspector, ProcessExitWatcher,
 │       │                               # TranscriptFileSearch, PromptRecord, GitInfoReader, CLIBinaryLocator
 │       ├── Ghostty/                    # GhosttyConfigLoader, GhosttyRuntime, MewtyTerminalView
 │       ├── IO/                         # VnodeMonitor, LogTailWatcher, DirectoryFileWatcher, SessionTitleMonitor
 │       ├── Notifications/              # AgentNotificationCenter（UNUserNotificationCenter + Dock 徽标）
-│       ├── Settings/                   # MewtySettings, MewtySettings+AppKit, RecipeStore,
+│       ├── Settings/                   # MewtySettings, MewtySettings+AppKit, GhosttySetting, RecipeStore,
 │       │                               # AgentIntegrationSnapshot
 │       ├── Subagents/                  # AgentLogFollower, SubagentTracker, SubagentState,
 │       │                               # Adapters/{AgentLog,Claude,Pi,Agy}LogAdapter,
@@ -82,12 +82,13 @@ mewty/
 │       ├── Support/                    # PathUtils, DateParsing, KeyCode, POSIXFileReader,
 │       │                               # SQLiteReadOnly, StringSanitizers
 │       ├── Tabs/                       # TabModels, TabStore, TerminalSession, TerminalSessionPresenter,
-│       │                               # AgentRun, AgentSessionStateMachine, RetrySchedule, ScreenTurnMonitor,
-│       │                               # ScreenIdleConfirmation, PromptHistoryController,
+│       │                               # AgentRun, AgentSessionStateMachine, InspectionPolicy, RetrySchedule,
+│       │                               # ScreenTurnMonitor, ScreenIdleConfirmation, PromptHistoryController,
 │       │                               # TerminalLaunchConfiguration, TerminalScreenTextHelper
 │       ├── Theme/                      # MewtyTheme, MewtyTheme+Platform, ThemeParser,
 │       │                               # ThemeManager, TOMLScanner
-│       └── UI/                         # MainWindowController, TabRailView, TabGroupHeaderView, TabGroupMenu, TabRowView,
+│       └── UI/                         # MainWindowController, WindowColumnsView, TabRailView, TabRailContent,
+│                                       # TabGroupHeaderView, TabGroupMenu, TabRowView,
 │                                       # SubagentRowView, TerminalStageView, DetailsPanelView, QuickSwitcherPanel,
 │                                       # ChromeDisplayPreferences, Details/, DesignSystem/, Settings/, Themes/
 └── Tests/
@@ -170,9 +171,9 @@ flowchart LR
   - Agent 进程退出由 `kqueue NOTE_EXIT` 触发归位。
 - **Subagent 状态 (`SubagentState`)**：运行中、等待输入、完成、失败（未读 / 已读）是同一个枚举的取值；日志记录用 `SubagentChange` 描述发生了什么，只有“开始”和“等待输入”能重开已结束的节点，迟到的进度记录不能。
 - **一次 Agent 运行 (`AgentRun`)**：`TerminalSession` 把 PID、启动时间、会话 ID、日志路径、日志查找节奏与已发通知集中放在一个值里；Agent 退出或被另一个进程替换时整体换新，上一个 Agent 的状态不会带到下一个。跨运行的状态（如已停用的日志路径、终端标题）仍由 `TerminalSession` 与状态机持有。
-- **Agent 之间的差异**：名称、配置目录、环境变量与标题前缀集中在 `AgentDescriptor`；日志格式、日志存放方式与提示词提取由各自的 `LogAdapter` 负责，共用的查找与文本处理在 `TranscriptFileSearch` 和 `PromptRecord`。
+- **Agent 之间的差异**：名称、安装路径、配置目录、环境变量与标题前缀集中在 `AgentDescriptor`；日志格式、日志存放方式与提示词提取由各自的 `LogAdapter` 负责，共用的查找与文本处理在 `TranscriptFileSearch` 和 `PromptRecord`。
 - **配置目录**：找日志时以正在运行的 Agent 进程自己的环境变量（`CLAUDE_CONFIG_DIR` / `HOME`，经 `KERN_PROCARGS2` 只读获取）为准，因此只写在 `.zshrc` 里的设置也有效；读不到时才依次使用 Mewty 设置、Mewty 自己的环境变量和默认目录。
-- **前台探测 (`ForegroundProbe`)**：一次后台只读检查，得到前台进程、工作目录、项目信息与日志路径；`RetrySchedule` 决定何时重试，`TerminalSession` 只负责应用结果。回合开始时若还没找到日志，30 秒内再找几次，因为命令行自带提示词的 Agent（如 `agy -i`）开工后才创建日志。
+- **前台探测 (`ForegroundProbe`)**：一次后台只读检查，得到前台进程、工作目录、项目信息与日志路径；`InspectionPolicy` 列出各种事件之后何时去看，`RetrySchedule` 负责重试，`TerminalSession` 只负责应用结果。回合开始时若还没找到日志，30 秒内再找几次，因为命令行自带提示词的 Agent（如 `agy -i`）开工后才创建日志。
 
 ### 4.2 主题系统（纯色极简）
 
