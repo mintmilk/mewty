@@ -47,12 +47,11 @@ public enum AgentStatusTelemetry {
 
     /// Generic placeholder titles emitted before a coding agent generates a task/conversation title.
     private static let genericAgentTitles: Set<String> = {
-        var titles: Set<String> = [
-            "claude", "claude code", "claude-code",
-            "pi", "pi-coding-agent",
-            "agy", "antigravity", "antigravity cli", "antigravity-cli",
-            "login",
-        ]
+        var titles: Set<String> = ["login"]
+        for name in AgentKind.codingAgents.flatMap({ $0.descriptor?.names ?? [] }) {
+            titles.insert(name)
+            titles.insert(name.replacingOccurrences(of: "-", with: " "))
+        }
         for shell in AgentClassifier.knownShells {
             titles.insert(shell)
             titles.insert("-\(shell)")

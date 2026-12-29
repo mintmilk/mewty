@@ -164,6 +164,17 @@ struct AgentClassifierTests {
         #expect(AgentClassifier.isResumingSession(arguments: ["claude", "--continue", "--session-id=sess-1"]))
     }
 
+    @Test("Every name of an agent identifies it as a program, as a package, and in settings", arguments: AgentKind.codingAgents)
+    func agentNames(kind: AgentKind) throws {
+        for name in try #require(kind.descriptor).names {
+            #expect(AgentClassifier.parseAgentAlias(name.replacingOccurrences(of: "-", with: "_").uppercased()) == kind)
+            #expect(AgentStatusTelemetry.sanitizedAgentTitle(name, agentKind: kind) == nil)
+            for arguments in [[name], ["npx", "\(name)@latest"], ["sh", "-c", "cd /w && \(name) -c"]] {
+                #expect(AgentClassifier.classify(process: ProcessDescriptor(pid: 1, arguments: arguments)) == kind)
+            }
+        }
+    }
+
     @Test("Derives project name from Git root, home tilde, or directory basename")
     func derivesProjectName() {
         let gitMarkers: Set<String> = [

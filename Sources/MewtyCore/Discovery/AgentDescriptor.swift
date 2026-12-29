@@ -2,17 +2,24 @@ import Foundation
 
 /// The facts about one coding agent that are plain data. What its files mean is up to its
 /// `AgentLogAdapter`.
-public struct AgentDescriptor {
+public struct AgentDescriptor: Sendable {
     /// How the user can move an agent's directory somewhere else.
-    public struct DirectoryOverride {
+    public struct DirectoryOverride: Sendable {
         public let environmentVariable: String
-        public let setting: WritableKeyPath<MewtySettingsValues, String>
+        public let setting: WritableKeyPath<MewtySettingsValues, String> & Sendable
         /// What Settings calls the directory, by itself and out of context.
         public let title: String
         public let fullTitle: String
     }
 
     public let title: String
+    /// What its program and packages are called, in lowercase.
+    public let names: [String]
+    /// What the name of a build for one platform begins with, as in `claude-darwin-arm64`.
+    public let platformBuildPrefix: String?
+    /// Parts of a path, in lowercase, that show it leads to an installation of the agent. All the
+    /// parts of one entry have to be there.
+    public let installationPaths: [[String]]
     /// Where the agent keeps its files, relative to the home directory.
     public let defaultDirectory: String
     public let directoryOverride: DirectoryOverride?
@@ -29,6 +36,14 @@ public extension AgentKind {
         case .claude:
             AgentDescriptor(
                 title: "Claude Code",
+                names: ["claude", "claude-code"],
+                platformBuildPrefix: "claude-",
+                installationPaths: [
+                    ["/claude/versions/"],
+                    ["/@anthropic-ai/claude-code/"],
+                    ["/claude-code/cli."],
+                    ["/node_modules/.bin/claude"],
+                ],
                 defaultDirectory: ".claude",
                 directoryOverride: .init(
                     environmentVariable: "CLAUDE_CONFIG_DIR",
@@ -46,6 +61,13 @@ public extension AgentKind {
         case .pi:
             AgentDescriptor(
                 title: "Pi",
+                names: ["pi", "pi-coding-agent"],
+                platformBuildPrefix: nil,
+                installationPaths: [
+                    ["/.pi/agent/"],
+                    ["/node_modules/", "/pi-coding-agent/"],
+                    ["/node_modules/.bin/pi"],
+                ],
                 defaultDirectory: ".pi/agent",
                 directoryOverride: nil,
                 sessionsSubdirectory: "sessions",
@@ -55,6 +77,13 @@ public extension AgentKind {
         case .agy:
             AgentDescriptor(
                 title: "Agy",
+                names: ["agy", "antigravity", "antigravity-cli"],
+                platformBuildPrefix: nil,
+                installationPaths: [
+                    ["/.gemini/antigravity-cli/"],
+                    ["/node_modules/", "/antigravity-cli/"],
+                    ["/node_modules/.bin/agy"],
+                ],
                 defaultDirectory: ".gemini/antigravity-cli",
                 directoryOverride: nil,
                 sessionsSubdirectory: "",

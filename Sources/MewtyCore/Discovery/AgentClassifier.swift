@@ -82,20 +82,17 @@ public enum AgentClassifier {
         "--config-file", "--cache-dir", "--env-file", "--registry",
     ]
 
-    /// Parses canonical or alias agent names.
+    private static let agents: [(kind: AgentKind, descriptor: AgentDescriptor)] =
+        AgentKind.codingAgents.compactMap { kind in kind.descriptor.map { (kind, $0) } }
+
+    private static let kindsByName: [String: AgentKind] = Dictionary(
+        uniqueKeysWithValues: agents.flatMap { agent in agent.descriptor.names.map { ($0, agent.kind) } }
+    )
+
+    /// Parses the name of an agent as settings and recipes may spell it.
     public static func parseAgentAlias(_ raw: String) -> AgentKind? {
-        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "shell":
-            return .shell
-        case "claude", "claude-code", "claude_code":
-            return .claude
-        case "pi", "pi-coding-agent", "pi_coding_agent":
-            return .pi
-        case "agy", "antigravity", "antigravity-cli", "antigravity_cli":
-            return .agy
-        default:
-            return nil
-        }
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return name == "shell" ? .shell : kindsByName[name.replacingOccurrences(of: "_", with: "-")]
     }
 
     /// Returns `true` when `name` refers to a known interactive shell (with or without leading `-`).
@@ -104,16 +101,25 @@ public enum AgentClassifier {
         return knownShells.contains(cleaned)
     }
 
-    private static let resumeFlags: Set<String> = [
-        "--resume", "-r", "--continue", "-c",
-        "--conversation", "--conversation-id",
-        "--session",
-    ]
+    /// What a flag says about the session an agent is started with.
+    private struct SessionFlag {
+        /// Goes on with an older session rather than starting a new one.
+        let resumes: Bool
+        /// May be followed by the ID of the session, also as `--flag=<id>`.
+        let takesID: Bool
+    }
 
-    private static let resumeEqualsPrefixes: [String] = [
-        "--resume=", "--continue=",
-        "--conversation=", "--conversation-id=",
-        "--session=",
+    /// The flags of all agents together: none gives another one's flag a different meaning.
+    private static let sessionFlags: [String: SessionFlag] = [
+        "--resume": SessionFlag(resumes: true, takesID: true),
+        "-r": SessionFlag(resumes: true, takesID: true),
+        "--session": SessionFlag(resumes: true, takesID: true),
+        "--conversation": SessionFlag(resumes: true, takesID: true),
+        "--conversation-id": SessionFlag(resumes: true, takesID: true),
+        "--continue": SessionFlag(resumes: true, takesID: false),
+        "-c": SessionFlag(resumes: true, takesID: false),
+        // Names the session to write, which the agent creates unless it exists.
+        "--session-id": SessionFlag(resumes: false, takesID: true),
     ]
 
     /// Agent CLI flags that consume a value argument (so e.g. `claude -p "--resume"` is not
@@ -142,21 +148,6 @@ public enum AgentClassifier {
         let inferredKind: AgentKind?
         let agentArguments: [String]
     }
-
-    /// Names the session to write, which the agent creates unless it exists.
-    private static let sessionIDFlag = "--session-id"
-
-    private static let sessionIDValueFlags: Set<String> = [
-        "--resume", "-r",
-        "--conversation", "--conversation-id",
-        sessionIDFlag, "--session",
-    ]
-
-    private static let sessionIDEqualsPrefixes: [String] = [
-        "--resume=",
-        "--conversation=", "--conversation-id=",
-        "\(sessionIDFlag)=", "--session=",
-    ]
 
     /// Parses both whether an agent invocation explicitly resumes/continues an older session
     /// and any explicit conversation/session ID in one unified pass. An ID given with `--session-id`
@@ -205,35 +196,24 @@ public enum AgentClassifier {
                 break
             }
             let lower = arg.lowercased()
-            if sessionIDValueFlags.contains(lower) {
-                isResuming = isResuming || lower != sessionIDFlag
-                if extractedID == nil,
-                   idx + 1 < agentArgs.count,
-                   let id = validSessionID(agentArgs[idx + 1])
+            if let flag = sessionFlags[lower] {
+                isResuming = isResuming || flag.resumes
+                idx += 1
+                if flag.takesID, extractedID == nil, idx < agentArgs.count,
+                   let id = validSessionID(agentArgs[idx])
                 {
                     extractedID = id
-                    idx += 2
-                    continue
+                    idx += 1
                 }
-                idx += 1
                 continue
             }
-            if resumeFlags.contains(lower) {
-                isResuming = true
-                idx += 1
-                continue
-            }
-            if let prefix = sessionIDEqualsPrefixes.first(where: { lower.hasPrefix($0) }) {
-                isResuming = isResuming || prefix != "\(sessionIDFlag)="
-                if extractedID == nil {
-                    let rawValue = String(arg.dropFirst(prefix.count))
-                    extractedID = validSessionID(rawValue)
+            if lower.hasPrefix("--"), let equals = arg.firstIndex(of: "="),
+               let flag = sessionFlags[arg[..<equals].lowercased()]
+            {
+                isResuming = isResuming || flag.resumes
+                if flag.takesID, extractedID == nil {
+                    extractedID = validSessionID(String(arg[arg.index(after: equals)...]))
                 }
-                idx += 1
-                continue
-            }
-            if resumeEqualsPrefixes.contains(where: { lower.hasPrefix($0) }) {
-                isResuming = true
                 idx += 1
                 continue
             }
@@ -723,20 +703,9 @@ public enum AgentClassifier {
     // MARK: - Token & Path Matchers
 
     private static func matchDirectBinaryName(_ name: String) -> AgentKind? {
-        switch name {
-        case "claude", "claude-code":
-            return .claude
-        case "pi", "pi-coding-agent":
-            return .pi
-        case "agy", "antigravity", "antigravity-cli":
-            return .agy
-        default:
-            // Platform-suffixed native builds (e.g. `claude-darwin-arm64`).
-            if name.hasPrefix("claude-") && isPlatformBinarySuffix(name) {
-                return .claude
-            }
-            return nil
-        }
+        if let kind = kindsByName[name] { return kind }
+        guard isPlatformBinarySuffix(name) else { return nil }
+        return agents.first { $0.descriptor.platformBuildPrefix.map(name.hasPrefix) == true }?.kind
     }
 
     private static func isPlatformBinarySuffix(_ name: String) -> Bool {
@@ -745,23 +714,9 @@ public enum AgentClassifier {
 
     private static func matchManagedPath(_ rawPath: String) -> AgentKind? {
         let lower = rawPath.lowercased()
-        if lower.contains("/claude/versions/")
-            || lower.contains("/@anthropic-ai/claude-code/")
-            || lower.contains("/claude-code/cli.")
-            || lower.contains("/node_modules/.bin/claude") {
-            return .claude
-        }
-        if lower.contains("/.pi/agent/")
-            || (lower.contains("/node_modules/") && lower.contains("/pi-coding-agent/"))
-            || lower.contains("/node_modules/.bin/pi") {
-            return .pi
-        }
-        if lower.contains("/.gemini/antigravity-cli/")
-            || (lower.contains("/node_modules/") && lower.contains("/antigravity-cli/"))
-            || lower.contains("/node_modules/.bin/agy") {
-            return .agy
-        }
-        return nil
+        return agents.first { agent in
+            agent.descriptor.installationPaths.contains { $0.allSatisfy(lower.contains) }
+        }?.kind
     }
 
     private static func matchScriptArgument(_ arg: String) -> AgentKind? {
@@ -799,29 +754,13 @@ public enum AgentClassifier {
 
         // Strip version suffix like `@anthropic-ai/claude-code@1.2.3`,
         // ensuring `@` appears after any `/` scope separator.
-        let lower = rawToken.lowercased()
-        let withoutVersion: String
-        if let atIndex = lower.lastIndex(of: "@"), atIndex > lower.startIndex {
-            let lastSlash = lower.lastIndex(of: "/")
-            if lastSlash == nil || atIndex > lastSlash! {
-                withoutVersion = String(lower[..<atIndex])
-            } else {
-                withoutVersion = lower
-            }
-        } else {
-            withoutVersion = lower
+        var package = rawToken[...]
+        if let version = package.lastIndex(of: "@"), version > package.startIndex,
+           !package[version...].contains("/")
+        {
+            package = package[..<version]
         }
-
-        if withoutVersion == "@anthropic-ai/claude-code" || withoutVersion == "claude-code" || withoutVersion == "claude" {
-            return .claude
-        }
-        if withoutVersion.hasSuffix("/pi-coding-agent") || withoutVersion == "pi-coding-agent" || withoutVersion == "pi" {
-            return .pi
-        }
-        if withoutVersion == "agy" || withoutVersion == "antigravity" || withoutVersion == "antigravity-cli" {
-            return .agy
-        }
-        return matchCommandToken(rawToken)
+        return matchCommandToken(String(package))
     }
 
     private static func normalizedBasename(_ path: String?) -> String? {

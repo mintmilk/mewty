@@ -89,17 +89,12 @@ public struct AgyLogAdapter: AgentLogAdapter {
         let agyHome = context.agentDirectory
         let brainDir = agyHome.appendingPathComponent("brain", isDirectory: true)
 
-        var excludedCanonical = Set(
-            context.excludedTranscriptPaths.map { PathUtils.canonicalPath($0) }.filter { !$0.isEmpty }
-        )
+        var filter = TranscriptFilter(context, maxAge: Self.maxTranscriptAge)
 
         // Tier 0: Exact conversation ID match (from CLI `-r <id>` / `--conversation <id>`).
         if let explicitID = Self.validatedConversationID(context.sessionID) {
             let direct = Self.transcriptURL(forConversationID: explicitID, agyHome: agyHome)
-            let canonicalDirect = PathUtils.canonicalPath(direct.path)
-            if FileManager.default.fileExists(atPath: direct.path),
-               !excludedCanonical.contains(canonicalDirect)
-            {
+            if FileManager.default.fileExists(atPath: direct.path), !filter.excludes(direct) {
                 return direct
             }
         }
@@ -109,61 +104,37 @@ public struct AgyLogAdapter: AgentLogAdapter {
         if let agentPID = context.agentPID {
             let open = openPaths(agentPID)
             let ownTranscripts = Self.transcripts(ofConversationsIn: open.own, brainDir: brainDir)
-                .filter { !excludedCanonical.contains($0.path) && Self.isMainTranscript($0) }
+                .filter { !filter.excludes($0) && Self.isMainTranscript($0) }
             if let latest = ownTranscripts.max(by: { Self.modificationDate($0) < Self.modificationDate($1) }) {
                 return latest
             }
-            excludedCanonical.formUnion(
-                Self.transcripts(ofConversationsIn: open.others, brainDir: brainDir).map(\.path)
-            )
+            filter.exclude(Self.transcripts(ofConversationsIn: open.others, brainDir: brainDir))
         }
 
-        let canonicalCwd = AdapterJSON.canonicalPath(context.workingDirectory)
-        let normalizedCwd = AdapterJSON.normalizePath(context.workingDirectory)
-        let candidateCWDs = (canonicalCwd.isEmpty || canonicalCwd == normalizedCwd)
-            ? [normalizedCwd]
-            : [canonicalCwd, normalizedCwd]
-        let candidateCWDSet = Set(candidateCWDs.filter { !$0.isEmpty })
-
-        let ignoreMaxAge = context.isResuming || (context.sessionID?.isEmpty == false)
-        let defaultCutoff = ignoreMaxAge ? Date.distantPast : Date().addingTimeInterval(-60 * 60 * 24 * 3)
-        let effectiveCutoff: Date
-        if let minModDate = context.minimumModificationDate {
-            effectiveCutoff = max(defaultCutoff, minModDate)
-        } else {
-            effectiveCutoff = defaultCutoff
-        }
-        let minCreationDate = context.minimumCreationDate
+        let workingDirectories = PathUtils.spellings(of: context.workingDirectory)
+        guard !workingDirectories.isEmpty else { return nil }
 
         // Tier 2: Tail `~/.gemini/antigravity-cli/history.jsonl` (written immediately on every
         // submitted prompt with exact `workspace` + `conversationId`, even when the transcript
         // itself never mentions the workspace path in its text).
-        if !candidateCWDSet.isEmpty,
-           let fromHistory = Self.discoverFromHistoryJSONL(
-               historyURL: agyHome.appendingPathComponent("history.jsonl"),
-               agyHome: agyHome,
-               candidateCWDSet: candidateCWDSet,
-               effectiveCutoff: effectiveCutoff,
-               minCreationDate: minCreationDate,
-               excludedCanonical: excludedCanonical
-           )
-        {
+        if let fromHistory = Self.discoverFromHistoryJSONL(
+            historyURL: agyHome.appendingPathComponent("history.jsonl"),
+            agyHome: agyHome,
+            workingDirectories: workingDirectories,
+            filter: filter
+        ) {
             return fromHistory
         }
 
         // Tier 3: Read-only query against `~/.gemini/antigravity-cli/conversation_summaries.db`
         // (covers resumed or newly created conversations with authoritative `workspace_uris`
         // and top-level `parent_conversation_id` / `non_top_level` columns).
-        if !candidateCWDSet.isEmpty,
-           let fromSummaries = Self.discoverFromConversationSummariesDB(
-               dbURL: agyHome.appendingPathComponent("conversation_summaries.db"),
-               agyHome: agyHome,
-               candidateCWDSet: candidateCWDSet,
-               effectiveCutoff: effectiveCutoff,
-               minCreationDate: minCreationDate,
-               excludedCanonical: excludedCanonical
-           )
-        {
+        if let fromSummaries = Self.discoverFromConversationSummariesDB(
+            dbURL: agyHome.appendingPathComponent("conversation_summaries.db"),
+            agyHome: agyHome,
+            workingDirectories: workingDirectories,
+            filter: filter
+        ) {
             return fromSummaries
         }
 
@@ -180,18 +151,12 @@ public struct AgyLogAdapter: AgentLogAdapter {
 
         let candidates: [(url: URL, date: Date)] = entries.compactMap { dirURL in
             let transcript = dirURL.appendingPathComponent(".system_generated/logs/transcript.jsonl")
-            guard let modified = Self.eligibleTranscriptModificationDate(
-                at: transcript,
-                effectiveCutoff: effectiveCutoff,
-                minCreationDate: minCreationDate,
-                excludedCanonical: excludedCanonical
-            ) else { return nil }
-            return (transcript, modified)
+            return filter.modificationDate(of: transcript).map { (transcript, $0) }
         }
         .sorted { $0.date > $1.date }
 
         for candidate in candidates.prefix(20) {
-            if Self.isEligibleMainTranscript(candidate.url, workingDirectories: candidateCWDs) {
+            if Self.isEligibleMainTranscript(candidate.url, workingDirectories: workingDirectories) {
                 return candidate.url
             }
         }
@@ -351,15 +316,14 @@ public struct AgyLogAdapter: AgentLogAdapter {
 
     // MARK: - Authoritative Agy Discovery Helpers
 
+    private static let maxTranscriptAge: TimeInterval = 60 * 60 * 24 * 3
     private static let historyTailReadBytes = 128 * 1024
 
     private static func discoverFromHistoryJSONL(
         historyURL: URL,
         agyHome: URL,
-        candidateCWDSet: Set<String>,
-        effectiveCutoff: Date,
-        minCreationDate: Date?,
-        excludedCanonical: Set<String>
+        workingDirectories: [String],
+        filter: TranscriptFilter
     ) -> URL? {
         guard let tailText = readFileTailUTF8(at: historyURL, maxBytes: historyTailReadBytes),
               !tailText.isEmpty
@@ -377,21 +341,16 @@ public struct AgyLogAdapter: AgentLogAdapter {
             // `history.jsonl` is chronologically ordered; once timestamps fall before our cutoff
             // (with a small 5s clock skew buffer) we can stop scanning older entries.
             if let entryDate = AdapterJSON.parseTimestamp(obj["timestamp"]),
-               entryDate < effectiveCutoff.addingTimeInterval(-5.0)
+               entryDate < filter.oldestModification.addingTimeInterval(-5.0)
             {
                 break
             }
 
-            guard matchesWorkspacePath(workspace, against: candidateCWDSet) else { continue }
+            guard matchesWorkspacePath(workspace, against: workingDirectories) else { continue }
             guard checkedConversationIDs.insert(cid).inserted else { continue }
 
             let transcriptURL = transcriptURL(forConversationID: cid, agyHome: agyHome)
-            if isEligibleMainTranscriptMetadata(
-                at: transcriptURL,
-                effectiveCutoff: effectiveCutoff,
-                minCreationDate: minCreationDate,
-                excludedCanonical: excludedCanonical
-            ) {
+            if filter.modificationDate(of: transcriptURL) != nil, isMainTranscript(transcriptURL) {
                 return transcriptURL
             }
         }
@@ -401,10 +360,8 @@ public struct AgyLogAdapter: AgentLogAdapter {
     private static func discoverFromConversationSummariesDB(
         dbURL: URL,
         agyHome: URL,
-        candidateCWDSet: Set<String>,
-        effectiveCutoff: Date,
-        minCreationDate: Date?,
-        excludedCanonical: Set<String>
+        workingDirectories: [String],
+        filter: TranscriptFilter
     ) -> URL? {
         let query = """
         SELECT conversation_id, workspace_uris
@@ -420,19 +377,14 @@ public struct AgyLogAdapter: AgentLogAdapter {
                     guard let rawCID = SQLiteReadOnly.columnString(stmt, index: 0),
                           let cid = validatedConversationID(rawCID),
                           let urisRaw = SQLiteReadOnly.columnString(stmt, index: 1),
-                          workspaceURIsMatch(urisRaw, against: candidateCWDSet)
+                          workspaceURIsMatch(urisRaw, against: workingDirectories)
                     else { continue }
 
                     let transcriptURL = transcriptURL(forConversationID: cid, agyHome: agyHome)
                     // Tier 2 already filters top-level main conversations via SQLite schema
                     // (`parent_conversation_id = '' AND non_top_level = 0`), so verify file
                     // eligibility directly without fragile transcript text heuristics.
-                    if eligibleTranscriptModificationDate(
-                        at: transcriptURL,
-                        effectiveCutoff: effectiveCutoff,
-                        minCreationDate: minCreationDate,
-                        excludedCanonical: excludedCanonical
-                    ) != nil {
+                    if filter.modificationDate(of: transcriptURL) != nil {
                         return transcriptURL
                     }
                 }
@@ -441,62 +393,11 @@ public struct AgyLogAdapter: AgentLogAdapter {
         }
     }
 
-    private static func eligibleTranscriptModificationDate(
-        at url: URL,
-        effectiveCutoff: Date,
-        minCreationDate: Date?,
-        excludedCanonical: Set<String>
-    ) -> Date? {
-        if !excludedCanonical.isEmpty {
-            let canonical = PathUtils.canonicalPath(url.path)
-            if excludedCanonical.contains(canonical) {
-                return nil
-            }
-        }
-        guard let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey, .isRegularFileKey]),
-              vals.isRegularFile == true,
-              let modified = vals.contentModificationDate,
-              modified >= effectiveCutoff
-        else { return nil }
-        if let minCreationDate,
-           let created = vals.creationDate,
-           created < minCreationDate
-        {
-            return nil
-        }
-        return modified
+    private static func matchesWorkspacePath(_ workspace: String, against workingDirectories: [String]) -> Bool {
+        PathUtils.spellings(of: workspace).contains(where: workingDirectories.contains)
     }
 
-    private static func isEligibleMainTranscriptMetadata(
-        at url: URL,
-        effectiveCutoff: Date,
-        minCreationDate: Date?,
-        excludedCanonical: Set<String>
-    ) -> Bool {
-        guard eligibleTranscriptModificationDate(
-            at: url,
-            effectiveCutoff: effectiveCutoff,
-            minCreationDate: minCreationDate,
-            excludedCanonical: excludedCanonical
-        ) != nil else {
-            return false
-        }
-        return isMainTranscript(url)
-    }
-
-    private static func matchesWorkspacePath(_ rawWorkspace: String, against candidateCWDSet: Set<String>) -> Bool {
-        let normalized = AdapterJSON.normalizePath(rawWorkspace)
-        if !normalized.isEmpty, candidateCWDSet.contains(normalized) {
-            return true
-        }
-        let canonical = AdapterJSON.canonicalPath(rawWorkspace)
-        if !canonical.isEmpty, candidateCWDSet.contains(canonical) {
-            return true
-        }
-        return false
-    }
-
-    private static func workspaceURIsMatch(_ rawJSON: String, against candidateCWDSet: Set<String>) -> Bool {
+    private static func workspaceURIsMatch(_ rawJSON: String, against workingDirectories: [String]) -> Bool {
         guard let data = rawJSON.data(using: .utf8),
               let uris = try? JSONSerialization.jsonObject(with: data) as? [String]
         else { return false }
@@ -508,7 +409,7 @@ public struct AgyLogAdapter: AgentLogAdapter {
             } else {
                 path = rawURI
             }
-            if matchesWorkspacePath(path, against: candidateCWDSet) {
+            if matchesWorkspacePath(path, against: workingDirectories) {
                 return true
             }
         }
@@ -589,9 +490,7 @@ public struct AgyLogAdapter: AgentLogAdapter {
         if isLikelySubagentTranscript(prefixText: prefixText) {
             return false
         }
-        return workingDirectories.contains { cwd in
-            !cwd.isEmpty && containsWorkspacePath(cwd, in: prefixText)
-        }
+        return workingDirectories.contains { containsWorkspacePath($0, in: prefixText) }
     }
 
     private static func isLikelySubagentTranscript(prefixText: String) -> Bool {

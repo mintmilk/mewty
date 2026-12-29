@@ -77,6 +77,13 @@ public enum PathUtils {
         return String(cString: cStr)
     }
 
+    /// A directory with its links resolved and as given, as programs write down either.
+    public static func spellings(of path: String) -> [String] {
+        let given = normalize(path)
+        let canonical = canonicalPath(path)
+        return (canonical == given ? [given] : [canonical, given]).filter { !$0.isEmpty }
+    }
+
     /// Safely abbreviates a leading home directory prefix into `~` without corrupting
     /// overlapping usernames (e.g. `/Users/lin` vs `/Users/linyi`) or non-prefix matches.
     public static func abbreviateHome(

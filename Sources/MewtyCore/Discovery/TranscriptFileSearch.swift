@@ -7,99 +7,103 @@ enum TranscriptFileSearch {
     /// - Parameter projectDirectory: Where the agent keeps the logs of a working directory.
     static func find(for context: TranscriptDiscoveryContext, in projectDirectory: (String) -> URL) -> URL? {
         let sessionID = context.sessionID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let oldest = max(
-            context.isResuming ? .distantPast : Date().addingTimeInterval(-maxAge),
-            context.minimumModificationDate ?? .distantPast
-        )
-        let excluded = Set(context.excludedTranscriptPaths.map { PathUtils.canonicalPath($0) }.filter { !$0.isEmpty })
+        let filter = TranscriptFilter(context, maxAge: maxAge)
 
-        for workingDirectory in spellings(of: context.workingDirectory) {
+        // The agent may have named the project after either spelling.
+        for workingDirectory in PathUtils.spellings(of: context.workingDirectory) {
             let directory = projectDirectory(workingDirectory)
-            if !sessionID.isEmpty, let exact = transcript(of: sessionID, in: directory, excluding: excluded) {
+            if !sessionID.isEmpty, let exact = transcript(of: sessionID, in: directory, filter: filter) {
                 return exact
             }
             // The agent was told which session to write and has not begun it, so no other log is its own.
             if !sessionID.isEmpty, !context.isResuming { continue }
-            if let newest = newestTranscript(
-                in: directory,
-                modifiedSince: oldest,
-                createdSince: context.minimumCreationDate,
-                excluding: excluded
-            ) {
-                return newest
+            let newest = logs(in: directory)
+                .compactMap { url in filter.modificationDate(of: url).map { (url: url, modified: $0) } }
+                .max { $0.modified < $1.modified }
+            if let newest {
+                return newest.url
             }
         }
         return nil
     }
 
-    /// The agent may have named the project after the path as given or with its links resolved.
-    private static func spellings(of workingDirectory: String) -> [String] {
-        let normalized = PathUtils.normalize(workingDirectory)
-        let canonical = PathUtils.canonicalPath(workingDirectory)
-        if canonical.isEmpty || canonical == normalized {
-            return normalized.isEmpty ? [] : [normalized]
-        }
-        return [canonical, normalized]
-    }
-
-    private static func transcript(of sessionID: String, in directory: URL, excluding excluded: Set<String>) -> URL? {
+    private static func transcript(of sessionID: String, in directory: URL, filter: TranscriptFilter) -> URL? {
         guard !sessionID.contains("/"), !sessionID.contains("..") else { return nil }
 
         let direct = directory.appendingPathComponent("\(sessionID).jsonl")
         var isDirectory: ObjCBool = false
         if FileManager.default.fileExists(atPath: direct.path, isDirectory: &isDirectory),
-           !isDirectory.boolValue, !isExcluded(direct, by: excluded)
+           !isDirectory.boolValue, !filter.excludes(direct)
         {
             return direct
         }
 
-        return candidates(in: directory, excluding: excluded).filter { file in
-            let name = file.url.deletingPathExtension().lastPathComponent
-            return name == sessionID
+        return logs(in: directory).filter { url in
+            let name = url.deletingPathExtension().lastPathComponent
+            let isNamedAfterSession = name == sessionID
                 || name.hasSuffix("-\(sessionID)")
                 || name.hasSuffix("_\(sessionID)")
                 || name.contains("-\(sessionID)-")
                 || name.contains("_\(sessionID)_")
-        }.max { ($0.modified ?? .distantPast) < ($1.modified ?? .distantPast) }?.url
+            return isNamedAfterSession && TranscriptFilter.dates(of: url) != nil && !filter.excludes(url)
+        }.max { modified($0) < modified($1) }
     }
 
-    private static func newestTranscript(
-        in directory: URL,
-        modifiedSince oldest: Date,
-        createdSince oldestCreation: Date?,
-        excluding excluded: Set<String>
-    ) -> URL? {
-        candidates(in: directory, excluding: excluded).filter { file in
-            guard let modified = file.modified, modified >= oldest else { return false }
-            guard let oldestCreation, let created = file.created else { return true }
-            return created >= oldestCreation
-        }.max { ($0.modified ?? .distantPast) < ($1.modified ?? .distantPast) }?.url
+    private static func modified(_ url: URL) -> Date {
+        TranscriptFilter.dates(of: url)?.modified ?? .distantPast
     }
 
-    private struct Candidate {
-        let url: URL
-        let modified: Date?
-        let created: Date?
-    }
-
-    private static func candidates(in directory: URL, excluding excluded: Set<String>) -> [Candidate] {
-        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .creationDateKey, .isRegularFileKey]
+    private static func logs(in directory: URL) -> [URL] {
         let files = try? FileManager.default.contentsOfDirectory(
             at: directory,
-            includingPropertiesForKeys: Array(keys),
+            includingPropertiesForKeys: Array(TranscriptFilter.resourceKeys),
             options: [.skipsHiddenFiles]
         )
-        return (files ?? []).compactMap { url in
-            // Claude Code used to keep the logs of subagents here too.
-            guard url.pathExtension == "jsonl", !url.lastPathComponent.hasPrefix("agent-"),
-                  !isExcluded(url, by: excluded),
-                  let values = try? url.resourceValues(forKeys: keys), values.isRegularFile == true
-            else { return nil }
-            return Candidate(url: url, modified: values.contentModificationDate, created: values.creationDate)
-        }
+        // Claude Code used to keep the logs of subagents here too.
+        return (files ?? []).filter { $0.pathExtension == "jsonl" && !$0.lastPathComponent.hasPrefix("agent-") }
+    }
+}
+
+/// Which logs may be the one that is searched for, going by their age and by who else has them.
+struct TranscriptFilter {
+    static let resourceKeys: Set<URLResourceKey> = [.contentModificationDateKey, .creationDateKey, .isRegularFileKey]
+
+    let oldestModification: Date
+    private let oldestCreation: Date?
+    private var excluded: Set<String>
+
+    /// - Parameter maxAge: How long ago a log may have been written, unless an older session is resumed.
+    init(_ context: TranscriptDiscoveryContext, maxAge: TimeInterval) {
+        oldestModification = max(
+            context.isResuming ? .distantPast : Date().addingTimeInterval(-maxAge),
+            context.minimumModificationDate ?? .distantPast
+        )
+        oldestCreation = context.minimumCreationDate
+        excluded = Set(context.excludedTranscriptPaths.map { PathUtils.canonicalPath($0) }.filter { !$0.isEmpty })
     }
 
-    private static func isExcluded(_ url: URL, by excluded: Set<String>) -> Bool {
+    mutating func exclude(_ logs: some Sequence<URL>) {
+        excluded.formUnion(logs.map { PathUtils.canonicalPath($0.path) })
+    }
+
+    func excludes(_ url: URL) -> Bool {
         !excluded.isEmpty && excluded.contains(PathUtils.canonicalPath(url.path))
+    }
+
+    /// When a log was last written, or `nil` if it cannot be the one.
+    func modificationDate(of url: URL) -> Date? {
+        guard !excludes(url), let dates = Self.dates(of: url),
+              let modified = dates.modified, modified >= oldestModification
+        else { return nil }
+        if let oldestCreation, let created = dates.created, created < oldestCreation {
+            return nil
+        }
+        return modified
+    }
+
+    /// Returns `nil` for anything but a file.
+    static func dates(of url: URL) -> (modified: Date?, created: Date?)? {
+        guard let values = try? url.resourceValues(forKeys: resourceKeys), values.isRegularFile == true else { return nil }
+        return (values.contentModificationDate, values.creationDate)
     }
 }
