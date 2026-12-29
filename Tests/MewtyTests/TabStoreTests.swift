@@ -239,10 +239,10 @@ struct TabStoreTests {
         claude.status = .waitingInput
         #expect(MainWindowController.closeConfirmationMessage(for: [claude]).contains("waiting for your input"))
 
-        let codex = store.createTab(profile: .agent(.codex, workingDirectory: "/repo-b")) as! StubSession
-        let multiMsg = MainWindowController.closeConfirmationMessage(for: [claude, codex])
+        let pi = store.createTab(profile: .agent(.pi, workingDirectory: "/repo-b")) as! StubSession
+        let multiMsg = MainWindowController.closeConfirmationMessage(for: [claude, pi])
         #expect(multiMsg.contains("2 tabs"))
         #expect(multiMsg.contains("repo-a · claude"))
-        #expect(multiMsg.contains("repo-b · codex"))
+        #expect(multiMsg.contains("repo-b · pi"))
     }
 }

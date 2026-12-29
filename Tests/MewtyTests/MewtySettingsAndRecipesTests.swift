@@ -61,6 +61,22 @@ struct MewtySettingsAndRecipesTests {
         #expect(reloaded.values == expectedDefaults)
     }
 
+    @Test("Settings and recipes that name an agent Mewty no longer knows still load")
+    @MainActor
+    func unknownAgent() throws {
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("mewty-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        try #"{"settingsSchemaVersion":2,"defaultAgent":"gone","goneHomeDir":"/gone","claudeConfigDir":"/kept"}"#
+            .write(to: fileURL, atomically: true, encoding: .utf8)
+        let values = MewtySettings(configFileURL: fileURL).values
+        #expect(values.resolvedDefaultAgent == .claude)
+        #expect(values.claudeConfigDir == "/kept")
+
+        let tab = try JSONDecoder().decode(RecipeTabItem.self, from: Data(#"{"workingDirectory":"/tmp","agentKind":"gone"}"#.utf8))
+        #expect(tab.resolvedAgentKind == .shell)
+        #expect(tab.makeLaunchProfile().command == nil)
+    }
+
     @Test("RecipeStore saves/reloads/deletes workspace recipes with owner-only permissions")
     @MainActor
     func recipesPersistence() throws {

@@ -21,10 +21,10 @@ ln -sf "$PWD/build/Mewty.app/Contents/Resources/mew" "$HOME/.local/bin/mew"
 | --- | --- | --- |
 | 编译工具链 | Apple Swift 6.2 + CommandLineTools（无 `Xcode.app` / `zig`） | 纯 SwiftPM (`Package.swift`) + `scripts/bundle-app.sh` 组装并 Ad-hoc 签名 `build/Mewty.app` |
 | UI 栈 | 纯原生 AppKit，极简纯色视觉 | 主窗口、左侧标签栏、可选右侧 Details 面板、Settings 窗口、`⌘⇧P` 命令面板全 AppKit，无毛玻璃/浮动卡片/WebView 冗余层 |
-| Agent 观测原则 | **严格只读、零侵入** | 绝不安装 Hook、不启 Unix Socket、不写 `~/.claude` / `~/.codex` / `~/.pi` / `~/.gemini`，不注入 `MEWTY_*` 环境变量；启动时主动清理继承自外部终端（如 `OTTY_*`、`CW_TERM`）的污染变量 |
+| Agent 观测原则 | **严格只读、零侵入** | 绝不安装 Hook、不启 Unix Socket、不写 `~/.claude` / `~/.pi` / `~/.gemini`，不注入 `MEWTY_*` 环境变量；启动时主动清理继承自外部终端（如 `OTTY_*`、`CW_TERM`）的污染变量 |
 | 权限模式 | 非沙盒（Sandbox Off） | `.exec` 真实登录 Shell / Agent PTY + Darwin `libproc` 进程树/CWD 查询 + 只读 `kqueue` 日志 tail |
 | 性能红线 | 常驻内存 `< 60MB`，空闲 CPU `≈ 0%` | 全局单 `TerminalController`；隐藏 Tab 停止 `DisplayLink`；事件驱动（OSC / `kqueue` / 按需 `libproc`），禁止 `ps` 与高频轮询 |
-| 目标 Agent | `claude`、`codex`、`pi`、`agy` | 支持普通 Shell 与直启 Agent Tab；统一状态机 + 可插拔只读 JSONL / SQLite 适配器 |
+| 目标 Agent | `claude`、`pi`、`agy` | 支持普通 Shell 与直启 Agent Tab；统一状态机 + 可插拔只读 JSONL / SQLite 适配器 |
 
 ---
 
@@ -77,7 +77,8 @@ mewty/
 │       ├── Settings/                   # MewtySettings, MewtySettings+AppKit, RecipeStore,
 │       │                               # AgentIntegrationSnapshot
 │       ├── Subagents/                  # AgentLogFollower, SubagentTracker, SubagentState,
-│       │                               # Adapters/{AgentLog,Claude,Codex,Pi,Agy}LogAdapter
+│       │                               # Adapters/{AgentLog,Claude,Pi,Agy}LogAdapter,
+│       │                               # Adapters/ClaudeProcessRecords
 │       ├── Support/                    # PathUtils, DateParsing, KeyCode, POSIXFileReader,
 │       │                               # SQLiteReadOnly, StringSanitizers
 │       ├── Tabs/                       # TabModels, TabStore, TerminalSession, TerminalSessionPresenter,
@@ -90,7 +91,7 @@ mewty/
 │                                       # SubagentRowView, TerminalStageView, DetailsPanelView, QuickSwitcherPanel,
 │                                       # ChromeDisplayPreferences, Details/, DesignSystem/, Settings/, Themes/
 └── Tests/
-    └── MewtyTests/                     # 23 个 Swift Testing 测试套件；共用替身在 TestSupport.swift
+    └── MewtyTests/                     # 24 个 Swift Testing 测试套件；共用替身在 TestSupport.swift
 ```
 
 ---
@@ -156,10 +157,11 @@ flowchart LR
      - `AgentLogFollower` 跟踪一个会话的全部日志文件：主会话 `.jsonl` 每行只解析一次，同时得到提示词、会话状态、标题与 Subagent 记录；Subagent 的日志按上限 (`maxSubagentLogs`) 跟踪，每批记录处理完后再决定开关哪些文件：优先跟踪仍在运行的，已结束的保持打开，直到名额要让给别人，这样被唤起时能立即看到；
      - 开始跟踪一个已有会话时，Subagent 的日志若在它结束之后又写过，就读一遍，看它是否正在新的一轮；若最后一次写入早于当前 Agent 进程启动，运行它的进程已经不在，直接算作结束；
      - Claude 的 `<task-notification>` 以入队时间为准，出队和送达时的重复记录不算又一次结束；后台命令也发这种通知，但没有 Subagent 日志，因此不列入；
+     - Claude 在 `~/.claude/sessions/<pid>.json` 里写明每个进程当前是哪个会话，以此认定日志：同一目录里同时开几个也不会认错，`/clear`、`/resume` 换了会话就改为跟踪新的那个，还没有日志时宁可等待也不猜。读不到这份记录（旧版本，或还停在信任目录的提示上）时才按工作目录与时间判断，并排除其他 Claude 进程正在用的日志；
      - 同一目录里同时开着几个 Agy 时，以进程自己打开着的会话目录 (`brain/<id>`) 认定日志，并排除别的 Agy 进程打开着的会话；认不出时才按工作目录与时间判断；
      - Agy 的 Subagent 由 `[Message]` 开始新的一轮：主会话的 `Message sent to` 或它自己日志里收到的消息都算；它发回的消息以发送时间为准，因为主 Agent 忙时会晚些才收到；
      - `SubagentTracker` 不读文件，只把这些记录合并成每个 Subagent 一个节点，并管理侧栏的展开与自动折叠。每个节点记住上次结束的时间，不晚于它的记录属于已结束的那一轮，既不能重新打开该 Subagent，也不能结束之后被唤起的新一轮；
-     - `AgyLogAdapter` / `CodexLogAdapter` 复用 `SQLiteReadOnly`（`SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX`）和 `kqueue` 实时读取会话标题；
+     - `AgyLogAdapter` 使用 `SQLiteReadOnly`（`SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX`）和 `kqueue` 实时读取会话标题；
   4. **屏幕推断**（可见屏幕底部 6 行、响铃、用户提交）：没有日志时独立判断；有日志时只在回合内区分 `.running` 与 `.waitingInput`，因为审批弹窗不会写进日志。
      - 屏幕不能结束日志认为仍在进行的回合，也不能重新打开日志认为已结束的回合；用户提交或按 Esc / Ctrl+C 后，日志的旧结论作废，直到它再次更新。
      - 日志漏记结束时，屏幕连续 30 秒看起来空闲且日志没有新状态，才判定回合结束（`ScreenIdleConfirmation`）。
@@ -169,7 +171,7 @@ flowchart LR
 - **Subagent 状态 (`SubagentState`)**：运行中、等待输入、完成、失败（未读 / 已读）是同一个枚举的取值；日志记录用 `SubagentChange` 描述发生了什么，只有“开始”和“等待输入”能重开已结束的节点，迟到的进度记录不能。
 - **一次 Agent 运行 (`AgentRun`)**：`TerminalSession` 把 PID、启动时间、会话 ID、日志路径、日志查找节奏与已发通知集中放在一个值里；Agent 退出或被另一个进程替换时整体换新，上一个 Agent 的状态不会带到下一个。跨运行的状态（如已停用的日志路径、终端标题）仍由 `TerminalSession` 与状态机持有。
 - **Agent 之间的差异**：名称、配置目录、环境变量与标题前缀集中在 `AgentDescriptor`；日志格式、日志存放方式与提示词提取由各自的 `LogAdapter` 负责，共用的查找与文本处理在 `TranscriptFileSearch` 和 `PromptRecord`。
-- **配置目录**：找日志时以正在运行的 Agent 进程自己的环境变量（`CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `HOME`，经 `KERN_PROCARGS2` 只读获取）为准，因此只写在 `.zshrc` 里的设置也有效；读不到时才依次使用 Mewty 设置、Mewty 自己的环境变量和默认目录。
+- **配置目录**：找日志时以正在运行的 Agent 进程自己的环境变量（`CLAUDE_CONFIG_DIR` / `HOME`，经 `KERN_PROCARGS2` 只读获取）为准，因此只写在 `.zshrc` 里的设置也有效；读不到时才依次使用 Mewty 设置、Mewty 自己的环境变量和默认目录。
 - **前台探测 (`ForegroundProbe`)**：一次后台只读检查，得到前台进程、工作目录、项目信息与日志路径；`RetrySchedule` 决定何时重试，`TerminalSession` 只负责应用结果。回合开始时若还没找到日志，30 秒内再找几次，因为命令行自带提示词的 Agent（如 `agy -i`）开工后才创建日志。
 
 ### 4.2 主题系统（纯色极简）

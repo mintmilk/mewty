@@ -30,8 +30,8 @@ public struct ProcessDescriptor: Equatable, Sendable {
     }
 }
 
-/// Pure, syscall-free classifier identifying supported Coding Agents (`claude`, `codex`,
-/// `pi`, `agy`) from process metadata and deriving concise project labels for the tab rail.
+/// Pure, syscall-free classifier identifying supported Coding Agents (`claude`, `pi`,
+/// `agy`) from process metadata and deriving concise project labels for the tab rail.
 public enum AgentClassifier {
     /// Canonical interactive shell binary names (without leading login `-`).
     public static let knownShells: Set<String> = [
@@ -89,8 +89,6 @@ public enum AgentClassifier {
             return .shell
         case "claude", "claude-code", "claude_code":
             return .claude
-        case "codex", "codex-cli", "codex_cli":
-            return .codex
         case "pi", "pi-coding-agent", "pi_coding_agent":
             return .pi
         case "agy", "antigravity", "antigravity-cli", "antigravity_cli":
@@ -110,26 +108,23 @@ public enum AgentClassifier {
         "--resume", "-r", "--continue", "-c",
         "--conversation", "--conversation-id",
         "--session-id", "--session",
-        "--thread-id", "--thread",
     ]
 
     private static let resumeEqualsPrefixes: [String] = [
         "--resume=", "--continue=",
         "--conversation=", "--conversation-id=",
         "--session-id=", "--session=",
-        "--thread-id=", "--thread=",
     ]
 
-    /// Agent CLI flags that consume a value argument (so e.g. `claude -p "resume"` or
-    /// `claude --agent resume` is not misclassified as the `resume` subcommand).
+    /// Agent CLI flags that consume a value argument (so e.g. `claude -p "--resume"` is not
+    /// taken to resume a session).
     private static let nonResumeFlagsTakingValue: Set<String> = [
         "-p", "--print", "--prompt", "-m", "--model",
-        "--profile", "--cwd", "-C", "--workdir", "--dir",
+        "--cwd", "--workdir", "--dir",
         "--output-format", "--input-format", "--permission-mode",
         "--max-turns", "--system-prompt", "--append-system-prompt",
-        "--agent", "--agents", "-s", "--sandbox",
-        "-a", "--ask-for-approval", "--mcp-config", "--add-dir",
-        "--config", "--provider", "--tools", "--allowedtools", "--disallowedtools",
+        "--agent", "--agents", "--mcp-config", "--add-dir",
+        "--provider", "--tools", "--allowedtools", "--disallowedtools",
     ]
 
     /// Result of parsing a coding agent invocation's resume/continue flags in a single pass.
@@ -152,33 +147,26 @@ public enum AgentClassifier {
         "--resume", "-r",
         "--conversation", "--conversation-id",
         "--session-id", "--session",
-        "--thread-id", "--thread",
     ]
 
     private static let resumeIDEqualsPrefixes: [String] = [
         "--resume=",
         "--conversation=", "--conversation-id=",
         "--session-id=", "--session=",
-        "--thread-id=", "--thread=",
     ]
 
     /// Parses both whether an agent invocation explicitly resumes/continues an older session
-    /// and any explicit conversation/session/thread ID in one unified pass.
+    /// and any explicit conversation/session ID in one unified pass.
     /// Properly unwraps login shells (`-zsh -c "..."`), `sh -c "..."`, `env`, package runners,
-    /// and script runtimes, and treats `-c` as `--config` for Codex.
-    public static func parseResumeInfo(
-        arguments: [String],
-        agentKind: AgentKind? = nil
-    ) -> ResumeInvocationInfo {
+    /// and script runtimes.
+    public static func parseResumeInfo(arguments: [String]) -> ResumeInvocationInfo {
         guard !arguments.isEmpty else {
             return ResumeInvocationInfo(isResuming: false, sessionID: nil)
         }
 
-        let effectiveKind: AgentKind?
         let agentArgs: [String]
         let first = arguments[0]
-        if (!isKnownShell(first) && first.hasPrefix("-")) || first.lowercased() == "resume" {
-            effectiveKind = agentKind
+        if !isKnownShell(first), first.hasPrefix("-") {
             agentArgs = arguments
         } else if let base = normalizedBasename(first),
                   let unwrapped = unwrapLauncher(
@@ -187,10 +175,8 @@ public enum AgentClassifier {
                       depth: 0
                   )
         {
-            effectiveKind = agentKind ?? unwrapped.inferredKind
             agentArgs = unwrapped.agentArguments
         } else {
-            effectiveKind = agentKind ?? matchCommandToken(first)
             agentArgs = Array(arguments.dropFirst())
         }
 
@@ -208,7 +194,6 @@ public enum AgentClassifier {
         var isResuming = false
         var extractedID: String?
         var idx = 0
-        var sawPositional = false
 
         while idx < agentArgs.count {
             let arg = agentArgs[idx]
@@ -216,11 +201,6 @@ public enum AgentClassifier {
                 break
             }
             let lower = arg.lowercased()
-            // In Codex CLI, `-c <key=val>` is `--config`, not `--continue`.
-            if lower == "-c", effectiveKind == .codex {
-                idx += 2
-                continue
-            }
             if resumeIDValueFlags.contains(lower) {
                 isResuming = true
                 if extractedID == nil,
@@ -257,45 +237,21 @@ public enum AgentClassifier {
                 idx += 2
                 continue
             }
-            if arg.hasPrefix("-") {
-                idx += 1
-                continue
-            }
-            if !sawPositional {
-                sawPositional = true
-                if lower == "resume" {
-                    isResuming = true
-                    if extractedID == nil,
-                       idx + 1 < agentArgs.count,
-                       let id = validSessionID(agentArgs[idx + 1])
-                    {
-                        extractedID = id
-                        idx += 2
-                        continue
-                    }
-                }
-            }
             idx += 1
         }
         return ResumeInvocationInfo(isResuming: isResuming, sessionID: extractedID)
     }
 
     /// Returns `true` if a coding agent's CLI `arguments` explicitly resume or continue an older
-    /// session (`--resume`, `-r`, `--continue`, `-c`, `resume`, `--conversation`, `--session-id`).
-    public static func isResumingSession(
-        arguments: [String],
-        agentKind: AgentKind? = nil
-    ) -> Bool {
-        parseResumeInfo(arguments: arguments, agentKind: agentKind).isResuming
+    /// session (`--resume`, `-r`, `--continue`, `-c`, `--conversation`, `--session-id`).
+    public static func isResumingSession(arguments: [String]) -> Bool {
+        parseResumeInfo(arguments: arguments).isResuming
     }
 
-    /// Extracts an explicitly resumed conversation/session/thread ID from agent CLI arguments
-    /// (e.g. `agy -r <cid>`, `agy --conversation=<cid>`, `claude --resume <sid>`, `codex resume <tid>`).
-    public static func resumedSessionID(
-        arguments: [String],
-        agentKind: AgentKind? = nil
-    ) -> String? {
-        parseResumeInfo(arguments: arguments, agentKind: agentKind).sessionID
+    /// Extracts an explicitly resumed conversation/session ID from agent CLI arguments
+    /// (e.g. `agy -r <cid>`, `agy --conversation=<cid>`, `claude --resume <sid>`).
+    public static func resumedSessionID(arguments: [String]) -> String? {
+        parseResumeInfo(arguments: arguments).sessionID
     }
 
     /// Returns `true` if the executable/comm refers to Mewty's own binary.
@@ -766,17 +722,12 @@ public enum AgentClassifier {
         switch name {
         case "claude", "claude-code":
             return .claude
-        case "codex", "codex-cli":
-            return .codex
         case "pi", "pi-coding-agent":
             return .pi
         case "agy", "antigravity", "antigravity-cli":
             return .agy
         default:
-            // Platform-suffixed native builds (e.g. `codex-aarch64-apple-darwin`, `claude-darwin-arm64`).
-            if name.hasPrefix("codex-") && isPlatformBinarySuffix(name) {
-                return .codex
-            }
+            // Platform-suffixed native builds (e.g. `claude-darwin-arm64`).
             if name.hasPrefix("claude-") && isPlatformBinarySuffix(name) {
                 return .claude
             }
@@ -795,11 +746,6 @@ public enum AgentClassifier {
             || lower.contains("/claude-code/cli.")
             || lower.contains("/node_modules/.bin/claude") {
             return .claude
-        }
-        if lower.contains("/@openai/codex/")
-            || lower.contains("/codex/versions/")
-            || lower.contains("/node_modules/.bin/codex") {
-            return .codex
         }
         if lower.contains("/.pi/agent/")
             || (lower.contains("/node_modules/") && lower.contains("/pi-coding-agent/"))
@@ -847,7 +793,7 @@ public enum AgentClassifier {
             return matchCommandToken(rawToken)
         }
 
-        // Strip version suffix like `@openai/codex@latest` or `@anthropic-ai/claude-code@1.2.3`,
+        // Strip version suffix like `@anthropic-ai/claude-code@1.2.3`,
         // ensuring `@` appears after any `/` scope separator.
         let lower = rawToken.lowercased()
         let withoutVersion: String
@@ -864,9 +810,6 @@ public enum AgentClassifier {
 
         if withoutVersion == "@anthropic-ai/claude-code" || withoutVersion == "claude-code" || withoutVersion == "claude" {
             return .claude
-        }
-        if withoutVersion == "@openai/codex" || withoutVersion == "codex" || withoutVersion == "codex-cli" {
-            return .codex
         }
         if withoutVersion.hasSuffix("/pi-coding-agent") || withoutVersion == "pi-coding-agent" || withoutVersion == "pi" {
             return .pi

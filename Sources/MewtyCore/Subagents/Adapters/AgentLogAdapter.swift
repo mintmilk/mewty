@@ -197,6 +197,15 @@ public struct TranscriptDiscoveryContext: Equatable, Sendable {
     }
 }
 
+/// What an agent itself says about the transcript its process is on.
+public enum CurrentTranscript: Equatable, Sendable {
+    /// Nothing, so the transcript has to be searched for.
+    case unknown
+    /// The session has none yet. It gets one with the first prompt.
+    case notWrittenYet
+    case at(String)
+}
+
 /// Stateful per-session parser owning private correlation state for one main session transcript.
 /// Instances are confined to the caller's serial parsing queue (e.g. `AgentLogFollower`'s `ioQueue`).
 public protocol AgentSessionParser: AnyObject, Sendable {
@@ -215,7 +224,7 @@ public extension AgentSessionParser {
     }
 }
 
-/// Pluggable JSONL log adapter protocol for Coding Agents (`claude`, `agy`, `codex`, `pi`).
+/// Pluggable JSONL log adapter protocol for Coding Agents (`claude`, `agy`, `pi`).
 public protocol AgentLogAdapter: Sendable {
     var agentKind: AgentKind { get }
 
@@ -229,14 +238,18 @@ public protocol AgentLogAdapter: Sendable {
         transcriptPath: String
     ) -> [LogStreamEvent]
 
-    /// Best-effort 1-shot transcript discovery for an active tab.
+    /// The transcript that the process `context.agentPID` is on, if the agent records that. This holds
+    /// also after the user has moved it to another session.
+    func currentTranscript(context: TranscriptDiscoveryContext) -> CurrentTranscript
+
+    /// Best-effort 1-shot transcript discovery for an active tab, going by directory and time.
     func discoverLatestTranscript(context: TranscriptDiscoveryContext) -> URL?
 
     /// The session a main transcript belongs to, going by where it is.
     func sessionID(forMainTranscriptPath mainPath: String) -> String?
 
     /// Optional out-of-band session title lookup for agents that persist conversation/thread titles
-    /// in a sidecar database or index (e.g. Agy `conversation_summaries.db`, Codex `session_index.jsonl`)
+    /// in a sidecar database or index (e.g. Agy `conversation_summaries.db`)
     /// rather than emitting OSC 0/2 window titles. Always invoked off-MainActor.
     func readSessionTitle(forMainTranscriptPath mainPath: String) -> String?
 
@@ -248,6 +261,10 @@ public protocol AgentLogAdapter: Sendable {
 }
 
 public extension AgentLogAdapter {
+    func currentTranscript(context _: TranscriptDiscoveryContext) -> CurrentTranscript {
+        .unknown
+    }
+
     func sessionID(forMainTranscriptPath mainPath: String) -> String? {
         let name = URL(fileURLWithPath: mainPath).deletingPathExtension().lastPathComponent
         return name.isEmpty ? nil : name
@@ -292,17 +309,9 @@ public enum AgentLogAdapterRegistry {
         switch agentKind {
         case .claude: ClaudeLogAdapter()
         case .agy: AgyLogAdapter()
-        case .codex: CodexLogAdapter()
         case .pi: PiLogAdapter()
         case .shell: nil
         }
-    }
-
-    public static func discoverLatestTranscript(
-        agentKind: AgentKind,
-        context: TranscriptDiscoveryContext
-    ) -> URL? {
-        adapter(for: agentKind)?.discoverLatestTranscript(context: context)
     }
 }
 
@@ -378,7 +387,7 @@ public enum AdapterJSON {
         return str.isEmpty ? nil : str
     }
 
-    /// Decodes a JSON object or array stored inside a string value (e.g. Codex `function_call.arguments`).
+    /// Decodes a JSON object or array stored inside a string value (e.g. tool call arguments).
     public static func parseEmbeddedJSON(_ raw: Any?) -> Any? {
         if raw is [String: Any] || raw is [Any] {
             return raw

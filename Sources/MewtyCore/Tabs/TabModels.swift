@@ -4,12 +4,11 @@ import Foundation
 public enum AgentKind: String, CaseIterable, Equatable, Sendable {
     case shell
     case claude
-    case codex
     case pi
     case agy
 
     /// Canonical list of supported coding agents (excluding plain `.shell`).
-    public static let codingAgents: [AgentKind] = [.claude, .codex, .pi, .agy]
+    public static let codingAgents: [AgentKind] = [.claude, .pi, .agy]
 
     /// Returns `codingAgents` with `defaultFirst` moved to the front when it is a coding agent.
     public static func orderedCodingAgents(defaultFirst: AgentKind) -> [AgentKind] {

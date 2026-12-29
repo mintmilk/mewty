@@ -58,7 +58,7 @@ struct AgentStatusSimulationTests {
         #expect(AgentStatusTelemetry.classifyNotification(title: "Claude", body: "Approve Bash command?") == .waitingInput)
         #expect(AgentStatusTelemetry.classifyNotification(title: "Agy", body: "Needs input to continue") == .waitingInput)
         #expect(AgentStatusTelemetry.classifyNotification(title: "Claude", body: "Cannot proceed without approval") == .waitingInput)
-        #expect(AgentStatusTelemetry.classifyNotification(title: "Codex", body: "Turn complete") == .idle)
+        #expect(AgentStatusTelemetry.classifyNotification(title: "Claude", body: "Turn complete") == .idle)
         #expect(AgentStatusTelemetry.classifyNotification(title: "Pi", body: "Task finished") == .idle)
     }
 
@@ -415,7 +415,7 @@ struct AgentStatusSimulationTests {
         #expect(AgentStatusTelemetry.sanitizedAgentTitle("Antigravity - Fix Inbox", agentKind: .agy) == "Fix Inbox")
         #expect(AgentStatusTelemetry.sanitizedAgentTitle("✦ 优化左侧tab标题", agentKind: .agy) == "优化左侧tab标题")
         #expect(AgentStatusTelemetry.sanitizedAgentTitle("Claude Code - Audit hooks", agentKind: .claude) == "Audit hooks")
-        #expect(AgentStatusTelemetry.sanitizedAgentTitle("Codex - Run tests", agentKind: .codex) == "Run tests")
+        #expect(AgentStatusTelemetry.sanitizedAgentTitle("Pi - Run tests", agentKind: .pi) == "Run tests")
         #expect(AgentStatusTelemetry.sanitizedAgentTitle("Antigravity CLI", agentKind: .agy) == nil)
 
         let theme = ThemeManager.fallbackOneDark
@@ -651,7 +651,7 @@ struct AgentStatusSimulationTests {
         #expect(cancelledSM.hasCompletedTurn == false)
 
         // OSC 9;4 `.remove` releases `.progressOSC94` authority cleanly.
-        var authoritySM = AgentSessionStateMachine(agentKind: .codex, status: .idle)
+        var authoritySM = AgentSessionStateMachine(agentKind: .pi, status: .idle)
         _ = authoritySM.applyProgressReport(
             state: .indeterminate,
             isTabSelected: true,
@@ -684,31 +684,23 @@ struct AgentStatusSimulationTests {
     @Test("AgentClassifier.resumedSessionID extracts resumed IDs safely across CLI styles and wrappers")
     func resumedSessionIDExtraction() {
         #expect(
-            AgentClassifier.resumedSessionID(arguments: ["agy", "-r", "769d8d11-3646"], agentKind: .agy)
+            AgentClassifier.resumedSessionID(arguments: ["agy", "-r", "769d8d11-3646"])
                 == "769d8d11-3646"
         )
         #expect(
-            AgentClassifier.resumedSessionID(arguments: ["agy", "--conversation=conv-abc"], agentKind: .agy)
+            AgentClassifier.resumedSessionID(arguments: ["agy", "--conversation=conv-abc"])
                 == "conv-abc"
         )
         #expect(
-            AgentClassifier.resumedSessionID(arguments: ["env", "-u", "FOO", "claude", "--resume", "sess-99"], agentKind: .claude)
+            AgentClassifier.resumedSessionID(arguments: ["env", "-u", "FOO", "claude", "--resume", "sess-99"])
                 == "sess-99"
-        )
-        #expect(
-            AgentClassifier.resumedSessionID(arguments: ["codex", "-c", "model=o3", "resume", "thread-7"], agentKind: .codex)
-                == "thread-7"
         )
         // Bare `-r` followed by another flag or path traversal must be rejected.
         #expect(
-            AgentClassifier.resumedSessionID(arguments: ["agy", "-r", "--model", "pro"], agentKind: .agy) == nil
+            AgentClassifier.resumedSessionID(arguments: ["agy", "-r", "--model", "pro"]) == nil
         )
         #expect(
-            AgentClassifier.resumedSessionID(arguments: ["agy", "--conversation=../escape"], agentKind: .agy) == nil
-        )
-        // Codex `-c` is `--config`, not a resume flag.
-        #expect(
-            AgentClassifier.resumedSessionID(arguments: ["codex", "-c", "foo=bar"], agentKind: .codex) == nil
+            AgentClassifier.resumedSessionID(arguments: ["agy", "--conversation=../escape"]) == nil
         )
     }
 

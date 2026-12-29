@@ -260,7 +260,7 @@ struct TabGroupTests {
         //    joins the group and lands AFTER the last member (gTab2), before ungroupedTail!
         store.selectTab(id: gTab1.id)
         let joinedShell = store.createTab(profile: .shell())
-        let joinedAgent = store.createTab(profile: .agent(.codex))
+        let joinedAgent = store.createTab(profile: .agent(.pi))
         #expect(store.group(forTabID: joinedShell.id)?.id == group.id)
         #expect(store.group(forTabID: joinedAgent.id)?.id == group.id)
         #expect(store.sessions.map(\.id) == [gTab1.id, gTab2.id, joinedShell.id, joinedAgent.id, ungroupedTail.id])
@@ -483,7 +483,7 @@ struct TabGroupTests {
 
         let store = TabStore(settings: settings) { StubSession(profile: $0) }
         let a = store.createTab(profile: .agent(.claude, workingDirectory: "/work/mewty")) as! StubSession
-        let b = store.createTab(profile: .agent(.codex, workingDirectory: "/work/mewty")) as! StubSession
+        let b = store.createTab(profile: .agent(.pi, workingDirectory: "/work/mewty")) as! StubSession
         let c = store.createTab(profile: .shell(workingDirectory: "/work/other")) as! StubSession
         a.status = .idle
         b.status = .idle
@@ -544,7 +544,7 @@ struct TabGroupTests {
         let store = TabStore(settings: settings) { StubSession(profile: $0) }
         let groupedWaiting = store.createTab(profile: .agent(.claude, workingDirectory: "/work/mewty")) as! StubSession
         groupedWaiting.status = .waitingInput
-        let ungroupedRunning = store.createTab(profile: .agent(.codex, workingDirectory: "/work/api")) as! StubSession
+        let ungroupedRunning = store.createTab(profile: .agent(.pi, workingDirectory: "/work/api")) as! StubSession
         ungroupedRunning.status = .running
 
         let group = try #require(store.createGroup(forTabID: groupedWaiting.id))
@@ -832,7 +832,7 @@ struct TabGroupTests {
         let store = TabStore(settings: settings) { StubSession(profile: $0) }
         let uTop = store.createTab(profile: .shell(workingDirectory: "/work/top")) as! StubSession
         let g1a = store.createTab(profile: .agent(.claude, workingDirectory: "/work/g1")) as! StubSession
-        let g1b = store.createTab(profile: .agent(.codex, workingDirectory: "/work/g1")) as! StubSession
+        let g1b = store.createTab(profile: .agent(.pi, workingDirectory: "/work/g1")) as! StubSession
         g1b.subagents = [
             SubagentNode(id: "s1", name: "Explore", state: .running),
             SubagentNode(id: "s2", name: "Verify", state: .running),

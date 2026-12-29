@@ -262,9 +262,9 @@ struct RefactoringRegressionTests {
         // Chained shell wrapper `sh -c "cd /repo && claude --resume abc"` classifies accurately.
         let chainedShell = ProcessDescriptor(pid: 12, ppid: 1, executablePath: "/bin/sh", processName: "sh", arguments: ["sh", "-c", "cd /repo && claude --resume abc"])
         #expect(AgentClassifier.classify(process: chainedShell) == .claude)
-        #expect(AgentClassifier.resumedSessionID(arguments: chainedShell.arguments, agentKind: .claude) == "abc")
+        #expect(AgentClassifier.resumedSessionID(arguments: chainedShell.arguments) == "abc")
         // Whitespace in resume query is rejected as a session ID.
-        #expect(AgentClassifier.resumedSessionID(arguments: ["claude", "--resume", "fix login bug"], agentKind: .claude) == nil)
+        #expect(AgentClassifier.resumedSessionID(arguments: ["claude", "--resume", "fix login bug"]) == nil)
     }
 
     @Test("LogTailWatcher detects delayed file creation without polling timers")
@@ -520,7 +520,7 @@ struct RefactoringRegressionTests {
         #expect(dot.layer?.animation(forKey: StatusDotView.breathingAnimationKey) == nil)
     }
 
-    @Test("Agents Settings page unifies all 4 coding agents without duplicate metric cards, and General omits duplicate editor setting")
+    @Test("Agents Settings page unifies all coding agents without duplicate metric cards, and General omits duplicate editor setting")
     @MainActor
     func agentsSettingsRedesignAndDeduplication() throws {
         let tempDir = FileManager.default.temporaryDirectory
@@ -530,16 +530,16 @@ struct RefactoringRegressionTests {
 
         let fakeBin = tempDir.appendingPathComponent("bin", isDirectory: true)
         try FileManager.default.createDirectory(at: fakeBin, withIntermediateDirectories: true)
-        let fakeCodex = fakeBin.appendingPathComponent("codex")
-        try "#!/bin/sh\nexit 0\n".write(to: fakeCodex, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCodex.path)
+        let fakeAgy = fakeBin.appendingPathComponent("agy")
+        try "#!/bin/sh\nexit 0\n".write(to: fakeAgy, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeAgy.path)
 
         let located = CLIBinaryLocator.locateCLI(
-            named: "codex",
+            named: "agy",
             environment: ["PATH": fakeBin.path],
             homeDirectory: tempDir
         )
-        #expect(located == fakeCodex.path)
+        #expect(located == fakeAgy.path)
 
         // Directory named `pi` on PATH must NOT be mistaken for an executable binary.
         let fakePiDir = fakeBin.appendingPathComponent("pi", isDirectory: true)
@@ -548,20 +548,19 @@ struct RefactoringRegressionTests {
 
         var vals = MewtySettingsValues()
         vals.claudeConfigDir = tempDir.appendingPathComponent("custom-claude").path
-        vals.codexHomeDir = tempDir.appendingPathComponent("custom-codex").path
         let snapshots = AgentIntegrationSnapshot.inspectAll(
             settings: vals,
             environment: [:],
             homeDirectory: tempDir,
-            cliLocator: { $0 == "codex" ? fakeCodex.path : nil }
+            cliLocator: { $0 == "agy" ? fakeAgy.path : nil }
         )
-        #expect(snapshots.map(\.agentKind) == [.claude, .codex, .pi, .agy])
-        let codexSnap = try #require(snapshots.first(where: { $0.agentKind == .codex }))
+        #expect(snapshots.map(\.agentKind) == [.claude, .pi, .agy])
+        let agySnap = try #require(snapshots.first(where: { $0.agentKind == .agy }))
         let claudeSnap = try #require(snapshots.first(where: { $0.agentKind == .claude }))
         let piSnap = try #require(snapshots.first(where: { $0.agentKind == .pi }))
-        #expect(codexSnap.isCLIInstalled == true)
-        #expect(codexSnap.integrationStatus == .ready)
-        #expect(codexSnap.statusBadgeText == "Ready")
+        #expect(agySnap.isCLIInstalled == true)
+        #expect(agySnap.integrationStatus == .ready)
+        #expect(agySnap.statusBadgeText == "Ready")
         #expect(claudeSnap.integrationStatus == .cliMissing)
         #expect(claudeSnap.statusBadgeText == "CLI Missing")
         #expect(piSnap.integrationStatus == .cliMissing)
@@ -575,10 +574,10 @@ struct RefactoringRegressionTests {
             settings: pausedVals,
             environment: [:],
             homeDirectory: tempDir,
-            cliLocator: { $0 == "codex" ? fakeCodex.path : nil }
+            cliLocator: { $0 == "agy" ? fakeAgy.path : nil }
         )
-        #expect(pausedSnapshots.first(where: { $0.agentKind == .codex })?.integrationStatus == .basic)
-        #expect(pausedSnapshots.first(where: { $0.agentKind == .codex })?.statusBadgeText == "Basic")
+        #expect(pausedSnapshots.first(where: { $0.agentKind == .agy })?.integrationStatus == .basic)
+        #expect(pausedSnapshots.first(where: { $0.agentKind == .agy })?.statusBadgeText == "Basic")
         #expect(pausedSnapshots.first(where: { $0.agentKind == .pi })?.integrationStatus == .cliMissing)
 
         let suiteName = "dev.mewty.refactor.settings.\(UUID().uuidString)"
@@ -616,28 +615,24 @@ struct RefactoringRegressionTests {
         #expect(agentsLabels.contains("Track Session Transcripts"))
         #expect(agentsLabels.contains("Agent Integrations"))
         #expect(agentsLabels.contains("Claude Code"))
-        #expect(agentsLabels.contains("Codex"))
         #expect(agentsLabels.contains("Pi"))
         #expect(agentsLabels.contains("Agy"))
         #expect(agentsLabels.contains("Config Directory"))
-        #expect(agentsLabels.contains("Home Directory"))
         #expect(!agentsLabels.contains("Install Hooks"))
         #expect(!agentsLabels.contains("CLAUDE_CONFIG_DIR"))
-        #expect(!agentsLabels.contains("CODEX_HOME"))
         #expect(!agentsLabels.contains("Local Event Socket"))
 
         // Default expansion: all agent rows start collapsed cleanly (no hook installation push).
         let binder = try #require(controller.agentsSectionBinder)
         #expect(binder.agentRows[.claude]?.expandableRow?.isExpanded == false)
-        #expect(binder.agentRows[.codex]?.expandableRow?.isExpanded == false)
         #expect(binder.agentRows[.pi]?.expandableRow?.isExpanded == false)
         #expect(binder.agentRows[.agy]?.expandableRow?.isExpanded == false)
 
-        // Live sidebar search for a collapsed drawer item auto-expands Codex, then restores on clear.
-        controller.applySidebarSearch("codex_home")
-        #expect(binder.agentRows[.codex]?.expandableRow?.isExpanded == true)
+        // Live sidebar search for a collapsed drawer item auto-expands Claude, then restores on clear.
+        controller.applySidebarSearch("claude_config_dir")
+        #expect(binder.agentRows[.claude]?.expandableRow?.isExpanded == true)
         controller.applySidebarSearch("")
-        #expect(binder.agentRows[.codex]?.expandableRow?.isExpanded == false)
+        #expect(binder.agentRows[.claude]?.expandableRow?.isExpanded == false)
 
         // Manual expand toggle persists across section navigation.
         binder.agentRows[.agy]?.expandableRow?.toggleExpanded()
@@ -653,9 +648,9 @@ struct RefactoringRegressionTests {
         #expect(!generalLabels.contains("Open With App"))
 
         // Starter recipe helper creates a canonical 2-tab Agent + Shell workspace.
-        let starter = MewtyRecipe.agentShellStarter(agent: .codex, workingDirectory: "/tmp/proj")
+        let starter = MewtyRecipe.agentShellStarter(agent: .pi, workingDirectory: "/tmp/proj")
         #expect(starter.tabs.count == 2)
-        #expect(starter.tabs[0].resolvedAgentKind == .codex)
+        #expect(starter.tabs[0].resolvedAgentKind == .pi)
         #expect(starter.tabs[1].resolvedAgentKind == .shell)
     }
 
@@ -818,20 +813,16 @@ struct RefactoringRegressionTests {
         #expect(input.stringValue == "initial")
         #expect(commitCount == 0)
 
-        // Expand Codex drawer, edit Codex Home Directory, and simulate closing Settings window -> windowWillClose commits it!
-        let codexExpandable = try #require(firstBinder.agentRows[.codex]?.expandableRow)
-        codexExpandable.setExpanded(true, notify: true)
-        win.layoutIfNeeded()
-        let codexInput = try #require(inputs.first { $0.textField.accessibilityLabel() == "Codex Home Directory" })
-        let customCodexPath = tempDir.appendingPathComponent("codex-custom").path
-        win.makeFirstResponder(codexInput.textField)
+        // Edit Claude Config Directory again and simulate closing Settings window -> windowWillClose commits it!
+        let otherClaudePath = tempDir.appendingPathComponent("claude-other").path
+        win.makeFirstResponder(claudeInput.textField)
         if let editor = win.firstResponder as? NSTextView {
-            editor.string = customCodexPath
+            editor.string = otherClaudePath
         } else {
-            codexInput.textField.stringValue = customCodexPath
+            claudeInput.textField.stringValue = otherClaudePath
         }
         controller.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: win))
-        #expect(settingsStore.values.codexHomeDir == customCodexPath)
+        #expect(settingsStore.values.claudeConfigDir == otherClaudePath)
 
         // 4. SegmentedPillControl skips redundant notifications when re-selecting the active index
         var segmentCallbacks = 0

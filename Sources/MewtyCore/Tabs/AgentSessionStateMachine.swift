@@ -182,8 +182,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
     }
 
     /// Updates `agentTitle` from a transcript or sidecar metadata store (e.g. Agy
-    /// `conversation_summaries.db`, Claude `custom-title`, Codex `session_index.jsonl`,
-    /// Pi `session_info`). Authoritative live updates always take effect; during initial replay,
+    /// `conversation_summaries.db`, Claude `custom-title`, Pi `session_info`). Authoritative live updates always take effect; during initial replay,
     /// preserves a non-nil OSC title only when `allowOverrideExisting` is false.
     @discardableResult
     public mutating func applyLogTitle(

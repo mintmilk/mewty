@@ -12,7 +12,7 @@
 
 ## 3. 核心功能模块
 1. **原生多标签终端（基于 `libghostty`）**
-   - 支持新建普通终端标签或直接启动指定 Agent 的标签（支持 `claude`、`codex`、`pi`、`agy` 等 CLI）。
+   - 支持新建普通终端标签或直接启动指定 Agent 的标签（支持 `claude`、`pi`、`agy` 等 CLI）。
    - 自动读取本机现有的 Ghostty 配置（字体、配色、基本快捷键），保证渲染手感和原版 Ghostty 一致。
 2. **Agent 自动发现与状态接入**
    - 利用本应用天然持有每个 Tab PTY 的优势，通过 macOS 原生 `libproc` 监听子进程树与工作目录（CWD），自动识别当前标签正在运行的 Agent 与项目名。

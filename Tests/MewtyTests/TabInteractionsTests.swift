@@ -160,23 +160,23 @@ struct TabInteractionsTests {
         #expect(store.activeTabID == activeShell.id)
 
         // 7. Honors ignoreIdleAgentsOnClose & confirmBeforeClosingActiveTabs settings!
-        let idleAgent = store.createTab(profile: .agent(.codex, workingDirectory: "/tmp/delta")) as! StubSession
+        let idleAgent = store.createTab(profile: .agent(.pi, workingDirectory: "/tmp/delta")) as! StubSession
         idleAgent.status = .idle
         window.contentView?.layoutSubtreeIfNeeded()
 
         // Default (ignoreIdleAgentsOnClose == false) -> prompts for idle agent
         shouldConfirmClose = false
-        let codexRow = try #require(controller.railView.rowViewsByID[idleAgent.id])
-        let codexCenter = NSPoint(x: codexRow.bounds.midX, y: codexRow.bounds.midY)
-        codexRow.otherMouseDown(with: try makeMouseEvent(type: .otherMouseDown, in: codexRow, localPoint: codexCenter, buttonNumber: 2))
-        codexRow.otherMouseUp(with: try makeMouseEvent(type: .otherMouseUp, in: codexRow, localPoint: codexCenter, buttonNumber: 2))
+        let piRow = try #require(controller.railView.rowViewsByID[idleAgent.id])
+        let piCenter = NSPoint(x: piRow.bounds.midX, y: piRow.bounds.midY)
+        piRow.otherMouseDown(with: try makeMouseEvent(type: .otherMouseDown, in: piRow, localPoint: piCenter, buttonNumber: 2))
+        piRow.otherMouseUp(with: try makeMouseEvent(type: .otherMouseUp, in: piRow, localPoint: piCenter, buttonNumber: 2))
         #expect(confirmPrompts.count == 3)
         #expect(idleAgent.terminateCallCount == 0)
 
         // Setting ignoreIdleAgentsOnClose = true -> closes idle agent immediately without prompting!
         settings.update { $0.ignoreIdleAgentsOnClose = true }
-        codexRow.otherMouseDown(with: try makeMouseEvent(type: .otherMouseDown, in: codexRow, localPoint: codexCenter, buttonNumber: 2))
-        codexRow.otherMouseUp(with: try makeMouseEvent(type: .otherMouseUp, in: codexRow, localPoint: codexCenter, buttonNumber: 2))
+        piRow.otherMouseDown(with: try makeMouseEvent(type: .otherMouseDown, in: piRow, localPoint: piCenter, buttonNumber: 2))
+        piRow.otherMouseUp(with: try makeMouseEvent(type: .otherMouseUp, in: piRow, localPoint: piCenter, buttonNumber: 2))
         #expect(confirmPrompts.count == 3)
         #expect(idleAgent.terminateCallCount == 1)
     }
@@ -911,8 +911,8 @@ struct TabInteractionsTests {
         let idleShell = store.createTab(profile: .shell(workingDirectory: "/tmp/super-long-repository-name-alpha")) as! StubSession
         idleShell.subagents = [SubagentNode(id: "sub-idle", name: "Explore", state: .done)]
         let runningClaude = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/beta")) as! StubSession
-        let idleCodex = store.createTab(profile: .agent(.codex, workingDirectory: "/tmp/gamma")) as! StubSession
-        idleCodex.status = .idle
+        let idlePi = store.createTab(profile: .agent(.pi, workingDirectory: "/tmp/gamma")) as! StubSession
+        idlePi.status = .idle
         let activeShell = store.createTab(profile: .shell(workingDirectory: "/tmp/delta")) as! StubSession
 
         let controller = MainWindowController(tabStore: store, settings: settings)
@@ -1055,7 +1055,7 @@ struct TabInteractionsTests {
         #expect(confirmPrompts.isEmpty)
         #expect(idleShell.terminateCallCount == 1)
         #expect(store.activeTabID == activeShell.id)
-        #expect(store.sessions.map(\.id) == [runningClaude.id, idleCodex.id, activeShell.id])
+        #expect(store.sessions.map(\.id) == [runningClaude.id, idlePi.id, activeShell.id])
 
         // 8. Hover × on background running agent tab inherits close confirmation (with renamed title) without selecting tab!
         let rowClaude = try #require(controller.railView.rowViewsByID[runningClaude.id])
@@ -1078,25 +1078,25 @@ struct TabInteractionsTests {
         #expect(confirmPrompts.count == 2)
         #expect(runningClaude.terminateCallCount == 1)
         #expect(store.activeTabID == activeShell.id)
-        #expect(store.sessions.map(\.id) == [idleCodex.id, activeShell.id])
+        #expect(store.sessions.map(\.id) == [idlePi.id, activeShell.id])
 
         // 9. Hover × honors ignoreIdleAgentsOnClose setting symmetrically with middle-click & ⌘W!
-        let rowCodex = try #require(controller.railView.rowViewsByID[idleCodex.id])
-        let codexClose = rowCodex.closeButtonView
-        rowCodex.mouseEntered(with: try makeEnterExitEvent(type: .mouseEntered, in: rowCodex, localPoint: NSPoint(x: rowCodex.bounds.midX, y: rowCodex.bounds.midY)))
-        let codexCloseCenter = NSPoint(x: codexClose.bounds.midX, y: codexClose.bounds.midY)
+        let rowPi = try #require(controller.railView.rowViewsByID[idlePi.id])
+        let piClose = rowPi.closeButtonView
+        rowPi.mouseEntered(with: try makeEnterExitEvent(type: .mouseEntered, in: rowPi, localPoint: NSPoint(x: rowPi.bounds.midX, y: rowPi.bounds.midY)))
+        let piCloseCenter = NSPoint(x: piClose.bounds.midX, y: piClose.bounds.midY)
 
         shouldConfirmClose = false
-        codexClose.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, in: codexClose, localPoint: codexCloseCenter, buttonNumber: 0))
-        codexClose.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, in: codexClose, localPoint: codexCloseCenter, buttonNumber: 0))
+        piClose.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, in: piClose, localPoint: piCloseCenter, buttonNumber: 0))
+        piClose.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, in: piClose, localPoint: piCloseCenter, buttonNumber: 0))
         #expect(confirmPrompts.count == 3)
-        #expect(idleCodex.terminateCallCount == 0)
+        #expect(idlePi.terminateCallCount == 0)
 
         settings.update { $0.ignoreIdleAgentsOnClose = true }
-        codexClose.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, in: codexClose, localPoint: codexCloseCenter, buttonNumber: 0))
-        codexClose.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, in: codexClose, localPoint: codexCloseCenter, buttonNumber: 0))
+        piClose.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, in: piClose, localPoint: piCloseCenter, buttonNumber: 0))
+        piClose.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, in: piClose, localPoint: piCloseCenter, buttonNumber: 0))
         #expect(confirmPrompts.count == 3)
-        #expect(idleCodex.terminateCallCount == 1)
+        #expect(idlePi.terminateCallCount == 1)
         #expect(store.sessions.map(\.id) == [activeShell.id])
 
         // 10. Non-closing TabRowView (allowsClose == false) never reveals × on hover and preserves badge!
@@ -1739,9 +1739,9 @@ struct TabInteractionsTests {
 
         let store = TabStore(settings: settings) { StubSession(profile: $0) }
         let idleShell = store.createTab(profile: .shell(workingDirectory: "/tmp/shell-only")) as! StubSession
-        let runningCodex = store.createTab(profile: .agent(.codex, workingDirectory: "/tmp/codex-repo")) as! StubSession
-        runningCodex.status = .running
-        runningCodex.agentTitle = "Build worker"
+        let runningPi = store.createTab(profile: .agent(.pi, workingDirectory: "/tmp/worker-repo")) as! StubSession
+        runningPi.status = .running
+        runningPi.agentTitle = "Build worker"
 
         let completedReadAgy = store.createTab(profile: .agent(.agy, workingDirectory: "/tmp/agy-done")) as! StubSession
         completedReadAgy.status = .idle
@@ -1780,16 +1780,16 @@ struct TabInteractionsTests {
             waitingPi.id,
             completedUnreadClaude.id,
             completedReadAgy.id,
-            runningCodex.id,
+            runningPi.id,
         ])
 
         let agyInboxRow = try #require(controller.railView.rowViewsByID[completedReadAgy.id])
         #expect(agyInboxRow.titleTextField.stringValue == "agy-done · agy")
         #expect(agyInboxRow.subtitleTextField.stringValue == "Done · Finished refactor")
 
-        let codexInboxRow = try #require(controller.railView.rowViewsByID[runningCodex.id])
-        #expect(codexInboxRow.titleTextField.stringValue == "codex-repo · codex")
-        #expect(codexInboxRow.subtitleTextField.stringValue == "Running · Build worker")
+        let piInboxRow = try #require(controller.railView.rowViewsByID[runningPi.id])
+        #expect(piInboxRow.titleTextField.stringValue == "worker-repo · pi")
+        #expect(piInboxRow.subtitleTextField.stringValue == "Running · Build worker")
 
         // 3. Clicking unread completed Claude tab clears its unread flag, yet it REMAINS visible in Inbox!
         store.selectTab(id: completedUnreadClaude.id)
@@ -1808,20 +1808,20 @@ struct TabInteractionsTests {
 
         // 5. When ONLY read completed agents exist (0 waiting, 0 running, 0 unread), Inbox STILL shows them!
         waitingPi.hasUnreadNotification = false
-        runningCodex.status = .idle
-        runningCodex.onChange?(runningCodex)
+        runningPi.status = .idle
+        runningPi.onChange?(runningPi)
         controller.railView.setInboxMode(true)
         window.contentView?.layoutSubtreeIfNeeded()
         #expect(controller.railView.inboxButton.showsBadgeDot == false)
         #expect(Set(controller.railView.visibleTabIDs) == Set([
-            runningCodex.id,
+            runningPi.id,
             completedReadAgy.id,
             completedUnreadClaude.id,
             waitingPi.id,
         ]))
 
         // 6. Closing all agent tabs leaving only plain idleShell empties Inbox cleanly.
-        for tab in [runningCodex, completedReadAgy, completedUnreadClaude, waitingPi] {
+        for tab in [runningPi, completedReadAgy, completedUnreadClaude, waitingPi] {
             store.closeTab(id: tab.id)
         }
         window.contentView?.layoutSubtreeIfNeeded()

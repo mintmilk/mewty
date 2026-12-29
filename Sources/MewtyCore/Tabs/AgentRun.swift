@@ -15,6 +15,8 @@ struct AgentRun {
 
     private(set) var sessionID: String?
     private(set) var transcriptPath: String?
+    /// The agent itself says which transcript it is on, so a move to another one can be seen.
+    private(set) var isTranscriptRecorded = false
     /// The user typed `/resume`, and the transcript it switches to has not been found yet.
     private(set) var isAwaitingResumedTranscript = false
 
@@ -25,14 +27,15 @@ struct AgentRun {
     /// Returns whether the session ID changed.
     @discardableResult
     mutating func adoptSessionID(_ id: String?) -> Bool {
-        guard let id, !id.isEmpty, id != sessionID else { return false }
+        guard !isTranscriptRecorded, let id, !id.isEmpty, id != sessionID else { return false }
         sessionID = id
         return true
     }
 
-    mutating func attachTranscript(path: String, agentKind: AgentKind) {
+    mutating func attachTranscript(path: String, agentKind: AgentKind, isRecorded: Bool = false) {
         transcriptPath = path
-        if sessionID == nil {
+        isTranscriptRecorded = isRecorded
+        if sessionID == nil || isRecorded {
             sessionID = AgentLogAdapterRegistry.adapter(for: agentKind)?.sessionID(forMainTranscriptPath: path)
         }
         isAwaitingResumedTranscript = false
@@ -43,9 +46,10 @@ struct AgentRun {
         isAwaitingResumedTranscript = true
     }
 
-    /// Lets go of the current conversation so the one being resumed can be found.
+    /// Lets go of the current conversation so another one can be found.
     mutating func detachTranscript() {
         transcriptPath = nil
+        isTranscriptRecorded = false
         sessionID = nil
         transcriptSearch = TranscriptSearch()
     }

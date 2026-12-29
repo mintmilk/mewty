@@ -37,22 +37,8 @@ struct AgentClassifierTests {
         #expect(AgentClassifier.classify(process: shellExecClaude) == .claude)
     }
 
-    @Test("Classifies Codex, Pi, and Agy across native binaries, scripts, and package runners")
-    func classifiesCodexPiAndAgy() {
-        let codexNative = ProcessDescriptor(
-            pid: 201,
-            executablePath: "/opt/homebrew/bin/codex-aarch64-apple-darwin",
-            arguments: ["codex"]
-        )
-        #expect(AgentClassifier.classify(process: codexNative) == .codex)
-
-        let codexNpx = ProcessDescriptor(
-            pid: 202,
-            executablePath: "/opt/homebrew/bin/npx",
-            arguments: ["npx", "-y", "@openai/codex@latest"]
-        )
-        #expect(AgentClassifier.classify(process: codexNpx) == .codex)
-
+    @Test("Classifies Pi and Agy across native binaries, scripts, and package runners")
+    func classifiesPiAndAgy() {
         let piShellWrapper = ProcessDescriptor(
             pid: 203,
             executablePath: "/bin/sh",
@@ -147,21 +133,19 @@ struct AgentClassifierTests {
 
         // Login shell `-zsh -c "claude --resume abc"` and `env -S "claude -r sess-1"` parse resume info cleanly.
         let loginShellResume = AgentClassifier.parseResumeInfo(
-            arguments: ["-zsh", "-c", "claude --resume abc"],
-            agentKind: .claude
+            arguments: ["-zsh", "-c", "claude --resume abc"]
         )
         #expect(loginShellResume.isResuming == true)
         #expect(loginShellResume.sessionID == "abc")
 
         let envSplitResume = AgentClassifier.parseResumeInfo(
-            arguments: ["env", "-S", "claude -r sess-1"],
-            agentKind: .claude
+            arguments: ["env", "-S", "claude -r sess-1"]
         )
         #expect(envSplitResume.isResuming == true)
         #expect(envSplitResume.sessionID == "sess-1")
 
-        // Value-taking flag `--agent resume` must NOT be mistaken for the `resume` subcommand.
-        #expect(AgentClassifier.isResumingSession(arguments: ["claude", "--agent", "resume"], agentKind: .claude) == false)
+        // The value of another flag must NOT be mistaken for one that resumes.
+        #expect(AgentClassifier.isResumingSession(arguments: ["claude", "--agent", "--resume"]) == false)
     }
 
     @Test("Derives project name from Git root, home tilde, or directory basename")

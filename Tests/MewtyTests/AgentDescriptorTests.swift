@@ -11,20 +11,18 @@ struct AgentDescriptorTests {
     private func directory(_ kind: AgentKind, setting: String = "", environment: [String: String] = [:]) -> String? {
         var settings = MewtySettingsValues()
         settings.claudeConfigDir = setting
-        settings.codexHomeDir = setting
         return kind.descriptor?.directory(settings: settings, environment: environment, homeDirectory: home).path
     }
 
     @Test("Settings decide first, then the environment, then each agent's own default")
     func order() {
         #expect(directory(.claude) == "/Users/dev/.claude")
-        #expect(directory(.codex) == "/Users/dev/.codex")
         #expect(directory(.pi) == "/Users/dev/.pi/agent")
         #expect(directory(.agy) == "/Users/dev/.gemini/antigravity-cli")
         #expect(AgentKind.shell.descriptor == nil)
 
         #expect(directory(.claude, environment: ["CLAUDE_CONFIG_DIR": " ~/work/ "]) == "/Users/dev/work")
-        #expect(directory(.codex, environment: ["CLAUDE_CONFIG_DIR": "/other"]) == "/Users/dev/.codex")
+        #expect(directory(.agy, environment: ["CLAUDE_CONFIG_DIR": "/other"]) == "/Users/dev/.gemini/antigravity-cli")
         #expect(directory(.claude, setting: "~/mine", environment: ["CLAUDE_CONFIG_DIR": "/other"]) == "/Users/dev/mine")
         #expect(directory(.pi, setting: "~/mine") == "/Users/dev/.pi/agent")
     }
@@ -36,9 +34,9 @@ struct AgentDescriptorTests {
         }
         #expect(directory(.claude, ["CLAUDE_CONFIG_DIR": "/moved", "HOME": "/Users/other"]) == "/moved")
         #expect(directory(.claude, ["CLAUDE_CONFIG_DIR": "~/moved", "HOME": "/Users/other"]) == "/Users/other/moved")
-        #expect(directory(.codex, ["HOME": "/Users/other"]) == "/Users/other/.codex")
-        #expect(directory(.codex, [:]) == FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex").path)
-        #expect(AgentDescriptor.directoryVariables == ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "HOME"])
+        #expect(directory(.pi, ["HOME": "/Users/other"]) == "/Users/other/.pi/agent")
+        #expect(directory(.pi, [:]) == FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".pi/agent").path)
+        #expect(AgentDescriptor.directoryVariables == ["CLAUDE_CONFIG_DIR", "HOME"])
     }
 
     @Test("A process's environment is told apart from its arguments, and from what the kernel adds")

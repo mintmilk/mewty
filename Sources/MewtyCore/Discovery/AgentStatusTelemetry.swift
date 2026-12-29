@@ -5,7 +5,7 @@ import GhosttyTerminal
 /// (OSC 9;4 progress reports, OSC 0/2 window titles, OSC 9/777 notifications,
 /// and visible TUI screen tails) into Mewty's 3-state `AgentStatus`.
 ///
-/// Used across all supported coding agents (Claude Code, Agy, Pi, Codex) and
+/// Used across all supported coding agents (Claude Code, Agy, Pi) and
 /// for deterministic simulation tests without modifying external agent configs.
 public enum AgentStatusTelemetry {
     /// Braille and Unicode spinner glyphs emitted by coding agents while actively working.
@@ -45,7 +45,6 @@ public enum AgentStatusTelemetry {
     private static let genericAgentTitles: Set<String> = {
         var titles: Set<String> = [
             "claude", "claude code", "claude-code",
-            "codex", "codex cli", "codex-cli",
             "pi", "pi-coding-agent",
             "agy", "antigravity", "antigravity cli", "antigravity-cli",
             "login",

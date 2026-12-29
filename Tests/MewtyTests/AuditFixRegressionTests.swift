@@ -347,7 +347,7 @@ struct AuditFixRegressionTests {
             tabs: [
                 RecipeTabItem(workingDirectory: "/tmp", agentKind: .claude),
                 RecipeTabItem(workingDirectory: "/tmp", agentKind: .shell),
-                RecipeTabItem(workingDirectory: "/tmp", agentKind: .codex),
+                RecipeTabItem(workingDirectory: "/tmp", agentKind: .pi),
             ]
         )
         store.launchRecipe(multiRecipe)
@@ -357,22 +357,20 @@ struct AuditFixRegressionTests {
 
     // MARK: - Item 16: AgentClassifier, Notification Word Boundaries, Agy Negation & Claude Notification Types
 
-    @Test("AgentClassifier.isResumingSession handles Codex -c, node -- script, and unwrapped positionals accurately")
+    @Test("AgentClassifier.isResumingSession handles -c, node -- script, and package runners accurately")
     func agentClassifierResumeEdgeCases() {
-        // Codex `-c` is `--config`, NOT `--continue`!
-        #expect(AgentClassifier.isResumingSession(arguments: ["codex", "-c", "model=o3"]) == false)
-        #expect(AgentClassifier.isResumingSession(arguments: ["sh", "-c", "codex -c model=o3"]) == false)
-        #expect(AgentClassifier.isResumingSession(arguments: ["codex", "-c", "model=o3", "resume", "th-1"]) == true)
-
-        // Claude `-c` IS `--continue`
+        // `-c` is `--continue` to an agent, but not to the shell that runs it.
         #expect(AgentClassifier.isResumingSession(arguments: ["claude", "-c"]) == true)
         #expect(AgentClassifier.isResumingSession(arguments: ["sh", "-c", "claude -c"]) == true)
+        #expect(AgentClassifier.isResumingSession(arguments: ["sh", "-c", "claude"]) == false)
 
-        // `node -- script.js --resume` & unwrapped positional `resume`
         #expect(AgentClassifier.isResumingSession(arguments: ["node", "--", "/opt/claude.js", "--resume"]) == true)
-        #expect(AgentClassifier.isResumingSession(arguments: ["node", "/opt/codex.js", "resume", "abc"]) == true)
-        #expect(AgentClassifier.isResumingSession(arguments: ["npx", "-y", "@openai/codex", "resume"]) == true)
-        #expect(AgentClassifier.isResumingSession(arguments: ["node", "/opt/codex.js", "-c", "model=o3"], agentKind: .codex) == false)
+        #expect(AgentClassifier.isResumingSession(arguments: ["npx", "-y", "@anthropic-ai/claude-code", "--resume"]) == true)
+
+        // No agent has a `resume` subcommand, so this is a prompt.
+        #expect(AgentClassifier.isResumingSession(arguments: ["claude", "resume", "abc"]) == false)
+        // Agy's `--sandbox` takes no value.
+        #expect(AgentClassifier.resumedSessionID(arguments: ["agy", "--sandbox", "-r", "abc"]) == "abc")
     }
 
     @Test("Notification & Agy message classifiers enforce word boundaries and negation guards")
@@ -396,7 +394,7 @@ struct AuditFixRegressionTests {
         #expect(upsert?.change == .progressed)
     }
 
-    // MARK: - Item 17b/c & Item 19: Settings reloadFromDisk, Launch Config, Subagent CJK Needles, Codex >8KB, RecipeStore
+    // MARK: - Item 17b/c & Item 19: Settings reloadFromDisk, Launch Config, Subagent CJK Needles, RecipeStore
 
     @Test("MewtySettings.reloadFromDisk tracks external Ghostty edits and TerminalLaunchConfiguration keeps zero intrusive env vars")
     @MainActor
@@ -448,9 +446,9 @@ struct AuditFixRegressionTests {
         #expect(tcshCmd?.contains(" -lc ") == true)
     }
 
-    @Test("Subagent searchNeedles respect CJK display column widths, Codex handles >8KB session_meta, and RecipeStore prevents path traversal & zombie resurrection")
+    @Test("Subagent searchNeedles respect CJK display column widths, and RecipeStore prevents path traversal & zombie resurrection")
     @MainActor
-    func subagentCJKNeedlesCodexLongHeaderAndRecipeStore() throws {
+    func subagentCJKNeedlesAndRecipeStore() throws {
         // 1. CJK column-width-capped multi-level fallback needles
         let cjkNode = SubagentNode(
             id: "sub-cjk-1",
@@ -465,31 +463,11 @@ struct AuditFixRegressionTests {
         #expect(needles.contains("架构审查员"))
         #expect(needles.contains("sub-cjk-1"))
 
-        // 2. Codex > 8KB session_meta first line
         let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("mewty-codex-big-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("mewty-recipes-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let comps = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day], from: Date())
-        let dayDir = tempDir.appendingPathComponent(
-            String(format: "sessions/%04d/%02d/%02d", comps.year!, comps.month!, comps.day!),
-            isDirectory: true
-        )
-        try FileManager.default.createDirectory(at: dayDir, withIntermediateDirectories: true)
-        let bigPadding = String(repeating: "x", count: 12_000)
-        let rollout = dayDir.appendingPathComponent("rollout-large.jsonl")
-        let bigMeta = #"{"type":"session_meta","payload":{"instructions":"\#(bigPadding)","cwd":"/Users/dev/Mewty"}}"# + "\n"
-        try bigMeta.write(to: rollout, atomically: true, encoding: .utf8)
-
-        let discovered = CodexLogAdapter().discoverLatestTranscript(
-            context: TranscriptDiscoveryContext(
-                workingDirectory: "/Users/dev/Mewty",
-                agentDirectory: tempDir
-            )
-        )
-        #expect(discovered?.standardizedFileURL.path == rollout.standardizedFileURL.path)
-
-        // 3. RecipeStore: custom filename delete (no zombie), path traversal protection, persist updates memory, reload deduplicates
+        // 2. RecipeStore: custom filename delete (no zombie), path traversal protection, persist updates memory, reload deduplicates
         let recipesDir = tempDir.appendingPathComponent("recipes", isDirectory: true)
         try FileManager.default.createDirectory(at: recipesDir, withIntermediateDirectories: true)
 
@@ -614,8 +592,8 @@ struct AuditFixRegressionTests {
 
     // MARK: - Review Round 2 Hardening Tests
 
-    @Test("CodexLogAdapter filters nested subagent source dicts, survives >30 subagent rollouts, and resolves --resume sessionID across Claude, Codex, and Pi")
-    func resumeSessionIDDiscoveryAndCodexNestedSubagentFilter() throws {
+    @Test("Resuming by session ID finds old Claude and Pi transcripts")
+    func resumeSessionIDDiscovery() throws {
         let tempHome = FileManager.default.temporaryDirectory
             .appendingPathComponent("mewty-resume-all-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempHome, withIntermediateDirectories: true)
@@ -623,54 +601,7 @@ struct AuditFixRegressionTests {
 
         let workspace = "/Users/dev/ResumeRepo"
 
-        // 1. Codex: nested `source: {"subagent": {"other": "guardian"}}` files (>30 newer than main) must be skipped,
-        //    AND resuming an older session by exact sessionID in an old date folder must succeed!
-        let codexHome = tempHome.appendingPathComponent(".codex", isDirectory: true)
-        let todayComps = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day], from: Date())
-        let todayDir = codexHome.appendingPathComponent(
-            String(format: "sessions/%04d/%02d/%02d", todayComps.year!, todayComps.month!, todayComps.day!),
-            isDirectory: true
-        )
-        try FileManager.default.createDirectory(at: todayDir, withIntermediateDirectories: true)
-
-        let mainRollout = todayDir.appendingPathComponent("rollout-2026-12-29T01-00-00-11111111-1111-1111-1111-111111111111.jsonl")
-        try #"{"type":"session_meta","payload":{"id":"11111111-1111-1111-1111-111111111111","cwd":"/Users/dev/ResumeRepo","source":"cli"}}"#
-            .appending("\n").write(to: mainRollout, atomically: true, encoding: .utf8)
-        let olderDate = Date().addingTimeInterval(-60)
-        try FileManager.default.setAttributes([.modificationDate: olderDate], ofItemAtPath: mainRollout.path)
-
-        // Write 35 newer guardian subagent rollouts with nested `source` dict (no `parent_thread_id`).
-        for i in 0 ..< 35 {
-            let subFile = todayDir.appendingPathComponent("rollout-2026-12-29T02-00-\(String(format: "%02d", i))-guardian-\(i).jsonl")
-            try #"{"type":"session_meta","payload":{"id":"guardian-\#(i)","cwd":"/Users/dev/ResumeRepo","source":{"subagent":{"other":"guardian"}}}}"#
-                .appending("\n").write(to: subFile, atomically: true, encoding: .utf8)
-        }
-
-        let codexAdapter = CodexLogAdapter()
-        let foundMain = codexAdapter.discoverLatestTranscript(
-            context: TranscriptDiscoveryContext(workingDirectory: workspace, agentDirectory: codexHome)
-        )
-        #expect(foundMain.map { PathUtils.canonicalPath($0.path) } == PathUtils.canonicalPath(mainRollout.path))
-
-        // Older resumed Codex session in a date folder > 3 days ago matched by exact sessionID!
-        let oldDayDir = codexHome.appendingPathComponent("sessions/2025/01/15", isDirectory: true)
-        try FileManager.default.createDirectory(at: oldDayDir, withIntermediateDirectories: true)
-        let oldResumeID = "22222222-2222-2222-2222-222222222222"
-        let oldCodexRollout = oldDayDir.appendingPathComponent("rollout-2025-01-15T10-00-00-\(oldResumeID).jsonl")
-        try #"{"type":"session_meta","payload":{"id":"\#(oldResumeID)","cwd":"/Users/dev/ResumeRepo","source":"cli"}}"#
-            .appending("\n").write(to: oldCodexRollout, atomically: true, encoding: .utf8)
-
-        let foundResumedCodex = codexAdapter.discoverLatestTranscript(
-            context: TranscriptDiscoveryContext(
-                workingDirectory: workspace,
-                sessionID: oldResumeID,
-                agentDirectory: codexHome,
-                isResuming: true
-            )
-        )
-        #expect(foundResumedCodex.map { PathUtils.canonicalPath($0.path) } == PathUtils.canonicalPath(oldCodexRollout.path))
-
-        // 2. Claude: exact sessionID lookup ignores 7-day cutoff when resuming!
+        // 1. Claude: exact sessionID lookup ignores 7-day cutoff when resuming!
         let claudeProjDir = tempHome.appendingPathComponent(
             ".claude/projects/\(ClaudeLogAdapter.projectDirectoryName(for: workspace))",
             isDirectory: true
@@ -691,7 +622,7 @@ struct AuditFixRegressionTests {
         )
         #expect(foundClaude.map { PathUtils.canonicalPath($0.path) } == PathUtils.canonicalPath(oldClaudeFile.path))
 
-        // 3. Pi: exact sessionID lookup ignores 7-day cutoff when resuming!
+        // 2. Pi: exact sessionID lookup ignores 7-day cutoff when resuming!
         let piProjDir = tempHome.appendingPathComponent(
             ".pi/agent/sessions/\(PiLogAdapter.projectDirectoryName(for: workspace))",
             isDirectory: true
@@ -906,8 +837,8 @@ struct AuditFixRegressionTests {
         #expect(captured.last?.contains(#""seq":50"#) == true)
     }
 
-    @Test("Claude multi-tool_result does not cross-alias, Codex collab incomplete is not finished, and Claude <system-reminder> preserves user prompt")
-    func adapterMultiToolResultCollabTokensAndSystemReminderBlock() throws {
+    @Test("Claude multi-tool_result does not cross-alias, and Claude <system-reminder> preserves user prompt")
+    func claudeMultiToolResultAndSystemReminderBlock() throws {
         // 1. ClaudeLogAdapter: two tracked Agent calls finishing in one `user` message must NOT
         //    cross-alias a single top-level `toolUseResult.agentId` onto both calls.
         let claudeParser = ClaudeLogAdapter().makeSessionParser(mainTranscriptPath: "/tmp/proj/s1.jsonl")
@@ -938,17 +869,7 @@ struct AuditFixRegressionTests {
         let maxTokensTurn = #"{"type":"assistant","timestamp":"2026-12-29T00:00:07Z","message":{"role":"assistant","stop_reason":"max_tokens","content":[{"type":"text","text":"truncated"}]}}"#
         #expect(claudeParser.parseMainTranscriptLine(maxTokensTurn).contains(.sessionStatus(.idle)))
 
-        // 2. CodexLogAdapter: `"incomplete"` status in `collab_waiting_end` must NOT mark subagent finished!
-        let codexParser = CodexLogAdapter().makeSessionParser(mainTranscriptPath: "/tmp/codex/rollout.jsonl")
-        let incompleteLine = #"{"type":"event_msg","timestamp":"2026-12-29T00:00:08Z","payload":{"type":"collab_waiting_end","statuses":{"agent-1":"incomplete","agent-2":"completed"}}}"#
-        let codexEvents = codexParser.parseMainTranscriptLine(incompleteLine)
-        let upserts = codexEvents.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }
-        let u1 = try #require(upserts.first { $0.id == "agent-1" })
-        let u2 = try #require(upserts.first { $0.id == "agent-2" })
-        #expect(u1.change == .progressed)
-        #expect(u2.change == .finished(isError: false))
-
-        // 3. PromptTranscriptReader: Claude user message with leading `<system-reminder>` block + real text extracts real prompt!
+        // 2. Claude user message with leading `<system-reminder>` block + real text extracts real prompt!
         let multiBlockClaude = """
         {"type":"user","uuid":"u-rem-1","timestamp":"2026-12-29T00:00:09Z","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>Internal hint</system-reminder>"},{"type":"text","text":"Fix the sidebar layout bug"}]}}
         """
@@ -984,7 +905,7 @@ struct AuditFixRegressionTests {
         // Search "ready" while placeholders show CLI Missing -> then apply real Ready integration for Claude.
         controller.applySidebarSearch("ready")
         let claudeRow = try #require(binder.agentRows[.claude]?.expandableRow)
-        let codexRow = try #require(binder.agentRows[.codex]?.expandableRow)
+        let piRow = try #require(binder.agentRows[.pi]?.expandableRow)
 
         let readyClaude = AgentIntegrationSnapshot(
             agentKind: .claude,
@@ -995,21 +916,21 @@ struct AuditFixRegressionTests {
             configDirectoryExists: true,
             autoDiscoverEnabled: true
         )
-        let missingCodex = AgentIntegrationSnapshot(
-            agentKind: .codex,
-            displayTitle: "Codex",
-            cliName: "codex",
+        let missingPi = AgentIntegrationSnapshot(
+            agentKind: .pi,
+            displayTitle: "Pi",
+            cliName: "pi",
             cliExecutablePath: nil,
             configDirectoryPath: tempDir.path,
             configDirectoryExists: false,
             autoDiscoverEnabled: true
         )
-        binder.applyIntegrations([readyClaude, missingCodex], values: settings.values)
+        binder.applyIntegrations([readyClaude, missingPi], values: settings.values)
         #expect(binder.agentRows[.claude]?.subtitleLabel?.stringValue.contains("Automatic read-only") == true)
-        #expect(binder.agentRows[.codex]?.subtitleLabel?.stringValue.contains("not detected on PATH") == true)
+        #expect(binder.agentRows[.pi]?.subtitleLabel?.stringValue.contains("not detected on PATH") == true)
         // Search for metadata string updated asynchronously ("/usr/local/bin/claude") expands Claude drawer!
         controller.applySidebarSearch("/usr/local/bin/claude")
         #expect(claudeRow.isExpanded == true)
-        #expect(codexRow.isExpanded == false)
+        #expect(piRow.isExpanded == false)
     }
 }

@@ -68,7 +68,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .workspace:
             ["workspace", "view", "sidebar", "rail", "chrome", "details", "width", "tabs", "shortcut", "numbers", "title", "status", "indicator", "dot", "glow", "minimal", "accent", "bar", "launch", "editor", "preferred", "vscode", "cursor", "zed", "windsurf", "xcode", "click", "file", "finder", "info", "recipes", "snapshot", "starter", "save", "delete"]
         case .agents:
-            ["agents", "workflow", "launch", "default", "claude", "codex", "pi", "agy", "antigravity", "integration", "integrations", "sleep", "awake", "background", "alerts", "notification", "notifications", "notify", "banner", "banners", "badge", "completed", "complete", "finished", "intervention", "sound", "dock", "bell", "tracking", "session", "transcript", "transcripts", "subagent", "kqueue", "discover", "config", "home", "directory", "sessions", "claude_config_dir", "codex_home", "cli", "ready", "basic", "missing"]
+            ["agents", "workflow", "launch", "default", "claude", "pi", "agy", "antigravity", "integration", "integrations", "sleep", "awake", "background", "alerts", "notification", "notifications", "notify", "banner", "banners", "badge", "completed", "complete", "finished", "intervention", "sound", "dock", "bell", "tracking", "session", "transcript", "transcripts", "subagent", "kqueue", "discover", "config", "home", "directory", "sessions", "claude_config_dir", "cli", "ready", "basic", "missing"]
         case .advanced:
             ["advanced", "shortcuts", "key bindings", "hotkey", "keyboard", "cmd", "palette", "switcher", "inbox", "zoom", "clear", "fullscreen", "config", "ghostty", "reload", "json", "reset", "maintenance", "storage", "files", "reveal", "themes", "diagnostics"]
         }
@@ -228,7 +228,6 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
     public var showDockBadge: Bool = true
     public var autoDiscoverTranscriptPrompts: Bool = true
     public var claudeConfigDir: String = ""
-    public var codexHomeDir: String = ""
 
     // View
     public var showSidebarOnLaunch: Bool = true

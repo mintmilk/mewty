@@ -113,7 +113,7 @@ struct CommandPaletteAndShortcutsTests {
                 projectName: "api-server",
                 workingDirectory: "/Users/dev/api-server",
                 gitBranch: "feat/auth",
-                agentKind: .codex,
+                agentKind: .pi,
                 status: .waitingInput,
                 subagents: [],
                 isSubagentTreeExpanded: true,
@@ -183,10 +183,10 @@ struct CommandPaletteAndShortcutsTests {
         #expect(store.activeTabID == first.id)
         #expect(first.isSubagentTreeExpanded == true)
 
-        // 3. Launching Codex via palette creates a new Codex tab
-        controller.executeQuickSwitcherAction(.launchTab(.agent(.codex)))
+        // 3. Launching Pi via palette creates a new Pi tab
+        controller.executeQuickSwitcherAction(.launchTab(.agent(.pi)))
         #expect(store.sessions.count == 2)
-        #expect(store.activeSession?.agentKind == .codex)
+        #expect(store.activeSession?.agentKind == .pi)
 
         // 4. Running reloadConfig command succeeds without error
         controller.executeQuickSwitcherAction(.runCommand(.reloadConfig))

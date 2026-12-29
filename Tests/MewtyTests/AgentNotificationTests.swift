@@ -103,13 +103,13 @@ struct AgentNotificationTests {
         let completed = AgentNotificationCenter.render(AgentNotificationPayload(
             tabID: tabID,
             tabTitle: "api-server",
-            agentKind: .codex,
+            agentKind: .pi,
             trigger: .completed(message: nil),
             isAppActive: false,
             playSound: false,
             bounceDock: false
         ))
-        #expect(completed.subtitle == "Codex · Task finished")
+        #expect(completed.subtitle == "Pi · Task finished")
         #expect(completed.body == "Ready for your next prompt.")
         #expect(completed.playSound == false)
 
@@ -185,7 +185,7 @@ struct AgentNotificationTests {
         center.deliver(AgentNotificationPayload(
             tabID: tabID,
             tabTitle: "mewty",
-            agentKind: .codex,
+            agentKind: .pi,
             trigger: .completed(message: nil),
             isAppActive: true,
             playSound: true,
@@ -418,7 +418,7 @@ struct AgentNotificationTests {
         notDetCenter.deliver(AgentNotificationPayload(
             tabID: UUID(),
             tabTitle: "t2",
-            agentKind: .codex,
+            agentKind: .pi,
             trigger: .completed(message: nil),
             isAppActive: false,
             isTabSelected: false,
@@ -439,7 +439,7 @@ struct AgentNotificationTests {
         deniedCenter.deliver(AgentNotificationPayload(
             tabID: tabID,
             tabTitle: "bg-tab",
-            agentKind: .codex,
+            agentKind: .pi,
             trigger: .completed(message: nil),
             isAppActive: true,
             isTabSelected: false,
@@ -470,7 +470,7 @@ struct AgentNotificationTests {
             TerminalSession(profile: profile, settings: settings)
         }
         let tabA = try #require(store.createTab(profile: TabLaunchProfile(agentKind: .claude, command: "/bin/cat")) as? TerminalSession)
-        let tabB = try #require(store.createTab(profile: TabLaunchProfile(agentKind: .codex, command: "/bin/cat")) as? TerminalSession)
+        let tabB = try #require(store.createTab(profile: TabLaunchProfile(agentKind: .pi, command: "/bin/cat")) as? TerminalSession)
         #expect(store.activeTabID == tabB.id)
 
         let controller = MainWindowController(

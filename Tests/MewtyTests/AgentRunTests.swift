@@ -50,6 +50,7 @@ final class AgentRunTests {
         startedAt: Date? = nil,
         transcript: String? = nil,
         resumedSessionID: String? = nil,
+        current: CurrentTranscript = .unknown,
         afterCommandFinished: Bool = false
     ) {
         session.applyForegroundInspection(
@@ -68,7 +69,8 @@ final class AgentRunTests {
                 workingDirectory: nil,
                 project: nil,
                 discoveredTranscriptPath: transcript,
-                didAttemptTranscriptDiscovery: transcript != nil
+                didAttemptTranscriptDiscovery: transcript != nil,
+                currentTranscript: current
             ),
             triggeredByCommandFinished: afterCommandFinished
         )
@@ -163,6 +165,52 @@ final class AgentRunTests {
         #expect(session.promptHistory.isEmpty)
     }
 
+    @Test("A tab follows its agent to another conversation and back once the agent says so")
+    func followsTheAgentsOwnRecord() throws {
+        let session = makeSession(launching: .claude)
+        defer { session.terminate() }
+        var claimed: Set<String> = []
+        session.claimedTranscriptPathsProvider = { _ in claimed }
+        let (guess, first, second) = (try makeTranscript("guess"), try makeTranscript("first"), try makeTranscript("second"))
+
+        // The agent was told to fork a session, so the ID on its command line is not the one it is on.
+        inspect(session, finds: .claude, pid: firstPID, resumedSessionID: "original", current: .notWrittenYet)
+        #expect(session.transcriptPath == nil)
+        inspect(session, finds: .claude, pid: firstPID, transcript: guess, resumedSessionID: "original")
+        #expect(session.transcriptPath == guess)
+
+        inspect(session, finds: .claude, pid: firstPID, resumedSessionID: "original", current: .at(first))
+        #expect(session.transcriptPath == first)
+        #expect(session.logFollower.transcriptPath == first)
+        #expect(session.sessionID == "first")
+        makeBusy(session)
+
+        // Looking again changes nothing, nor does a session that has no log yet or that another tab shows.
+        claimed = [second]
+        for current in [CurrentTranscript.at(first), .notWrittenYet, .unknown, .at(second)] {
+            inspect(session, finds: .claude, pid: firstPID, resumedSessionID: "original", current: current)
+            #expect(session.transcriptPath == first)
+            #expect(session.sessionID == "first")
+            #expect(session.promptHistory.count == 1)
+            #expect(session.subagents.count == 1)
+        }
+
+        claimed = []
+        inspect(session, finds: .claude, pid: firstPID, current: .at(second))
+        #expect(session.transcriptPath == second)
+        #expect(session.logFollower.transcriptPath == second)
+        #expect(session.sessionID == "second")
+        #expect(session.promptHistory.isEmpty)
+        #expect(session.subagents.isEmpty)
+
+        inspect(session, finds: .claude, pid: firstPID, current: .at(first))
+        #expect(session.transcriptPath == first)
+
+        settings.update { $0.autoDiscoverTranscriptPrompts = false }
+        inspect(session, finds: .claude, pid: firstPID, current: .at(second))
+        #expect(session.transcriptPath == first)
+    }
+
     @Test("Replacing one agent with another keeps no identity, history, or pending request from the first")
     func replacedAgentLeavesNothingBehind() throws {
         let session = makeSession(launching: .claude)
@@ -171,8 +219,8 @@ final class AgentRunTests {
         #expect(session.isResumingSession)
         makeBusy(session)
 
-        inspect(session, finds: .codex, pid: secondPID)
-        #expect(session.agentKind == .codex)
+        inspect(session, finds: .pi, pid: secondPID)
+        #expect(session.agentKind == .pi)
         #expect(session.trackedAgentPID == secondPID)
         #expect(session.transcriptPath == nil)
         #expect(session.sessionID == nil)
@@ -283,7 +331,7 @@ struct AgentRunStateTests {
         var run = AgentRun()
         let adopted = ["explicit", "explicit", ""].map { run.adoptSessionID($0) }
         #expect(adopted == [true, false, false])
-        run.attachTranscript(path: "/logs/rollout.jsonl", agentKind: .codex)
+        run.attachTranscript(path: "/logs/rollout.jsonl", agentKind: .pi)
         #expect(run.sessionID == "explicit")
 
         var agy = AgentRun()

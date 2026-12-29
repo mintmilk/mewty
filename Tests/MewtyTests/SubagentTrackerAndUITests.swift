@@ -132,58 +132,8 @@ struct SubagentTrackerAndUITests {
         #expect(killAllEvents.contains { if case .subagentMarkAllFinished = $0 { return true }; return false })
     }
 
-    @Test("CodexLogAdapter & PiLogAdapter parse subagents, statuses, and Codex session_meta discovery")
-    func codexAndPiAdapters() throws {
-        // Codex
-        let codex = CodexLogAdapter()
-        let codexParser = codex.makeSessionParser(mainTranscriptPath: "")
-
-        let codexStart = #"{"type":"event_msg","payload":{"type":"task_started"}}"#
-        #expect(codexParser.parseMainTranscriptLine(codexStart) == [.sessionStatus(.running)])
-
-        let codexSpawn = #"{"type":"response_item","payload":{"type":"function_call","name":"spawn_agent","call_id":"call_1","arguments":"{\"agent_type\":\"worker\",\"message\":\"Run swift test\"}"}}"#
-        let codexSpawnEvents = codexParser.parseMainTranscriptLine(codexSpawn)
-        let spawned = codexSpawnEvents.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }.first
-        #expect(spawned?.id == "call_1")
-        #expect(spawned?.name == "worker")
-        #expect(spawned?.task == "Run swift test")
-
-        let codexOut = #"{"type":"response_item","payload":{"type":"function_call_output","call_id":"call_1","output":"{\"agent_id\":\"thread_9\",\"nickname\":\"worker-1\"}"}}"#
-        let codexOutEvents = codexParser.parseMainTranscriptLine(codexOut)
-        let bound = codexOutEvents.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }.first
-        #expect(bound?.id == "thread_9")
-        #expect(bound?.aliasIDs == ["call_1"])
-        #expect(bound?.change == .started)
-
-        let codexClose = #"{"type":"event_msg","payload":{"type":"collab_close_end","receiver_thread_id":"thread_9"}}"#
-        let closedEvents = codexParser.parseMainTranscriptLine(codexClose)
-        let closed = closedEvents.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }.first
-        #expect(closed?.id == "thread_9")
-        #expect(closed?.change == .finished(isError: false))
-
-        // Codex discovery in temporary CODEX_HOME
-        let tempHome = FileManager.default.temporaryDirectory
-            .appendingPathComponent("mewty-codex-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempHome) }
-        let comps = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day], from: Date())
-        let dayDir = tempHome.appendingPathComponent(
-            String(format: "sessions/%04d/%02d/%02d", comps.year!, comps.month!, comps.day!),
-            isDirectory: true
-        )
-        try FileManager.default.createDirectory(at: dayDir, withIntermediateDirectories: true)
-        let rolloutURL = dayDir.appendingPathComponent("rollout-test.jsonl")
-        try #"{"type":"session_meta","payload":{"id":"s1","cwd":"/Users/dev/Mewty"}}"#
-            .appending("\n")
-            .write(to: rolloutURL, atomically: true, encoding: .utf8)
-        let discovered = codex.discoverLatestTranscript(
-            context: TranscriptDiscoveryContext(
-                workingDirectory: "/Users/dev/Mewty",
-                agentDirectory: tempHome
-            )
-        )
-        #expect(discovered?.standardizedFileURL.path == rolloutURL.standardizedFileURL.path)
-
-        // Pi
+    @Test("PiLogAdapter parses subagents and their statuses")
+    func piAdapter() {
         let pi = PiLogAdapter()
         let piParser = pi.makeSessionParser(mainTranscriptPath: "")
         let piCall = #"{"type":"message","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"pi_1","name":"subagent","arguments":{"agent":"reviewer","task":"Check Phase 3 diff"}}]}}"#
@@ -389,7 +339,7 @@ struct SubagentTrackerAndUITests {
         try await expectAllFilesClosed(under: tempDir.path)
     }
 
-    // MARK: - 4. Out-of-Band & Transcript Session Title Extraction (Agy, Codex, Claude, Pi)
+    // MARK: - 4. Out-of-Band & Transcript Session Title Extraction (Agy, Claude, Pi)
 
     @Test("AgyLogAdapter discovers by exact sessionID, reads WAL SQLite preview/title, and SubagentTracker updates live via kqueue with zero leaked fds")
     @MainActor
@@ -486,9 +436,8 @@ struct SubagentTrackerAndUITests {
         try await expectAllFilesClosed(under: tempHome.path)
     }
 
-    @Test("CodexLogAdapter reads session_index.jsonl and state_*.sqlite titles, and Claude/Pi parsers emit .sessionTitle")
-    @MainActor
-    func codexClaudePiSessionTitles() async throws {
+    @Test("Claude and Pi parsers emit .sessionTitle")
+    func claudeAndPiSessionTitles() {
         // 1. Claude JSONL title records
         let claudeParser = ClaudeLogAdapter().makeSessionParser(mainTranscriptPath: "/tmp/c.jsonl")
         #expect(
@@ -510,68 +459,5 @@ struct SubagentTrackerAndUITests {
             piParser.parseMainTranscriptLine(#"{"type":"session_info","name":"Refactor sidebar"}"#)
                 == [.sessionTitle("Refactor sidebar")]
         )
-
-        // 3. Codex session_index.jsonl & state_*.sqlite fallback + live kqueue update
-        let tempHome = FileManager.default.temporaryDirectory
-            .appendingPathComponent("mewty-codex-titles-\(UUID().uuidString)", isDirectory: true)
-        let sessionDir = tempHome.appendingPathComponent("sessions/2026/12/29", isDirectory: true)
-        try FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tempHome) }
-
-        let threadID = "019c1234-5678-7000-8000-abcdef123456"
-        let rolloutURL = sessionDir.appendingPathComponent("rollout-2026-12-29-\(threadID).jsonl")
-        try #"{"type":"session_meta","payload":{"id":"\#(threadID)","cwd":"/Users/dev/Mewty"}}"#
-            .appending("\n")
-            .write(to: rolloutURL, atomically: true, encoding: .utf8)
-
-        let codex = CodexLogAdapter()
-
-        // Fallback to state_5.sqlite when session_index.jsonl does not exist yet
-        let stateDBURL = tempHome.appendingPathComponent("state_5.sqlite")
-        var db: OpaquePointer?
-        #expect(sqlite3_open(stateDBURL.path, &db) == SQLITE_OK)
-        let createSQL = """
-        CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT NOT NULL);
-        INSERT INTO threads (id, title) VALUES ('\(threadID)', 'SQLite Codex Title');
-        """
-        #expect(sqlite3_exec(db, createSQL, nil, nil, nil) == SQLITE_OK)
-        sqlite3_close(db)
-        db = nil
-        #expect(codex.readSessionTitle(forMainTranscriptPath: rolloutURL.path) == "SQLite Codex Title")
-
-        // session_index.jsonl takes precedence & picks the latest entry for threadID
-        let indexURL = tempHome.appendingPathComponent("session_index.jsonl")
-        let initialIndex = """
-        {"id":"\(threadID)","thread_name":"Initial Codex Thread","updated_at":"2026-12-29T01:00:00Z"}
-        {"id":"other-thread","thread_name":"Unrelated","updated_at":"2026-12-29T01:01:00Z"}
-        """ + "\n"
-        try initialIndex.write(to: indexURL, atomically: true, encoding: .utf8)
-        #expect(codex.readSessionTitle(forMainTranscriptPath: rolloutURL.path) == "Initial Codex Thread")
-
-        let tracker = SubagentTracker(autoCollapseDelaySeconds: 0)
-        let follower = AgentLogFollower(subagents: tracker)
-        var titles: [String] = []
-        follower.onTitle = { title, _ in titles.append(title) }
-        follower.follow(transcriptPath: rolloutURL.path, agentKind: .codex)
-
-        for _ in 0 ..< 80 {
-            if titles.contains("Initial Codex Thread") { break }
-            try await Task.sleep(nanoseconds: 20_000_000)
-        }
-        #expect(titles.last == "Initial Codex Thread")
-
-        let fh = try FileHandle(forWritingTo: indexURL)
-        try fh.seekToEnd()
-        fh.write(Data((#"{"id":"\#(threadID)","thread_name":"Renamed Codex Thread","updated_at":"2026-12-29T01:05:00Z"}"# + "\n").utf8))
-        try fh.close()
-
-        for _ in 0 ..< 100 {
-            if titles.last == "Renamed Codex Thread" { break }
-            try await Task.sleep(nanoseconds: 25_000_000)
-        }
-        #expect(titles.last == "Renamed Codex Thread")
-
-        follower.stop()
-        try await expectAllFilesClosed(under: tempHome.path)
     }
 }

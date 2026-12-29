@@ -6,13 +6,13 @@
 
 A native macOS terminal built on [Ghostty](https://ghostty.org).
 
-Claude Code · Pi · Agy · Codex
+Claude Code · Pi · Agy
 
 ## Your first agent
 
 Run the command you already know.
 
-`claude` · `pi` · `agy` · `codex`
+`claude` · `pi` · `agy`
 
 End of tutorial.
 

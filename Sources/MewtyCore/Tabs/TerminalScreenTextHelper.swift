@@ -3,7 +3,7 @@ import Foundation
 /// Pure screen-text utilities for extracting submitted agent TUI prompt lines before Enter
 /// and computing locale-independent Unicode/Emoji/CJK terminal display column widths.
 public enum TerminalScreenTextHelper {
-    /// Direct line-start prompt markers used by coding agent TUIs (Claude `❯`, Codex `›`, Pi `>`).
+    /// Direct line-start prompt markers used by coding agent TUIs (Claude `❯`, Pi `>`).
     private static let directPromptPrefixes: [String] = [
         "❯ ", "› ", "> ", "» ",
     ]

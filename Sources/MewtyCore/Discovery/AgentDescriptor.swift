@@ -43,23 +43,6 @@ public extension AgentKind {
                     "claude - ", "claude · ", "claude — ", "claude: ",
                 ]
             )
-        case .codex:
-            AgentDescriptor(
-                title: "Codex",
-                defaultDirectory: ".codex",
-                directoryOverride: .init(
-                    environmentVariable: "CODEX_HOME",
-                    setting: \.codexHomeDir,
-                    title: "Home Directory",
-                    fullTitle: "Codex Home Directory"
-                ),
-                sessionsSubdirectory: "sessions",
-                sessionsTitle: "Sessions",
-                windowTitlePrefixes: [
-                    "codex cli - ", "codex cli · ", "codex cli — ", "codex cli: ",
-                    "codex - ", "codex · ", "codex — ", "codex: ",
-                ]
-            )
         case .pi:
             AgentDescriptor(
                 title: "Pi",

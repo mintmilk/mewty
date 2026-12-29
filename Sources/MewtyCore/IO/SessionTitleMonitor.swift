@@ -3,8 +3,8 @@ import Dispatch
 import Foundation
 
 /// Zero-polling `kqueue` (`EVFILT_VNODE`) watcher for out-of-band agent title stores
-/// (such as Agy's `conversation_summaries.db` + `-wal` or Codex's `session_index.jsonl`).
-/// Resolves watch paths off `@MainActor`, guards SQLite/index reads with `stat` fingerprints
+/// (such as Agy's `conversation_summaries.db` + `-wal`).
+/// Resolves watch paths off `@MainActor`, guards SQLite reads with `stat` fingerprints
 /// so streaming output never triggers repeated reads, and closes all descriptors via `closeGroup`.
 final class SessionTitleMonitor: @unchecked Sendable {
     private struct FileFingerprint: Equatable {
@@ -188,15 +188,6 @@ final class SessionTitleMonitor: @unchecked Sendable {
                 if let existingAncestor = ancestors.first(where: { VnodeMonitor.directoryExists(at: $0.dirPath) }) {
                     neededParents.insert(existingAncestor.dirPath)
                 }
-            }
-        }
-
-        // Also keep a lightweight watch on immediate parent dirs when watching dynamic files
-        // like Codex's `state_*.sqlite`, so a newly created database version is discovered immediately.
-        for path in paths {
-            let parent = PathUtils.normalize((path as NSString).deletingLastPathComponent)
-            if !parent.isEmpty && parent != path && VnodeMonitor.directoryExists(at: parent) {
-                neededParents.insert(parent)
             }
         }
 

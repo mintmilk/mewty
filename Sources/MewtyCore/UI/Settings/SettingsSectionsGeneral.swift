@@ -31,7 +31,7 @@ extension SettingsWindowController {
                         },
                         formBuilder.makeToggleRow(
                             title: "Ignore Idle Coding Agents",
-                            subtitle: "Skip confirmation when Claude, Codex, Pi, or Agy is idle with no active subagents",
+                            subtitle: "Skip confirmation when Claude, Pi, or Agy is idle with no active subagents",
                             isOn: v.ignoreIdleAgentsOnClose
                         ) { [weak self] on in
                             self?.updateSettings { $0.ignoreIdleAgentsOnClose = on }

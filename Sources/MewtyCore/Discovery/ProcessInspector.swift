@@ -56,7 +56,7 @@ public struct ForegroundInspection: Equatable, Sendable {
 }
 
 /// Zero-subprocess macOS process inspector built directly on Darwin `libproc`
-/// (`proc_pidinfo`, `proc_pidpath`, `proc_listchildpids`, `proc_listpgrp`) and
+/// (`proc_pidinfo`, `proc_pidpath`, `proc_listpids`) and
 /// `sysctl(KERN_PROCARGS2)`. Runs in sub-millisecond time strictly on demand.
 public enum ProcessInspector {
     /// Mirrors Darwin `<sys/proc_info.h>` `PROC_PIDPATHINFO_MAXSIZE` (`4 * MAXPATHLEN`),
@@ -112,7 +112,12 @@ public enum ProcessInspector {
                 break
             }
 
-            if depth < maxTraversalDepth {
+            // What a shell runs in the foreground is in the group already. Its other children are
+            // background jobs.
+            let isForegroundShell = depth == 0 && AgentClassifier.isKnownShell(
+                basic.executablePath.map { ($0 as NSString).lastPathComponent } ?? basic.processName ?? ""
+            )
+            if depth < maxTraversalDepth, !isForegroundShell {
                 for child in childPIDs(of: pid) where !visited.contains(child) {
                     queue.append((child, depth + 1))
                 }
@@ -158,10 +163,7 @@ public enum ProcessInspector {
             if agentPID == rawPrimary.pid && primaryArgs.isEmpty {
                 primaryArgs = agentArgs
             }
-            let resumeInfo = AgentClassifier.parseResumeInfo(
-                arguments: agentArgs,
-                agentKind: matched.kind
-            )
+            let resumeInfo = AgentClassifier.parseResumeInfo(arguments: agentArgs)
             isResumingSession = resumeInfo.isResuming
             resumedSessionID = resumeInfo.sessionID
         } else {
@@ -377,12 +379,13 @@ public enum ProcessInspector {
         )
     }
 
-    /// Returns direct child PIDs of `pid` via `proc_listchildpids`.
+    /// Returns direct child PIDs of `pid` via `proc_listpids(PROC_PPID_ONLY, ...)`. Unlike it,
+    /// `proc_listchildpids` returns a number of processes rather than of bytes.
     public static func childPIDs(of pid: pid_t) -> [pid_t] {
         guard pid > 0 else { return [] }
         return collectPIDs(
-            estimate: { proc_listchildpids(pid, nil, 0) },
-            fetch: { buffer, size in proc_listchildpids(pid, buffer, size) }
+            estimate: { proc_listpids(UInt32(PROC_PPID_ONLY), UInt32(pid), nil, 0) },
+            fetch: { buffer, size in proc_listpids(UInt32(PROC_PPID_ONLY), UInt32(pid), buffer, size) }
         )
     }
 

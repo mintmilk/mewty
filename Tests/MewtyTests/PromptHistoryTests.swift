@@ -42,18 +42,13 @@ struct PromptHistoryTests {
         #expect(prompts[1].text == "Add hover buttons to tabs")
     }
 
-    @Test("Log adapters extract Pi, Codex, and Agy user prompts")
-    func extractsPiCodexAndAgyPrompts() {
+    @Test("Log adapters extract Pi and Agy user prompts")
+    func extractsPiAndAgyPrompts() {
         let piLine = #"{"type":"message","id":"p1","message":{"role":"user","content":"Refactor TabRailView"}}"#
         let piEntry = prompts(in: piLine, of: .pi).first
         #expect(piEntry?.id == "p1")
         #expect(piEntry?.text == "Refactor TabRailView")
         #expect(piEntry?.agentKind == .pi)
-
-        let codexLine = #"{"type":"event_msg","id":"c1","payload":{"type":"user_message","message":"Run unit tests"}}"#
-        let codexEntry = prompts(in: codexLine, of: .codex).first
-        #expect(codexEntry?.text == "Run unit tests")
-        #expect(codexEntry?.agentKind == .codex)
 
         let agyLine = #"{"id":"g1","role":"user","content":"<USER_REQUEST>\n继续phase2\n</USER_REQUEST>"}"#
         let agyEntry = prompts(in: agyLine, of: .agy).first
@@ -124,32 +119,6 @@ struct PromptHistoryTests {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         #expect(received.map(\.text) == ["First prompt", "Second prompt"])
-    }
-
-    @Test("PromptTranscriptReader filters Codex internal wrappers and CodexSessionParser deduplicates back-to-back pairs")
-    func filtersCodexNoiseAndDuplicates() {
-        let envWrapper = #"{"type":"response_item","timestamp":"2026-04-01T10:00:00.000Z","payload":{"role":"user","content":[{"type":"input_text","text":"<environment_context>\n<cwd>/tmp</cwd>\n</environment_context>"}]}}"#
-        let agentsMdWrapper = ##"{"type":"response_item","timestamp":"2026-04-01T10:00:00.100Z","payload":{"role":"user","content":"# AGENTS.md instructions for /tmp"}}"##
-        let realResponseItem = #"{"type":"response_item","timestamp":"2026-04-01T10:00:01.000Z","payload":{"role":"user","content":[{"type":"text","text":"重构 prompt 跳转和高亮逻辑"}]}}"#
-        let realEventMsg = #"{"type":"event_msg","timestamp":"2026-04-01T10:00:01.050Z","payload":{"type":"user_message","message":"重构 prompt 跳转和高亮逻辑"}}"#
-        let secondTurn = #"{"type":"event_msg","timestamp":"2026-04-01T10:00:15.000Z","payload":{"type":"user_message","message":"重构 prompt 跳转和高亮逻辑"}}"#
-
-        #expect(prompts(in: envWrapper, of: .codex).isEmpty)
-        #expect(prompts(in: agentsMdWrapper, of: .codex).isEmpty)
-
-        let parser = CodexLogAdapter().makeSessionParser(mainTranscriptPath: "/tmp/rollout.jsonl")
-        var prompts: [PromptHistoryEntry] = []
-        for line in [envWrapper, agentsMdWrapper, realResponseItem, realEventMsg, secondTurn] {
-            for event in parser.parseMainTranscriptLine(line, extractPrompts: true) {
-                if case let .userPrompt(entry) = event {
-                    prompts.append(entry)
-                }
-            }
-        }
-        // Back-to-back response_item + event_msg deduplicates to 1, while intentional repeat 14s later stays!
-        #expect(prompts.count == 2)
-        #expect(prompts[0].text == "重构 prompt 跳转和高亮逻辑")
-        #expect(prompts[1].text == "重构 prompt 跳转和高亮逻辑")
     }
 
     @Test("PromptHistoryEntry generates CJK-width-aware fallback search needles and deduplicates live hints against transcript entries")

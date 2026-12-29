@@ -40,47 +40,6 @@ struct SubagentStateTests {
         #expect(SubagentState.merging(later: .failed(seen: true), earlier: .done) == .failed(seen: true))
     }
 
-    @Test("A Codex subagent runs again once it accepts more input, and ends when waited for or closed")
-    @MainActor
-    func codexFollowUpInput() {
-        let parser = CodexLogAdapter().makeSessionParser(mainTranscriptPath: "/logs/codex.jsonl")
-        let tracker = SubagentTracker(autoCollapseDelaySeconds: 0)
-        var calls = 0
-        func call(_ name: String, _ arguments: String, output: String) -> [SubagentState] {
-            calls += 1
-            let id = "c\(calls)"
-            func quoted(_ json: String) -> String { json.replacingOccurrences(of: "\"", with: "\\\"") }
-            func record(_ second: Int, _ payload: String) -> String {
-                let time = String(format: "2026-12-29T01:%02d:%02dZ", calls, second)
-                return "{\"type\":\"response_item\",\"timestamp\":\"\(time)\",\"payload\":{\"call_id\":\"\(id)\",\(payload)}}"
-            }
-            for line in [
-                record(0, "\"type\":\"function_call\",\"name\":\"\(name)\",\"arguments\":\"\(quoted(arguments))\""),
-                record(1, "\"type\":\"function_call_output\",\"output\":\"\(quoted(output))\""),
-            ] {
-                tracker.apply(
-                    AgentLogBatch(parser.parseMainTranscriptLine(line), origin: .liveLog).subagentEvents,
-                    origin: .liveLog
-                )
-            }
-            return tracker.nodes.map(\.state)
-        }
-
-        #expect(call("spawn_agent", #"{"message":"look"}"#, output: #"{"agent_id":"t1"}"#) == [.running])
-        #expect(call("wait_agent", #"{"targets":["t1"]}"#, output: #"{"status":{},"timed_out":true}"#) == [.running])
-        #expect(call("wait_agent", #"{"targets":["t1"]}"#, output: #"{"status":{"t1":{"completed":"ok"}},"timed_out":false}"#) == [.done])
-
-        #expect(call("send_input", #"{"target":"t1","message":"more"}"#, output: "agent with id t1 is closed") == [.done])
-        #expect(call("send_input", #"{"target":"t1","message":"more"}"#, output: #"{"submission_id":"s1"}"#) == [.running])
-        #expect(tracker.nodes.first?.activity == "more")
-        #expect(call("wait_agent", #"{"targets":["t1"]}"#, output: #"{"status":{"t1":{"completed":"ok"}},"timed_out":false}"#) == [.done])
-
-        // Older versions named the argument `id`.
-        #expect(call("send_input", #"{"id":"t1","message":"more"}"#, output: #"{"submission_id":"s2"}"#) == [.running])
-        #expect(call("close_agent", #"{"target":"t1"}"#, output: #"{"previous_status":"running"}"#) == [.done])
-        #expect(tracker.nodes.map(\.id) == ["t1"])
-    }
-
     @Test("Pi records map to state changes, details-only updates leave the state alone, and other records are ignored")
     func piRecords() {
         let parser = PiLogAdapter().makeSessionParser(mainTranscriptPath: "/logs/pi.jsonl")

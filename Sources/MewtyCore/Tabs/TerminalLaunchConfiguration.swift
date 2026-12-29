@@ -126,10 +126,6 @@ public enum TerminalLaunchConfiguration {
         if !claudeDir.isEmpty {
             env["CLAUDE_CONFIG_DIR"] = PathUtils.expandTilde(claudeDir)
         }
-        let codexDir = settings.codexHomeDir.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !codexDir.isEmpty {
-            env["CODEX_HOME"] = PathUtils.expandTilde(codexDir)
-        }
         return env
     }
 

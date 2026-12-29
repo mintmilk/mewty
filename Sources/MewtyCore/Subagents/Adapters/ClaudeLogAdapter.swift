@@ -19,7 +19,15 @@ public struct ClaudeLogAdapter: SubagentDirectoryAdapter {
 
     public let agentKind: AgentKind = .claude
 
-    public init() {}
+    private let processes: ClaudeProcessRecords.ProcessTable
+
+    public init() {
+        self.init(processes: .live)
+    }
+
+    init(processes: ClaudeProcessRecords.ProcessTable) {
+        self.processes = processes
+    }
 
     public func makeSessionParser(mainTranscriptPath: String) -> any AgentSessionParser {
         ClaudeSessionParser(mainTranscriptPath: mainTranscriptPath)
@@ -164,12 +172,49 @@ public struct ClaudeLogAdapter: SubagentDirectoryAdapter {
         ))]
     }
 
+    public func currentTranscript(context: TranscriptDiscoveryContext) -> CurrentTranscript {
+        guard let pid = context.agentPID,
+              let record = processRecords(in: context).record(ofAgent: pid)
+        else { return .unknown }
+        return transcript(of: record, in: context).map { .at($0.path) } ?? .notWrittenYet
+    }
+
     public func discoverLatestTranscript(context: TranscriptDiscoveryContext) -> URL? {
-        TranscriptFileSearch.find(for: context) { workingDirectory in
-            context.agentDirectory
-                .appendingPathComponent("projects", isDirectory: true)
-                .appendingPathComponent(Self.projectDirectoryName(for: workingDirectory), isDirectory: true)
+        var context = context
+        if let pid = context.agentPID {
+            context.excludedTranscriptPaths.formUnion(
+                processRecords(in: context).recordsOfOthers(than: pid)
+                    .compactMap { transcript(of: $0, in: context)?.path }
+            )
         }
+        let projects = Self.projectsDirectory(in: context)
+        return TranscriptFileSearch.find(for: context) { workingDirectory in
+            projects.appendingPathComponent(Self.projectDirectoryName(for: workingDirectory), isDirectory: true)
+        }
+    }
+
+    private func processRecords(in context: TranscriptDiscoveryContext) -> ClaudeProcessRecords {
+        ClaudeProcessRecords(configDirectory: context.agentDirectory, processes: processes)
+    }
+
+    private func transcript(of record: ClaudeProcessRecords.Record, in context: TranscriptDiscoveryContext) -> URL? {
+        let fileName = record.sessionID + Self.transcriptExtension
+        let projects = Self.projectsDirectory(in: context)
+        let expected = projects
+            .appendingPathComponent(Self.projectDirectoryName(for: record.workingDirectory ?? context.workingDirectory))
+            .appendingPathComponent(fileName)
+        if FileManager.default.fileExists(atPath: expected.path) {
+            return expected
+        }
+        // The process may have changed its directory since the session began.
+        let others = (try? FileManager.default.contentsOfDirectory(at: projects, includingPropertiesForKeys: nil)) ?? []
+        return others.lazy
+            .map { $0.appendingPathComponent(fileName) }
+            .first { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    private static func projectsDirectory(in context: TranscriptDiscoveryContext) -> URL {
+        context.agentDirectory.appendingPathComponent("projects", isDirectory: true)
     }
 
     /// Claude Code replaces `/`, `_`, `.`, spaces, and anything else but letters and digits with `-`.

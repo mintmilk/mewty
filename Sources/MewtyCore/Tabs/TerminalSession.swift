@@ -9,6 +9,7 @@ import GhosttyTerminal
 public final class TerminalSession: TabSessionProviding {
     private static let exitDiscoverySuppressionSeconds: TimeInterval = 3.0
     private static let logSearchDuringTurnMs: [UInt64] = [1_000, 2_000, 4_000, 8_000, 15_000]
+    private static let conversationCheckMs: [UInt64] = [150, 600, 2_000]
     private static let earlyProgressPromotionWindow: Duration = .seconds(2)
     private static let maxRetiredTranscriptPaths = 32
 
@@ -376,7 +377,8 @@ public final class TerminalSession: TabSessionProviding {
     }
 
     /// Returns whether there is nothing left to look for: the agent is tracked and, if they are
-    /// wanted, so is its log, which a new agent takes a while to create.
+    /// wanted, so is its log, which a new agent takes a while to create. An agent that says which
+    /// log it is on may be about to say another.
     private func inspectForeground(isLastAttempt: Bool) async -> Bool {
         guard let foregroundPID else { return false }
         let probe = makeForegroundProbe(foregroundPID: foregroundPID)
@@ -393,7 +395,7 @@ public final class TerminalSession: TabSessionProviding {
             isFinalDiscoveryAttempt: isLastAttempt
         )
         let needsTranscript = settings.values.autoDiscoverTranscriptPrompts && isMissingTranscript
-        return trackedAgentPID != nil && !needsTranscript
+        return trackedAgentPID != nil && !needsTranscript && !run.isTranscriptRecorded
     }
 
     /// Public entry point for deterministic telemetry simulation tests.
@@ -515,6 +517,12 @@ public final class TerminalSession: TabSessionProviding {
                 }
             }
 
+            if case let .at(path) = result.currentTranscript,
+               followRecordedTranscript(at: path, agentKind: detectedAgent)
+            {
+                changed = true
+            }
+
             // Attach or upgrade transcript watcher (respecting `autoDiscoverTranscriptPrompts`
             // and claimed/retired transcript exclusion).
             if let knownPath = transcriptPath {
@@ -601,6 +609,32 @@ public final class TerminalSession: TabSessionProviding {
         screenMonitor.stop()
         withdrawTabNotifications()
         run = AgentRun()
+    }
+
+    /// Follows the log that the agent says it is on. Returns whether that is another one than before.
+    private func followRecordedTranscript(at path: String, agentKind: AgentKind) -> Bool {
+        let path = PathUtils.canonicalPath(path)
+        guard settings.values.autoDiscoverTranscriptPrompts, !path.isEmpty,
+              path != transcriptPath || !run.isTranscriptRecorded,
+              claimedTranscriptPathsProvider?(id).contains(path) != true
+        else { return false }
+
+        let isOther = path != transcriptPath
+        if isOther, !isMissingTranscript {
+            leaveTranscript()
+        }
+        run.attachTranscript(path: path, agentKind: agentKind, isRecorded: true)
+        startTranscriptWatcherIfNeeded(path: path, agentKind: agentKind)
+        return isOther
+    }
+
+    /// Lets go of the current log and forgets what it said, because the agent moves to another one.
+    private func leaveTranscript() {
+        retireCurrentTranscriptPath()
+        run.detachTranscript()
+        _ = promptController.reset(in: terminalView, surface: attachedSurface)
+        logFollower.reset()
+        stateMachine.forgetLoggedTurn()
     }
 
     private func retireCurrentTranscriptPath() {
@@ -696,15 +730,11 @@ public final class TerminalSession: TabSessionProviding {
 
             let isExitInput = submitted.map(AgentStatusTelemetry.isExitCommand) ?? false
             if !isExitInput {
-                if let submitted, Self.isInteractiveResumeCommand(submitted) {
+                if let submitted, Self.isInteractiveResumeCommand(submitted), !run.isTranscriptRecorded {
                     run.awaitResumedTranscript()
-                    // Detach any prior transcript so discovery can re-bind the resumed session.
+                    // Nothing will tell when the agent has moved, so make room for the next log now.
                     if !isMissingTranscript {
-                        retireCurrentTranscriptPath()
-                        run.detachTranscript()
-                        _ = promptController.reset(in: terminalView, surface: attachedSurface)
-                        logFollower.reset()
-                        stateMachine.forgetLoggedTurn()
+                        leaveTranscript()
                         changed = true
                     }
                 }
@@ -729,7 +759,11 @@ public final class TerminalSession: TabSessionProviding {
         } else if run.transcriptSearch.isForced {
             scheduleForegroundInspection(delaysMs: [250, 800, 1800, 3500])
         } else {
-            scheduleForegroundInspection(delaysMs: [150], preserveLongerSchedule: true)
+            // Any key press may have moved the agent to another conversation, as in a list of them.
+            scheduleForegroundInspection(
+                delaysMs: run.isTranscriptRecorded ? Self.conversationCheckMs : [150],
+                preserveLongerSchedule: true
+            )
         }
     }
 

@@ -12,6 +12,7 @@ struct ForegroundProbe: Sendable {
         let project: ProjectInfo?
         let discoveredTranscriptPath: String?
         let didAttemptTranscriptDiscovery: Bool
+        var currentTranscript: CurrentTranscript = .unknown
     }
 
     let foregroundPID: pid_t
@@ -45,11 +46,11 @@ struct ForegroundProbe: Sendable {
         }
 
         var discoveredPath: String?
-        var attemptedDiscovery = false
+        var currentTranscript = CurrentTranscript.unknown
         if let detectedAgent = inspection.detectedAgent, let descriptor = detectedAgent.descriptor,
-           findsTranscript
+           let adapter = AgentLogAdapterRegistry.adapter(for: detectedAgent),
+           settings.autoDiscoverTranscriptPrompts
         {
-            attemptedDiscovery = true
             let resuming = inspection.isResumingSession || existingIsResuming
             let startReference = inspection.agentStartTime ?? existingAgentStartTime ?? sessionCreatedAt
             let minDate: Date? = resuming ? nil : startReference.addingTimeInterval(-3.0)
@@ -64,10 +65,10 @@ struct ForegroundProbe: Sendable {
                 minimumCreationDate: minDate,
                 isResuming: resuming
             )
-            discoveredPath = AgentLogAdapterRegistry.discoverLatestTranscript(
-                agentKind: detectedAgent,
-                context: context
-            )?.path
+            currentTranscript = adapter.currentTranscript(context: context)
+            if findsTranscript, currentTranscript == .unknown {
+                discoveredPath = adapter.discoverLatestTranscript(context: context)?.path
+            }
         }
 
         return Result(
@@ -76,7 +77,8 @@ struct ForegroundProbe: Sendable {
             workingDirectory: usableDirectory,
             project: usableDirectory.map(ProjectInfo.read(at:)),
             discoveredTranscriptPath: discoveredPath,
-            didAttemptTranscriptDiscovery: attemptedDiscovery
+            didAttemptTranscriptDiscovery: findsTranscript && inspection.detectedAgent?.descriptor != nil,
+            currentTranscript: currentTranscript
         )
     }
 }

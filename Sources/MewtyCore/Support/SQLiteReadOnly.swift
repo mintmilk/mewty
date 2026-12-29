@@ -1,7 +1,7 @@
 import Foundation
 import SQLite3
 
-/// Shared read-only SQLite3 helper used by agent log adapters (`AgyLogAdapter`, `CodexLogAdapter`)
+/// Shared read-only SQLite3 helper used by `AgyLogAdapter`
 /// to query sidecar databases safely without creating files, taking write locks, or blocking indefinitely.
 internal enum SQLiteReadOnly {
     private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
