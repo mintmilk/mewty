@@ -16,7 +16,23 @@ import SQLite3
 public struct AgyLogAdapter: AgentLogAdapter {
     public let agentKind: AgentKind = .agy
 
-    public init() {}
+    /// What the process with this ID has open, and what others that run the same program do.
+    typealias OpenPaths = @Sendable (pid_t) -> (own: [String], others: [String])
+
+    private let openPaths: OpenPaths
+
+    public init() {
+        self.init { pid in
+            (
+                ProcessInspector.openPaths(pid: pid),
+                ProcessInspector.otherInstances(of: pid).flatMap(ProcessInspector.openPaths)
+            )
+        }
+    }
+
+    init(openPaths: @escaping OpenPaths) {
+        self.openPaths = openPaths
+    }
 
     public func makeSessionParser(mainTranscriptPath: String) -> any AgentSessionParser {
         AgySessionParser(mainTranscriptPath: mainTranscriptPath)
@@ -27,12 +43,19 @@ public struct AgyLogAdapter: AgentLogAdapter {
         subagentID: String,
         transcriptPath: String
     ) -> [LogStreamEvent] {
-        guard line.contains("PLANNER_RESPONSE"),
-              let obj = AdapterJSON.parseObject(line),
-              AdapterJSON.string(obj["type"]) == "PLANNER_RESPONSE"
-        else { return [] }
-
+        guard let obj = AdapterJSON.parseObject(line) else { return [] }
         let timestamp = AdapterJSON.parseTimestamp(obj["created_at"] ?? obj["timestamp"]) ?? Date()
+
+        // Every run opens with a message to the subagent, also one that resumes it.
+        if Self.opensTurn(obj) {
+            return [.subagentUpsert(.started(
+                id: subagentID,
+                transcriptPath: transcriptPath,
+                timestamp: timestamp
+            ))]
+        }
+
+        guard AdapterJSON.string(obj["type"]) == "PLANNER_RESPONSE" else { return [] }
         let parsed = Self.inspectPlannerResponse(obj)
 
         if parsed.toolCalls.isEmpty {
@@ -66,7 +89,7 @@ public struct AgyLogAdapter: AgentLogAdapter {
         let agyHome = context.agentDirectory
         let brainDir = agyHome.appendingPathComponent("brain", isDirectory: true)
 
-        let excludedCanonical = Set(
+        var excludedCanonical = Set(
             context.excludedTranscriptPaths.map { PathUtils.canonicalPath($0) }.filter { !$0.isEmpty }
         )
 
@@ -79,6 +102,20 @@ public struct AgyLogAdapter: AgentLogAdapter {
             {
                 return direct
             }
+        }
+
+        // Tier 1: The conversation the process has open. Everything below goes by directory and time,
+        // which does not tell apart several that were started in one directory.
+        if let agentPID = context.agentPID {
+            let open = openPaths(agentPID)
+            let ownTranscripts = Self.transcripts(ofConversationsIn: open.own, brainDir: brainDir)
+                .filter { !excludedCanonical.contains($0.path) && Self.isMainTranscript($0) }
+            if let latest = ownTranscripts.max(by: { Self.modificationDate($0) < Self.modificationDate($1) }) {
+                return latest
+            }
+            excludedCanonical.formUnion(
+                Self.transcripts(ofConversationsIn: open.others, brainDir: brainDir).map(\.path)
+            )
         }
 
         let canonicalCwd = AdapterJSON.canonicalPath(context.workingDirectory)
@@ -98,7 +135,7 @@ public struct AgyLogAdapter: AgentLogAdapter {
         }
         let minCreationDate = context.minimumCreationDate
 
-        // Tier 1: Tail `~/.gemini/antigravity-cli/history.jsonl` (written immediately on every
+        // Tier 2: Tail `~/.gemini/antigravity-cli/history.jsonl` (written immediately on every
         // submitted prompt with exact `workspace` + `conversationId`, even when the transcript
         // itself never mentions the workspace path in its text).
         if !candidateCWDSet.isEmpty,
@@ -114,7 +151,7 @@ public struct AgyLogAdapter: AgentLogAdapter {
             return fromHistory
         }
 
-        // Tier 2: Read-only query against `~/.gemini/antigravity-cli/conversation_summaries.db`
+        // Tier 3: Read-only query against `~/.gemini/antigravity-cli/conversation_summaries.db`
         // (covers resumed or newly created conversations with authoritative `workspace_uris`
         // and top-level `parent_conversation_id` / `non_top_level` columns).
         if !candidateCWDSet.isEmpty,
@@ -130,7 +167,7 @@ public struct AgyLogAdapter: AgentLogAdapter {
             return fromSummaries
         }
 
-        // Tier 3: Fallback scan of recent `brain/<id>/.system_generated/logs/transcript.jsonl`
+        // Tier 4: Fallback scan of recent `brain/<id>/.system_generated/logs/transcript.jsonl`
         // files checking for workspace path mentions in the transcript prefix.
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(
@@ -159,6 +196,28 @@ public struct AgyLogAdapter: AgentLogAdapter {
             }
         }
         return nil
+    }
+
+    /// - Parameter openPaths: As the kernel gives them, without symbolic links.
+    private static func transcripts(ofConversationsIn openPaths: [String], brainDir: URL) -> Set<URL> {
+        let brain = PathUtils.canonicalPath(brainDir.path) + "/"
+        let conversationIDs = Set(openPaths.compactMap { path in
+            path.hasPrefix(brain) ? path.dropFirst(brain.count).split(separator: "/").first : nil
+        })
+        return Set(conversationIDs.map {
+            URL(fileURLWithPath: "\(brain)\($0)/.system_generated/logs/transcript.jsonl")
+        })
+    }
+
+    private static func isMainTranscript(_ url: URL) -> Bool {
+        guard let firstLine = POSIXFileReader.readFirstLine(atPath: url.path, maxBytes: 64 * 1024) else {
+            return false
+        }
+        return !isLikelySubagentTranscript(prefixText: String(decoding: firstLine, as: UTF8.self))
+    }
+
+    private static func modificationDate(_ url: URL) -> Date {
+        (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
     }
 
     /// The conversation is a directory: `<agyHome>/brain/<conversationID>/.system_generated/logs/transcript.jsonl`.
@@ -422,11 +481,7 @@ public struct AgyLogAdapter: AgentLogAdapter {
         ) != nil else {
             return false
         }
-        guard let firstLineData = POSIXFileReader.readFirstLine(atPath: url.path, maxBytes: 64 * 1024) else {
-            return false
-        }
-        let firstLineText = String(decoding: firstLineData, as: UTF8.self)
-        return !isLikelySubagentTranscript(prefixText: firstLineText)
+        return isMainTranscript(url)
     }
 
     private static func matchesWorkspacePath(_ rawWorkspace: String, against candidateCWDSet: Set<String>) -> Bool {
@@ -476,6 +531,19 @@ public struct AgyLogAdapter: AgentLogAdapter {
         let toolCalls: [(name: String, args: [String: Any])]
         let asksUser: Bool
         let latestToolName: String?
+    }
+
+    /// Whether this is something the agent is about to answer: a request, or a message from another
+    /// agent or a background task.
+    fileprivate static func opensTurn(_ record: [String: Any]) -> Bool {
+        switch record["type"] as? String {
+        case "USER_INPUT":
+            true
+        case "SYSTEM_MESSAGE":
+            (record["content"] as? String)?.contains("[Message]") == true
+        default:
+            false
+        }
     }
 
     fileprivate static func inspectPlannerResponse(_ obj: [String: Any]) -> PlannerResponseSummary {
@@ -738,6 +806,9 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
             case "GENERIC", "USER_INPUT", "SYSTEM_MESSAGE":
                 if let content = obj["content"] as? String {
                     events.append(contentsOf: parseGenericContent(content, timestamp: timestamp))
+                }
+                if AgyLogAdapter.opensTurn(obj) {
+                    events.append(.sessionStatus(.running))
                 }
 
             default:
@@ -1012,15 +1083,28 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
             }
         }
 
-        // 3. Incoming `[Message] ... sender=<conversationId>` notification from a subagent.
-        if content.contains("[Message]"),
-           let senderRange = content.range(of: "sender=")
+        // 3. `Message sent to "<conversationId>".` starts another run if the last one was over.
+        if let recipient = Self.value(after: "\nMessage sent to \"", upTo: { $0 == "\"" }, in: content),
+           knownSubagentIDs.contains(recipient)
         {
-            let afterSender = content[senderRange.upperBound...]
-            let senderID = String(afterSender.prefix { !$0.isWhitespace })
-            if !senderID.isEmpty, !senderID.contains("/task-"),
-               knownSubagentIDs.contains(senderID)
-            {
+            events.append(.subagentUpsert(.started(
+                id: recipient,
+                transcriptPath: siblingTranscriptPath(forConversationID: recipient),
+                timestamp: timestamp
+            )))
+        }
+
+        // 4. Incoming `[Message] timestamp=<date> sender=<conversationId> ... content=<text>` from a
+        //    subagent. It is handed over when this agent has time for it, by which time the subagent
+        //    may be doing something else, so what counts is when it was sent.
+        if content.contains("[Message]"),
+           let senderID = Self.value(after: "sender=", upTo: \.isWhitespace, in: content)
+        {
+            if !senderID.contains("/task-"), knownSubagentIDs.contains(senderID) {
+                let sentAt = AdapterJSON.parseTimestamp(
+                    Self.value(after: "[Message] timestamp=", upTo: \.isWhitespace, in: content)
+                )
+                let timestamp = sentAt.map { min($0, timestamp) } ?? timestamp
                 let messageBody = Self.extractMessageContentBody(from: content)
                 let bodySummary = AdapterJSON.compactSummary(messageBody, maxLength: 72)
                 let lower = (messageBody ?? content).lowercased()
@@ -1183,6 +1267,16 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
             idx = text.index(after: idx)
         }
         return nil
+    }
+
+    private static func value(
+        after marker: String,
+        upTo isEnd: (Character) -> Bool,
+        in content: String
+    ) -> String? {
+        guard let start = content.range(of: marker)?.upperBound else { return nil }
+        let value = content[start...].prefix { !isEnd($0) }
+        return value.isEmpty ? nil : String(value)
     }
 
     private static func extractMessageContentBody(from content: String) -> String? {

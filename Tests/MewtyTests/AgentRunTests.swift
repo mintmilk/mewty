@@ -97,6 +97,35 @@ final class AgentRunTests {
         #expect(session.hasUnreadNotification)
     }
 
+    @Test("A log that is created only once a turn is under way is still looked for")
+    func lateLog() async throws {
+        let session = makeSession(launching: .agy)
+        defer { session.terminate() }
+        func beginTurn() {
+            session.applyScreenStatus(.idle, markUnreadWhenUnfocused: false)
+            session.inspections.cancel()
+            session.applyScreenStatus(.running, markUnreadWhenUnfocused: false)
+            #expect(session.status == .running)
+        }
+
+        inspect(session, finds: .agy, pid: firstPID)
+        beginTurn()
+        #expect(session.inspections.isPending)
+        // A single look in between does not end the search.
+        session.scheduleForegroundInspection(delaysMs: [0], preserveLongerSchedule: true)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(session.inspections.isPending)
+
+        settings.update { $0.autoDiscoverTranscriptPrompts = false }
+        beginTurn()
+        #expect(!session.inspections.isPending)
+
+        settings.update { $0.autoDiscoverTranscriptPrompts = true }
+        inspect(session, finds: .agy, pid: firstPID, transcript: try makeTranscript("late"))
+        beginTurn()
+        #expect(!session.inspections.isPending)
+    }
+
     @Test("Quitting an agent back to the shell forgets the whole run, and its transcript is not picked up again")
     func returningToShellForgetsTheRun() throws {
         let session = makeSession(launching: .shell)

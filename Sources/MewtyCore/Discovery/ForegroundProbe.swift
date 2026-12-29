@@ -58,6 +58,7 @@ struct ForegroundProbe: Sendable {
                 sessionID: inspection.resumedSessionID ?? existingSessionID,
                 agentDirectory: inspection.agentEnvironment.map(descriptor.directory(ofAgentWith:))
                     ?? descriptor.directory(settings: settings),
+                agentPID: inspection.agentPID,
                 excludedTranscriptPaths: excludedTranscriptPaths,
                 minimumModificationDate: minDate,
                 minimumCreationDate: minDate,

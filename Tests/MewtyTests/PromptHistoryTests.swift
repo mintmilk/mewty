@@ -397,6 +397,70 @@ struct PromptHistoryTests {
         #expect(didSubmitCount == 1)
     }
 
+    @Test("Agy conversations that were started in one directory at once are told apart by who has them open")
+    func agyDiscoversOpenConversation() throws {
+        let home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mewty-agy-open-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let brain = home.appendingPathComponent("brain", isDirectory: true)
+
+        func makeConversation(_ id: String, _ firstLine: String) throws -> String {
+            let logs = brain.appendingPathComponent("\(id)/.system_generated/logs", isDirectory: true)
+            try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+            let log = logs.appendingPathComponent("transcript.jsonl")
+            try (firstLine + "\n").write(to: log, atomically: true, encoding: .utf8)
+            return PathUtils.canonicalPath(log.path)
+        }
+        let request = #"{"type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>hi</USER_REQUEST>"}"#
+        let mine = try makeConversation("mine", request)
+        let other = try makeConversation("other", request)
+        _ = try makeConversation("child", #"{"type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] sender=mine content=go"}"#)
+        // The other one is the latest that was started in the directory.
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        try ["mine", "other"].map { #"{"display":"hi","timestamp":\#(now),"workspace":"/w","conversationId":"\#($0)"}"# + "\n" }
+            .joined().write(to: home.appendingPathComponent("history.jsonl"), atomically: true, encoding: .utf8)
+
+        let open = PathUtils.canonicalPath(brain.path)
+        func find(own: [String], others: [String] = [], sessionID: String? = nil, excluding: Set<String> = []) -> String? {
+            let adapter = AgyLogAdapter { _ in
+                (own.map { "\(open)/\($0)" } + [open, "/dev/null"], others.map { "\(open)/\($0)/scratch" })
+            }
+            return adapter.discoverLatestTranscript(context: TranscriptDiscoveryContext(
+                workingDirectory: "/w",
+                sessionID: sessionID,
+                agentDirectory: home,
+                agentPID: 1,
+                excludedTranscriptPaths: excluding,
+                minimumCreationDate: Date().addingTimeInterval(-60)
+            )).map { PathUtils.canonicalPath($0.path) }
+        }
+
+        #expect(find(own: []) == other)
+        #expect(find(own: ["mine", "child", "mine/scratch"]) == mine)
+        #expect(find(own: ["child"], others: ["other"]) == mine)
+        #expect(find(own: [], others: ["other", "mine"]) == nil)
+        #expect(find(own: ["mine"], excluding: [mine]) == other)
+        // Whoever asks for a conversation by its ID gets it, also if it is open twice.
+        #expect(find(own: [], others: ["other"], sessionID: "other") == other)
+    }
+
+    @Test("The kernel tells which files a process has open")
+    func openPaths() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mewty-open-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let path = PathUtils.canonicalPath(directory.path)
+
+        #expect(!ProcessInspector.openPaths(pid: getpid()).contains(path))
+        let descriptor = open(path, O_RDONLY)
+        #expect(ProcessInspector.openPaths(pid: getpid()).contains(path))
+        close(descriptor)
+        #expect(!ProcessInspector.openPaths(pid: getpid()).contains(path))
+        #expect(ProcessInspector.openPaths(pid: -1).isEmpty)
+        #expect(!ProcessInspector.otherInstances(of: getpid()).contains(getpid()))
+    }
+
     @Test("AgyLogAdapter discovers short transcripts without workspace text via history.jsonl & conversation_summaries.db and streams prompts")
     @MainActor
     func agyDiscoversShortTranscriptViaHistoryAndSummariesDB() async throws {
@@ -418,7 +482,7 @@ struct PromptHistoryTests {
         """ + "\n"
         try transcriptText.write(to: transcriptURL, atomically: true, encoding: .utf8)
 
-        // 1. Tier 1: history.jsonl discovery (with epoch ms timestamp)
+        // 1. Tier 2: history.jsonl discovery (with epoch ms timestamp)
         let historyURL = agyHome.appendingPathComponent("history.jsonl")
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let historyLine = #"{"display":"test1","timestamp":"# + "\(nowMs)" + #","workspace":""# + workspace + #"","conversationId":""# + convID + #""}"# + "\n"
@@ -449,7 +513,7 @@ struct PromptHistoryTests {
         }
         #expect(discoveredPrompts.map(\.text) == ["test1"])
 
-        // 2. Tier 2: Remove history.jsonl and verify SQLite conversation_summaries.db fallback finds it too!
+        // 2. Tier 3: Remove history.jsonl and verify SQLite conversation_summaries.db fallback finds it too!
         try FileManager.default.removeItem(at: historyURL)
         let dbURL = agyHome.appendingPathComponent("conversation_summaries.db")
         var db: OpaquePointer?

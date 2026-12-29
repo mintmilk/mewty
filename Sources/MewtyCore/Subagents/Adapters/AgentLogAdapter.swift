@@ -162,6 +162,7 @@ public struct TranscriptDiscoveryContext: Equatable, Sendable {
     public var sessionID: String?
     /// Where the agent keeps its files, as `AgentDescriptor` locates it.
     public var agentDirectory: URL
+    public var agentPID: pid_t?
     /// Canonical transcript paths already claimed by other open tabs — discovery must never claim these.
     public var excludedTranscriptPaths: Set<String>
     /// When non-nil (e.g. `agentStartTime - 3s` for a freshly launched non-resumed agent),
@@ -179,6 +180,7 @@ public struct TranscriptDiscoveryContext: Equatable, Sendable {
         workingDirectory: String,
         sessionID: String? = nil,
         agentDirectory: URL,
+        agentPID: pid_t? = nil,
         excludedTranscriptPaths: Set<String> = [],
         minimumModificationDate: Date? = nil,
         minimumCreationDate: Date? = nil,
@@ -187,6 +189,7 @@ public struct TranscriptDiscoveryContext: Equatable, Sendable {
         self.workingDirectory = workingDirectory
         self.sessionID = sessionID
         self.agentDirectory = agentDirectory
+        self.agentPID = agentPID
         self.excludedTranscriptPaths = excludedTranscriptPaths
         self.minimumModificationDate = minimumModificationDate
         self.minimumCreationDate = minimumCreationDate

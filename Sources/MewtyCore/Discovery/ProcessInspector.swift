@@ -7,12 +7,14 @@ public struct ProcessBasicInfo: Equatable, Sendable {
     public let pgid: pid_t
     public let name: String?
     public let startTime: Date?
+    public let hasTerminal: Bool
 
-    public init(ppid: pid_t, pgid: pid_t, name: String?, startTime: Date? = nil) {
+    public init(ppid: pid_t, pgid: pid_t, name: String?, startTime: Date? = nil, hasTerminal: Bool = false) {
         self.ppid = ppid
         self.pgid = pgid
         self.name = name
         self.startTime = startTime
+        self.hasTerminal = hasTerminal
     }
 }
 
@@ -294,6 +296,41 @@ public enum ProcessInspector {
         }
     }
 
+    /// The files and directories `pid` has open, in the order of their descriptors.
+    static func openPaths(pid: pid_t) -> [String] {
+        guard pid > 0 else { return [] }
+        let stride = MemoryLayout<proc_fdinfo>.stride
+        let estimatedBytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard estimatedBytes > 0 else { return [] }
+        var descriptors = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(estimatedBytes) / stride + 16)
+        let bytes = descriptors.withUnsafeMutableBytes { raw in
+            proc_pidinfo(pid, PROC_PIDLISTFDS, 0, raw.baseAddress, Int32(raw.count))
+        }
+        guard bytes > 0 else { return [] }
+
+        return descriptors.prefix(Int(bytes) / stride).compactMap { descriptor in
+            guard descriptor.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) else { return nil }
+            var info = vnode_fdinfowithpath()
+            let size = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
+            guard proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, size) == size else {
+                return nil
+            }
+            return withUnsafeBytes(of: &info.pvip.vip_path) { StringSanitizers.decodeFixedCString(from: $0) }
+        }
+    }
+
+    /// The processes that run the same program as `pid` in a terminal, without `pid` itself.
+    static func otherInstances(of pid: pid_t) -> [pid_t] {
+        guard let name = basicInfo(pid: pid)?.name else { return [] }
+        return collectPIDs(
+            estimate: { proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0) },
+            fetch: { buffer, size in proc_listpids(UInt32(PROC_ALL_PIDS), 0, buffer, size) }
+        ).filter { other in
+            guard other != pid, let info = basicInfo(pid: other) else { return false }
+            return info.name == name && info.hasTerminal
+        }
+    }
+
     /// Full resolved executable path of `pid` via `proc_pidpath`.
     public static func executablePath(pid: pid_t) -> String? {
         guard pid > 0 else { return nil }
@@ -335,7 +372,8 @@ public enum ProcessInspector {
             ppid: pid_t(info.pbi_ppid),
             pgid: pid_t(info.pbi_pgid),
             name: longName ?? commName,
-            startTime: startTime
+            startTime: startTime,
+            hasTerminal: info.e_tdev != 0 && info.e_tdev != UInt32.max
         )
     }
 

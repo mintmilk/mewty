@@ -8,6 +8,7 @@ import GhosttyTerminal
 @MainActor
 public final class TerminalSession: TabSessionProviding {
     private static let exitDiscoverySuppressionSeconds: TimeInterval = 3.0
+    private static let logSearchDuringTurnMs: [UInt64] = [1_000, 2_000, 4_000, 8_000, 15_000]
     private static let earlyProgressPromotionWindow: Duration = .seconds(2)
     private static let maxRetiredTranscriptPaths = 32
 
@@ -73,7 +74,7 @@ public final class TerminalSession: TabSessionProviding {
     private var retiredTranscriptPaths: Set<String> = []
     private var pendingEarlyProgress: (state: TerminalProgressState, at: ContinuousClock.Instant)?
 
-    private let inspections = RetrySchedule()
+    let inspections = RetrySchedule()
     private let screenMonitor = ScreenTurnMonitor()
     private var projectInfoTask: Task<Void, Never>?
 
@@ -797,6 +798,13 @@ public final class TerminalSession: TabSessionProviding {
     ) {
         if outcome.shouldStopScreenTurnMonitor {
             screenMonitor.stop()
+        }
+        if outcome.changed, status == .running,
+           isMissingTranscript, settings.values.autoDiscoverTranscriptPrompts
+        {
+            // An agent that was given its first prompt on the command line creates its log some time
+            // into the turn, when no key press or title announces it.
+            scheduleForegroundInspection(delaysMs: Self.logSearchDuringTurnMs, preserveLongerSchedule: true)
         }
         dispatchNotificationSideEffects(for: outcome)
         if outcome.changed && notifyChange {

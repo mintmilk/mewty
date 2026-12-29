@@ -21,7 +21,7 @@ public enum AgentStatusTelemetry {
 
     /// Attention / waiting-for-input leading markers in OSC titles.
     private static let attentionTitleScalars: Set<Unicode.Scalar> = {
-        Set("🔔❓✋⚠⏸".unicodeScalars)
+        Set("🔔❓✋⚠⏸⚑".unicodeScalars)
     }()
 
     /// Combined prefix scalars stripped from sanitized OSC window titles.
@@ -185,6 +185,8 @@ public enum AgentStatusTelemetry {
         }
         cleaned = String(scalars).trimmingCharacters(in: .whitespacesAndNewlines)
 
+        // Agy waits with `⚑ 1 needs you · Antigravity CLI · <title>`.
+        cleaned = cleaned.replacing(/^\d+ needs? you ·\s/, with: "")
 
         // Strip redundant leading agent-name prefixes (e.g. `π - <title>`, `agy · <title>`,
         // `Antigravity - <title>`, `Claude Code - <title>`) since line 1 already identifies the agent.

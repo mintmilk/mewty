@@ -104,4 +104,69 @@ struct SubagentStateTests {
         #expect(detailsOnly?.change == nil)
         #expect(update("something_else") == nil)
     }
+
+    /// The records are those of Agy 1.6.5, shortened.
+    @Test("An Agy subagent that is sent another message runs again")
+    @MainActor
+    func agyResumption() {
+        let adapter = AgyLogAdapter()
+        let parser = adapter.makeSessionParser(mainTranscriptPath: "/h/brain/main/.system_generated/logs/transcript.jsonl")
+        let tracker = SubagentTracker()
+
+        func record(_ time: String, _ type: String, _ content: String, calls: String = "") -> String {
+            #"{"created_at":"2026-12-29T10:\#(time)Z","type":"\#(type)","status":"DONE","content":"\#(content)","tool_calls":[\#(calls)]}"#
+        }
+        /// Returns whether the main agent's turn is going on, if the record tells.
+        @discardableResult
+        func main(_ line: String) -> AgentStatus? {
+            let batch = AgentLogBatch(parser.parseMainTranscriptLine(line, extractPrompts: true), origin: .liveLog)
+            tracker.apply(batch.subagentEvents, origin: .liveLog)
+            return batch.status
+        }
+        func child(_ line: String) {
+            let events = adapter.parseSubagentTranscriptLine(line, subagentID: "sub", transcriptPath: "/h/brain/sub/log")
+            tracker.apply(AgentLogBatch(events, origin: .liveLog).subagentEvents, origin: .liveLog)
+        }
+        func message(_ time: String, from sender: String, _ text: String) -> String {
+            #"The following is a <SYSTEM_MESSAGE>.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-29T10:\#(time)Z sender=\#(sender) priority=MESSAGE_PRIORITY_HIGH content=\#(text)\n</SYSTEM_MESSAGE>"#
+        }
+        func send(_ time: String) {
+            main(record(time, "PLANNER_RESPONSE", "", calls: #"{"name":"send_message","args":{"Recipient":"\"sub\"","Message":"\"and the first word\""}}"#))
+        }
+        var states: [SubagentState] { tracker.nodes.map(\.state) }
+
+        #expect(main(record("55:32", "USER_INPUT", "<USER_REQUEST>count</USER_REQUEST>")) == .running)
+        main(record("55:32", "PLANNER_RESPONSE", "", calls: #"{"name":"invoke_subagent","args":{"Role":"\"Counter\""}}"#))
+        main(record("55:37", "GENERIC", #"Created At: x\nCreated the following subagent:\n{\n  \"conversationId\": \"sub\"\n}"#))
+        child(record("55:37", "SYSTEM_MESSAGE", message("55:37", from: "main", "count the lines")))
+        child(record("55:37", "PLANNER_RESPONSE", "", calls: #"{"name":"read_file","args":{}}"#))
+        #expect(states == [.running])
+        child(record("55:47", "PLANNER_RESPONSE", "Done."))
+        #expect(states == [.done])
+        #expect(main(record("55:51", "PLANNER_RESPONSE", "Waiting.")) == .idle)
+        // The answer wakes the main agent.
+        #expect(main(record("55:52", "SYSTEM_MESSAGE", message("55:46", from: "sub", "3 lines, completed"))) == .running)
+        #expect(states == [.done])
+
+        // Asking is not enough: the message may not arrive.
+        send("56:29")
+        #expect(states == [.done])
+        main(record("56:34", "GENERIC", #"Created At: x\nMessage sent to \"other\"."#))
+        #expect(states == [.done])
+        main(record("56:34", "GENERIC", #"Created At: x\nMessage sent to \"sub\"."#))
+        #expect(states == [.running])
+        child(record("56:34", "SYSTEM_MESSAGE", message("56:34", from: "main", "and the first word")))
+        child(record("56:43", "PLANNER_RESPONSE", "Done."))
+        #expect(states == [.done])
+
+        // Its own log also tells, for instance when someone else woke it.
+        child(record("57:10", "SYSTEM_MESSAGE", "Remember to be brief."))
+        #expect(states == [.done])
+        child(record("57:20", "SYSTEM_MESSAGE", message("57:20", from: "sub/task-1", "task finished")))
+        #expect(states == [.running])
+        // This was sent before that and only now reaches the main agent.
+        main(record("57:30", "SYSTEM_MESSAGE", message("56:42", from: "sub", "alpha, status=done")))
+        #expect(states == [.running])
+        #expect(tracker.nodes.count == 1)
+    }
 }

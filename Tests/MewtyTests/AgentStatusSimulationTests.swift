@@ -44,6 +44,10 @@ struct AgentStatusSimulationTests {
         #expect(attention.status == .waitingInput)
         #expect(attention.hasActiveSpinner == false)
 
+        // The only signal Agy sends for its questions and approval prompts, unless it knows the terminal.
+        let agyWaiting = "⚑ 1 needs you · Antigravity CLI · Fix the parser"
+        #expect(AgentStatusTelemetry.classifyTitle(agyWaiting, previouslyHadSpinner: false).status == .waitingInput)
+
         // Ready marker `✳` takes priority over prose mentioning "waiting for input".
         let readyWithWaitingProse = AgentStatusTelemetry.classifyTitle("✳ Fix waiting for input", previouslyHadSpinner: false)
         #expect(readyWithWaitingProse.status == .idle)
@@ -235,6 +239,10 @@ struct AgentStatusSimulationTests {
         #expect(AgentStatusTelemetry.sanitizedAgentTitle("π - Refactor auth - Mewty", agentKind: .pi) == "Refactor auth - Mewty")
         #expect(AgentStatusTelemetry.sanitizedAgentTitle("✳ Claude Code", agentKind: .claude) == nil)
         #expect(AgentStatusTelemetry.sanitizedAgentTitle("agy", agentKind: .agy) == nil)
+        for title in ["⚑ 1 needs you · Antigravity CLI · Fix the parser", "⚑ 12 need you · Antigravity CLI · Fix the parser"] {
+            #expect(AgentStatusTelemetry.sanitizedAgentTitle(title, agentKind: .agy) == "Fix the parser")
+        }
+        #expect(AgentStatusTelemetry.sanitizedAgentTitle("⚑ 1 needs you · Antigravity CLI", agentKind: .agy) == nil)
 
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("mewty-title-test-\(UUID().uuidString)", isDirectory: true)
