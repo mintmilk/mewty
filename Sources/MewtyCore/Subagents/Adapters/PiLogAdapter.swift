@@ -99,6 +99,13 @@ public struct PiLogAdapter: AgentLogAdapter {
         }
     }
 
+    /// Pi names a log `<time>_<session ID>.jsonl`.
+    public func sessionID(forMainTranscriptPath mainPath: String) -> String? {
+        let name = URL(fileURLWithPath: mainPath).deletingPathExtension().lastPathComponent
+        let id = name.trimmingPrefix(#/\d{4}-\d{2}-\d{2}T[^_]*_/#)
+        return id.isEmpty ? nil : String(id)
+    }
+
     static func projectDirectoryName(for workingDirectory: String) -> String {
         let path = PathUtils.normalize(workingDirectory)
         let relative = path.hasPrefix("/") ? String(path.dropFirst()) : path

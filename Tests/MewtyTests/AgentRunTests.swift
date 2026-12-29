@@ -394,4 +394,15 @@ struct AgentRunStateTests {
         let announcedAgain = ledger.announceWaitingSubagent("a")
         #expect(announcedAgain)
     }
+
+    @Test("A Pi session goes by its own ID, not by the name of its log")
+    func piSessionID() {
+        var run = AgentRun()
+        run.attachTranscript(path: "/s/--w--/2026-12-27T03-01-55-846Z_01a2b572-9805.jsonl", agentKind: .pi)
+        #expect(run.sessionID == "01a2b572-9805")
+
+        run = AgentRun()
+        run.attachTranscript(path: "/s/my_notes.jsonl", agentKind: .pi)
+        #expect(run.sessionID == "my_notes")
+    }
 }
