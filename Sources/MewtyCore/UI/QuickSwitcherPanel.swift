@@ -23,6 +23,7 @@ private final class PaletteFloatingPanel: NSPanel {
 private final class QuickSwitcherRowView: HoverTrackingView {
     private(set) var currentItem: QuickSwitcherItem?
     private var theme: MewtyTheme
+    private var indicatorStyle: TabStatusIndicatorStyle = .glowDot
     private var isSelected: Bool = false
     private var lastSymbolName: String?
 
@@ -106,10 +107,16 @@ private final class QuickSwitcherRowView: HoverTrackingView {
         ])
     }
 
-    func configure(item: QuickSwitcherItem, isSelected: Bool, theme: MewtyTheme) {
+    func configure(
+        item: QuickSwitcherItem,
+        isSelected: Bool,
+        theme: MewtyTheme,
+        indicatorStyle: TabStatusIndicatorStyle
+    ) {
         self.currentItem = item
         self.isSelected = isSelected
         self.theme = theme
+        self.indicatorStyle = indicatorStyle
 
         let hasSubtitle = !(item.subtitle?.isEmpty ?? true)
         let usesDot = (item.category == .tab || item.category == .subagent)
@@ -163,8 +170,9 @@ private final class QuickSwitcherRowView: HoverTrackingView {
         performAppearanceUpdate()
     }
 
-    func applyTheme(_ theme: MewtyTheme) {
+    func applyTheme(_ theme: MewtyTheme, indicatorStyle: TabStatusIndicatorStyle) {
         self.theme = theme
+        self.indicatorStyle = indicatorStyle
         performAppearanceUpdate()
     }
 
@@ -200,9 +208,20 @@ private final class QuickSwitcherRowView: HoverTrackingView {
         if let item = currentItem, let status = item.status {
             let isBreathing: Bool
             let dotColor: NSColor
+            let glowOpacity: Float
+            let glowRadius: CGFloat
             if item.category == .tab, let agentKind = item.agentKind {
                 dotColor = theme.statusColor(for: status, agentKind: agentKind)
                 isBreathing = (status == .running)
+                if indicatorStyle == .glowDot {
+                    switch status {
+                    case .waitingInput: (glowOpacity, glowRadius) = (0.80, 3.2)
+                    case .running: (glowOpacity, glowRadius) = (0.65, 2.8)
+                    case .idle: (glowOpacity, glowRadius) = (agentKind == .shell ? 0 : 0.25, agentKind == .shell ? 0 : 1.8)
+                    }
+                } else {
+                    (glowOpacity, glowRadius) = (0, 0)
+                }
             } else {
                 dotColor = theme.subagentDotColor(
                     isFinished: item.isFinished,
@@ -210,8 +229,24 @@ private final class QuickSwitcherRowView: HoverTrackingView {
                     status: status
                 ).nsColor
                 isBreathing = !item.isFinished && !item.isError && status == .running
+                if indicatorStyle == .glowDot {
+                    if item.isError || (!item.isFinished && status == .waitingInput) {
+                        (glowOpacity, glowRadius) = (0.80, 3.2)
+                    } else if isBreathing {
+                        (glowOpacity, glowRadius) = (0.65, 2.8)
+                    } else {
+                        (glowOpacity, glowRadius) = (0, 0)
+                    }
+                } else {
+                    (glowOpacity, glowRadius) = (0, 0)
+                }
             }
-            dotView.configure(color: dotColor, breathing: isBreathing)
+            dotView.configure(
+                color: dotColor,
+                glowOpacity: glowOpacity,
+                glowRadius: glowRadius,
+                breathing: isBreathing
+            )
         }
     }
 }
@@ -255,11 +290,17 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
     private var catalog: [QuickSwitcherItem] = []
     private var rowPool: [QuickSwitcherRowView] = []
     private var theme: MewtyTheme
+    private var displayPreferences: ChromeDisplayPreferences
+    private var hasAppliedInitialTheme = false
     private var isDismissing = false
     private weak var parentWindow: NSWindow?
 
-    public init(theme: MewtyTheme = ThemeManager.shared.activeTheme) {
+    public init(
+        theme: MewtyTheme = ThemeManager.shared.activeTheme,
+        displayPreferences: ChromeDisplayPreferences = .default
+    ) {
         self.theme = theme
+        self.displayPreferences = displayPreferences
         self.panel = PaletteFloatingPanel(
             contentRect: NSRect(x: 0, y: 0, width: Self.panelWidth, height: 390),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -418,6 +459,8 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
     }
 
     public func applyTheme(_ theme: MewtyTheme) {
+        guard !hasAppliedInitialTheme || self.theme != theme else { return }
+        hasAppliedInitialTheme = true
         self.theme = theme
         panel.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
 
@@ -442,8 +485,38 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
         }
 
         for row in rowPool {
-            row.applyTheme(theme)
+            row.applyTheme(theme, indicatorStyle: displayPreferences.statusIndicatorStyle)
         }
+    }
+
+    public func applyDisplayPreferences(_ preferences: ChromeDisplayPreferences) {
+        guard displayPreferences != preferences else { return }
+        displayPreferences = preferences
+        for row in rowPool {
+            row.applyTheme(theme, indicatorStyle: preferences.statusIndicatorStyle)
+        }
+    }
+
+    /// Refreshes the open palette's item list in place when tabs/subagents change underneath it.
+    public func refreshCatalog(snapshots: [TabSnapshot], defaultAgent: AgentKind = .claude) {
+        guard isVisible else { return }
+        let previouslySelectedID = filteredItems.indices.contains(selectedIndex)
+            ? filteredItems[selectedIndex].id
+            : nil
+        catalog = QuickSwitcherSearchEngine.buildCatalog(
+            snapshots: snapshots,
+            defaultAgent: defaultAgent
+        )
+        filteredItems = QuickSwitcherSearchEngine.filter(items: catalog, query: searchField.stringValue)
+        if let previouslySelectedID,
+           let preservedIdx = filteredItems.firstIndex(where: { $0.id == previouslySelectedID })
+        {
+            selectedIndex = preservedIdx
+        } else {
+            selectedIndex = 0
+        }
+        syncRows()
+        resizePanelHeightForCurrentResults()
     }
 
     /// Toggles the Command Palette open or closed relative to `parentWindow`.
@@ -595,6 +668,7 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
             moveSelection(by: -1)
             return true
         case KeyCode.tab:
+            guard mods.isDisjoint(with: [.command, .control, .option]) else { return false }
             moveSelection(by: mods.contains(.shift) ? -1 : 1)
             return true
         case KeyCode.escape:
@@ -636,7 +710,12 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
 
         for (idx, item) in filteredItems.enumerated() {
             let row = rowPool[idx]
-            row.configure(item: item, isSelected: idx == selectedIndex, theme: theme)
+            row.configure(
+                item: item,
+                isSelected: idx == selectedIndex,
+                theme: theme,
+                indicatorStyle: displayPreferences.statusIndicatorStyle
+            )
             if row.isHidden {
                 row.isHidden = false
             }
@@ -684,13 +763,14 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
         default:
             true
         }
-        // Dismiss without firing `onDismiss` so switching tabs does not double-focus the
-        // old terminal before `onSelectAction` activates and focuses the target tab.
+        // Dismiss without firing `onDismiss`, execute the chosen action BEFORE making
+        // `parentWindow` key so `windowDidBecomeKey` lands on the newly selected tab
+        // instead of clearing unread badges or focusing the previous tab first.
         dismiss(restoreParentFocus: false)
+        onSelectAction?(item.action)
         if keepsParentKey {
             parentWindow?.makeKey()
         }
-        onSelectAction?(item.action)
     }
 
     private func desiredPanelHeight() -> CGFloat {

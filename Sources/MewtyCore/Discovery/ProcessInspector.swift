@@ -83,6 +83,8 @@ public enum ProcessInspector {
         }
 
         // 1. BFS across the foreground process group and its bounded descendants.
+        //    Stops immediately once an active coding agent is identified to avoid unnecessary
+        //    kernel syscalls across deep MCP/LSP/build tool subtrees.
         var visited = Set<pid_t>()
         var queue: [(pid: pid_t, depth: Int)] = seedPIDs.map { ($0, 0) }
         var foregroundDescriptors: [ProcessDescriptor] = []
@@ -96,33 +98,12 @@ public enum ProcessInspector {
             guard pid > 1, pid != hostPID, visited.insert(pid).inserted else { continue }
             guard let basic = inspectBasic(pid: pid) else { continue }
 
-            var descriptor = basic
-            if matchedAgent == nil {
-                if let directKind = AgentClassifier.classify(process: basic) {
-                    matchedAgent = (directKind, basic)
-                } else if !AgentClassifier.isIgnoredHelper(
-                    executablePath: basic.executablePath,
-                    processName: basic.processName
-                ) {
-                    let args = arguments(pid: pid)
-                    if !args.isEmpty {
-                        descriptor = ProcessDescriptor(
-                            pid: basic.pid,
-                            ppid: basic.ppid,
-                            executablePath: basic.executablePath,
-                            processName: basic.processName,
-                            arguments: args,
-                            workingDirectory: nil,
-                            startTime: basic.startTime
-                        )
-                        if let kind = AgentClassifier.classify(process: descriptor) {
-                            matchedAgent = (kind, descriptor)
-                        }
-                    }
-                }
-            }
-
+            let (descriptor, detected) = classifyWithLazyArgs(basic)
             foregroundDescriptors.append(descriptor)
+            if let detected {
+                matchedAgent = detected
+                break
+            }
 
             if depth < maxTraversalDepth {
                 for child in childPIDs(of: pid) where !visited.contains(child) {
@@ -146,30 +127,10 @@ public enum ProcessInspector {
                 visited.insert(ancestorPID)
                 guard let ancestorBasic = inspectBasic(pid: ancestorPID) else { break }
 
-                if let directKind = AgentClassifier.classify(process: ancestorBasic) {
-                    matchedAgent = (directKind, ancestorBasic)
+                let (_, detected) = classifyWithLazyArgs(ancestorBasic)
+                if let detected {
+                    matchedAgent = detected
                     break
-                }
-                if !AgentClassifier.isIgnoredHelper(
-                    executablePath: ancestorBasic.executablePath,
-                    processName: ancestorBasic.processName
-                ) {
-                    let args = arguments(pid: ancestorPID)
-                    if !args.isEmpty {
-                        let fullAncestor = ProcessDescriptor(
-                            pid: ancestorBasic.pid,
-                            ppid: ancestorBasic.ppid,
-                            executablePath: ancestorBasic.executablePath,
-                            processName: ancestorBasic.processName,
-                            arguments: args,
-                            workingDirectory: nil,
-                            startTime: ancestorBasic.startTime
-                        )
-                        if let kind = AgentClassifier.classify(process: fullAncestor) {
-                            matchedAgent = (kind, fullAncestor)
-                            break
-                        }
-                    }
                 }
                 ancestorPID = ancestorBasic.ppid
             }
@@ -190,14 +151,12 @@ public enum ProcessInspector {
             if agentPID == rawPrimary.pid && primaryArgs.isEmpty {
                 primaryArgs = agentArgs
             }
-            isResumingSession = AgentClassifier.isResumingSession(
+            let resumeInfo = AgentClassifier.parseResumeInfo(
                 arguments: agentArgs,
                 agentKind: matched.kind
             )
-            resumedSessionID = AgentClassifier.resumedSessionID(
-                arguments: agentArgs,
-                agentKind: matched.kind
-            )
+            isResumingSession = resumeInfo.isResuming
+            resumedSessionID = resumeInfo.sessionID
         } else {
             agentCwd = nil
             isResumingSession = false
@@ -390,49 +349,52 @@ public enum ProcessInspector {
         )
     }
 
-    /// Checks whether `pid` is currently alive in the kernel process table.
+    /// Checks whether `pid` is currently alive and non-zombie in the kernel process table.
     public static func isProcessAlive(pid: pid_t) -> Bool {
         guard pid > 0 else { return false }
-        if kill(pid, 0) == 0 {
-            return true
+        let rc = kill(pid, 0)
+        guard rc == 0 || errno == EPERM else { return false }
+
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        if proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size {
+            return info.pbi_status != UInt32(SZOMB)
         }
-        return errno == EPERM
+        return true
     }
 
-    /// Walks up `pid`'s parent chain (up to `maxHops` hops) and returns all ancestor PIDs (`> 1`).
-    /// Enables O(1) ancestry lookups across many tabs with a single kernel walk.
-    public static func ancestorPIDs(of pid: pid_t, maxHops: Int = 16) -> Set<pid_t> {
-        guard pid > 1, maxHops > 0 else { return [] }
-        var ancestors = Set<pid_t>()
-        var current = pid
-
-        for _ in 0 ..< maxHops {
-            guard let info = basicInfo(pid: current) else { break }
-            let parent = info.ppid
-            guard parent > 1, parent != current, ancestors.insert(parent).inserted else {
-                break
-            }
-            current = parent
+    private static func classifyWithLazyArgs(
+        _ basic: ProcessDescriptor
+    ) -> (descriptor: ProcessDescriptor, matched: (kind: AgentKind, process: ProcessDescriptor)?) {
+        if let directKind = AgentClassifier.classify(process: basic) {
+            return (basic, (directKind, basic))
         }
-        return ancestors
-    }
-
-    /// Returns `true` if `candidatePID` is equal to `ancestorPID` or descends from it.
-    public static func isDescendant(pid candidatePID: pid_t, of ancestorPID: pid_t) -> Bool {
-        guard candidatePID > 0, ancestorPID > 0 else { return false }
-        if candidatePID == ancestorPID { return true }
-        var current = candidatePID
-        for _ in 0 ..< maxAncestorHops {
-            guard let info = basicInfo(pid: current) else { return false }
-            if info.ppid == ancestorPID {
-                return true
-            }
-            if info.ppid <= 1 || info.ppid == current {
-                return false
-            }
-            current = info.ppid
+        guard !AgentClassifier.isIgnoredHelper(
+            executablePath: basic.executablePath,
+            processName: basic.processName
+        ), AgentClassifier.needsArgumentsForClassification(
+            executablePath: basic.executablePath,
+            processName: basic.processName
+        ) else {
+            return (basic, nil)
         }
-        return false
+        let args = arguments(pid: basic.pid)
+        guard !args.isEmpty else {
+            return (basic, nil)
+        }
+        let enriched = ProcessDescriptor(
+            pid: basic.pid,
+            ppid: basic.ppid,
+            executablePath: basic.executablePath,
+            processName: basic.processName,
+            arguments: args,
+            workingDirectory: nil,
+            startTime: basic.startTime
+        )
+        if let kind = AgentClassifier.classify(process: enriched) {
+            return (enriched, (kind, enriched))
+        }
+        return (enriched, nil)
     }
 
     /// Reads `argv` for `pid` using `sysctl([CTL_KERN, KERN_PROCARGS2, pid])`.

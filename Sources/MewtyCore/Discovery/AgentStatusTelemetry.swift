@@ -5,7 +5,7 @@ import GhosttyTerminal
 /// (OSC 9;4 progress reports, OSC 0/2 window titles, OSC 9/777 notifications,
 /// and visible TUI screen tails) into Mewty's 3-state `AgentStatus`.
 ///
-/// Used both for zero-hook coding agents (Claude Code, Agy, Pi, Codex) and
+/// Used across all supported coding agents (Claude Code, Agy, Pi, Codex) and
 /// for deterministic simulation tests without modifying external agent configs.
 public enum AgentStatusTelemetry {
     /// Braille and Unicode spinner glyphs emitted by coding agents while actively working.
@@ -32,8 +32,10 @@ public enum AgentStatusTelemetry {
     }()
 
     /// Activity pulse glyphs used by Claude Code / Agy animated status lines (`✻ Crafting…`).
+    /// Deliberately excludes `"·"` so static breadcrumb / status-bar lines (`· ~/path/…`)
+    /// are never locked into `.running`.
     private static let activityPulseScalars: Set<Unicode.Scalar> = {
-        Set("✢✶✻✽✳·".unicodeScalars)
+        Set("✢✶✻✽✳".unicodeScalars)
     }()
 
     /// Box-drawing vertical bars and spaces trimmed when inspecting leading spinner glyphs.
@@ -116,7 +118,6 @@ public enum AgentStatusTelemetry {
         "waiting for confirmation",
         "waiting for your input",
         "waiting for input",
-        "esc to cancel",
         "enter to confirm",
         "enter to select",
         "press y to",
@@ -155,7 +156,6 @@ public enum AgentStatusTelemetry {
     ]
 
     private static let idleFooterHints: [String] = [
-        "? for shortcuts",
         "for shortcuts",
         "send a message",
         "ask anything",
@@ -284,16 +284,23 @@ public enum AgentStatusTelemetry {
             return TitleSignal(status: .running, hasActiveSpinner: true)
         }
 
-        // Explicit attention / waiting-for-input glyph or phrase in title.
-        if trimmed.unicodeScalars.prefix(4).contains(where: { attentionTitleScalars.contains($0) })
-            || attentionTitlePhrases.contains(where: { lower.contains($0) })
-        {
+        // Explicit attention / waiting-for-input leading glyph (e.g. `🔔 Claude Code`).
+        if trimmed.unicodeScalars.prefix(4).contains(where: { attentionTitleScalars.contains($0) }) {
             return TitleSignal(status: .waitingInput, hasActiveSpinner: false)
         }
 
-        // Explicit ready/idle leading marker (e.g. Claude Code's `✳ Claude Code` / `✳ Fix bug`).
+        // Explicit ready/idle leading marker (e.g. Claude Code's `✳ Claude Code` / `✳ Fix waiting for input`).
+        // Checked before attention phrases so task titles mentioning "waiting for input" after `✳`
+        // do not false-trigger `.waitingInput`.
         if let firstScalar = trimmed.unicodeScalars.first, idleTitleLeadingScalars.contains(firstScalar) {
             return TitleSignal(status: .idle, hasActiveSpinner: false)
+        }
+
+        // Explicit attention / waiting-for-input phrase in title (word-boundary & negation aware).
+        if attentionTitlePhrases.contains(where: {
+            StringSanitizers.containsPhrase($0, inLowercased: lower, rejectNegated: true)
+        }) {
+            return TitleSignal(status: .waitingInput, hasActiveSpinner: false)
         }
 
         // Explicit bracketed / separator status markers only (do not treat generic prose titles
@@ -316,7 +323,12 @@ public enum AgentStatusTelemetry {
         let combined = "\(title) \(body)".lowercased()
 
         if strongWaitingNotificationPhrases.contains(where: {
-            StringSanitizers.containsPhrase($0, inLowercased: combined, rejectNegated: true)
+            StringSanitizers.containsPhrase(
+                $0,
+                inLowercased: combined,
+                rejectNegated: true,
+                treatWithoutAsNegation: false
+            )
         }) {
             return .waitingInput
         }
@@ -337,10 +349,10 @@ public enum AgentStatusTelemetry {
         return .waitingInput
     }
 
-    // MARK: - 4. Visible Terminal Screen Tail Classification (Fallback without Hooks / OSC 9;4)
+    // MARK: - 4. Visible Terminal Screen Tail Classification (Fallback without OSC 9;4)
 
     /// Classifies the bottom TUI prompt/footer zone of an active Coding Agent's visible terminal
-    /// screen when neither Hooks nor OSC 9;4 own the session state.
+    /// screen when OSC 9;4 does not own the session state.
     ///
     /// Anchors tightly to the bottom 6 meaningful (non-border) lines so assistant prose,
     /// code blocks, or stale output higher up on screen cannot trigger false transitions.

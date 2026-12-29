@@ -43,17 +43,22 @@ struct AgentStatusSimulationTests {
         let attention = AgentStatusTelemetry.classifyTitle("🔔 Permission required", previouslyHadSpinner: true)
         #expect(attention.status == .waitingInput)
         #expect(attention.hasActiveSpinner == false)
+
+        // Ready marker `✳` takes priority over prose mentioning "waiting for input".
+        let readyWithWaitingProse = AgentStatusTelemetry.classifyTitle("✳ Fix waiting for input", previouslyHadSpinner: false)
+        #expect(readyWithWaitingProse.status == .idle)
     }
 
     @Test("Classifies OSC 9/777 desktop notifications into waitingInput vs idle")
     func classifiesDesktopNotifications() {
         #expect(AgentStatusTelemetry.classifyNotification(title: "Claude", body: "Approve Bash command?") == .waitingInput)
         #expect(AgentStatusTelemetry.classifyNotification(title: "Agy", body: "Needs input to continue") == .waitingInput)
+        #expect(AgentStatusTelemetry.classifyNotification(title: "Claude", body: "Cannot proceed without approval") == .waitingInput)
         #expect(AgentStatusTelemetry.classifyNotification(title: "Codex", body: "Turn complete") == .idle)
         #expect(AgentStatusTelemetry.classifyNotification(title: "Pi", body: "Task finished") == .idle)
     }
 
-    @Test("Classifies zero-hook agent screen tails across working, waitingInput, and idle prompts")
+    @Test("Classifies agent screen tails across working, waitingInput, and idle prompts without false positives")
     func classifiesAgentScreenTails() {
         let permissionScreen = """
         Bash(rm -rf build)
@@ -63,6 +68,20 @@ struct AgentStatusSimulationTests {
           3. No (Esc to cancel)
         """
         #expect(AgentStatusTelemetry.classifyScreenTail(permissionScreen, agentKind: .claude) == .waitingInput)
+
+        // "Press Esc to cancel" while actively working must resolve to `.running`, NOT `.waitingInput`!
+        let workingCancelFooter = """
+        Streaming response...
+        Press Esc to cancel
+        """
+        #expect(AgentStatusTelemetry.classifyScreenTail(workingCancelFooter, agentKind: .agy) == .running)
+
+        // Static status bar leading with `·` + ellipsis must NOT lock an idle prompt into `.running`!
+        let idleStatusBarWithDot = """
+        · ~/Developer/sandbox/mewty…
+        ❯ 
+        """
+        #expect(AgentStatusTelemetry.classifyScreenTail(idleStatusBarWithDot, agentKind: .claude) == .idle)
 
         let workingScreen = """
         Reading Sources/MewtyCore/Tabs/TerminalSession.swift
@@ -182,21 +201,30 @@ struct AgentStatusSimulationTests {
 
     // MARK: - Audited Settings Gap Verification
 
-    @Test("Background Opacity < 100% clears opaque backing fills on TerminalStageView")
+    @Test("TerminalStageView maintains solid backing and StageHeaderView preserves whole-word agent tags")
     @MainActor
-    func backgroundOpacityClearsOpaqueStageBacking() {
+    func solidStageBackingAndWholeWordHeaderAgentTag() {
         let stage = TerminalStageView(frame: NSRect(x: 0, y: 0, width: 640, height: 400))
-        let opaqueTheme = ThemeManager.fallbackOneDark
+        let solidTheme = ThemeManager.fallbackOneDark
 
-        stage.applyTheme(opaqueTheme, opacityPercent: 100)
+        stage.applyTheme(solidTheme)
         #expect(stage.layer?.backgroundColor?.alpha == 1.0)
 
-        stage.applyTheme(opaqueTheme, opacityPercent: 80)
-        #expect(stage.layer?.backgroundColor?.alpha == 0.0)
-
-        // Inner cardClipHost must also be clear
-        let cardClipHost = stage.cardClipHostForTesting
-        #expect(cardClipHost.layer?.backgroundColor?.alpha == 0.0)
+        // Project named `"api"` running `.pi` must NOT suppress `"· pi"` via naive substring match!
+        let apiPiSnapshot = TabSnapshot(
+            id: UUID(),
+            displayTitle: "api",
+            projectName: "api",
+            workingDirectory: "/tmp/api",
+            agentKind: .pi,
+            status: .running,
+            subagents: [],
+            isSubagentTreeExpanded: true,
+            isActive: true
+        )
+        stage.updateHeader(snapshot: apiPiSnapshot)
+        #expect(stage.headerView.currentTitleText == "api")
+        #expect(stage.headerView.currentAgentSuffixForTesting == "· pi")
     }
 
     @Test("Agent OSC titles sanitize spinner/ready prefixes and sync into both left tab and right stage header")
@@ -339,7 +367,7 @@ struct AgentStatusSimulationTests {
     func tabRowViewRendersAllIndicatorStyles() {
         let theme = ThemeManager.fallbackOneDark
         let tabID = UUID()
-        let row = TabRowView(tabID: tabID, theme: theme, onSelect: { _ in })
+        let row = TabRowView(tabID: tabID, theme: theme, onRailAction: { _ in })
 
         let bgRunning = TabSnapshot(
             id: tabID,
@@ -412,7 +440,7 @@ struct AgentStatusSimulationTests {
         let theme = ThemeManager.fallbackOneDark
         let prefs = ChromeDisplayPreferences.default
         let tabID = UUID()
-        let row = TabRowView(tabID: tabID, theme: theme, displayPreferences: prefs, onSelect: { _ in })
+        let row = TabRowView(tabID: tabID, theme: theme, displayPreferences: prefs, onRailAction: { _ in })
 
         // 1. Agent without agentTitle -> single line (28pt) showing working directory format `Mewty · agy`
         let noTitleSnap = TabSnapshot(
@@ -614,9 +642,62 @@ struct AgentStatusSimulationTests {
         #expect(agySession.status == .running)
         #expect(agySession.hasUnreadNotification == false)
 
-        agySession.subagentTracker.applyLogEvents([.sessionStatus(.idle)], origin: .liveLog)
-        #expect(agySession.status == .idle)
-        #expect(agySession.hasUnreadNotification == true)
+        // 5. User-cancelled turn (`markUnreadWhenUnfocused: false`) does NOT emit `.completed` or mark unread;
+        //    OSC 9;4 `.remove` releases progress ownership so subsequent title/log telemetry still works;
+        //    `hasCompletedTurn` stays false on a fresh idle agent and flips true once a turn finishes.
+        var cancelledSM = AgentSessionStateMachine(agentKind: .claude, status: .idle)
+        #expect(cancelledSM.hasCompletedTurn == false)
+        _ = cancelledSM.applyTelemetryStatus(
+            .running,
+            notification: nil,
+            markUnreadWhenUnfocused: false,
+            isTabSelected: false,
+            isAppActive: true,
+            notifyWhenWaitingInput: true,
+            notifyWhenCompleted: true
+        )
+        let cancelOutcome = cancelledSM.applyTelemetryStatus(
+            .idle,
+            notification: nil,
+            markUnreadWhenUnfocused: false,
+            isTabSelected: false,
+            isAppActive: true,
+            notifyWhenWaitingInput: true,
+            notifyWhenCompleted: true
+        )
+        #expect(cancelOutcome.notificationTrigger == nil)
+        #expect(cancelledSM.hasUnreadNotification == false)
+        #expect(cancelledSM.hasCompletedTurn == false)
+
+        // OSC 9;4 `.remove` releases `.progressOSC94` authority cleanly.
+        var authoritySM = AgentSessionStateMachine(agentKind: .codex, status: .idle)
+        _ = authoritySM.applyProgressReport(
+            state: .indeterminate,
+            isTabSelected: true,
+            isAppActive: true,
+            notifyWhenWaitingInput: false,
+            notifyWhenCompleted: false
+        )
+        #expect(authoritySM.hasProgressOwnership == true)
+        _ = authoritySM.applyProgressReport(
+            state: .remove,
+            isTabSelected: true,
+            isAppActive: true,
+            notifyWhenWaitingInput: false,
+            notifyWhenCompleted: false
+        )
+        #expect(authoritySM.hasProgressOwnership == false)
+        #expect(authoritySM.hasCompletedTurn == true)
+        _ = authoritySM.applyTelemetryStatus(
+            .running,
+            notification: nil,
+            markUnreadWhenUnfocused: false,
+            isTabSelected: true,
+            isAppActive: true,
+            notifyWhenWaitingInput: false,
+            notifyWhenCompleted: false
+        )
+        #expect(authoritySM.status == .running)
     }
 
     @Test("AgentClassifier.resumedSessionID extracts resumed IDs safely across CLI styles and wrappers")
@@ -694,7 +775,7 @@ struct AgentStatusSimulationTests {
         #expect(session.agentTitle == "test")
         #expect(store.snapshots.first?.agentTitle == "test")
 
-        let row = TabRowView(tabID: session.id, theme: ThemeManager.fallbackOneDark, onSelect: { _ in })
+        let row = TabRowView(tabID: session.id, theme: ThemeManager.fallbackOneDark, onRailAction: { _ in })
         row.configure(
             snapshot: store.snapshots[0],
             index: 1,

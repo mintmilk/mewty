@@ -182,9 +182,7 @@ public final class ThemeSwatchGridView: NSView, PaletteUpdatable {
 
     private static func columnCount(for width: CGFloat) -> Int {
         guard width > 1 else { return 3 }
-        if width >= 760 { return 4 }
-        if width >= 500 { return 3 }
-        return 2
+        return width >= 500 ? 3 : 2
     }
 
     private func setupHierarchy() {
@@ -419,9 +417,13 @@ public final class ThemeSwatchGridView: NSView, PaletteUpdatable {
     private func handleReloadThemes() {
         if let onReloadThemes {
             onReloadThemes()
-        } else {
-            themeManager.reloadThemes()
+            relayoutCards(forceGridRebuild: true)
+            return
         }
-        relayoutCards(forceGridRebuild: true)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.themeManager.reloadThemesAsync()
+            self.relayoutCards(forceGridRebuild: true)
+        }
     }
 }

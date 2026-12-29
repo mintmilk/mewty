@@ -266,7 +266,7 @@ struct SubagentTrackerAndUITests {
         #expect(tracker.nodes[0].id == "a99")
         #expect(tracker.nodes[0].task == "Map Subagent UI")
         #expect(tracker.nodes[0].activity == "Grep TabRailView")
-        #expect(tracker.watchedChildPaths.contains(childURL.resolvingSymlinksInPath().path))
+        #expect(tracker.watchedChildPaths.contains(PathUtils.canonicalPath(childURL.path)))
 
         // 3. Child JSONL emits AskUserQuestion -> subagent highlights as `.waitingInput`
         let childFH = try FileHandle(forWritingTo: childURL)

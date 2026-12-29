@@ -85,7 +85,7 @@ extension SettingsWindowController {
         let startupRows: [NSView] = [
             formBuilder.makeControlRow(
                 title: "Shell Program",
-                subtitle: "Leave blank to use your login shell (\(TerminalSession.loginShellPath()))",
+                subtitle: "Leave blank to use your login shell (\(TerminalLaunchConfiguration.loginShellPath()))",
                 control: TextInputView(
                     value: v.customShellPath,
                     placeholder: "/bin/zsh",

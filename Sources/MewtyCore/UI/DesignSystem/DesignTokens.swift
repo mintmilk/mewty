@@ -17,7 +17,6 @@ public protocol PaletteUpdatable: AnyObject {
 public enum UITypography {
     public static var pageTitle: NSFont { .systemFont(ofSize: 26, weight: .bold) }
     public static var sectionTitle: NSFont { .systemFont(ofSize: 14, weight: .semibold) }
-    public static var cardTitle: NSFont { .systemFont(ofSize: 13.5, weight: .semibold) }
     public static var panelHeader: NSFont { .systemFont(ofSize: 12.5, weight: .medium) }
 
     public static var rowTitle: NSFont { .systemFont(ofSize: 13.5, weight: .regular) }
@@ -77,7 +76,6 @@ public enum UIRadius: Sendable {
     public static let lg: CGFloat = 10
     public static let xl: CGFloat = 12
     public static let card: CGFloat = 14
-    public static let pill: CGFloat = 999
 
     /// Exact pill radius for a fixed-height capsule (`height / 2`).
     public static func pill(forHeight height: CGFloat) -> CGFloat {
@@ -96,61 +94,13 @@ public enum UISpacing: Sendable {
 
 public enum MotionTokens: Sendable {
     public static let hoverRevealDuration: TimeInterval = 0.14
-    public static let fastFade: TimeInterval = 0.10
-}
-
-// MARK: - Shared Frosted-Glass Preview Backdrop Painter
-
-/// Single canonical desktop wallpaper gradient used by both `ThemeMiniPreviewView`
-/// and `TypographyPreviewView` to illustrate translucent / glass themes consistently.
-@MainActor
-public enum FrostedBackdropPainter {
-    public static func gradientColors(isDark: Bool) -> (start: MewtyColor, end: MewtyColor) {
-        if isDark {
-            return (
-                start: MewtyColor(r8: 0x3D, g8: 0x4A, b8: 0x69),
-                end: MewtyColor(r8: 0x1E, g8: 0x23, b8: 0x34)
-            )
-        } else {
-            return (
-                start: MewtyColor(r8: 0xDF, g8: 0xEA, b8: 0xFA),
-                end: MewtyColor(r8: 0xF5, g8: 0xF2, b8: 0xFA)
-            )
-        }
-    }
-
-    public static func draw(
-        in ctx: CGContext,
-        rect: CGRect,
-        isDark: Bool,
-        accent: MewtyColor? = nil,
-        includeLuminousOrb: Bool = false,
-        angle: CGFloat = -30
-    ) {
-        let colors = gradientColors(isDark: isDark)
-        if let gradient = NSGradient(starting: colors.start.nsColor, ending: colors.end.nsColor) {
-            gradient.draw(in: rect, angle: angle)
-        }
-        if includeLuminousOrb {
-            let base = (isDark ? (accent ?? MewtyColor.white) : MewtyColor.white)
-            let orbColor = base.withAlpha(isDark ? 0.16 : 0.35)
-            ctx.setFillColor(orbColor.cgColor)
-            ctx.fillEllipse(in: CGRect(
-                x: rect.width * 0.45,
-                y: rect.height * 0.25,
-                width: rect.width * 0.65,
-                height: rect.height * 0.90
-            ))
-        }
-    }
 }
 
 // MARK: - Unified Surface & Elevation Palette
 
 /// Calm, native macOS elevation palette derived from the active `MewtyTheme`.
-/// Used across Settings, Theme Swatch cards, and floating overlays (such as
-/// `QuickSwitcherPanel`), blending a subtle ~5% ambient tint from the active
-/// terminal background so surfaces always feel cohesive yet crisp.
+/// Used across Settings and Theme Swatch cards, blending a subtle ~5% ambient tint
+/// from the active terminal background so surfaces always feel cohesive yet crisp.
 public struct SurfacePalette: Equatable, Sendable {
     public let isDark: Bool
     public let accent: MewtyColor
@@ -161,12 +111,8 @@ public struct SurfacePalette: Equatable, Sendable {
     public let canvas: MewtyColor
     public let cardSurface: MewtyColor
     public let cardBorder: MewtyColor
-    public let cardInnerTopHighlight: MewtyColor
     public let divider: MewtyColor
     public let verticalDivider: MewtyColor
-
-    public let overlaySurface: MewtyColor
-    public let overlayBorder: MewtyColor
 
     public let sidebarTint: MewtyColor
     public let sidebarSelectionFill: MewtyColor
@@ -228,12 +174,8 @@ public struct SurfacePalette: Equatable, Sendable {
             self.canvas = pureCanvas.blended(withFraction: 0.06, of: ambientBase)
             self.cardSurface = pureCard.blended(withFraction: 0.05, of: ambientBase)
             self.cardBorder = MewtyColor.white.withAlpha(0.075)
-            self.cardInnerTopHighlight = MewtyColor.white.withAlpha(0.05)
             self.divider = MewtyColor.white.withAlpha(0.055)
             self.verticalDivider = MewtyColor.white.withAlpha(0.07)
-
-            self.overlaySurface = self.cardSurface.withAlpha(0.97)
-            self.overlayBorder = self.cardBorder
 
             self.sidebarTint = MewtyColor(r8: 0x14, g8: 0x14, b8: 0x18).withAlpha(0.16)
             self.sidebarSelectionFill = MewtyColor.white.withAlpha(0.105)
@@ -285,12 +227,8 @@ public struct SurfacePalette: Equatable, Sendable {
             self.canvas = pureCanvas.blended(withFraction: 0.04, of: ambientBase)
             self.cardSurface = pureCard
             self.cardBorder = MewtyColor.black.withAlpha(0.075)
-            self.cardInnerTopHighlight = MewtyColor.white.withAlpha(0.90)
             self.divider = MewtyColor.black.withAlpha(0.06)
             self.verticalDivider = MewtyColor.black.withAlpha(0.08)
-
-            self.overlaySurface = self.cardSurface.withAlpha(0.97)
-            self.overlayBorder = self.cardBorder
 
             self.sidebarTint = MewtyColor(r8: 0xF4, g8: 0xF5, b8: 0xF8).withAlpha(0.12)
             self.sidebarSelectionFill = MewtyColor.black.withAlpha(0.075)

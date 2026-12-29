@@ -29,6 +29,7 @@ public final class DirectoryFileWatcher: @unchecked Sendable {
     }
 
     private struct FileFingerprint: Equatable {
+        let dev: dev_t
         let ino: ino_t
         let size: Int64
         let mtimeSec: Int
@@ -86,21 +87,6 @@ public final class DirectoryFileWatcher: @unchecked Sendable {
             self.started = true
             self.didExistAtStart = VnodeMonitor.directoryExists(at: self.targetDirectoryPath)
             self.attachBestAvailableOnQueue()
-        }
-    }
-
-    public func scanNow() {
-        QueueDispatch.sync(on: ioQueue) {
-            guard !self.stopped else { return }
-            if !self.started {
-                self.didExistAtStart = VnodeMonitor.directoryExists(at: self.targetDirectoryPath)
-            }
-            if !self.isWatchingTarget && VnodeMonitor.directoryExists(at: self.targetDirectoryPath) {
-                self.attachBestAvailableOnQueue()
-            } else if self.isWatchingTarget {
-                let isInitial = !self.hasScannedTarget && self.didExistAtStart
-                self.scanTargetDirectoryOnQueue(isInitial: isInitial)
-            }
         }
     }
 
@@ -287,6 +273,7 @@ public final class DirectoryFileWatcher: @unchecked Sendable {
             }
 
             let fp = FileFingerprint(
+                dev: st.st_dev,
                 ino: st.st_ino,
                 size: Int64(st.st_size),
                 mtimeSec: st.st_mtimespec.tv_sec,

@@ -79,7 +79,6 @@ private final class PromptHistoryRowView: HoverTrackingView {
         let maxTextWidth = max(40, bounds.width - 16)
         if abs(promptLabel.preferredMaxLayoutWidth - maxTextWidth) > 0.5 {
             promptLabel.preferredMaxLayoutWidth = maxTextWidth
-            invalidateIntrinsicContentSize()
         }
     }
 
@@ -140,6 +139,8 @@ private final class PromptHistoryRowView: HoverTrackingView {
             super.rightMouseDown(with: event)
             return
         }
+        window?.commitActiveTextEditor()
+
         let menu = NSMenu()
         let jumpItem = NSMenuItem(title: "Jump to Prompt", action: #selector(handleJumpMenu), keyEquivalent: "")
         jumpItem.target = self
@@ -150,6 +151,7 @@ private final class PromptHistoryRowView: HoverTrackingView {
         menu.addItem(copyItem)
 
         NSMenu.popUpContextMenu(menu, with: event, for: self)
+        syncHoverStateFromCursor()
     }
 
     @objc private func handleJumpMenu() {
@@ -166,7 +168,22 @@ private final class PromptHistoryRowView: HoverTrackingView {
 
 @MainActor
 public final class DetailsPromptsTabView: NSView {
+    private struct RenderedSignature: Equatable {
+        struct ItemSignature: Equatable {
+            let index: Int
+            let id: String
+            let preview: String
+            let timestamp: Date
+        }
+
+        let tabID: UUID
+        let query: String
+        let selectedPromptID: String?
+        let items: [ItemSignature]
+    }
+
     public var onJumpToPrompt: ((UUID, String) -> Void)?
+    public var onRequestFocusTerminal: (() -> Void)?
 
     public var isFilterFieldFocused: Bool {
         if let window {
@@ -201,7 +218,7 @@ public final class DetailsPromptsTabView: NSView {
     private var visibleEntries: [(index: Int, entry: PromptHistoryEntry)] = []
     private var currentSnapshot: TabSnapshot?
     private var lastSelectedPromptID: String?
-    private var lastRenderedSignature: String = ""
+    private var lastRenderedSignature: RenderedSignature?
     private var isSearchFieldEditing = false
 
     public init(theme: MewtyTheme = ThemeManager.shared.activeTheme) {
@@ -232,7 +249,12 @@ public final class DetailsPromptsTabView: NSView {
             self.activatePrompt(id: first.entry.id)
         }
         searchField.onCancel = { [weak self] in
-            self?.window?.makeFirstResponder(nil)
+            guard let self else { return }
+            if let focusTerminal = self.onRequestFocusTerminal {
+                focusTerminal()
+            } else {
+                self.window?.makeFirstResponder(nil)
+            }
         }
         addSubview(searchField)
 
@@ -294,10 +316,17 @@ public final class DetailsPromptsTabView: NSView {
         }
     }
 
-    /// Updates the displayed prompts while preserving the user's filter text and keyboard focus.
+    /// Updates the displayed prompts while preserving keyboard focus on the active tab,
+    /// and cleanly resetting stale filter/scroll state when switching to a different tab.
     public func update(snapshot: TabSnapshot?) {
-        if currentSnapshot?.id != snapshot?.id {
+        let switchedTab = currentSnapshot?.id != snapshot?.id
+        if switchedTab {
             lastSelectedPromptID = nil
+            if !isFilterFieldFocused && !searchField.stringValue.isEmpty {
+                searchField.setText("", notify: false)
+            }
+            scrollView.contentView.scroll(to: .zero)
+            scrollView.reflectScrolledClipView(scrollView.contentView)
         }
         currentSnapshot = snapshot
         renderFilteredPrompts(force: false)
@@ -307,7 +336,7 @@ public final class DetailsPromptsTabView: NSView {
 
     private func renderFilteredPrompts(force: Bool) {
         guard let snapshot = currentSnapshot else {
-            lastRenderedSignature = ""
+            lastRenderedSignature = nil
             visibleEntries = []
             for row in rowPool where !row.isHidden {
                 row.isHidden = true
@@ -326,8 +355,19 @@ public final class DetailsPromptsTabView: NSView {
             return nil
         }
 
-        let signature = "\(snapshot.id.uuidString)|\(query)|\(lastSelectedPromptID ?? "")|"
-            + filtered.map { "\($0.index):\($0.entry.id):\($0.entry.preview.count)" }.joined(separator: ",")
+        let signature = RenderedSignature(
+            tabID: snapshot.id,
+            query: query,
+            selectedPromptID: lastSelectedPromptID,
+            items: filtered.map {
+                RenderedSignature.ItemSignature(
+                    index: $0.index,
+                    id: $0.entry.id,
+                    preview: $0.entry.preview,
+                    timestamp: $0.entry.timestamp
+                )
+            }
+        )
         guard force || signature != lastRenderedSignature else { return }
         lastRenderedSignature = signature
         visibleEntries = filtered

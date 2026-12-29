@@ -58,7 +58,7 @@ public enum ThemeParseError: Error, Equatable, Sendable, LocalizedError {
     }
 }
 
-/// Zero-dependency parser for `.mewtytheme` and `.ottytheme` TOML theme files.
+/// Zero-dependency parser for solid `.mewtytheme` TOML theme files.
 public enum ThemeParser {
     private static let logger = Logger(subsystem: "dev.mewty.terminal", category: "ThemeParser")
 
@@ -80,7 +80,7 @@ public enum ThemeParser {
         let isDark: Bool
     }
 
-    /// Parses a `.mewtytheme` or `.ottytheme` file at the given URL, logging failures via `OSLog`.
+    /// Parses a `.mewtytheme` file at the given URL, logging failures via `OSLog`.
     public static func parseFile(at url: URL) -> MewtyTheme? {
         switch parseFileResult(at: url) {
         case let .success(theme):
@@ -91,7 +91,7 @@ public enum ThemeParser {
         }
     }
 
-    /// Parses a theme file at the given URL and returns a structured `Result`.
+    /// Parses a `.mewtytheme` file at the given URL and returns a structured `Result`.
     public static func parseFileResult(at url: URL) -> Result<MewtyTheme, ThemeParseError> {
         let raw: String
         do {
@@ -134,15 +134,12 @@ public enum ThemeParser {
         let tokenSec = sections["token"] ?? [:]
         let panelSec = sections["panel"] ?? [:]
         let windowSec = sections["window"] ?? [:]
-        let macSec = sections["mac"] ?? [:]
-        let macSidebarSec = sections["mac.sidebar"] ?? [:]
         let sidebarSec = sections["sidebar"] ?? [:]
         let tabsPanelSec = sections["tabs-panel"] ?? [:]
         let detailsPanelSec = sections["details-panel"] ?? [:]
         let tabSec = sections["tab"] ?? [:]
         let tabActiveSec = sections["tab.active"] ?? [:]
         let tabHoverSec = sections["tab.hover"] ?? [:]
-        let containerSec = sections["container"] ?? [:]
         let dividerSec = sections["divider"] ?? [:]
 
         let name = metaSec["name"]?.stringValue?.nonEmpty ?? prettifyID(fallbackID)
@@ -167,8 +164,6 @@ public enum ThemeParser {
 
         let chromeColors = resolveChrome(
             window: windowSec,
-            mac: macSec,
-            macSidebar: macSidebarSec,
             sidebar: sidebarSec,
             tabsPanel: tabsPanelSec,
             detailsPanel: detailsPanelSec,
@@ -188,11 +183,6 @@ public enum ThemeParser {
             isDark: isDark
         )
 
-        let containerStyle = resolveContainer(
-            container: containerSec,
-            panelBorder: chromeColors.panelBorder
-        )
-
         let metadata = MewtyTheme.Metadata(
             id: id,
             name: name,
@@ -208,8 +198,7 @@ public enum ThemeParser {
                 terminal: terminalColors,
                 chrome: chromeColors,
                 semantic: semanticColors,
-                tabs: tabColors,
-                container: containerStyle
+                tabs: tabColors
             )
         )
     }
@@ -225,10 +214,9 @@ public enum ThemeParser {
         let rawPalette = (terminal["palette"]?.stringArrayValue ?? [])
             .compactMap { MewtyColor(parsing: $0) }
 
-        let rawBgString = terminal["background"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rawBgLower = rawBgString?.lowercased()
-        let isTransparentBg = rawBgLower == "none" || rawBgLower == "transparent"
-        let explicitTermBg = rawBgString.flatMap { MewtyColor(parsing: $0) }
+        let explicitTermBg = terminal["background"]?.stringValue
+            .flatMap { MewtyColor(parsing: $0) }
+            .flatMap { $0.alpha > 0.05 ? $0.withAlpha(1.0) : nil }
         let explicitTermFg = terminal["foreground"]?.stringValue.flatMap { MewtyColor(parsing: $0) }
 
         let modeString = meta["mode"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -253,7 +241,7 @@ public enum ThemeParser {
             : MewtyColor(r8: 0x1E, g8: 0x22, b8: 0x29)
 
         let terminalBackground = explicitTermBg
-            ?? (panel["background"]?.stringValue.flatMap(MewtyColor.init(parsing:)) ?? fallbackBg)
+            ?? (panel["background"]?.stringValue.flatMap(MewtyColor.init(parsing:))?.withAlpha(1.0) ?? fallbackBg)
         let terminalForeground = explicitTermFg ?? fallbackFg
 
         let palette = normalizedPalette(rawPalette, isDark: isDark)
@@ -266,7 +254,6 @@ public enum ThemeParser {
         return TerminalResolution(
             colors: MewtyTheme.TerminalColors(
                 background: terminalBackground,
-                backgroundIsTransparent: isTransparentBg,
                 foreground: terminalForeground,
                 palette: palette,
                 cursor: cursorColor,
@@ -314,8 +301,6 @@ public enum ThemeParser {
 
     private static func resolveChrome(
         window: [String: TOMLValue],
-        mac: [String: TOMLValue],
-        macSidebar: [String: TOMLValue],
         sidebar: [String: TOMLValue],
         tabsPanel: [String: TOMLValue],
         detailsPanel: [String: TOMLValue],
@@ -324,17 +309,7 @@ public enum ThemeParser {
         terminal: MewtyTheme.TerminalColors,
         isDark: Bool
     ) -> MewtyTheme.ChromeColors {
-        // Window material & background (`[mac]` overrides `[window]` on macOS)
-        let windowMaterial: MewtyMaterial = if let macMatRaw = mac["material"]?.stringValue {
-            MewtyMaterial(parsing: macMatRaw)
-        } else {
-            MewtyMaterial(parsing: window["material"]?.stringValue)
-        }
-
-        let windowBackground =
-            parseColor(mac["color"])
-                ?? parseColor(window["background"])
-                ?? terminal.background
+        let windowBackground = (parseColor(window["background"]) ?? terminal.background).withAlpha(1.0)
 
         let defaultSidebarBg: MewtyColor = {
             if isDark {
@@ -347,51 +322,33 @@ public enum ThemeParser {
             }
         }()
 
-        let panelBackground = parseColor(panel["background"]) ?? defaultSidebarBg
-        let panelSurface = parseColor(panel["surface"]) ?? (
+        let panelBackground = (parseColor(panel["background"]) ?? defaultSidebarBg).withAlpha(1.0)
+        let panelSurface = (parseColor(panel["surface"]) ?? (
             isDark
                 ? panelBackground.blended(withFraction: 0.07, of: .white)
                 : MewtyColor.white
-        )
+        )).withAlpha(1.0)
         let defaultBorder = (isDark ? MewtyColor.white : MewtyColor.black)
             .withAlpha(isDark ? 0.09 : 0.10)
         let panelBorder = parseColor(panel["border"]) ?? defaultBorder
 
-        let sidebarMaterial: MewtyMaterial = {
-            if let v = macSidebar["material"]?.stringValue { return MewtyMaterial(parsing: v) }
-            if let v = tabsPanel["material"]?.stringValue { return MewtyMaterial(parsing: v) }
-            if let v = sidebar["material"]?.stringValue { return MewtyMaterial(parsing: v) }
-            return .none
-        }()
+        func flattenOntoWindow(_ color: MewtyColor) -> MewtyColor {
+            color.alpha >= 0.99 ? color : windowBackground.blended(withFraction: color.alpha, of: color).withAlpha(1.0)
+        }
 
         let resolvedSidebarBg: MewtyColor = {
-            if let c = parseColor(macSidebar["color"]) { return c }
-            if isNoneKeyword(tabsPanel["background"]) { return .clear }
             if let c = resolveSurfaceColor(tabsPanel["background"], panelSurface: panelSurface, panelBg: panelBackground) {
-                return c
+                return flattenOntoWindow(c)
             }
-            if isNoneKeyword(sidebar["background"]) { return .clear }
             if let c = resolveSurfaceColor(sidebar["background"], panelSurface: panelSurface, panelBg: panelBackground) {
-                return c
+                return flattenOntoWindow(c)
             }
-            if windowMaterial.isTranslucent {
-                return .clear
-            }
-            if sidebarMaterial.isTranslucent {
-                return isDark ? terminal.background.withAlpha(0.28) : MewtyColor.white.withAlpha(0.20)
-            }
-            return parseColor(panel["background"]) ?? defaultSidebarBg
-        }()
-
-        let detailsMaterial: MewtyMaterial = {
-            if let v = detailsPanel["material"]?.stringValue { return MewtyMaterial(parsing: v) }
-            return sidebarMaterial
+            return panelBackground
         }()
 
         let resolvedDetailsBg: MewtyColor = {
-            if isNoneKeyword(detailsPanel["background"]) { return .clear }
             if let c = resolveSurfaceColor(detailsPanel["background"], panelSurface: panelSurface, panelBg: panelBackground) {
-                return c
+                return flattenOntoWindow(c)
             }
             return resolvedSidebarBg
         }()
@@ -414,11 +371,8 @@ public enum ThemeParser {
 
         return MewtyTheme.ChromeColors(
             windowBackground: windowBackground,
-            windowMaterial: windowMaterial,
             sidebarBackground: resolvedSidebarBg,
-            sidebarMaterial: sidebarMaterial,
             detailsBackground: resolvedDetailsBg,
-            detailsMaterial: detailsMaterial,
             sidebarDivider: sidebarDivider,
             detailsDivider: detailsDivider,
             panelBackground: panelBackground,
@@ -477,36 +431,7 @@ public enum ThemeParser {
         )
     }
 
-    private static func resolveContainer(
-        container: [String: TOMLValue],
-        panelBorder: MewtyColor
-    ) -> MewtyContainerStyle {
-        let background = parseColor(container["background"])
-        let cornerRadius = CGFloat(max(0, container["radius"]?.numberValue ?? 0))
-        let margin = parseEdgeInsets(container["margin"])
-        let (borderColor, borderWidth): (MewtyColor?, CGFloat) = switch parseBorder(container["border"]) {
-        case let .color(c, w): (c, w)
-        case .auto: (panelBorder, 1)
-        case .hidden, .unspecified: (nil, 0)
-        }
-        let shadowRaw = container["shadow"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let hasShadow = shadowRaw != nil && shadowRaw != "none" && !(shadowRaw?.isEmpty ?? true)
-
-        return MewtyContainerStyle(
-            background: background,
-            cornerRadius: cornerRadius,
-            margin: margin,
-            borderColor: borderColor,
-            borderWidth: borderWidth,
-            hasShadow: hasShadow
-        )
-    }
-
     // MARK: - Field Helpers
-
-    private static func isNoneKeyword(_ value: TOMLValue?) -> Bool {
-        value?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "none"
-    }
 
     private static func parseColor(_ value: TOMLValue?) -> MewtyColor? {
         guard let str = value?.stringValue else { return nil }
@@ -545,7 +470,6 @@ public enum ThemeParser {
             return .color(direct, 1)
         }
 
-        // Extract functional `rgb(...)`/`rgba(...)` color first so internal spaces don't split across tokens.
         var working = raw
         var extractedColor: MewtyColor?
         if let fnRange = working.range(of: "rgba(", options: .caseInsensitive)
@@ -579,7 +503,6 @@ public enum ThemeParser {
             } else if width == nil, let parsedWidth = parsePixelWidth(tokenLower) {
                 width = parsedWidth
             } else {
-                // Unrecognized garbage token -> `.unspecified`, never `.auto`.
                 return .unspecified
             }
         }
@@ -610,30 +533,6 @@ public enum ThemeParser {
               parsed >= 0
         else { return nil }
         return CGFloat(parsed)
-    }
-
-    private static func parseEdgeInsets(_ value: TOMLValue?) -> MewtyEdgeInsets {
-        guard let value else { return .zero }
-        if let single = value.numberValue, single.isFinite {
-            let v = CGFloat(max(0, single))
-            return MewtyEdgeInsets(top: v, right: v, bottom: v, left: v)
-        }
-        if let arr = value.numberArrayValue {
-            let clamped = arr.map { $0.isFinite ? CGFloat(max(0, $0)) : 0 }
-            switch clamped.count {
-            case 1:
-                return MewtyEdgeInsets(top: clamped[0], right: clamped[0], bottom: clamped[0], left: clamped[0])
-            case 2:
-                return MewtyEdgeInsets(top: clamped[0], right: clamped[1], bottom: clamped[0], left: clamped[1])
-            case 3:
-                return MewtyEdgeInsets(top: clamped[0], right: clamped[1], bottom: clamped[2], left: clamped[1])
-            case 4:
-                return MewtyEdgeInsets(top: clamped[0], right: clamped[1], bottom: clamped[2], left: clamped[3])
-            default:
-                return .zero
-            }
-        }
-        return .zero
     }
 
     private static func normalizedPalette(

@@ -13,7 +13,7 @@ public struct ShortcutEntry: Equatable, Sendable {
     }
 }
 
-/// Named group of shortcuts displayed in Settings -> Key Bindings.
+/// Named group of shortcuts displayed in Settings -> Shortcuts.
 public struct ShortcutGroup: Equatable, Sendable {
     public let title: String
     public let entries: [ShortcutEntry]
@@ -27,7 +27,7 @@ public struct ShortcutGroup: Equatable, Sendable {
 /// Canonical catalog of Mewty and Ghostty-aligned keyboard shortcuts.
 public enum SettingsShortcutsRegistry {
     public static func groups(settings: MewtySettingsValues) -> [ShortcutGroup] {
-        let defaultAgentName = settings.resolvedDefaultAgent.displayName.capitalized
+        let defaultAgentName = settings.resolvedDefaultAgent.displayTitle
 
         return [
             ShortcutGroup(
@@ -39,7 +39,7 @@ public enum SettingsShortcutsRegistry {
                         shortcut: "⌘⇧P"
                     ),
                     ShortcutEntry(
-                        title: "New Window / Reopen Terminal",
+                        title: "Open Terminal",
                         subtitle: "Open or focus the terminal window and create a new tab",
                         shortcut: "⌘N"
                     ),
@@ -96,7 +96,7 @@ public enum SettingsShortcutsRegistry {
                     ShortcutEntry(
                         title: "Font Size Zoom",
                         subtitle: "Increase, decrease, or reset terminal font size",
-                        shortcut: "⌘+ / ⌘- / ⌘0"
+                        shortcut: "⌘= / ⌘- / ⌘0"
                     ),
                     ShortcutEntry(
                         title: "Jump to Prompt",

@@ -60,6 +60,14 @@ public final class KeycapGroupView: NSView, PaletteUpdatable {
         fatalError("init(coder:) has not been implemented")
     }
 
+    public override func isAccessibilityElement() -> Bool {
+        true
+    }
+
+    public override func accessibilityRole() -> NSAccessibility.Role? {
+        .staticText
+    }
+
     public func applyPalette(_ palette: SurfacePalette) {
         CATransaction.withoutActions {
             for cap in capViews {
@@ -112,10 +120,6 @@ public final class KeycapGroupView: NSView, PaletteUpdatable {
 
     private static func tokenizeKeycaps(_ expr: String) -> [String] {
         let trimmed = expr.trimmingCharacters(in: .whitespaces)
-        // Multi-word named keys like "Escape Key", "Right Arrow", "Tab or Right Arrow"
-        if trimmed.contains(" ") && !trimmed.contains("–") {
-            return [trimmed]
-        }
         if trimmed.contains(" – ") {
             let parts = trimmed.components(separatedBy: " – ")
             var result: [String] = []

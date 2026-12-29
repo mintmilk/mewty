@@ -2,9 +2,8 @@ import AppKit
 import Foundation
 import QuartzCore
 
-/// Live terminal typography, cursor, padding, and opacity preview banner displayed
-/// inside Settings -> Appearance. Uses the unified `MewtySettingsValues.resolveTerminalFont`
-/// resolver, `MewtySettingsValues.opacityRange`, and the shared `FrostedBackdropPainter`.
+/// Live solid terminal typography, cursor, and padding preview banner displayed
+/// inside Settings -> Appearance.
 @MainActor
 public final class TypographyPreviewView: NSView {
     private var theme: MewtyTheme
@@ -25,7 +24,7 @@ public final class TypographyPreviewView: NSView {
         translatesAutoresizingMaskIntoConstraints = false
 
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 116),
+            heightAnchor.constraint(equalToConstant: 120),
         ])
     }
 
@@ -48,30 +47,13 @@ public final class TypographyPreviewView: NSView {
         super.draw(dirtyRect)
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
 
-        let clampedOpacity = settingsValues.clampedBackgroundOpacityPercent
-        let opacity: Double = theme.terminalBackgroundIsTransparent
-            ? 0.72
-            : Double(clampedOpacity) / 100.0
-
-        // Shared frosted wallpaper gradient when opacity < 100% or transparent/glass theme
-        if opacity < 0.99 || theme.windowMaterial.isTranslucent || theme.terminalBackgroundIsTransparent {
-            FrostedBackdropPainter.draw(
-                in: ctx,
-                rect: bounds,
-                isDark: theme.isDark,
-                accent: theme.accent,
-                includeLuminousOrb: false,
-                angle: -25
-            )
-        }
-
-        let termBg = theme.terminalBackground.withAlpha(opacity)
-        ctx.setFillColor(termBg.cgColor)
+        ctx.setFillColor(theme.terminalBackground.withAlpha(1.0).cgColor)
         ctx.fill(bounds)
 
-        // Padding reflects Horizontal/Vertical padding settings immediately
-        let padX = CGFloat(min(max(settingsValues.windowPaddingX, 0), 28)) + UISpacing.md
-        let padY = CGFloat(min(max(settingsValues.windowPaddingY, 0), 22)) + 8
+        let clampedPadX = min(max(settingsValues.windowPaddingX, 0), 32)
+        let clampedPadY = min(max(settingsValues.windowPaddingY, 0), 32)
+        let padX = CGFloat(min(clampedPadX, 24)) + UISpacing.md
+        let padY = CGFloat(min(clampedPadY, 16)) + 8
 
         let font = settingsValues.resolveTerminalFont(
             clampedTo: 10 ... 20,
@@ -98,13 +80,13 @@ public final class TypographyPreviewView: NSView {
         line2.append(NSAttributedString(string: "swift test", attributes: [.font: font, .foregroundColor: cFg]))
 
         let lineHeight = ceil(font.ascender - font.descender + font.leading) + 4
-        let y1 = bounds.height - padY - lineHeight
-        let y2 = y1 - lineHeight - 2
+        let metaClearance: CGFloat = 24
+        let y1 = min(bounds.height - padY - lineHeight, bounds.height - lineHeight - 6)
+        let y2 = max(metaClearance, y1 - lineHeight - 2)
 
         line1.draw(at: NSPoint(x: padX, y: y1))
         line2.draw(at: NSPoint(x: padX, y: y2))
 
-        // Draw cursor accurately matching Block / Bar / Underline
         let line2Width = line2.size().width
         let cursorX = padX + line2Width + 1.5
         let cursorColor = (theme.cursorColor ?? theme.terminalForeground).nsColor
@@ -126,10 +108,10 @@ public final class TypographyPreviewView: NSView {
             ctx.fill(rect)
         }
 
-        // Subtle bottom-right summary metadata
         let customName = settingsValues.fontFamily.trimmingCharacters(in: .whitespacesAndNewlines)
         let fontLabel = customName.isEmpty ? (font.familyName ?? "System Mono") : customName
-        let metaText = "\(fontLabel) · \(Int(settingsValues.fontSize))pt · \(settingsValues.cursorStyle.displayTitle) · \(clampedOpacity)%"
+        let displaySize = Int(min(max(settingsValues.fontSize, 9), 28))
+        let metaText = "\(fontLabel) · \(displaySize)pt · \(settingsValues.cursorStyle.displayTitle)"
         let metaAttr = NSAttributedString(
             string: metaText,
             attributes: [

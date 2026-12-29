@@ -283,7 +283,9 @@ private final class DetailsSubagentRowView: HoverTrackingView {
 
 @MainActor
 private final class DetailsFileRowView: HoverTrackingView {
-    private let settings: MewtySettings
+    var onWillBeginClick: ((DetailsFileRowView) -> Void)?
+
+    private var displayPreferences: ChromeDisplayPreferences
     private var entry: DirectoryEntry?
     private var theme: MewtyTheme
     private var lastIsDirectory: Bool?
@@ -297,9 +299,9 @@ private final class DetailsFileRowView: HoverTrackingView {
         pendingSingleClickTask?.cancel()
     }
 
-    init(theme: MewtyTheme, settings: MewtySettings) {
+    init(theme: MewtyTheme, displayPreferences: ChromeDisplayPreferences) {
         self.theme = theme
-        self.settings = settings
+        self.displayPreferences = displayPreferences
         super.init(frame: .zero)
 
         tracksOutsideKeyWindow = false
@@ -353,12 +355,22 @@ private final class DetailsFileRowView: HoverTrackingView {
         performAppearanceUpdate()
     }
 
+    func cancelPendingClick() {
+        pendingSingleClickTask?.cancel()
+        pendingSingleClickTask = nil
+    }
+
+    func applyDisplayPreferences(_ preferences: ChromeDisplayPreferences) {
+        guard displayPreferences != preferences else { return }
+        displayPreferences = preferences
+        refreshTooltip()
+    }
+
     func refreshTooltip() {
         guard let entry else { return }
-        let values = settings.values
-        let clickHint: String = switch values.clickFileBehavior {
+        let clickHint: String = switch displayPreferences.clickFileBehavior {
         case .copyPath: "Click to copy path"
-        case .openInEditor: "Click to open in \(values.externalEditor.displayTitle)"
+        case .openInEditor: "Click to open in \(displayPreferences.externalEditor.displayTitle)"
         case .revealInFinder: "Click to reveal in Finder"
         }
         toolTip = "\(entry.path) — \(clickHint), double-click to reveal in Finder"
@@ -396,33 +408,33 @@ private final class DetailsFileRowView: HoverTrackingView {
 
     override func performAction() {
         guard let entry else { return }
+        onWillBeginClick?(self)
+
         let clickCount = lastMouseDownClickCount
         lastMouseDownClickCount = 0
         guard clickCount <= 2 else { return }
 
-        let values = settings.values
+        let behavior = displayPreferences.clickFileBehavior
+        let editor = displayPreferences.externalEditor
         if clickCount == 2 {
-            pendingSingleClickTask?.cancel()
-            pendingSingleClickTask = nil
+            cancelPendingClick()
             // If single-click already revealed in Finder, ignore click #2 to avoid duplicate activation.
-            guard values.clickFileBehavior != .revealInFinder else { return }
+            guard behavior != .revealInFinder else { return }
             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: entry.path)])
             return
         }
 
-        if values.clickFileBehavior == .revealInFinder {
+        if behavior == .revealInFinder {
             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: entry.path)])
             return
         }
 
         // Defer single-click behavior briefly so a double-click cancels it and only reveals in Finder.
         let targetPath = entry.path
-        let behavior = values.clickFileBehavior
-        let editor = values.externalEditor
         let delaySeconds = min(0.26, max(0.15, NSEvent.doubleClickInterval * 0.5))
         let delayNs = UInt64(delaySeconds * 1_000_000_000)
 
-        pendingSingleClickTask?.cancel()
+        cancelPendingClick()
         pendingSingleClickTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: delayNs)
             guard !Task.isCancelled, let self else { return }
@@ -491,7 +503,7 @@ public final class DetailsInfoTabView: NSView {
     public var onSelectSubagent: ((UUID, String) -> Void)?
 
     private var theme: MewtyTheme
-    private let settings: MewtySettings
+    private var displayPreferences: ChromeDisplayPreferences
     private let directoryService: DirectoryListingService
 
     private let scrollView = NSScrollView()
@@ -527,7 +539,7 @@ public final class DetailsInfoTabView: NSView {
     private var processRowPool: [DetailsKeyValueRow] = []
     private var visibleProcessCount: Int = 0
 
-    // 6. Directory Files (Async)
+    // 5. Directory Files (Async)
     private let filesSection = DetailsSectionView(title: "FILES", spacing: 2)
     private let filesStack = NSStackView()
     private var fileRowPool: [DetailsFileRowView] = []
@@ -540,16 +552,18 @@ public final class DetailsInfoTabView: NSView {
     private var inFlightDirectoryPath: String?
     private var directoryLoadGeneration: UInt64 = 0
     private nonisolated(unsafe) var directoryLoadTask: Task<Void, Never>?
+    private nonisolated(unsafe) var trailingDirectoryRefreshTask: Task<Void, Never>?
     private static let directoryRefreshThrottleSeconds: TimeInterval = 5.0
-    private static let maxRetainedPooledRows = 24
+    private static let maxRetainedPooledRows = 32
 
     public init(
         theme: MewtyTheme = ThemeManager.shared.activeTheme,
         settings: MewtySettings = .shared,
+        displayPreferences: ChromeDisplayPreferences? = nil,
         directoryService: DirectoryListingService = DirectoryListingService()
     ) {
         self.theme = theme
-        self.settings = settings
+        self.displayPreferences = displayPreferences ?? ChromeDisplayPreferences(from: settings.values)
         self.directoryService = directoryService
 
         self.copyChip = DetailsActionChip(symbolName: "doc.on.doc", title: "Copy", theme: theme)
@@ -570,6 +584,7 @@ public final class DetailsInfoTabView: NSView {
 
     deinit {
         directoryLoadTask?.cancel()
+        trailingDirectoryRefreshTask?.cancel()
     }
 
     private func setup() {
@@ -670,7 +685,7 @@ public final class DetailsInfoTabView: NSView {
         }
         openChip.onAction = { [weak self] in
             guard let self, let dir = self.currentSnapshot?.workingDirectory else { return }
-            self.settings.values.externalEditor.open(path: dir)
+            self.displayPreferences.externalEditor.open(path: dir)
         }
         newTabChip.onAction = { [weak self] in
             guard let dir = self?.currentSnapshot?.workingDirectory else { return }
@@ -742,24 +757,46 @@ public final class DetailsInfoTabView: NSView {
         lastDirectoryListedAt = nil
         directoryLoadTask?.cancel()
         directoryLoadTask = nil
+        trailingDirectoryRefreshTask?.cancel()
+        trailingDirectoryRefreshTask = nil
+        for row in fileRowPool {
+            row.cancelPendingClick()
+        }
     }
 
-    public func invalidateDirectoryCache(for directory: String? = nil) {
-        lastDirectoryResult = nil
-        lastDirectoryListedAt = nil
-        let service = directoryService
-        Task {
-            if let directory {
-                await service.invalidate(directory: directory)
-            } else {
-                await service.invalidateAll()
-            }
+    public func applyDisplayPreferences(_ preferences: ChromeDisplayPreferences) {
+        guard displayPreferences != preferences else { return }
+        displayPreferences = preferences
+
+        let editorApp = preferences.externalEditor
+        openChip.configure(
+            symbolName: editorApp == .finder ? "folder" : "arrow.up.forward.app",
+            title: editorApp == .finder ? "Finder" : "Open",
+            toolTip: "Open in \(editorApp.displayTitle)"
+        )
+
+        if let snapshot = currentSnapshot {
+            statusDot.configure(
+                status: snapshot.status,
+                theme: theme,
+                indicatorStyle: preferences.statusIndicatorStyle,
+                hasUnreadNotification: snapshot.hasUnreadNotification,
+                isActiveTab: snapshot.isActive,
+                agentKind: snapshot.agentKind
+            )
+        }
+
+        for row in subagentRowPool {
+            row.applyTheme(theme, indicatorStyle: preferences.statusIndicatorStyle)
+        }
+        for row in fileRowPool {
+            row.applyDisplayPreferences(preferences)
         }
     }
 
     public func applyTheme(_ theme: MewtyTheme) {
         self.theme = theme
-        let indicatorStyle = settings.values.statusIndicatorStyle
+        let indicatorStyle = displayPreferences.statusIndicatorStyle
 
         CATransaction.withoutActions {
             for section in [dirSection, sessionSection, subagentsSection, processesSection, filesSection] {
@@ -812,24 +849,7 @@ public final class DetailsInfoTabView: NSView {
             return
         }
 
-        let settingsValues = settings.values
-
-        // 1. Directory & Quick Actions
-        dirSection.isHidden = false
-        let displayPath = PathUtils.abbreviateHome(snapshot.workingDirectory)
-        if pathLabel.stringValue != displayPath {
-            pathLabel.stringValue = displayPath
-        }
-        pathLabel.toolTip = snapshot.workingDirectory
-
-        if let branch = snapshot.gitBranch, !branch.isEmpty {
-            branchLabel.stringValue = branch
-            branchRow.isHidden = false
-        } else {
-            branchRow.isHidden = true
-        }
-
-        let editorApp = settingsValues.externalEditor
+        let editorApp = displayPreferences.externalEditor
         openChip.configure(
             symbolName: editorApp == .finder ? "folder" : "arrow.up.forward.app",
             title: editorApp == .finder ? "Finder" : "Open",
@@ -847,7 +867,7 @@ public final class DetailsInfoTabView: NSView {
         statusDot.configure(
             status: snapshot.status,
             theme: theme,
-            indicatorStyle: settingsValues.statusIndicatorStyle,
+            indicatorStyle: displayPreferences.statusIndicatorStyle,
             hasUnreadNotification: snapshot.hasUnreadNotification,
             isActiveTab: snapshot.isActive,
             agentKind: snapshot.agentKind
@@ -869,12 +889,12 @@ public final class DetailsInfoTabView: NSView {
         }
 
         // 3. Subagents (clickable -> L1 jump, with selected highlight)
-        updateSubagents(snapshot: snapshot, indicatorStyle: settingsValues.statusIndicatorStyle)
+        updateSubagents(snapshot: snapshot, indicatorStyle: displayPreferences.statusIndicatorStyle)
 
         // 4. Running Processes
         updateProcesses(processes)
 
-        // 6. Directory Files (async off-MainActor with mtime cache invalidation)
+        // 5. Directory Files (async off-MainActor with mtime cache invalidation)
         for idx in 0 ..< visibleFileCount where idx < fileRowPool.count {
             fileRowPool[idx].refreshTooltip()
         }
@@ -997,24 +1017,46 @@ public final class DetailsInfoTabView: NSView {
         if let last = lastDirectoryResult, last.directoryPath != normalizedTarget {
             lastDirectoryResult = nil
             lastDirectoryListedAt = nil
+            trailingDirectoryRefreshTask?.cancel()
+            trailingDirectoryRefreshTask = nil
             filesSection.isHidden = true
             visibleFileCount = 0
         }
 
-        // Skip redundant `fstatat` directory listings on rapid metadata ticks when the same
-        // directory was already listed recently; re-opening the panel or switching CWD resets this.
+        // Throttle rapid metadata ticks for the same directory while scheduling a single
+        // trailing refresh so newly created/deleted files are never permanently missed.
         if let last = lastDirectoryResult,
            last.directoryPath == normalizedTarget,
-           let listedAt = lastDirectoryListedAt,
-           Date().timeIntervalSince(listedAt) < Self.directoryRefreshThrottleSeconds
+           let listedAt = lastDirectoryListedAt
         {
-            return
+            let elapsed = Date().timeIntervalSince(listedAt)
+            if elapsed < Self.directoryRefreshThrottleSeconds {
+                let remaining = max(0.1, Self.directoryRefreshThrottleSeconds - elapsed)
+                if trailingDirectoryRefreshTask == nil {
+                    let generation = directoryLoadGeneration
+                    trailingDirectoryRefreshTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .seconds(remaining))
+                        guard !Task.isCancelled,
+                              let self,
+                              self.directoryLoadGeneration == generation,
+                              let activeDir = self.currentSnapshot?.workingDirectory
+                        else { return }
+                        self.trailingDirectoryRefreshTask = nil
+                        self.lastDirectoryListedAt = nil
+                        self.scheduleDirectoryListing(for: activeDir)
+                    }
+                }
+                return
+            }
         }
 
         // Coalesce rapid updates for the exact same directory while a listing is already in flight.
         if directoryLoadTask != nil && inFlightDirectoryPath == normalizedTarget {
             return
         }
+
+        trailingDirectoryRefreshTask?.cancel()
+        trailingDirectoryRefreshTask = nil
 
         directoryLoadGeneration &+= 1
         let generation = directoryLoadGeneration
@@ -1050,6 +1092,7 @@ public final class DetailsInfoTabView: NSView {
             visibleFileCount = 0
             filesOverflowLabel.isHidden = true
             for row in fileRowPool where !row.isHidden {
+                row.cancelPendingClick()
                 row.isHidden = true
             }
             return
@@ -1057,7 +1100,13 @@ public final class DetailsInfoTabView: NSView {
 
         filesSection.isHidden = false
         while fileRowPool.count < result.entries.count {
-            let row = DetailsFileRowView(theme: theme, settings: settings)
+            let row = DetailsFileRowView(theme: theme, displayPreferences: displayPreferences)
+            row.onWillBeginClick = { [weak self] clickedRow in
+                guard let self else { return }
+                for other in self.fileRowPool where other !== clickedRow {
+                    other.cancelPendingClick()
+                }
+            }
             filesStack.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: filesStack.widthAnchor).isActive = true
             fileRowPool.append(row)

@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import OSLog
+import os
 @preconcurrency import UserNotifications
 
 private let notificationLogger = Logger(subsystem: "dev.mewty.terminal", category: "AgentNotificationCenter")
@@ -111,9 +112,25 @@ public protocol AgentNotificationBackend: AnyObject {
 @MainActor
 private final class SystemUserNotificationBackend: NSObject, AgentNotificationBackend {
     private final class DelegateBridge: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
-        var activeTabIDProvider: (@MainActor () -> UUID?)?
-        var isAppActiveProvider: (@MainActor () -> Bool)?
-        var onSelectTarget: (@MainActor (UUID, String?) -> Void)?
+        private struct Handlers {
+            var activeTabIDProvider: (@MainActor () -> UUID?)?
+            var isAppActiveProvider: (@MainActor () -> Bool)?
+            var onSelectTarget: (@MainActor (UUID, String?) -> Void)?
+        }
+
+        private let handlers = OSAllocatedUnfairLock(initialState: Handlers())
+
+        func configure(
+            activeTabIDProvider: @escaping @MainActor () -> UUID?,
+            isAppActiveProvider: @escaping @MainActor () -> Bool,
+            onSelectTarget: @escaping @MainActor (UUID, String?) -> Void
+        ) {
+            handlers.withLock { state in
+                state.activeTabIDProvider = activeTabIDProvider
+                state.isAppActiveProvider = isAppActiveProvider
+                state.onSelectTarget = onSelectTarget
+            }
+        }
 
         func userNotificationCenter(
             _: UNUserNotificationCenter,
@@ -128,11 +145,11 @@ private final class SystemUserNotificationBackend: NSObject, AgentNotificationBa
                 return playSound ? [.banner, .list, .sound] : [.banner, .list]
             }
 
-            let isViewingTargetTab = await MainActor.run { [weak self] () -> Bool in
-                guard let self,
-                      self.isAppActiveProvider?() == true,
+            let snapshot = handlers.withLock { ($0.isAppActiveProvider, $0.activeTabIDProvider) }
+            let isViewingTargetTab = await MainActor.run { () -> Bool in
+                guard snapshot.0?() == true,
                       let targetTabString,
-                      let activeID = self.activeTabIDProvider?()
+                      let activeID = snapshot.1?()
                 else { return false }
                 return activeID.uuidString == targetTabString
             }
@@ -153,9 +170,10 @@ private final class SystemUserNotificationBackend: NSObject, AgentNotificationBa
                   let tabID = UUID(uuidString: tabIDString)
             else { return }
             let subagentID = userInfo[AgentNotificationCenter.subagentIDUserInfoKey] as? String
+            let onSelect = handlers.withLock(\.onSelectTarget)
 
-            await MainActor.run { [weak self] in
-                self?.onSelectTarget?(tabID, subagentID)
+            await MainActor.run {
+                onSelect?(tabID, subagentID)
             }
         }
     }
@@ -177,9 +195,11 @@ private final class SystemUserNotificationBackend: NSObject, AgentNotificationBa
         isAppActiveProvider: @escaping @MainActor () -> Bool,
         onSelectTarget: @escaping @MainActor (UUID, String?) -> Void
     ) {
-        bridge.activeTabIDProvider = activeTabIDProvider
-        bridge.isAppActiveProvider = isAppActiveProvider
-        bridge.onSelectTarget = onSelectTarget
+        bridge.configure(
+            activeTabIDProvider: activeTabIDProvider,
+            isAppActiveProvider: isAppActiveProvider,
+            onSelectTarget: onSelectTarget
+        )
 
         guard isAvailable, !delegateInstalled else { return }
         UNUserNotificationCenter.current().delegate = bridge
@@ -218,9 +238,7 @@ private final class SystemUserNotificationBackend: NSObject, AgentNotificationBa
         if notification.playSound {
             content.sound = .default
         }
-        if #available(macOS 12.0, *) {
-            content.interruptionLevel = .active
-        }
+        content.interruptionLevel = .active
 
         var userInfo: [AnyHashable: Any] = [
             AgentNotificationCenter.playSoundUserInfoKey: notification.playSound,
@@ -296,9 +314,8 @@ private final class SystemUserNotificationBackend: NSObject, AgentNotificationBa
 
 /// Unified macOS notification coordinator managing:
 /// - Native `UNUserNotificationCenter` banners with per-tab & per-subagent identifiers
-/// - Async generation cancellation tokens (never posts stale banners after a tab is viewed/closed)
-/// - Coalesced authorization requests & cached permission state (zero redundant XPC per alert)
-/// - Consistent fallback sound for unfocused tabs when banners are denied or unavailable
+/// - Async generation cancellation tokens (superseding older posts & cancelling on view/close)
+/// - Coalesced authorization requests & cached permission state
 /// - Live Dock icon attention badge (`NSApp.dockTile.badgeLabel`)
 @MainActor
 public final class AgentNotificationCenter {
@@ -313,10 +330,13 @@ public final class AgentNotificationCenter {
     public private(set) var lastDockBadgeLabel: String?
 
     private let backend: any AgentNotificationBackend
+    private var activeTabIDProvider: (@MainActor () -> UUID?)?
+    private var isAppActiveProvider: (@MainActor () -> Bool)?
     private var hasFetchedAuthorizationState = false
     private var hasRequestedAuthorizationThisLaunch = false
     private var inFlightAuthorizationTask: Task<NotificationAuthorizationState, Never>?
-    private var tabDeliveryGeneration: [UUID: UInt64] = [:]
+    private var tabClearGeneration: [UUID: UInt64] = [:]
+    private var mainTabDeliveryGeneration: [UUID: UInt64] = [:]
     private var subagentDeliveryGeneration: [String: UInt64] = [:]
     private var deliveredSubagentIdentifiersByTab: [UUID: Set<String>] = [:]
     private nonisolated(unsafe) var appBecomeActiveObserver: (any NSObjectProtocol)?
@@ -358,6 +378,8 @@ public final class AgentNotificationCenter {
         isAppActiveProvider: @escaping @MainActor () -> Bool = { NSApp?.isActive ?? false },
         onSelectTarget: @escaping @MainActor (UUID, String?) -> Void
     ) {
+        self.activeTabIDProvider = activeTabIDProvider
+        self.isAppActiveProvider = isAppActiveProvider
         backend.installDelegate(
             activeTabIDProvider: activeTabIDProvider,
             isAppActiveProvider: isAppActiveProvider,
@@ -393,8 +415,8 @@ public final class AgentNotificationCenter {
         return await task.value
     }
 
-    /// Checks authorization and prompts once when `.notDetermined` and notifications are enabled.
-    public func bootstrapIfNeeded(notificationsEnabled: Bool) {
+    /// Checks authorization and prompts once when `.notDetermined`.
+    public func bootstrapIfNeeded() {
         guard backend.isAvailable else {
             updateAuthorizationState(.unavailable)
             return
@@ -402,19 +424,30 @@ public final class AgentNotificationCenter {
         Task { @MainActor [weak self] in
             guard let self else { return }
             let state = await self.refreshAuthorizationState()
-            if notificationsEnabled, state == .notDetermined, !self.hasRequestedAuthorizationThisLaunch {
+            if state == .notDetermined, !self.hasRequestedAuthorizationThisLaunch {
                 _ = await self.requestAuthorization()
             }
         }
     }
 
-    /// Delivers a structured agent notification with generation-guarded cancellation, coalesced
-    /// authorization, consistent fallback sound, and non-duplicated banner/Dock coordination.
+    /// Delivers a structured agent notification with per-slot generation tokens so newer deliveries
+    /// supersede stale in-flight posts and clearing/closing a tab cancels pending posts cleanly.
     public func deliver(_ payload: AgentNotificationPayload) {
         let rendered = Self.render(payload)
-        let tabGen = tabDeliveryGeneration[payload.tabID] ?? 0
+        let clearGen = tabClearGeneration[payload.tabID] ?? 0
         let subIdentifier = payload.subagentID.map { _ in rendered.identifier }
-        let subGen = subIdentifier.flatMap { subagentDeliveryGeneration[$0] } ?? 0
+
+        let mainDeliveryGen: UInt64?
+        let subDeliveryGen: UInt64?
+        if let subIdentifier {
+            subagentDeliveryGeneration[subIdentifier, default: 0] &+= 1
+            subDeliveryGen = subagentDeliveryGeneration[subIdentifier]
+            mainDeliveryGen = nil
+        } else {
+            mainTabDeliveryGeneration[payload.tabID, default: 0] &+= 1
+            mainDeliveryGen = mainTabDeliveryGeneration[payload.tabID]
+            subDeliveryGen = nil
+        }
 
         guard backend.isAvailable else {
             if payload.bounceDock && !payload.isAppActive {
@@ -428,42 +461,80 @@ public final class AgentNotificationCenter {
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            guard self.isDeliveryStillValid(tabID: payload.tabID, tabGen: tabGen, subIdentifier: subIdentifier, subGen: subGen) else {
+            guard self.isDeliveryStillValid(
+                tabID: payload.tabID,
+                clearGen: clearGen,
+                mainDeliveryGen: mainDeliveryGen,
+                subIdentifier: subIdentifier,
+                subDeliveryGen: subDeliveryGen
+            ) else {
                 return
             }
 
             var currentState = self.authorizationState
-            if !self.hasFetchedAuthorizationState || currentState == .notDetermined {
+            if !self.hasFetchedAuthorizationState
+                || (currentState == .notDetermined && !self.hasRequestedAuthorizationThisLaunch)
+            {
                 currentState = await self.refreshAuthorizationState()
-                guard self.isDeliveryStillValid(tabID: payload.tabID, tabGen: tabGen, subIdentifier: subIdentifier, subGen: subGen) else {
+                guard self.isDeliveryStillValid(
+                    tabID: payload.tabID,
+                    clearGen: clearGen,
+                    mainDeliveryGen: mainDeliveryGen,
+                    subIdentifier: subIdentifier,
+                    subDeliveryGen: subDeliveryGen
+                ) else {
                     return
                 }
             }
-            if currentState == .notDetermined && (self.inFlightAuthorizationTask != nil || !self.hasRequestedAuthorizationThisLaunch) {
+            if currentState == .notDetermined
+                && (self.inFlightAuthorizationTask != nil || !self.hasRequestedAuthorizationThisLaunch)
+            {
                 currentState = await self.requestAuthorization()
-                guard self.isDeliveryStillValid(tabID: payload.tabID, tabGen: tabGen, subIdentifier: subIdentifier, subGen: subGen) else {
+                guard self.isDeliveryStillValid(
+                    tabID: payload.tabID,
+                    clearGen: clearGen,
+                    mainDeliveryGen: mainDeliveryGen,
+                    subIdentifier: subIdentifier,
+                    subDeliveryGen: subDeliveryGen
+                ) else {
                     return
                 }
             }
 
-            if payload.bounceDock && !payload.isAppActive {
+            // Re-check live focus after async authorization/fetch awaits so activating Mewty
+            // while the permission modal was up does not beep or bounce in the user's face.
+            let liveIsAppActive = self.isAppActiveProvider?() ?? payload.isAppActive
+            let liveIsViewingTarget: Bool = if let activeTabProvider = self.activeTabIDProvider {
+                liveIsAppActive && (activeTabProvider() == payload.tabID)
+            } else {
+                payload.isViewingTargetTab
+            }
+            guard !liveIsViewingTarget else { return }
+
+            if payload.bounceDock && !liveIsAppActive {
                 self.backend.requestDockAttention()
             }
 
             if currentState.canDeliverSystemBanners {
                 let posted = await self.backend.post(rendered)
                 if posted {
-                    if !self.isDeliveryStillValid(tabID: payload.tabID, tabGen: tabGen, subIdentifier: subIdentifier, subGen: subGen) {
+                    if !self.isDeliveryStillValid(
+                        tabID: payload.tabID,
+                        clearGen: clearGen,
+                        mainDeliveryGen: mainDeliveryGen,
+                        subIdentifier: subIdentifier,
+                        subDeliveryGen: subDeliveryGen
+                    ) {
                         self.backend.removeDeliveredAndPending(identifiers: [rendered.identifier])
                         return
                     }
                     if let subIdentifier {
                         self.deliveredSubagentIdentifiersByTab[payload.tabID, default: []].insert(subIdentifier)
                     }
-                } else if payload.playSound && !payload.isViewingTargetTab {
+                } else if payload.playSound {
                     self.backend.playFallbackBeep()
                 }
-            } else if payload.playSound && !payload.isViewingTargetTab {
+            } else if payload.playSound {
                 self.backend.playFallbackBeep()
             }
         }
@@ -472,7 +543,7 @@ public final class AgentNotificationCenter {
     /// Removes all delivered or pending macOS banners for a tab (including its subagents)
     /// and cancels any in-flight asynchronous deliveries for that tab.
     public func clearNotifications(forTabID tabID: UUID) {
-        tabDeliveryGeneration[tabID, default: 0] &+= 1
+        tabClearGeneration[tabID, default: 0] &+= 1
         var identifiers = [Self.notificationIdentifier(forTabID: tabID)]
         if let subIDs = deliveredSubagentIdentifiersByTab.removeValue(forKey: tabID) {
             identifiers.append(contentsOf: subIDs.sorted())
@@ -487,6 +558,18 @@ public final class AgentNotificationCenter {
         subagentDeliveryGeneration[identifier, default: 0] &+= 1
         deliveredSubagentIdentifiersByTab[tabID]?.remove(identifier)
         backend.removeDeliveredAndPending(identifiers: [identifier])
+    }
+
+    /// Clears all notifications for a closed tab and evicts per-tab generation bookkeeping
+    /// so dictionaries stay bounded over long app sessions.
+    public func tabDidClose(tabID: UUID) {
+        clearNotifications(forTabID: tabID)
+        let prefix = "dev.mewty.tab.\(tabID.uuidString).subagent."
+        tabClearGeneration.removeValue(forKey: tabID)
+        mainTabDeliveryGeneration.removeValue(forKey: tabID)
+        for key in Array(subagentDeliveryGeneration.keys) where key.hasPrefix(prefix) {
+            subagentDeliveryGeneration.removeValue(forKey: key)
+        }
     }
 
     /// Synchronizes the Mewty Dock icon badge with the current unread attention count.
@@ -542,7 +625,7 @@ public final class AgentNotificationCenter {
     // MARK: - Pure Content Rendering
 
     public static func render(_ payload: AgentNotificationPayload) -> RenderedUserNotification {
-        let agentTitle = AgentIntegrationDescriptor.displayTitle(for: payload.agentKind)
+        let agentTitle = payload.agentKind.displayTitle
         let title = payload.tabTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let safeTitle = title.isEmpty ? agentTitle : title
 
@@ -581,12 +664,20 @@ public final class AgentNotificationCenter {
         case let .desktopNotification(rawTitle, rawBody):
             let cleanTitle = StringSanitizers.collapseWhitespace(rawTitle, maxLength: 80)
             let cleanBody = StringSanitizers.collapseWhitespace(rawBody, maxLength: 180)
-            if !cleanTitle.isEmpty, cleanTitle.caseInsensitiveCompare(safeTitle) != .orderedSame {
-                subtitle = cleanTitle
+            let defaultSubtitle = payload.agentKind == .shell
+                ? "Terminal Notification"
+                : "\(agentTitle) · Notification"
+            if cleanBody.isEmpty {
+                subtitle = defaultSubtitle
+                body = cleanTitle.isEmpty ? "Notification received." : cleanTitle
             } else {
-                subtitle = payload.agentKind == .shell ? "Terminal Notification" : "\(agentTitle) · Notification"
+                if !cleanTitle.isEmpty, cleanTitle.caseInsensitiveCompare(safeTitle) != .orderedSame {
+                    subtitle = cleanTitle
+                } else {
+                    subtitle = defaultSubtitle
+                }
+                body = cleanBody
             }
-            body = cleanBody.isEmpty ? (cleanTitle.isEmpty ? "Notification received." : cleanTitle) : cleanBody
 
         case .bell:
             subtitle = payload.agentKind == .shell
@@ -612,12 +703,19 @@ public final class AgentNotificationCenter {
 
     private func isDeliveryStillValid(
         tabID: UUID,
-        tabGen: UInt64,
+        clearGen: UInt64,
+        mainDeliveryGen: UInt64?,
         subIdentifier: String?,
-        subGen: UInt64
+        subDeliveryGen: UInt64?
     ) -> Bool {
-        guard (tabDeliveryGeneration[tabID] ?? 0) == tabGen else { return false }
-        if let subIdentifier, (subagentDeliveryGeneration[subIdentifier] ?? 0) != subGen {
+        // Evicted (closed) tabs drop out of `tabClearGeneration`; match only if clearGen matches.
+        if (tabClearGeneration[tabID] ?? 0) != clearGen {
+            return false
+        }
+        if let mainDeliveryGen, mainTabDeliveryGeneration[tabID] != mainDeliveryGen {
+            return false
+        }
+        if let subIdentifier, let subDeliveryGen, subagentDeliveryGeneration[subIdentifier] != subDeliveryGen {
             return false
         }
         return true

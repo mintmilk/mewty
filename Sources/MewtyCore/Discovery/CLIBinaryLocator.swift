@@ -44,7 +44,9 @@ public enum CLIBinaryLocator {
 
         var seen = Set<String>()
         for dir in searchDirs {
-            let normalizedDir = PathUtils.normalize(PathUtils.expandTilde(dir))
+            let normalizedDir = PathUtils.normalize(
+                PathUtils.expandTilde(dir, homeDirectory: homeDirectory)
+            )
             guard !normalizedDir.isEmpty, seen.insert(normalizedDir).inserted else { continue }
             let candidate = "\(normalizedDir)/\(trimmed)"
             if isExecutableRegularFile(atPath: candidate) {

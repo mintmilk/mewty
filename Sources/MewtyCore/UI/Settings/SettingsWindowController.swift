@@ -25,7 +25,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     let onLaunchRecipe: ((MewtyRecipe) -> Void)?
     let onLaunchAgentPair: ((AgentKind, String) -> Void)?
     let onReloadGhosttyConfig: (() -> Void)?
-    let onRequestSettingsSync: (() -> Void)?
     public var onWindowDidClose: (() -> Void)?
 
     public private(set) var selectedSection: SettingsSection
@@ -66,9 +65,12 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
 
     private var needsRefreshOnPresent = false
     private var needsThemeSyncOnPresent = false
+    private var hasBeenPresented = false
+    private var isObservingNotifications = false
     private var internalSettingsMutationDepth = 0
     private var isRebuildingSection = false
     private var lastObservedSettings: MewtySettingsValues
+    var notificationAuthRefreshTask: Task<Void, Never>?
 
     public init(
         settings: MewtySettings = .shared,
@@ -83,8 +85,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         activeProjectNameProvider: @escaping () -> String? = { nil },
         onLaunchRecipe: ((MewtyRecipe) -> Void)? = nil,
         onLaunchAgentPair: ((AgentKind, String) -> Void)? = nil,
-        onReloadGhosttyConfig: (() -> Void)? = nil,
-        onRequestSettingsSync: (() -> Void)? = nil
+        onReloadGhosttyConfig: (() -> Void)? = nil
     ) {
         self.settings = settings
         self.themeManager = themeManager
@@ -97,7 +98,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         self.onLaunchRecipe = onLaunchRecipe
         self.onLaunchAgentPair = onLaunchAgentPair
         self.onReloadGhosttyConfig = onReloadGhosttyConfig
-        self.onRequestSettingsSync = onRequestSettingsSync
 
         let initialPalette = SurfacePalette(theme: themeManager.activeTheme)
         self.palette = initialPalette
@@ -171,10 +171,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             onLaunchAgentPair: { [weak tabStore] defaultAgent, cwd in
                 tabStore?.launchRecipe(MewtyRecipe.agentShellStarter(agent: defaultAgent, workingDirectory: cwd))
             },
-            onReloadGhosttyConfig: nil,
-            onRequestSettingsSync: { [weak tabStore] in
-                tabStore?.syncSleepPrevention()
-            }
+            onReloadGhosttyConfig: nil
         )
     }
 
@@ -184,36 +181,47 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     }
 
     deinit {
+        notificationAuthRefreshTask?.cancel()
         NotificationCenter.default.removeObserver(self)
     }
 
     // MARK: - Presentation & Navigation
 
     public func present(section: SettingsSection? = nil, relativeTo parentWindow: NSWindow? = nil) {
+        // Re-arm observers & delegate cleanly if a closed controller instance is re-presented.
+        if window?.delegate == nil {
+            window?.delegate = self
+        }
+        if !isObservingNotifications {
+            installObservers()
+        }
+
         let wasHidden = (window?.isVisible != true)
+        let shouldForceRebuildOnReopen = hasBeenPresented && wasHidden
         var didRebuildAgents = false
         if let section {
-            let willRebuild = (selectedSection != section) || detailStack.arrangedSubviews.isEmpty || wasHidden || needsRefreshOnPresent
-            selectSection(section, persist: true, forceRebuild: wasHidden || needsRefreshOnPresent)
+            let willRebuild = (selectedSection != section)
+                || detailStack.arrangedSubviews.isEmpty
+                || shouldForceRebuildOnReopen
+                || needsRefreshOnPresent
+            selectSection(section, persist: true, forceRebuild: shouldForceRebuildOnReopen || needsRefreshOnPresent)
             didRebuildAgents = willRebuild && section == .agents
             needsRefreshOnPresent = false
         } else if needsRefreshOnPresent {
             rebuildCurrentSectionPreservingScroll()
             didRebuildAgents = (selectedSection == .agents)
             needsRefreshOnPresent = false
-        } else if wasHidden, selectedSection == .agents {
+        } else if shouldForceRebuildOnReopen, selectedSection == .agents {
             agentsSectionBinder?.refreshInPlaceAsync(
                 settings: settings.values,
                 notificationAuthState: notificationCenter.authorizationState
             )
         }
         if selectedSection == .agents, !didRebuildAgents {
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let state = await self.notificationCenter.refreshAuthorizationState()
-                self.agentsSectionBinder?.refreshNotificationPermissionInPlace(authState: state)
-            }
+            refreshNotificationAuthorizationAsync()
         }
+
+        hasBeenPresented = true
 
         let currentTheme = themeManager.activeTheme
         if needsThemeSyncOnPresent || palette != SurfacePalette(theme: currentTheme) {
@@ -271,12 +279,26 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
 
     public func windowWillClose(_: Notification) {
         window?.commitActiveTextEditor()
+        notificationAuthRefreshTask?.cancel()
+        notificationAuthRefreshTask = nil
         agentsSectionBinder?.cancelPendingInspection()
         NotificationCenter.default.removeObserver(self)
+        isObservingNotifications = false
         window?.delegate = nil
         let handler = onWindowDidClose
         onWindowDidClose = nil
         handler?()
+    }
+
+    func refreshNotificationAuthorizationAsync() {
+        notificationAuthRefreshTask?.cancel()
+        notificationAuthRefreshTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let state = await self.notificationCenter.refreshAuthorizationState()
+            guard !Task.isCancelled else { return }
+            self.notificationAuthRefreshTask = nil
+            self.agentsSectionBinder?.refreshNotificationPermissionInPlace(authState: state)
+        }
     }
 
     // MARK: - In-Place Theme Propagation (Zero Rebuild)
@@ -380,6 +402,8 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     // MARK: - Observers (Zero Background CPU When Closed)
 
     private func installObservers() {
+        guard !isObservingNotifications else { return }
+        isObservingNotifications = true
         let nc = NotificationCenter.default
         nc.addObserver(
             self,

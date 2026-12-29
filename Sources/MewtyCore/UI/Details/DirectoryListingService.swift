@@ -36,6 +36,13 @@ public struct DirectoryListingResult: Equatable, Sendable {
         self.modificationDate = modificationDate
     }
 
+    public static func == (lhs: DirectoryListingResult, rhs: DirectoryListingResult) -> Bool {
+        lhs.directoryPath == rhs.directoryPath
+            && lhs.entries == rhs.entries
+            && lhs.totalCount == rhs.totalCount
+            && lhs.overflowCount == rhs.overflowCount
+    }
+
     public static func empty(directoryPath: String = "") -> DirectoryListingResult {
         DirectoryListingResult(
             directoryPath: directoryPath,
@@ -79,18 +86,22 @@ public actor DirectoryListingService {
     }
 
     /// Lists non-hidden entries in `rawPath`, sorting directories first and capping at `maxItems`.
-    /// Cached by `(normalizedPath, st_mtimespec, st_ino, maxItems)`.
+    /// Cached by `(normalizedPath, st_mtimespec, st_ino, maxItems)`. Blocking POSIX I/O runs on a
+    /// utility GCD queue so Swift concurrency's cooperative thread pool is never stalled.
     public func list(
         directory rawPath: String,
         maxItems: Int = DirectoryListingService.defaultMaxItems
-    ) -> DirectoryListingResult {
+    ) async -> DirectoryListingResult {
         let normalized = PathUtils.normalize(PathUtils.expandTilde(rawPath))
         let clampedMax = max(0, maxItems)
         guard !normalized.isEmpty else {
             return .empty()
         }
 
-        guard let signature = Self.readSignature(at: normalized) else {
+        let signature = await Self.runBlockingIO {
+            Self.readSignature(at: normalized)
+        }
+        guard let signature else {
             cache.removeValue(forKey: normalized)
             return .empty(directoryPath: normalized)
         }
@@ -105,14 +116,36 @@ public actor DirectoryListingService {
             return existing.result
         }
 
+        let listing = await Self.runBlockingIO {
+            Self.readDirectoryEntries(at: normalized, maxItems: clampedMax, signature: signature)
+        }
+        guard let result = listing else {
+            cache.removeValue(forKey: normalized)
+            return .empty(directoryPath: normalized)
+        }
+
+        evictIfNeeded(excluding: normalized)
+        cache[normalized] = CacheEntry(
+            signature: signature,
+            maxItems: clampedMax,
+            result: result,
+            lastAccessCounter: accessCounter
+        )
+        return result
+    }
+
+    private static func readDirectoryEntries(
+        at normalized: String,
+        maxItems: Int,
+        signature: DirectorySignature
+    ) -> DirectoryListingResult? {
         let url = URL(fileURLWithPath: normalized, isDirectory: true)
         guard let urls = try? FileManager.default.contentsOfDirectory(
             at: url,
             includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles]
         ) else {
-            cache.removeValue(forKey: normalized)
-            return .empty(directoryPath: normalized)
+            return nil
         }
 
         let sorted: [DirectoryEntry] = urls.map { itemURL in
@@ -130,23 +163,24 @@ public actor DirectoryListingService {
             return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
         }
 
-        let capped = Array(sorted.prefix(clampedMax))
-        let result = DirectoryListingResult(
+        let capped = Array(sorted.prefix(maxItems))
+        return DirectoryListingResult(
             directoryPath: normalized,
             entries: capped,
             totalCount: sorted.count,
             overflowCount: max(0, sorted.count - capped.count),
             modificationDate: signature.modificationDate
         )
+    }
 
-        evictIfNeeded(excluding: normalized)
-        cache[normalized] = CacheEntry(
-            signature: signature,
-            maxItems: clampedMax,
-            result: result,
-            lastAccessCounter: accessCounter
-        )
-        return result
+    private static func runBlockingIO<T: Sendable>(
+        _ work: @escaping @Sendable () -> T
+    ) async -> T {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                continuation.resume(returning: work())
+            }
+        }
     }
 
     public func invalidate(directory rawPath: String) {

@@ -4,10 +4,8 @@ import Foundation
 public enum KeyCode {
     public static let returnKey: UInt16 = 36
     public static let tab: UInt16 = 48
-    public static let delete: UInt16 = 51
     public static let escape: UInt16 = 53
     public static let keypadEnter: UInt16 = 76
-    public static let forwardDelete: UInt16 = 117
     public static let leftArrow: UInt16 = 123
     public static let rightArrow: UInt16 = 124
     public static let downArrow: UInt16 = 125

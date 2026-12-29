@@ -35,7 +35,6 @@ public final class SubagentTracker {
     public private(set) var expansionPreference: ExpansionPreference = .automatic
     public private(set) var watchedMainTranscriptPath: String?
     public private(set) var watchedAgentKind: AgentKind = .shell
-    public private(set) var boundSessionID: String?
 
     /// Delay before automatically collapsing the subagent tree once every subagent finishes.
     /// Set to `0` in tests for instant deterministic verification.
@@ -56,8 +55,9 @@ public final class SubagentTracker {
     private var titleMonitor: SessionTitleMonitor?
     private var childWatchers: [String: LogTailWatcher] = [:]
     private var childWatcherPathsByID: [String: String] = [:]
+    private var childWatcherGenerationByPath: [String: UInt64] = [:]
+    private var nextChildWatcherGeneration: UInt64 = 0
     private var aliasToCanonicalID: [String: String] = [:]
-    private var provisionalIDs: Set<String> = []
     private var activeAdapter: (any AgentLogAdapter)?
     private var autoCollapseTask: Task<Void, Never>?
     private var watchGeneration: UInt64 = 0
@@ -89,12 +89,6 @@ public final class SubagentTracker {
         Set(childWatchers.keys)
     }
 
-    public var activeSubagentCount: Int {
-        nodes.reduce(into: 0) { count, node in
-            if node.isActive { count += 1 }
-        }
-    }
-
     public var hasWaitingSubagent: Bool {
         nodes.contains { !$0.isFinished && $0.status == .waitingInput }
     }
@@ -118,28 +112,7 @@ public final class SubagentTracker {
         onSubagentsChanged?()
     }
 
-    // MARK: - Session Binding & Main Transcript Watching (kqueue EVFILT_VNODE)
-
-    /// Binds the tracker to a specific agent `sessionID`. If already bound to a different
-    /// session ID, resets all prior session subagent state before binding the new session
-    /// so old session subagents never leak across sessions in the same tab.
-    @discardableResult
-    public func bindSession(id sessionID: String?, notify: Bool = true) -> Bool {
-        let trimmed = sessionID?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalized = (trimmed?.isEmpty ?? true) ? nil : trimmed
-        guard let normalized else { return false }
-
-        if let existing = boundSessionID, existing != normalized {
-            let hadNodes = clearSessionState(stopWatchers: true)
-            boundSessionID = normalized
-            if hadNodes && notify {
-                onSubagentsChanged?()
-            }
-            return hadNodes
-        }
-        boundSessionID = normalized
-        return false
-    }
+    // MARK: - Main Transcript Watching (kqueue EVFILT_VNODE)
 
     /// Attaches a single kqueue incremental tailer to the main session JSONL file
     /// and (when supported by `SubagentDirectoryAdapter`, e.g. Claude Code) a kqueue directory
@@ -191,8 +164,8 @@ public final class SubagentTracker {
                     adapter.sessionTitleWatchPaths(forMainTranscriptPath: normalizedPath)
                 },
                 queue: ioQueue,
-                readTitle: {
-                    adapter.readSessionTitle(forMainTranscriptPath: normalizedPath)
+                readTitleLookup: {
+                    adapter.readSessionTitleLookup(forMainTranscriptPath: normalizedPath)
                 },
                 onTitle: { [weak self] title, isInitial in
                     let origin: EventOrigin = isInitial ? .initialReplay : .liveLog
@@ -225,7 +198,7 @@ public final class SubagentTracker {
                         if case let .userPrompt(prompt) = event {
                             parsedPrompts.append(prompt)
                         } else {
-                            parsedEvents.append(event)
+                            parsedEvents.append(Self.canonicalizingPathsOffMainActor(event))
                         }
                     }
                 }
@@ -256,7 +229,7 @@ public final class SubagentTracker {
                         self.onPromptsDiscovered?(promptsSnapshot)
                     }
                     if !eventsSnapshot.isEmpty {
-                        self.applyLogEvents(eventsSnapshot, origin: origin)
+                        self.applyLogEvents(eventsSnapshot, origin: origin, pathsAlreadyCanonical: true)
                     }
                 }
             }
@@ -273,15 +246,32 @@ public final class SubagentTracker {
                 fileFilter: { fileName in dirAdapter.isRelevantSubagentFile(fileName) }
             ) { [weak self] changeSet in
                 var metaEvents: [LogStreamEvent] = []
-                var newSubagentFiles: [(id: String, path: String)] = []
+                var discoveredSubagentFiles: [(id: String, canonicalPath: String, modDate: Date?, isLiveWrite: Bool)] = []
+
+                func fileModificationDate(_ url: URL) -> Date? {
+                    var st = stat()
+                    guard Darwin.fstatat(AT_FDCWD, url.path, &st, 0) == 0 else { return nil }
+                    return Date(
+                        timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec)
+                            + TimeInterval(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
+                    )
+                }
 
                 for url in changeSet.addedFiles {
                     let name = url.lastPathComponent
                     guard let subID = dirAdapter.subagentID(forSubagentFileName: name) else { continue }
                     if dirAdapter.isSubagentMetadataFile(name) {
-                        metaEvents.append(contentsOf: dirAdapter.parseSubagentMetadataFile(at: url.path, subagentID: subID))
+                        metaEvents.append(contentsOf: dirAdapter.parseSubagentMetadataFile(at: url.path, subagentID: subID).map(Self.canonicalizingPathsOffMainActor))
                     } else {
-                        newSubagentFiles.append((id: subID, path: url.path))
+                        let canonical = PathUtils.canonicalPath(url.path)
+                        if !canonical.isEmpty {
+                            discoveredSubagentFiles.append((
+                                id: subID,
+                                canonicalPath: canonical,
+                                modDate: fileModificationDate(url),
+                                isLiveWrite: !changeSet.isInitial
+                            ))
+                        }
                     }
                 }
 
@@ -289,12 +279,24 @@ public final class SubagentTracker {
                     let name = url.lastPathComponent
                     guard let subID = dirAdapter.subagentID(forSubagentFileName: name) else { continue }
                     if dirAdapter.isSubagentMetadataFile(name) {
-                        metaEvents.append(contentsOf: dirAdapter.parseSubagentMetadataFile(at: url.path, subagentID: subID))
+                        metaEvents.append(contentsOf: dirAdapter.parseSubagentMetadataFile(at: url.path, subagentID: subID).map(Self.canonicalizingPathsOffMainActor))
+                    } else if !changeSet.isInitial {
+                        // A child transcript previously skipped on initial replay received a live write:
+                        // wake it up and attach its child tailer immediately.
+                        let canonical = PathUtils.canonicalPath(url.path)
+                        if !canonical.isEmpty {
+                            discoveredSubagentFiles.append((
+                                id: subID,
+                                canonicalPath: canonical,
+                                modDate: fileModificationDate(url),
+                                isLiveWrite: true
+                            ))
+                        }
                     }
                 }
 
                 let eventsSnapshot = metaEvents
-                let filesSnapshot = newSubagentFiles
+                let filesSnapshot = discoveredSubagentFiles
                 let origin: EventOrigin = changeSet.isInitial ? .initialReplay : .liveLog
                 guard !eventsSnapshot.isEmpty || !filesSnapshot.isEmpty else { return }
 
@@ -306,7 +308,11 @@ public final class SubagentTracker {
                         var resultTitle: String?
 
                         if !eventsSnapshot.isEmpty {
-                            let result = self.applyLogEventsWithoutNotifying(eventsSnapshot, origin: origin)
+                            let result = self.applyLogEventsWithoutNotifying(
+                                eventsSnapshot,
+                                origin: origin,
+                                pathsAlreadyCanonical: true
+                            )
                             if result.changed { batchChanged = true }
                             if let status = result.latestSessionStatus { latestSessionStatus = status }
                             if let title = result.latestSessionTitle { resultTitle = title }
@@ -315,7 +321,9 @@ public final class SubagentTracker {
                         for item in filesSnapshot {
                             if self.ensureSubagentEntryAndWatch(
                                 id: item.id,
-                                transcriptPath: item.path,
+                                canonicalTranscriptPath: item.canonicalPath,
+                                fileModDate: item.modDate,
+                                isLiveWrite: item.isLiveWrite,
                                 origin: origin
                             ) {
                                 batchChanged = true
@@ -345,12 +353,20 @@ public final class SubagentTracker {
 
     // MARK: - Incremental Log Event Fusion
 
-    public func applyLogEvents(_ events: [LogStreamEvent], isInitial: Bool) {
-        applyLogEvents(events, origin: isInitial ? .initialReplay : .liveLog)
+    public func applyLogEvents(_ events: [LogStreamEvent], origin: EventOrigin) {
+        applyLogEvents(events, origin: origin, pathsAlreadyCanonical: false)
     }
 
-    public func applyLogEvents(_ events: [LogStreamEvent], origin: EventOrigin) {
-        let result = applyLogEventsWithoutNotifying(events, origin: origin)
+    private func applyLogEvents(
+        _ events: [LogStreamEvent],
+        origin: EventOrigin,
+        pathsAlreadyCanonical: Bool
+    ) {
+        let result = applyLogEventsWithoutNotifying(
+            events,
+            origin: origin,
+            pathsAlreadyCanonical: pathsAlreadyCanonical
+        )
         if !result.prompts.isEmpty {
             onPromptsDiscovered?(result.prompts)
         }
@@ -397,7 +413,6 @@ public final class SubagentTracker {
     public func reset() {
         let hadNodes = clearSessionState(stopWatchers: true)
         lastWatchedMainTranscriptPath = nil
-        boundSessionID = nil
         if hadNodes {
             onSubagentsChanged?()
         }
@@ -414,7 +429,6 @@ public final class SubagentTracker {
         let hadNodes = !nodes.isEmpty
         nodes.removeAll()
         aliasToCanonicalID.removeAll()
-        provisionalIDs.removeAll()
         expansionPreference = .automatic
         isExpanded = true
         return hadNodes
@@ -424,7 +438,8 @@ public final class SubagentTracker {
 
     private func applyLogEventsWithoutNotifying(
         _ events: [LogStreamEvent],
-        origin: EventOrigin
+        origin: EventOrigin,
+        pathsAlreadyCanonical: Bool
     ) -> (changed: Bool, latestSessionStatus: AgentStatus?, latestSessionTitle: String?, prompts: [PromptHistoryEntry]) {
         var changed = false
         var latestSessionStatus: AgentStatus?
@@ -440,7 +455,7 @@ public final class SubagentTracker {
             case let .sessionTitle(title):
                 latestSessionTitle = title
             case let .subagentUpsert(update):
-                if applyUpsert(update, origin: origin, resetErrorOnStart: false) {
+                if applyUpsert(update, origin: origin, pathsAlreadyCanonical: pathsAlreadyCanonical) {
                     changed = true
                 }
             case let .subagentMarkAllFinished(date):
@@ -459,23 +474,17 @@ public final class SubagentTracker {
     private func applyUpsert(
         _ update: SubagentUpdate,
         origin: EventOrigin,
-        resetErrorOnStart: Bool
+        pathsAlreadyCanonical: Bool
     ) -> Bool {
-        let canonicalTranscript = update.transcriptPath
-            .map { PathUtils.canonicalPath($0) }
-            .flatMap { $0.isEmpty ? nil : $0 }
+        let canonicalTranscript: String? = update.transcriptPath.flatMap { raw -> String? in
+            let path = pathsAlreadyCanonical ? PathUtils.normalize(raw) : PathUtils.canonicalPath(raw)
+            return path.isEmpty ? nil : path
+        }
 
         let canonicalID = resolveOrCoalesceCanonicalID(
             for: update,
-            canonicalTranscriptPath: canonicalTranscript,
-            origin: origin
+            canonicalTranscriptPath: canonicalTranscript
         )
-
-        if update.isProvisional {
-            provisionalIDs.insert(canonicalID)
-        } else {
-            provisionalIDs.remove(canonicalID)
-        }
 
         var changed = false
         if let idx = nodes.firstIndex(where: { $0.id == canonicalID }) {
@@ -494,26 +503,41 @@ public final class SubagentTracker {
                 existing.task = task
             }
             if let activity = update.activity, !activity.isEmpty {
-                existing.activity = activity
+                // Do not clobber a finished node's final activity with late pre-finish tool progress.
+                let isLatePreFinishActivity = existing.isFinished
+                    && update.isFinished == nil
+                    && update.timestamp < existing.updatedAt
+                if !isLatePreFinishActivity {
+                    existing.activity = activity
+                }
             }
             if let path = canonicalTranscript {
                 existing.transcriptPath = path
             }
 
-            if resetErrorOnStart {
-                existing.isError = update.isError
-            }
             if let isFinished = update.isFinished {
-                existing.isFinished = isFinished
-                if isFinished {
-                    existing.status = .idle
+                // Guard against an older timestamp reopening an already-finished node during replay.
+                let isStaleReopen = existing.isFinished
+                    && !isFinished
+                    && origin == .initialReplay
+                    && update.timestamp < existing.updatedAt
+                if !isStaleReopen {
+                    existing.isFinished = isFinished
+                    if isFinished {
+                        existing.status = .idle
+                    }
                 }
             }
             if let nextStatus = update.status {
                 if !existing.isFinished || update.isFinished == false {
-                    existing.status = nextStatus
-                    if nextStatus != .idle {
-                        existing.isFinished = false
+                    let isStaleReopen = existing.isFinished
+                        && origin == .initialReplay
+                        && update.timestamp < existing.updatedAt
+                    if !isStaleReopen {
+                        existing.status = nextStatus
+                        if nextStatus != .idle {
+                            existing.isFinished = false
+                        }
                     }
                 }
             }
@@ -570,8 +594,7 @@ public final class SubagentTracker {
 
     private func resolveOrCoalesceCanonicalID(
         for update: SubagentUpdate,
-        canonicalTranscriptPath: String?,
-        origin: EventOrigin
+        canonicalTranscriptPath: String?
     ) -> String {
         // 1. If the incoming ID is already registered as an alias of an existing canonical ID, reuse it.
         if let mapped = aliasToCanonicalID[update.id] {
@@ -607,8 +630,6 @@ public final class SubagentTracker {
 
     private func promoteExistingNode(fromOldID oldID: String, toCanonicalID newID: String) {
         guard oldID != newID else { return }
-
-        provisionalIDs.remove(oldID)
 
         if let oldIndex = nodes.firstIndex(where: { $0.id == oldID }) {
             let oldNode = nodes[oldIndex]
@@ -665,6 +686,7 @@ public final class SubagentTracker {
                 if existingNewPath != oldWatchedPath,
                    let duplicateWatcher = childWatchers.removeValue(forKey: oldWatchedPath)
                 {
+                    childWatcherGenerationByPath.removeValue(forKey: oldWatchedPath)
                     duplicateWatcher.stopAsync()
                     backfillChildWatchersIfNeeded()
                 }
@@ -691,34 +713,45 @@ public final class SubagentTracker {
     @discardableResult
     private func ensureSubagentEntryAndWatch(
         id: String,
-        transcriptPath: String,
+        canonicalTranscriptPath: String,
+        fileModDate: Date?,
+        isLiveWrite: Bool,
         origin: EventOrigin
     ) -> Bool {
         let canonicalID = resolveAlias(id)
-        let normalizedPath = PathUtils.canonicalPath(transcriptPath)
-        guard !normalizedPath.isEmpty else { return false }
+        guard !canonicalTranscriptPath.isEmpty else { return false }
 
         if let idx = nodes.firstIndex(where: { $0.id == canonicalID }) {
             var changed = false
-            if nodes[idx].transcriptPath != normalizedPath {
-                nodes[idx].transcriptPath = normalizedPath
+            if nodes[idx].transcriptPath != canonicalTranscriptPath {
+                nodes[idx].transcriptPath = canonicalTranscriptPath
                 changed = true
+            }
+            // If a previously dormant/historical file receives a live write, wake it up so
+            // its child tailer attaches and streams the active turn.
+            if isLiveWrite && nodes[idx].isFinished && childWatchers[canonicalTranscriptPath] == nil {
+                nodes[idx].isFinished = false
+                nodes[idx].status = .running
+                nodes[idx].updatedAt = max(nodes[idx].updatedAt, fileModDate ?? Date())
+                changed = true
+                if updateTreeExpansionPolicy(origin: .liveLog) {
+                    changed = true
+                }
             }
             syncChildWatcher(for: nodes[idx])
             return changed
         }
 
-        let isHistoricalOrphan = (origin == .initialReplay)
+        let isHistoricalOrphan = (origin == .initialReplay && !isLiveWrite)
         let update = SubagentUpdate(
             id: canonicalID,
             name: nil,
             status: isHistoricalOrphan ? .idle : .running,
             isFinished: isHistoricalOrphan,
-            transcriptPath: normalizedPath,
-            isProvisional: false,
-            timestamp: Date()
+            transcriptPath: canonicalTranscriptPath,
+            timestamp: fileModDate ?? Date()
         )
-        return applyUpsert(update, origin: origin, resetErrorOnStart: false)
+        return applyUpsert(update, origin: origin, pathsAlreadyCanonical: true)
     }
 
     private func syncChildWatcher(for node: SubagentNode) {
@@ -738,12 +771,16 @@ public final class SubagentTracker {
         // exist yet, so we attach immediately without dropping early before the file appears.
         let subID = node.id
         let generation = watchGeneration
+        nextChildWatcherGeneration &+= 1
+        let childGeneration = nextChildWatcherGeneration
+        childWatcherGenerationByPath[path] = childGeneration
+
         let watcher = LogTailWatcher(path: path, queue: ioQueue) { [weak self] batch in
             var events: [LogStreamEvent] = []
             for line in batch.lines {
                 let parsed = adapter.parseSubagentTranscriptLine(line, subagentID: subID, transcriptPath: path)
                 if !parsed.isEmpty {
-                    events.append(contentsOf: parsed)
+                    events.append(contentsOf: parsed.map(Self.canonicalizingPathsOffMainActor))
                 }
             }
             let eventsSnapshot = events
@@ -752,8 +789,11 @@ public final class SubagentTracker {
 
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
-                    guard let self, self.watchGeneration == generation else { return }
-                    self.applyLogEvents(eventsSnapshot, origin: origin)
+                    guard let self,
+                          self.watchGeneration == generation,
+                          self.childWatcherGenerationByPath[path] == childGeneration
+                    else { return }
+                    self.applyLogEvents(eventsSnapshot, origin: origin, pathsAlreadyCanonical: true)
                 }
             }
         }
@@ -767,15 +807,13 @@ public final class SubagentTracker {
         if let mapped = childWatcherPathsByID.removeValue(forKey: id) {
             candidatePaths.append(mapped)
         }
-        if let path, !path.isEmpty {
-            let normalized = PathUtils.canonicalPath(path)
-            if !candidatePaths.contains(normalized) {
-                candidatePaths.append(normalized)
-            }
+        if let path, !path.isEmpty, !candidatePaths.contains(path) {
+            candidatePaths.append(path)
         }
 
         var detachedAny = false
         for candidate in candidatePaths {
+            childWatcherGenerationByPath.removeValue(forKey: candidate)
             if let watcher = childWatchers.removeValue(forKey: candidate) {
                 watcher.stopAsync()
                 detachedAny = true
@@ -784,6 +822,31 @@ public final class SubagentTracker {
         if detachedAny {
             backfillChildWatchersIfNeeded()
         }
+    }
+
+    nonisolated private static func canonicalizingPathsOffMainActor(_ event: LogStreamEvent) -> LogStreamEvent {
+        guard case let .subagentUpsert(update) = event,
+              let rawPath = update.transcriptPath,
+              !rawPath.isEmpty
+        else {
+            return event
+        }
+        let canonical = PathUtils.canonicalPath(rawPath)
+        let normalized = canonical.isEmpty ? nil : canonical
+        guard normalized != update.transcriptPath else { return event }
+        return .subagentUpsert(SubagentUpdate(
+            id: update.id,
+            aliasIDs: update.aliasIDs,
+            parentID: update.parentID,
+            name: update.name,
+            task: update.task,
+            activity: update.activity,
+            status: update.status,
+            isFinished: update.isFinished,
+            isError: update.isError,
+            transcriptPath: normalized,
+            timestamp: update.timestamp
+        ))
     }
 
     private func backfillChildWatchersIfNeeded() {
@@ -816,11 +879,11 @@ public final class SubagentTracker {
 
         nodes.removeAll { idsToRemove.contains($0.id) }
         for removedID in idsToRemove {
-            provisionalIDs.remove(removedID)
-            if let path = childWatcherPathsByID.removeValue(forKey: removedID),
-               let watcher = childWatchers.removeValue(forKey: path)
-            {
-                watcher.stopAsync()
+            if let path = childWatcherPathsByID.removeValue(forKey: removedID) {
+                childWatcherGenerationByPath.removeValue(forKey: path)
+                if let watcher = childWatchers.removeValue(forKey: path) {
+                    watcher.stopAsync()
+                }
             }
         }
         aliasToCanonicalID = aliasToCanonicalID.filter { !idsToRemove.contains($0.value) }
@@ -889,6 +952,7 @@ public final class SubagentTracker {
         let activeChildren = Array(childWatchers.values)
         childWatchers.removeAll()
         childWatcherPathsByID.removeAll()
+        childWatcherGenerationByPath.removeAll()
         Self.stopWatchersAsync(main: nil, dir: nil, titleMonitor: nil, children: activeChildren)
 
         if pruneFinishedNodesIfNeeded() {
@@ -913,6 +977,7 @@ public final class SubagentTracker {
         let children = Array(childWatchers.values)
         childWatchers.removeAll()
         childWatcherPathsByID.removeAll()
+        childWatcherGenerationByPath.removeAll()
 
         if synchronous {
             Self.stopWatchersSynchronously(
@@ -1002,10 +1067,11 @@ private final class SessionTitleMonitor: @unchecked Sendable {
 
     private static let debounceDelay: DispatchTimeInterval = .milliseconds(250)
     private static let mainStreamRetryInterval: TimeInterval = 1.5
+    private static let maxParentAncestorDepth = 6
 
     private let pathsProvider: @Sendable () -> [String]
     private let queue: DispatchQueue
-    private let readTitle: @Sendable () -> String?
+    private let readTitleLookup: @Sendable () -> SessionTitleLookup?
     private let onTitle: @Sendable (String, Bool) -> Void
     private let closeGroup = DispatchGroup()
 
@@ -1015,18 +1081,19 @@ private final class SessionTitleMonitor: @unchecked Sendable {
     private var lastFingerprints: [String: FileFingerprint] = [:]
     private var pendingRefresh: DispatchWorkItem?
     private var lastEmittedTitle: String?
+    private var lastTitleWasProvisional = false
     private var lastMainStreamNudgeAt: Date = .distantPast
     private var isStopped = false
 
     init(
         pathsProvider: @escaping @Sendable () -> [String],
         queue: DispatchQueue,
-        readTitle: @escaping @Sendable () -> String?,
+        readTitleLookup: @escaping @Sendable () -> SessionTitleLookup?,
         onTitle: @escaping @Sendable (String, Bool) -> Void
     ) {
         self.pathsProvider = pathsProvider
         self.queue = queue
-        self.readTitle = readTitle
+        self.readTitleLookup = readTitleLookup
         self.onTitle = onTitle
     }
 
@@ -1037,43 +1104,54 @@ private final class SessionTitleMonitor: @unchecked Sendable {
     func start() {
         queue.async { [weak self] in
             guard let self, !self.isStopped else { return }
-            var unique: [String] = []
-            for raw in self.pathsProvider() {
-                let normalized = PathUtils.normalize(raw)
-                if !normalized.isEmpty, !unique.contains(normalized) {
-                    unique.append(normalized)
-                }
-            }
-            self.paths = unique
-            guard !unique.isEmpty else { return }
+            self.refreshPathsOnQueue()
+            guard !self.paths.isEmpty else { return }
             self.reconcileMonitorsOnQueue()
             self.lastFingerprints = self.captureFingerprintsOnQueue()
             self.performLookupOnQueue(isInitial: true)
         }
     }
 
-    /// Nudges a throttled title lookup from the main transcript stream ONLY while no title has
-    /// been resolved yet (or watched sidecar files changed on disk). Once a title is resolved,
+    /// Nudges a throttled title lookup from the main transcript stream while no authoritative
+    /// (non-provisional) title has been resolved yet. Once an authoritative title is resolved,
     /// subsequent renames arrive directly from the sidecar `VnodeMonitor` without waking on every
     /// streaming assistant token.
     func scheduleRefreshFromMainStream() {
         queue.async { [weak self] in
-            guard let self, !self.isStopped, !self.paths.isEmpty else { return }
-            let now = Date()
-            if self.lastEmittedTitle != nil {
-                // Once we already have a title, sidecar vnode events handle future renames.
+            guard let self, !self.isStopped else { return }
+            if self.lastEmittedTitle != nil && !self.lastTitleWasProvisional {
                 return
             }
+            let now = Date()
             guard now.timeIntervalSince(self.lastMainStreamNudgeAt) >= Self.mainStreamRetryInterval else {
                 return
             }
             self.lastMainStreamNudgeAt = now
+            self.refreshPathsOnQueue()
+            guard !self.paths.isEmpty else { return }
             self.reconcileMonitorsOnQueue()
             let current = self.captureFingerprintsOnQueue()
-            if current != self.lastFingerprints || self.lastEmittedTitle == nil {
+            if current != self.lastFingerprints || self.lastEmittedTitle == nil || self.lastTitleWasProvisional {
                 self.lastFingerprints = current
                 self.scheduleDebouncedLookupOnQueue(forceLookup: true)
             }
+        }
+    }
+
+    private func refreshPathsOnQueue() {
+        var unique: [String] = []
+        for raw in pathsProvider() {
+            let normalized = PathUtils.normalize(raw)
+            if !normalized.isEmpty, !unique.contains(normalized) {
+                unique.append(normalized)
+            }
+        }
+        if unique != paths {
+            let retained = Set(unique)
+            for stalePath in Array(fileMonitors.keys) where !retained.contains(stalePath) {
+                fileMonitors.removeValue(forKey: stalePath)?.cancelOnQueue()
+            }
+            paths = unique
         }
     }
 
@@ -1121,7 +1199,7 @@ private final class SessionTitleMonitor: @unchecked Sendable {
 
     private func reconcileMonitorsOnQueue() {
         guard !isStopped else { return }
-        var missingParents = Set<String>()
+        var neededParents = Set<String>()
 
         for path in paths {
             if let existing = fileMonitors[path] {
@@ -1134,15 +1212,16 @@ private final class SessionTitleMonitor: @unchecked Sendable {
 
             if let monitor = VnodeMonitor(
                 path: path,
-                eventMask: [.write, .extend, .attrib, .delete, .rename],
+                eventMask: [.write, .extend, .attrib, .delete, .rename, .revoke],
                 queue: queue,
                 closeGroup: closeGroup,
                 onEvent: { [weak self] events in
                     guard let self, !self.isStopped else { return }
-                    if events.contains(.delete) || events.contains(.rename) {
+                    if events.contains(.delete) || events.contains(.rename) || events.contains(.revoke) {
                         if let stale = self.fileMonitors.removeValue(forKey: path) {
                             stale.cancelOnQueue()
                         }
+                        self.refreshPathsOnQueue()
                         self.reconcileMonitorsOnQueue()
                     }
                     self.scheduleDebouncedLookupOnQueue(forceLookup: false)
@@ -1150,30 +1229,80 @@ private final class SessionTitleMonitor: @unchecked Sendable {
             ) {
                 fileMonitors[path] = monitor
             } else {
-                let parent = PathUtils.normalize((path as NSString).deletingLastPathComponent)
-                if !parent.isEmpty && parent != path {
-                    missingParents.insert(parent)
+                // Attach to the deepest existing ancestor so newly created directories or sidecar
+                // databases promote cleanly without polling.
+                let ancestors = VnodeMonitor.ancestorCandidates(
+                    for: path,
+                    maxDepth: Self.maxParentAncestorDepth
+                )
+                if let existingAncestor = ancestors.first(where: { VnodeMonitor.directoryExists(at: $0.dirPath) }) {
+                    neededParents.insert(existingAncestor.dirPath)
                 }
             }
         }
 
-        for parent in Array(parentMonitors.keys) where !missingParents.contains(parent) {
+        // Also keep a lightweight watch on immediate parent dirs when watching dynamic files
+        // like Codex's `state_*.sqlite`, so a newly created database version is discovered immediately.
+        for path in paths {
+            let parent = PathUtils.normalize((path as NSString).deletingLastPathComponent)
+            if !parent.isEmpty && parent != path && VnodeMonitor.directoryExists(at: parent) {
+                neededParents.insert(parent)
+            }
+        }
+
+        for parent in Array(parentMonitors.keys) where !neededParents.contains(parent) {
             parentMonitors.removeValue(forKey: parent)?.cancelOnQueue()
         }
 
-        for parent in missingParents where parentMonitors[parent] == nil {
+        for parent in neededParents {
+            if let existing = parentMonitors[parent] {
+                if let currentID = VnodeMonitor.statIdentity(at: parent), currentID == existing.identity {
+                    continue
+                }
+                existing.cancelOnQueue()
+                parentMonitors.removeValue(forKey: parent)
+            }
             if let monitor = VnodeMonitor(
                 path: parent,
-                eventMask: [.write, .rename],
+                eventMask: [.write, .extend, .link, .rename, .delete, .revoke],
                 queue: queue,
                 closeGroup: closeGroup,
-                onEvent: { [weak self] _ in
+                onEvent: { [weak self] events in
                     guard let self, !self.isStopped else { return }
+                    if events.contains(.delete) || events.contains(.rename) || events.contains(.revoke) {
+                        self.parentMonitors.removeValue(forKey: parent)?.cancelOnQueue()
+                    }
+                    self.refreshPathsOnQueue()
                     self.reconcileMonitorsOnQueue()
                     self.scheduleDebouncedLookupOnQueue(forceLookup: false)
                 }
             ) {
                 parentMonitors[parent] = monitor
+            }
+        }
+
+        // Close TOCTOU window: if any previously missing target appeared while attaching parent
+        // watches, promote immediately.
+        let appeared = paths.contains { fileMonitors[$0] == nil && VnodeMonitor.statIdentity(at: $0) != nil }
+        if appeared {
+            for path in paths where fileMonitors[path] == nil {
+                if let monitor = VnodeMonitor(
+                    path: path,
+                    eventMask: [.write, .extend, .attrib, .delete, .rename, .revoke],
+                    queue: queue,
+                    closeGroup: closeGroup,
+                    onEvent: { [weak self] events in
+                        guard let self, !self.isStopped else { return }
+                        if events.contains(.delete) || events.contains(.rename) || events.contains(.revoke) {
+                            self.fileMonitors.removeValue(forKey: path)?.cancelOnQueue()
+                            self.refreshPathsOnQueue()
+                            self.reconcileMonitorsOnQueue()
+                        }
+                        self.scheduleDebouncedLookupOnQueue(forceLookup: false)
+                    }
+                ) {
+                    fileMonitors[path] = monitor
+                }
             }
         }
     }
@@ -1185,7 +1314,7 @@ private final class SessionTitleMonitor: @unchecked Sendable {
             guard let self, !self.isStopped else { return }
             self.pendingRefresh = nil
             let current = self.captureFingerprintsOnQueue()
-            if !forceLookup && current == self.lastFingerprints && self.lastEmittedTitle != nil {
+            if !forceLookup && current == self.lastFingerprints && self.lastEmittedTitle != nil && !self.lastTitleWasProvisional {
                 return
             }
             self.lastFingerprints = current
@@ -1215,11 +1344,15 @@ private final class SessionTitleMonitor: @unchecked Sendable {
 
     private func performLookupOnQueue(isInitial: Bool) {
         guard !isStopped else { return }
-        guard let title = readTitle()?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !title.isEmpty,
-              title != lastEmittedTitle
-        else { return }
+        guard let lookup = readTitleLookup() else { return }
+        let title = lookup.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return }
+
+        let upgradedFromProvisional = lastTitleWasProvisional && !lookup.isProvisional
+        guard title != lastEmittedTitle || upgradedFromProvisional else { return }
+
         lastEmittedTitle = title
+        lastTitleWasProvisional = lookup.isProvisional
         onTitle(title, isInitial)
     }
 }

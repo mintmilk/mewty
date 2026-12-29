@@ -81,6 +81,10 @@ public final class DetailsPanelView: NSView {
     public static let defaultWidth: CGFloat = 220
 
     public var onHidePanel: (() -> Void)?
+    public var onRequestFocusTerminal: (() -> Void)? {
+        didSet { promptsTabView.onRequestFocusTerminal = onRequestFocusTerminal }
+    }
+
     public var onNewTabInDirectory: ((String) -> Void)? {
         didSet { infoTabView.onNewTabInDirectory = onNewTabInDirectory }
     }
@@ -98,16 +102,14 @@ public final class DetailsPanelView: NSView {
     public private(set) var selectedTab: DetailsPanelTab = .info
 
     public var isFilterFieldFocused: Bool {
-        selectedTab == .prompts && promptsTabView.isFilterFieldFocused
+        !isHidden && selectedTab == .prompts && promptsTabView.isFilterFieldFocused
     }
 
-    /// Exposes the top-right hide sidebar button for layout alignment verification.
     public var headerHideButtonForTesting: NSView { hideButton }
 
     private var theme: MewtyTheme
-    private let settings: MewtySettings
+    private var displayPreferences: ChromeDisplayPreferences
 
-    private let backdropView = TranslucentPanelBackdropView()
     private let dragHeader = WindowDragHeaderView()
     private let infoTabButton: DetailsTabButton
     private let promptsTabButton: DetailsTabButton
@@ -129,10 +131,12 @@ public final class DetailsPanelView: NSView {
 
     public init(
         theme: MewtyTheme = ThemeManager.shared.activeTheme,
-        settings: MewtySettings = .shared
+        settings: MewtySettings = .shared,
+        displayPreferences: ChromeDisplayPreferences? = nil
     ) {
+        let resolvedPrefs = displayPreferences ?? ChromeDisplayPreferences(from: settings.values)
         self.theme = theme
-        self.settings = settings
+        self.displayPreferences = resolvedPrefs
         self.infoTabButton = DetailsTabButton(title: "Info", theme: theme)
         self.promptsTabButton = DetailsTabButton(title: "Prompts", theme: theme)
         self.hideButton = IconButton(
@@ -140,12 +144,12 @@ public final class DetailsPanelView: NSView {
             accessibilityDescription: "Hide Details Panel",
             theme: theme
         )
-        self.infoTabView = DetailsInfoTabView(theme: theme, settings: settings)
+        self.infoTabView = DetailsInfoTabView(theme: theme, settings: settings, displayPreferences: resolvedPrefs)
         self.promptsTabView = DetailsPromptsTabView(theme: theme)
 
         super.init(frame: .zero)
         setup()
-        applyTheme(theme, opacityPercent: nil)
+        applyTheme(theme)
     }
 
     @available(*, unavailable)
@@ -162,8 +166,6 @@ public final class DetailsPanelView: NSView {
 
     private func setup() {
         wantsLayer = true
-
-        addSubview(backdropView)
 
         dragHeader.translatesAutoresizingMaskIntoConstraints = false
         addSubview(dragHeader)
@@ -208,11 +210,6 @@ public final class DetailsPanelView: NSView {
         hideButtonCenterYConstraint = hideCenterY
 
         NSLayoutConstraint.activate([
-            backdropView.topAnchor.constraint(equalTo: topAnchor),
-            backdropView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            backdropView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            backdropView.bottomAnchor.constraint(equalTo: bottomAnchor),
-
             dragHeader.topAnchor.constraint(equalTo: topAnchor),
             dragHeader.leadingAnchor.constraint(equalTo: leadingAnchor),
             dragHeader.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -244,10 +241,17 @@ public final class DetailsPanelView: NSView {
         hideButtonCenterYConstraint?.constant = layout.trafficLightCenterY
     }
 
-    public func applyTheme(_ theme: MewtyTheme, opacityPercent: Int? = nil) {
+    public func applyDisplayPreferences(_ preferences: ChromeDisplayPreferences) {
+        guard displayPreferences != preferences else { return }
+        displayPreferences = preferences
+        infoTabView.applyDisplayPreferences(preferences)
+    }
+
+    public func applyTheme(_ theme: MewtyTheme) {
         self.theme = theme
-        let effectiveOpacity = opacityPercent ?? settings.values.clampedBackgroundOpacityPercent
-        backdropView.apply(theme: theme, role: .details, opacityPercent: effectiveOpacity)
+        CATransaction.withoutActions {
+            layer?.backgroundColor = theme.detailsBackground.cgColor
+        }
 
         infoTabButton.applyTheme(theme)
         promptsTabButton.applyTheme(theme)
@@ -265,6 +269,7 @@ public final class DetailsPanelView: NSView {
 
     public func selectTab(_ tab: DetailsPanelTab) {
         guard selectedTab != tab else { return }
+        let leavingPromptsWithFocus = (selectedTab == .prompts && promptsTabView.isFilterFieldFocused)
         selectedTab = tab
         infoTabButton.isSelected = (tab == .info)
         promptsTabButton.isSelected = (tab == .prompts)
@@ -272,6 +277,13 @@ public final class DetailsPanelView: NSView {
         promptsTabView.isHidden = (tab != .prompts)
         if tab != .info {
             infoTabView.cancelPendingWork()
+        }
+        if leavingPromptsWithFocus {
+            if let onRequestFocusTerminal {
+                onRequestFocusTerminal()
+            } else {
+                window?.makeFirstResponder(nil)
+            }
         }
 
         let flushBeforeCallback = contentFlushGeneration
@@ -281,7 +293,6 @@ public final class DetailsPanelView: NSView {
             needsRefreshWhenVisible = true
             return
         }
-        // Avoid double-flushing when `onSelectTabChanged` already called `update(snapshot:processTree:)`.
         if contentFlushGeneration == flushBeforeCallback {
             flushContentUpdate()
         }
@@ -310,13 +321,19 @@ public final class DetailsPanelView: NSView {
         let wasVisible = isPanelVisible
         isPanelVisible = visible
         if !visible {
+            if promptsTabView.isFilterFieldFocused {
+                onRequestFocusTerminal?()
+            }
             infoTabView.cancelPendingWork()
+            if isPanelHovered {
+                isPanelHovered = false
+                hideButton.alphaValue = 0.0
+            }
             return
         }
         if !wasVisible || needsRefreshWhenVisible {
             needsRefreshWhenVisible = false
             flushContentUpdate()
-            syncHoverStateFromCursor()
         }
     }
 
@@ -333,6 +350,14 @@ public final class DetailsPanelView: NSView {
     }
 
     // MARK: - Hover Reveal for Hide Details Panel Button
+
+    public override func viewDidHide() {
+        super.viewDidHide()
+        if isPanelHovered {
+            isPanelHovered = false
+            hideButton.alphaValue = 0.0
+        }
+    }
 
     public override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
@@ -358,9 +383,11 @@ public final class DetailsPanelView: NSView {
         let inside = isCursorInsideHoverBounds()
         isPanelHovered = inside
         hideButton.alphaValue = inside ? 1.0 : 0.0
+        hideButton.refreshHoverStateFromCursor(rebuildTrackingArea: true)
     }
 
     public override func mouseEntered(with _: NSEvent) {
+        guard !isPanelHovered else { return }
         isPanelHovered = true
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = MotionTokens.hoverRevealDuration
@@ -369,6 +396,7 @@ public final class DetailsPanelView: NSView {
     }
 
     public override func mouseExited(with _: NSEvent) {
+        guard isPanelHovered else { return }
         isPanelHovered = false
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = MotionTokens.hoverRevealDuration

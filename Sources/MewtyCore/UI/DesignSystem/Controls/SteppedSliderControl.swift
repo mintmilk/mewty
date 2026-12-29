@@ -129,6 +129,7 @@ public final class SteppedSliderControl: NSView, PaletteUpdatable {
         }
 
         override func mouseDragged(with event: NSEvent) {
+            super.mouseDragged(with: event)
             guard isDragging else { return }
             updateFromEvent(event)
         }
@@ -250,6 +251,11 @@ public final class SteppedSliderControl: NSView, PaletteUpdatable {
         selectedIndex = idx
         trackView.currentIndex = idx
         readoutLabel.stringValue = values.indices.contains(idx) ? formatValue(values[idx]) : ""
+    }
+
+    public override func setAccessibilityLabel(_ accessibilityLabel: String?) {
+        super.setAccessibilityLabel(accessibilityLabel)
+        trackView.setAccessibilityLabel(accessibilityLabel)
     }
 
     public func applyPalette(_ palette: SurfacePalette) {

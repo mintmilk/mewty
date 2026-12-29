@@ -99,9 +99,10 @@ public struct ClaudeLogAdapter: SubagentDirectoryAdapter {
                 }
             }
 
-            if stopReason == "end_turn" {
+            if let stopReason, Self.terminalStopReasons.contains(stopReason) {
                 return [.subagentUpsert(.finished(
                     id: resolvedID,
+                    isError: stopReason == "refusal",
                     transcriptPath: transcriptPath,
                     timestamp: timestamp
                 ))]
@@ -198,11 +199,16 @@ public struct ClaudeLogAdapter: SubagentDirectoryAdapter {
             .path
     }
 
+    fileprivate static let terminalStopReasons: Set<String> = [
+        "end_turn", "max_tokens", "stop_sequence", "refusal",
+    ]
+
     fileprivate static func derivedSubagentTranscriptPath(
         agentID: String?,
         mainTranscriptPath: String
     ) -> String? {
         guard let agentID, !agentID.isEmpty,
+              !agentID.contains("/"), !agentID.contains(".."),
               let dir = subagentsDirectoryPath(forMainTranscriptPath: mainTranscriptPath)
         else { return nil }
         return URL(fileURLWithPath: dir, isDirectory: true)
@@ -339,7 +345,6 @@ private final class ClaudeSessionParser: AgentSessionParser, @unchecked Sendable
                         id: invocation.callID,
                         name: invocation.name,
                         task: invocation.task,
-                        isProvisional: true,
                         timestamp: timestamp
                     )))
                 }
@@ -350,7 +355,7 @@ private final class ClaudeSessionParser: AgentSessionParser, @unchecked Sendable
                 events.append(.sessionStatus(.waitingInput))
             } else if summary.sawToolUse || stopReason == "tool_use" {
                 events.append(.sessionStatus(.running))
-            } else if stopReason == "end_turn" {
+            } else if let stopReason, ClaudeLogAdapter.terminalStopReasons.contains(stopReason) {
                 events.append(.sessionStatus(.idle))
             }
 
@@ -358,9 +363,8 @@ private final class ClaudeSessionParser: AgentSessionParser, @unchecked Sendable
             guard AdapterJSON.bool(obj["isSidechain"]) != true else { return [] }
 
             // Single-pass user prompt extraction on the already-parsed JSON dict.
-            if extractPrompts,
-               let prompt = PromptTranscriptReader.extractPrompt(fromObject: obj, agentKind: .claude)
-            {
+            let extractedPrompt = PromptTranscriptReader.extractPrompt(fromObject: obj, agentKind: .claude)
+            if extractPrompts, let prompt = extractedPrompt {
                 events.append(.userPrompt(prompt))
             }
 
@@ -392,13 +396,13 @@ private final class ClaudeSessionParser: AgentSessionParser, @unchecked Sendable
                     let tracked = trackedCalls[callID]
 
                     // Prevent multi-tool_result cross-aliasing: only bind top-level `toolUseResult`
-                    // when this block is a tracked Agent/Task call OR it is the sole tool_result
-                    // block in the message (and does not explicitly belong to another tool_use_id).
+                    // when its explicit toolUseId matches `callID`, OR when there is strictly one
+                    // `tool_result` block in this message.
                     let topMatchesBlock: Bool
                     if let explicitID = topResultToolUseID {
                         topMatchesBlock = (explicitID == callID)
                     } else {
-                        topMatchesBlock = (tracked != nil || isSingleToolResult)
+                        topMatchesBlock = isSingleToolResult
                     }
                     let applicableTopResult = topMatchesBlock ? topResult : nil
 
@@ -432,7 +436,6 @@ private final class ClaudeSessionParser: AgentSessionParser, @unchecked Sendable
                             name: tracked?.name,
                             task: description,
                             transcriptPath: derivedTranscript,
-                            isProvisional: false,
                             timestamp: timestamp
                         )))
                     } else {
@@ -453,7 +456,7 @@ private final class ClaudeSessionParser: AgentSessionParser, @unchecked Sendable
                 }
             }
 
-            if sawAnyToolResult {
+            if sawAnyToolResult || extractedPrompt != nil {
                 events.append(.sessionStatus(.running))
             }
 
@@ -476,18 +479,28 @@ private final class ClaudeSessionParser: AgentSessionParser, @unchecked Sendable
                 let aliases = (agentID != nil && parentToolUseID != nil && agentID != parentToolUseID)
                     ? [parentToolUseID!]
                     : []
-                let activity = extractProgressActivity(from: data)
+                let progressSummary = extractProgressSummary(from: data)
                 let derivedTranscript = ClaudeLogAdapter.derivedSubagentTranscriptPath(
                     agentID: agentID,
                     mainTranscriptPath: mainTranscriptPath
                 )
-                events.append(.subagentUpsert(.activity(
-                    id: primaryID,
-                    aliasIDs: aliases,
-                    activity: activity,
-                    transcriptPath: derivedTranscript,
-                    timestamp: timestamp
-                )))
+                if progressSummary?.asksUser == true {
+                    events.append(.subagentUpsert(.waitingInput(
+                        id: primaryID,
+                        aliasIDs: aliases,
+                        activity: "Waiting for input",
+                        transcriptPath: derivedTranscript,
+                        timestamp: timestamp
+                    )))
+                } else {
+                    events.append(.subagentUpsert(.activity(
+                        id: primaryID,
+                        aliasIDs: aliases,
+                        activity: progressSummary?.latestToolActivity,
+                        transcriptPath: derivedTranscript,
+                        timestamp: timestamp
+                    )))
+                }
             }
 
         case "custom-title":
@@ -562,13 +575,12 @@ private final class ClaudeSessionParser: AgentSessionParser, @unchecked Sendable
         )
     }
 
-    private func extractProgressActivity(from data: [String: Any]) -> String? {
+    private func extractProgressSummary(from data: [String: Any]) -> ClaudeLogAdapter.AssistantToolSummary? {
         guard let msg = data["message"] as? [String: Any],
               let inner = msg["message"] as? [String: Any],
               let blocks = inner["content"] as? [[String: Any]]
         else { return nil }
 
-        let summary = ClaudeLogAdapter.inspectAssistantToolUses(in: blocks)
-        return summary.latestToolActivity
+        return ClaudeLogAdapter.inspectAssistantToolUses(in: blocks)
     }
 }

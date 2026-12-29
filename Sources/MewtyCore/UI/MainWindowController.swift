@@ -6,8 +6,7 @@ import QuartzCore
 /// Primary borderless-titlebar AppKit window controller hosting:
 /// - Native Apple `.unifiedCompact` traffic lights aligned across all three columns
 /// - Left collapsible conversation rail (`TabRailView`, hover `+` / Inbox / Hide)
-/// - Center pure-AppKit `TerminalStageView` with integrated `StageHeaderView` (active tab/agent
-///   title + sidebar toggle buttons) and flush/glass/`Floating Card` viewport support
+/// - Center pure-AppKit `TerminalStageView` with flush solid Ghostty rendering
 /// - Right hover-toggleable `DetailsPanelView` (`Info` + `Prompts` quick-jump, `⌘⇧R`)
 /// - Unified `SettingsWindowController` (`⌘,`, including `Appearance → Themes`)
 /// - `TerminalSessionPresenter` non-blocking sheets, external URL opening, and user attention alerts
@@ -32,7 +31,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
 
     private let runtime: GhosttyRuntime
     private let rootView = NSView()
-    private let windowBackdropView = NSVisualEffectView()
     public let railView: TabRailView
     private let leftDividerView = NSView()
     public let stageView: TerminalStageView
@@ -60,7 +58,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     private var detailsWidthConstraint: NSLayoutConstraint?
     private var isSidebarCollapsed = false
     private var isDetailsPanelVisible = false
-    private var bypassNextWindowCloseConfirmation = false
 
     public init(
         tabStore: TabStore = TabStore(),
@@ -84,7 +81,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
 
         self.railView = TabRailView(theme: initialTheme, displayPreferences: initialDisplayPrefs)
         self.stageView = TerminalStageView(theme: initialTheme, displayPreferences: initialDisplayPrefs)
-        self.detailsPanelView = DetailsPanelView(theme: initialTheme, settings: settings)
+        self.detailsPanelView = DetailsPanelView(
+            theme: initialTheme,
+            settings: settings,
+            displayPreferences: initialDisplayPrefs
+        )
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1120, height: 720),
@@ -149,24 +150,16 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         NotificationCenter.default.removeObserver(self)
     }
 
-    /// Exposes the floating Command Palette instance (if initialized) for tests.
     public var quickSwitcher: QuickSwitcherPanel? {
         quickSwitcherPanel
     }
 
-    /// Exposes the Command Palette visibility for tests.
     public var isCommandPaletteVisibleForTesting: Bool {
         quickSwitcherPanel?.isVisible ?? false
     }
 
     /// Optional deterministic test hook replacing modal close-confirmation alerts without blocking.
     var closeConfirmationHandlerForTesting: ((_ title: String, _ message: String, _ confirmButtonTitle: String) -> Bool)?
-
-    /// Optional deterministic test hook replacing the New Layer Group sheet without blocking.
-    var newGroupPromptHandlerForTesting: ((_ defaultName: String, _ defaultColor: TabTagColor) -> (name: String, color: TabTagColor)?)?
-
-    /// Optional deterministic test hook replacing the fallback Rename Group sheet (e.g. in Inbox mode).
-    var renameGroupPromptHandlerForTesting: ((_ currentName: String) -> String?)?
 
     /// Optional deterministic test hook capturing clipboard writes without mutating the host pasteboard.
     var copyToPasteboardForTesting: ((String) -> Void)?
@@ -179,9 +172,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             guard let self else { return event }
             let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
 
-            // `⌘⇧P` toggles Command Palette closed when the palette itself is focused.
+            // `⌘⇧P` toggles Command Palette closed when the palette itself is focused
+            // (matches physical `p` keyCode 35 as fallback for non-Latin keyboard layouts).
             if mods == [.command, .shift],
-               event.charactersIgnoringModifiers?.lowercased() == "p",
+               (event.charactersIgnoringModifiers?.lowercased() == "p" || event.keyCode == 35),
                self.quickSwitcherPanel?.isVisible == true
             {
                 self.quickSwitcherPanel?.dismiss(restoreParentFocus: true)
@@ -193,10 +187,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
                 return event
             }
             if mods == .control {
+                self.window?.commitActiveTextEditor()
                 self.tabStore.selectNextTab()
                 return nil
             }
             if mods == [.control, .shift] {
+                self.window?.commitActiveTextEditor()
                 self.tabStore.selectPreviousTab()
                 return nil
             }
@@ -212,12 +208,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     }
 
     @objc private func handleApplicationDidResignActive(_: Notification) {
-        quickSwitcherPanel?.dismiss(restoreParentFocus: false)
         syncDockBadge()
     }
 
     /// Reads exact live traffic-light geometry from the OS titlebar and applies it identically
-    /// to the left rail, center stage header, and right details panel (0.0pt vertical offset).
+    /// to the left rail, center stage header, and right details panel.
     public func syncWindowChromeMetrics() {
         guard let window else { return }
         let layout = WindowChromeMetrics.measure(in: window)
@@ -242,13 +237,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         guard values != previous else { return }
         lastAppliedSettings = values
 
-        // Theme-slot-only mutations are handled directly by `handleThemeDidChange`.
         if values.matchesExcludingThemePreferences(previous) {
             return
         }
 
         runtime.applySettings(values)
-        tabStore.syncSleepPrevention()
         syncDockBadge()
 
         var needsLayout = false
@@ -263,27 +256,19 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         }
 
         let nextDisplayPrefs = ChromeDisplayPreferences(from: values)
-        let opacityChanged = nextDisplayPrefs.backgroundOpacityPercent
-            != lastAppliedDisplayPreferences.backgroundOpacityPercent
         let displayPrefsChanged = nextDisplayPrefs != lastAppliedDisplayPreferences
         lastAppliedDisplayPreferences = nextDisplayPrefs
 
-        if opacityChanged {
-            // Opacity override may change window translucency mode and stage backing fills.
-            applyTheme(themeManager.activeTheme, syncGhostty: false, performLayout: false)
-            needsLayout = true
-        }
         if displayPrefsChanged {
             railView.applyDisplayPreferences(nextDisplayPrefs)
             stageView.applyDisplayPreferences(nextDisplayPrefs)
+            detailsPanelView.applyDisplayPreferences(nextDisplayPrefs)
+            quickSwitcherPanel?.applyDisplayPreferences(nextDisplayPrefs)
         }
 
         if values.allowProgramsToSetTitle != previous.allowProgramsToSetTitle {
             renderState(scope: .tabMetadata)
-        } else if isDetailsPanelVisible,
-                  (values.externalEditor != previous.externalEditor
-                   || values.clickFileBehavior != previous.clickFileBehavior)
-        {
+        } else if isDetailsPanelVisible && displayPrefsChanged {
             refreshDetailsPanel(
                 activeSnapshot: tabStore.activeSnapshot,
                 forceProcessRefresh: false
@@ -299,11 +284,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     private func setupContentHierarchy(in window: NSWindow) {
         rootView.wantsLayer = true
 
-        windowBackdropView.blendingMode = .behindWindow
-        windowBackdropView.state = .followsWindowActiveState
-        windowBackdropView.isHidden = true
-        windowBackdropView.translatesAutoresizingMaskIntoConstraints = false
-
         railView.translatesAutoresizingMaskIntoConstraints = false
 
         leftDividerView.wantsLayer = true
@@ -318,7 +298,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         detailsPanelView.isHidden = true
         detailsPanelView.translatesAutoresizingMaskIntoConstraints = false
 
-        rootView.addSubview(windowBackdropView)
         rootView.addSubview(railView)
         rootView.addSubview(leftDividerView)
         rootView.addSubview(stageView)
@@ -336,11 +315,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         detailsWidthConstraint = detailsWidth
 
         NSLayoutConstraint.activate([
-            windowBackdropView.topAnchor.constraint(equalTo: rootView.topAnchor),
-            windowBackdropView.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
-            windowBackdropView.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
-            windowBackdropView.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
-
             railView.topAnchor.constraint(equalTo: rootView.topAnchor),
             railView.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
             railView.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
@@ -386,66 +360,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     }
 
     private func bindStore() {
-        railView.onSelectTab = { [weak self] id in
-            self?.tabStore.selectTab(id: id)
-        }
-        railView.onSelectSubagent = { [weak self] tabID, subagentID in
-            self?.tabStore.jumpToSubagent(tabID: tabID, subagentID: subagentID)
-        }
-        railView.onCreateTab = { [weak self] profile in
-            self?.tabStore.createTab(profile: profile)
-        }
-        railView.onHideSidebar = { [weak self] in
-            self?.toggleSidebar(nil)
-        }
-        railView.onToggleSubagentTree = { [weak self] id in
-            self?.tabStore.toggleSubagentTree(for: id)
-        }
-        railView.onCloseTab = { [weak self] id in
-            self?.requestCloseTab(id: id)
-        }
-        railView.onRenameTab = { [weak self] id, title in
-            self?.tabStore.renameTab(id: id, title: title)
-        }
-        railView.onSetTabTag = { [weak self] id, tag in
-            self?.tabStore.setTag(tag, forTab: id)
-        }
-        railView.onRequestNewGroup = { [weak self] tabID in
-            self?.presentNewGroupDialog(forTabID: tabID)
-        }
-        railView.onAssignTabToGroup = { [weak self] tabID, groupID in
-            self?.tabStore.assignTab(id: tabID, toGroup: groupID)
-        }
-        railView.onRemoveTabFromGroup = { [weak self] tabID in
-            self?.tabStore.removeTabFromGroup(id: tabID)
-        }
-        railView.onToggleGroupCollapsed = { [weak self] groupID in
-            self?.tabStore.toggleGroupCollapsed(id: groupID)
-        }
-        railView.onRenameGroup = { [weak self] groupID, name in
-            self?.tabStore.renameGroup(id: groupID, name: name)
-        }
-        railView.onRequestRenameGroup = { [weak self] groupID in
-            self?.presentRenameGroupDialog(forGroupID: groupID)
-        }
-        railView.onSetGroupColor = { [weak self] groupID, color in
-            self?.tabStore.setGroupColor(id: groupID, color: color)
-        }
-        railView.onUngroup = { [weak self] groupID in
-            self?.tabStore.ungroup(id: groupID)
-        }
-        railView.onCreateTabInGroup = { [weak self] groupID in
-            self?.tabStore.createTab(profile: .shell(), inGroup: groupID)
-        }
-        railView.onCloseGroupTabs = { [weak self] groupID in
-            guard let self else { return }
-            self.requestCloseTabs(ids: self.tabStore.tabIDs(inGroup: groupID))
-        }
-        railView.onCopyWorkingDirectory = { [weak self] tabID in
-            self?.copyWorkingDirectory(forTabID: tabID)
-        }
-        railView.onFinishInlineRename = { [weak self] in
-            self?.stageView.focusActiveTerminal()
+        railView.onAction = { [weak self] action in
+            self?.handleRailAction(action)
         }
 
         stageView.shouldPreserveExternalFocus = { [weak self] in
@@ -460,6 +376,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
 
         detailsPanelView.onHidePanel = { [weak self] in
             self?.toggleDetailsPanel(nil)
+        }
+        detailsPanelView.onRequestFocusTerminal = { [weak self] in
+            self?.stageView.focusActiveTerminal()
         }
         detailsPanelView.onNewTabInDirectory = { [weak self] directory in
             self?.tabStore.createTab(profile: .shell(workingDirectory: directory))
@@ -487,6 +406,33 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         }
     }
 
+    private func handleRailAction(_ action: TabRailAction) {
+        switch action {
+        case let .selectTab(id):
+            let wasActive = (tabStore.activeTabID == id)
+            tabStore.selectTab(id: id)
+            if wasActive {
+                stageView.focusActiveTerminal()
+            }
+        case let .selectSubagent(tabID, subagentID):
+            _ = tabStore.jumpToSubagent(tabID: tabID, subagentID: subagentID)
+        case let .createTab(profile):
+            tabStore.createTab(profile: profile)
+        case let .closeTab(id):
+            requestCloseTab(id: id)
+        case let .toggleSubagentTree(id):
+            tabStore.toggleSubagentTree(for: id)
+        case let .renameTab(id, title):
+            tabStore.renameTab(id: id, title: title)
+        case let .copyWorkingDirectory(id):
+            copyWorkingDirectory(forTabID: id)
+        case .hideSidebar:
+            toggleSidebar(nil)
+        case .finishInlineRename:
+            stageView.focusActiveTerminal()
+        }
+    }
+
     // MARK: - Live Theme Application
 
     public func applyTheme(_ theme: MewtyTheme, syncGhostty: Bool = true) {
@@ -499,46 +445,21 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             runtime.applyTheme(theme)
         }
 
-        let opacityPercent = lastAppliedDisplayPreferences.backgroundOpacityPercent
-        let isCustomOpacity = opacityPercent < MewtySettingsValues.opacityRange.upperBound
-        let needsTranslucency = theme.usesAnyTranslucency || isCustomOpacity
-
         CATransaction.withoutActions {
             if let window {
                 window.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
-                if needsTranslucency {
-                    window.isOpaque = false
-                    window.backgroundColor = .clear
-                } else {
-                    window.isOpaque = true
-                    window.backgroundColor = theme.windowBackground.nsColor
-                }
+                window.isOpaque = true
+                window.backgroundColor = theme.windowBackground.nsColor
             }
-
-            if let winMaterial = theme.windowMaterial.windowVisualEffectMaterial {
-                windowBackdropView.material = winMaterial
-                windowBackdropView.isHidden = false
-                rootView.layer?.backgroundColor = NSColor.clear.cgColor
-            } else if isCustomOpacity {
-                // Enable genuine macOS behind-window frosted glass when Background Opacity < 100%
-                // on opaque themes so Ghostty's translucent Metal surface blends cleanly.
-                windowBackdropView.material = .underWindowBackground
-                windowBackdropView.isHidden = false
-                rootView.layer?.backgroundColor = NSColor.clear.cgColor
-            } else {
-                windowBackdropView.isHidden = true
-                rootView.layer?.backgroundColor = needsTranslucency
-                    ? NSColor.clear.cgColor
-                    : theme.windowBackground.cgColor
-            }
+            rootView.layer?.backgroundColor = theme.windowBackground.cgColor
         }
 
         updateDividerVisibility(for: theme)
 
-        railView.applyTheme(theme, opacityPercent: opacityPercent)
-        stageView.applyTheme(theme, opacityPercent: opacityPercent)
+        railView.applyTheme(theme)
+        stageView.applyTheme(theme)
         if isDetailsPanelVisible {
-            detailsPanelView.applyTheme(theme, opacityPercent: opacityPercent)
+            detailsPanelView.applyTheme(theme)
             detailsNeedsThemeSync = false
         } else {
             detailsNeedsThemeSync = true
@@ -575,17 +496,23 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         let snapshots = tabStore.snapshots
         let activeSnapshot = snapshots.first(where: \.isActive)
 
-        railView.update(snapshots: snapshots, groups: tabStore.groups)
+        railView.update(snapshots: snapshots)
         stageView.updateHeader(snapshot: activeSnapshot)
 
-        // Only synchronize mounted terminal views on structural or active-tab changes;
-        // metadata & subagent ticks never touch stage layout or steal text-field focus.
         if scope == .structural || scope == .activeSelection {
             stageView.sync(sessions: tabStore.terminalSessions, activeID: tabStore.activeTabID)
         }
 
-        if let activeTitle = activeSnapshot?.displayTitle, window?.title != activeTitle {
-            window?.title = activeTitle
+        let targetWindowTitle = activeSnapshot?.displayTitle ?? "Mewty"
+        if window?.title != targetWindowTitle {
+            window?.title = targetWindowTitle
+        }
+
+        if let quickSwitcherPanel, quickSwitcherPanel.isVisible {
+            quickSwitcherPanel.refreshCatalog(
+                snapshots: snapshots,
+                defaultAgent: settings.values.resolvedDefaultAgent
+            )
         }
 
         if isDetailsPanelVisible {
@@ -619,12 +546,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             window.makeKeyAndOrderFront(nil)
         }
         if let subagentID, !subagentID.isEmpty {
-            if let session = tabStore.sessions.first(where: { $0.id == tabID }),
-               !session.isSubagentTreeExpanded
-            {
-                session.setSubagentTreeExpanded(true, notify: false)
-            }
-            _ = tabStore.jumpToSubagent(tabID: tabID, subagentID: subagentID)
+            _ = tabStore.jumpToSubagent(tabID: tabID, subagentID: subagentID, expandTreeIfNeeded: true)
         } else {
             tabStore.selectTab(id: tabID)
         }
@@ -662,7 +584,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
                 cachedProcessTree = []
             }
 
-            // Deliver snapshot immediately with cached processes so UI stays responsive.
             detailsPanelView.update(snapshot: activeSnapshot, processTree: cachedProcessTree)
 
             let throttleExpired = lastProcessTreeFetchAt.map {
@@ -728,6 +649,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
 
         let alert = NSAlert()
         alert.alertStyle = .warning
+        alert.window.appearance = NSAppearance(named: themeManager.activeTheme.isDark ? .darkAqua : .aqua)
         switch request.kind {
         case .paste:
             alert.messageText = "Allow Pasting Potentially Unsafe Text?"
@@ -769,6 +691,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
 
     public func session(_ session: TerminalSession, didClearSubagentNotification subagentID: String) {
         notificationCenter.clearNotification(forTabID: session.id, subagentID: subagentID)
+    }
+
+    public func sessionDidTerminate(_ session: TerminalSession) {
+        notificationCenter.tabDidClose(tabID: session.id)
     }
 
     private func makeClipboardPreviewAccessoryView(contents: String) -> NSView {
@@ -824,9 +750,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
                 },
                 onReloadGhosttyConfig: { [weak self] in
                     self?.reloadConfiguration(nil)
-                },
-                onRequestSettingsSync: { [weak self] in
-                    self?.tabStore.syncSleepPrevention()
                 }
             )
             controller.onWindowDidClose = { [weak self, weak controller] in
@@ -861,7 +784,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     }
 
     private func makeQuickSwitcherPanel() -> QuickSwitcherPanel {
-        let palette = QuickSwitcherPanel(theme: themeManager.activeTheme)
+        let palette = QuickSwitcherPanel(
+            theme: themeManager.activeTheme,
+            displayPreferences: lastAppliedDisplayPreferences
+        )
         palette.onSelectAction = { [weak self] action in
             self?.executeQuickSwitcherAction(action)
         }
@@ -878,12 +804,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             stageView.focusActiveTerminal()
 
         case let .selectSubagent(tabID, subagentID):
-            if let session = tabStore.sessions.first(where: { $0.id == tabID }),
-               !session.isSubagentTreeExpanded
-            {
-                tabStore.toggleSubagentTree(for: tabID)
-            }
-            _ = tabStore.jumpToSubagent(tabID: tabID, subagentID: subagentID)
+            _ = tabStore.jumpToSubagent(tabID: tabID, subagentID: subagentID, expandTreeIfNeeded: true)
             stageView.focusActiveTerminal()
 
         case let .launchTab(profile):
@@ -935,22 +856,18 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         }
     }
 
-    /// Ghostty-aligned `⌘K` Clear Screen action (when invoked via menu or Command Palette).
     @objc public func clearScreen(_: Any?) {
         _ = tabStore.activeTerminalSession?.terminalView.performBindingAction("clear_screen")
     }
 
-    /// Ghostty-aligned `⌘+` font zoom action.
     @objc public func increaseFontSize(_: Any?) {
         _ = tabStore.activeTerminalSession?.terminalView.performBindingAction("increase_font_size:1")
     }
 
-    /// Ghostty-aligned `⌘-` font zoom action.
     @objc public func decreaseFontSize(_: Any?) {
         _ = tabStore.activeTerminalSession?.terminalView.performBindingAction("decrease_font_size:1")
     }
 
-    /// Ghostty-aligned `⌘0` reset font size action.
     @objc public func resetFontSize(_: Any?) {
         _ = tabStore.activeTerminalSession?.terminalView.performBindingAction("reset_font_size")
     }
@@ -980,16 +897,16 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         }
         railView.applyDisplayPreferences(nextDisplayPrefs)
         stageView.applyDisplayPreferences(nextDisplayPrefs)
+        detailsPanelView.applyDisplayPreferences(nextDisplayPrefs)
+        quickSwitcherPanel?.applyDisplayPreferences(nextDisplayPrefs)
         applyTheme(activeTheme, syncGhostty: false, performLayout: true)
         renderState(scope: .tabMetadata)
     }
 
-    /// Ghostty-aligned `⌘⇧W` Close Window.
     @objc public func closeCurrentWindow(_: Any?) {
         window?.performClose(nil)
     }
 
-    /// Ghostty-aligned `⌘⌃F` Toggle Full Screen.
     @objc public func toggleWindowFullScreen(_: Any?) {
         window?.toggleFullScreen(nil)
     }
@@ -1026,48 +943,19 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             let message = Self.closeConfirmationMessage(for: [target]) { [tabStore] in
                 tabStore.displayTitle(for: $0)
             }
-            let confirmTitle = "Close Tab"
-
-            let completeClose: () -> Void = { [weak self] in
-                guard let self, self.tabStore.sessions.contains(where: { $0.id == targetID }) else { return }
-                if self.tabStore.sessions.count == 1 {
-                    self.bypassNextWindowCloseConfirmation = true
-                }
-                defer { self.bypassNextWindowCloseConfirmation = false }
-                self.tabStore.closeTab(id: targetID)
-            }
-
-            if let testHandler = closeConfirmationHandlerForTesting {
-                if testHandler(title, message, confirmTitle) {
-                    completeClose()
-                }
-                return
-            }
-
-            guard window?.attachedSheet == nil else { return }
-
-            let alert = makeCloseConfirmationAlert(
+            presentCloseConfirmation(
                 title: title,
                 message: message,
-                confirmButtonTitle: confirmTitle
-            )
-
-            let handleResponse: (NSApplication.ModalResponse) -> Void = { response in
-                guard response == .alertFirstButtonReturn else { return }
-                completeClose()
-            }
-
-            if let window {
-                alert.beginSheetModal(for: window, completionHandler: handleResponse)
-            } else {
-                handleResponse(alert.runModal())
+                confirmButtonTitle: "Close Tab"
+            ) { [weak self] in
+                guard let self, self.tabStore.sessions.contains(where: { $0.id == targetID }) else { return }
+                self.tabStore.closeTab(id: targetID)
             }
             return
         }
         tabStore.closeTab(id: targetID)
     }
 
-    /// Closes a batch of tabs (e.g. all tabs in a layer group), inheriting the exact same close confirmation rules.
     public func requestCloseTabs(ids targetIDs: [UUID]) {
         let targetSet = Set(targetIDs)
         let targets = tabStore.sessions.filter { targetSet.contains($0.id) }
@@ -1084,51 +972,55 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             : []
 
         if !blocking.isEmpty {
-            let title = targets.count == 1 ? "Close Active Tab?" : "Close Active Tabs?"
             let message = Self.closeConfirmationMessage(for: blocking) { [tabStore] in
                 tabStore.displayTitle(for: $0)
             }
-            let confirmTitle = "Close \(targets.count) Tabs"
-
-            let completeBatchClose: () -> Void = { [weak self] in
+            presentCloseConfirmation(
+                title: "Close Active Tabs?",
+                message: message,
+                confirmButtonTitle: "Close \(targets.count) Tabs"
+            ) { [weak self] in
                 guard let self else { return }
                 let liveTargets = self.tabStore.sessions.filter { targetSet.contains($0.id) }
                 guard !liveTargets.isEmpty else { return }
-                if liveTargets.count == self.tabStore.sessions.count {
-                    self.bypassNextWindowCloseConfirmation = true
-                }
-                defer { self.bypassNextWindowCloseConfirmation = false }
                 self.tabStore.closeTabs(ids: liveTargets.map(\.id))
-            }
-
-            if let testHandler = closeConfirmationHandlerForTesting {
-                if testHandler(title, message, confirmTitle) {
-                    completeBatchClose()
-                }
-                return
-            }
-
-            guard window?.attachedSheet == nil else { return }
-
-            let alert = makeCloseConfirmationAlert(
-                title: title,
-                message: message,
-                confirmButtonTitle: confirmTitle
-            )
-            let handleResponse: (NSApplication.ModalResponse) -> Void = { response in
-                guard response == .alertFirstButtonReturn else { return }
-                completeBatchClose()
-            }
-
-            if let window {
-                alert.beginSheetModal(for: window, completionHandler: handleResponse)
-            } else {
-                handleResponse(alert.runModal())
             }
             return
         }
 
         tabStore.closeTabs(ids: targets.map(\.id))
+    }
+
+    private func presentCloseConfirmation(
+        title: String,
+        message: String,
+        confirmButtonTitle: String,
+        onConfirm: @escaping () -> Void
+    ) {
+        if let testHandler = closeConfirmationHandlerForTesting {
+            if testHandler(title, message, confirmButtonTitle) {
+                onConfirm()
+            }
+            return
+        }
+
+        guard window?.attachedSheet == nil else { return }
+
+        let alert = makeCloseConfirmationAlert(
+            title: title,
+            message: message,
+            confirmButtonTitle: confirmButtonTitle
+        )
+        let handleResponse: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .alertFirstButtonReturn else { return }
+            onConfirm()
+        }
+
+        if let window {
+            alert.beginSheetModal(for: window, completionHandler: handleResponse)
+        } else {
+            handleResponse(alert.runModal())
+        }
     }
 
     /// Copies the live working directory path of `tabID` to the macOS pasteboard.
@@ -1142,113 +1034,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         NSPasteboard.general.setString(path, forType: .string)
     }
 
-    /// Prompts for a new Adobe Illustrator-style layer group name and color, then assigns `tabID` into it.
-    public func presentNewGroupDialog(forTabID tabID: UUID) {
-        guard let snapshot = tabStore.snapshots.first(where: { $0.id == tabID }) else { return }
-        let defaultName = tabStore.nextDefaultGroupName()
-        let defaultColor = tabStore.nextDefaultGroupColor(preferring: snapshot.tag?.color)
-
-        if let testPrompt = newGroupPromptHandlerForTesting {
-            if let result = testPrompt(defaultName, defaultColor) {
-                tabStore.createGroup(name: result.name, color: result.color, tabIDs: [tabID])
-            }
-            return
-        }
-
-        guard window?.attachedSheet == nil else { return }
-
-        let accessory = NewLayerGroupAccessoryView(
-            defaultName: defaultName,
-            defaultColor: defaultColor,
-            isDark: themeManager.activeTheme.isDark
-        )
-
-        let alert = NSAlert()
-        alert.messageText = "New Layer Group"
-        alert.informativeText = "Group tabs under a color-coded collapsible layer."
-        alert.alertStyle = .informational
-        alert.accessoryView = accessory
-        alert.addButton(withTitle: "Create Group")
-        let cancelButton = alert.addButton(withTitle: "Cancel")
-        cancelButton.keyEquivalent = "\u{1b}"
-        alert.window.appearance = NSAppearance(named: themeManager.activeTheme.isDark ? .darkAqua : .aqua)
-        alert.layout()
-        alert.window.initialFirstResponder = accessory.nameField
-
-        let handleResponse: (NSApplication.ModalResponse) -> Void = { [weak self] response in
-            guard let self, response == .alertFirstButtonReturn else { return }
-            let chosenName = accessory.nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            self.tabStore.createGroup(
-                name: chosenName.isEmpty ? defaultName : chosenName,
-                color: accessory.selectedColor,
-                tabIDs: [tabID]
-            )
-            self.stageView.focusActiveTerminal()
-        }
-
-        if let window {
-            alert.beginSheetModal(for: window, completionHandler: handleResponse)
-            DispatchQueue.main.async {
-                accessory.nameField.selectText(nil)
-            }
-        } else {
-            handleResponse(alert.runModal())
-        }
-    }
-
-    /// Fallback sheet for renaming a layer group when its header is not mounted (e.g. in Inbox mode).
-    public func presentRenameGroupDialog(forGroupID groupID: UUID) {
-        guard let group = tabStore.groups.first(where: { $0.id == groupID }) else { return }
-
-        if let testPrompt = renameGroupPromptHandlerForTesting {
-            if let nextName = testPrompt(group.name) {
-                tabStore.renameGroup(id: groupID, name: nextName)
-            }
-            return
-        }
-
-        guard window?.attachedSheet == nil else { return }
-
-        let nameField = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        nameField.stringValue = group.name
-        nameField.placeholderString = "Layer name"
-        nameField.font = UITypography.searchInput
-        nameField.bezelStyle = .roundedBezel
-        nameField.usesSingleLineMode = true
-        nameField.lineBreakMode = .byClipping
-        nameField.cell?.isScrollable = true
-
-        let alert = NSAlert()
-        alert.messageText = "Rename Layer Group"
-        alert.informativeText = "Enter a new name for \"\(group.name)\"."
-        alert.alertStyle = .informational
-        alert.accessoryView = nameField
-        alert.addButton(withTitle: "Rename")
-        let cancelButton = alert.addButton(withTitle: "Cancel")
-        cancelButton.keyEquivalent = "\u{1b}"
-        alert.window.appearance = NSAppearance(named: themeManager.activeTheme.isDark ? .darkAqua : .aqua)
-        alert.layout()
-        alert.window.initialFirstResponder = nameField
-
-        let handleResponse: (NSApplication.ModalResponse) -> Void = { [weak self] response in
-            guard let self, response == .alertFirstButtonReturn else { return }
-            let chosenName = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !chosenName.isEmpty {
-                self.tabStore.renameGroup(id: groupID, name: chosenName)
-            }
-            self.stageView.focusActiveTerminal()
-        }
-
-        if let window {
-            alert.beginSheetModal(for: window, completionHandler: handleResponse)
-            DispatchQueue.main.async {
-                nameField.selectText(nil)
-            }
-        } else {
-            handleResponse(alert.runModal())
-        }
-    }
-
     /// Prompts for confirmation before quitting the application (`⌘Q` / menu / Dock) whenever
     /// any open tab has a running or live coding agent session.
     public func confirmApplicationTermination() -> Bool {
@@ -1257,12 +1042,18 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         let blocking = tabStore.sessionsRequiringCloseConfirmation(ignoreIdleAgents: v.ignoreIdleAgentsOnClose)
         guard !blocking.isEmpty else { return true }
 
+        let title = "Quit Mewty?"
+        let message = Self.closeConfirmationMessage(for: blocking) { [tabStore] in
+            tabStore.displayTitle(for: $0)
+        }
+        if let testHandler = closeConfirmationHandlerForTesting {
+            return testHandler(title, message, "Quit Mewty")
+        }
+
         window?.makeKeyAndOrderFront(nil)
         let alert = makeCloseConfirmationAlert(
-            title: "Quit Mewty?",
-            message: Self.closeConfirmationMessage(for: blocking) { [tabStore] in
-                tabStore.displayTitle(for: $0)
-            },
+            title: title,
+            message: message,
             confirmButtonTitle: "Quit Mewty"
         )
         return alert.runModal() == .alertFirstButtonReturn
@@ -1277,6 +1068,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         alert.messageText = title
         alert.informativeText = message
         alert.alertStyle = .warning
+        alert.window.appearance = NSAppearance(named: themeManager.activeTheme.isDark ? .darkAqua : .aqua)
         let confirmButton = alert.addButton(withTitle: confirmButtonTitle)
         confirmButton.hasDestructiveAction = true
         let cancelButton = alert.addButton(withTitle: "Cancel")
@@ -1391,10 +1183,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         if !visible {
             cancelProcessTreeFetch()
         } else if detailsNeedsThemeSync {
-            detailsPanelView.applyTheme(
-                themeManager.activeTheme,
-                opacityPercent: lastAppliedDisplayPreferences.backgroundOpacityPercent
-            )
+            detailsPanelView.applyTheme(themeManager.activeTheme)
             detailsNeedsThemeSync = false
         }
 
@@ -1426,6 +1215,14 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         syncDockBadge()
     }
 
+    public func windowDidEnterFullScreen(_: Notification) {
+        syncWindowChromeMetrics()
+    }
+
+    public func windowDidExitFullScreen(_: Notification) {
+        syncWindowChromeMetrics()
+    }
+
     public func windowDidChangeOcclusionState(_: Notification) {
         guard let window else { return }
         let isVisible = window.occlusionState.contains(.visible) && !window.isMiniaturized
@@ -1445,10 +1242,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     }
 
     public func windowShouldClose(_: NSWindow) -> Bool {
-        if bypassNextWindowCloseConfirmation {
-            bypassNextWindowCloseConfirmation = false
-            return true
-        }
         let v = settings.values
         guard v.confirmBeforeClosingActiveTabs else {
             return true
@@ -1458,11 +1251,17 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             return true
         }
 
+        let title = "Close Active Terminal Window?"
+        let message = Self.closeConfirmationMessage(for: blocking) { [tabStore] in
+            tabStore.displayTitle(for: $0)
+        }
+        if let testHandler = closeConfirmationHandlerForTesting {
+            return testHandler(title, message, "Close Window")
+        }
+
         let alert = makeCloseConfirmationAlert(
-            title: "Close Active Terminal Window?",
-            message: Self.closeConfirmationMessage(for: blocking) { [tabStore] in
-                tabStore.displayTitle(for: $0)
-            },
+            title: title,
+            message: message,
             confirmButtonTitle: "Close Window"
         )
         return alert.runModal() == .alertFirstButtonReturn
@@ -1479,10 +1278,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         settingsWindowController?.close()
         settingsWindowController = nil
         tabStore.onScopedChange = nil
-        tabStore.onChange = nil
         tabStore.onLastTabClosed = nil
-        tabStore.sessionPresenter = nil
+        // Terminate tabs BEFORE detaching `sessionPresenter` so delivered macOS notification
+        // banners for closed tabs are cleared cleanly instead of orphaned.
         tabStore.terminateAll()
+        tabStore.sessionPresenter = nil
         stageView.sync(sessions: [], activeID: nil)
         notificationCenter.clearDockBadge()
         let closeHandler = onWindowDidClose

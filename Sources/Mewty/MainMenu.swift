@@ -10,11 +10,12 @@ final class MainMenuDelegate: NSObject, NSMenuDelegate {
     }
 
     var newAgentTitle: String {
-        "New \(settings.values.resolvedDefaultAgent.displayName.capitalized) Tab"
+        "New \(settings.values.resolvedDefaultAgent.displayTitle) Tab"
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        let controller = NSApp.keyWindow?.windowController as? MainWindowController
+        let controller = (NSApp.keyWindow?.windowController as? MainWindowController)
+            ?? (NSApp.mainWindow?.windowController as? MainWindowController)
         for item in menu.items {
             switch item.action {
             case #selector(MainWindowController.newDefaultAgentTab(_:)):
@@ -87,7 +88,7 @@ enum MainMenu {
         menu.command(delegate.newAgentTitle, #selector(MainWindowController.newDefaultAgentTab(_:)), "t", [.command, .shift])
         let agents = menu.submenu("New Agent Tab")
         for agent in AgentKind.codingAgents {
-            let item = agents.command(agent.displayName.capitalized, #selector(MainWindowController.newAgentTabFromMenuItem(_:)))
+            let item = agents.command(agent.displayTitle, #selector(MainWindowController.newAgentTabFromMenuItem(_:)))
             item.representedObject = agent.rawValue
         }
 

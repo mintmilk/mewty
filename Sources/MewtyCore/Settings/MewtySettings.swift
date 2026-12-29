@@ -62,13 +62,13 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .general:
             ["general", "startup", "quit", "close", "closing", "confirm", "confirmation", "idle", "window", "application", "clipboard", "copy", "select", "paste", "protection"]
         case .terminal:
-            ["terminal", "shell", "zsh", "bash", "program", "custom", "start", "working directory", "cwd", "inherit", "term", "integration", "osc", "prompt", "jump", "highlight", "seconds", "option", "alt", "scrollback"]
+            ["terminal", "shell", "zsh", "bash", "program", "custom", "start", "working directory", "cwd", "inherit", "term", "xterm", "256color", "integration", "osc", "prompt", "jump", "highlight", "seconds", "option", "alt", "macos", "scrollback"]
         case .appearance:
-            ["appearance", "theme", "themes", "color", "swatch", "palette", "light", "dark", "separated", "system", "mode", "font", "typography", "preview", "size", "cursor", "blink", "spacing", "padding", "opacity", "glass", "transparent", "thicken"]
+            ["appearance", "theme", "themes", "color", "swatch", "palette", "light", "dark", "separated", "system", "mode", "font", "typography", "preview", "size", "cursor", "blink", "spacing", "padding", "thicken", "block", "bar", "underline", "jetbrains", "monospace", "retina"]
         case .workspace:
             ["workspace", "view", "sidebar", "rail", "chrome", "details", "width", "tabs", "shortcut", "numbers", "title", "status", "indicator", "dot", "glow", "minimal", "accent", "bar", "launch", "editor", "preferred", "vscode", "cursor", "zed", "windsurf", "xcode", "click", "file", "finder", "info", "recipes", "snapshot", "starter", "save", "delete"]
         case .agents:
-            ["agents", "workflow", "launch", "default", "claude", "codex", "pi", "agy", "integration", "integrations", "sleep", "awake", "background", "alerts", "notification", "notifications", "notify", "banner", "banners", "badge", "completed", "complete", "finished", "intervention", "sound", "dock", "bell", "tracking", "session", "transcript", "transcripts", "subagent", "kqueue", "discover", "config", "home", "directory", "sessions", "claude_config_dir", "codex_home", "cli", "ready", "basic", "missing"]
+            ["agents", "workflow", "launch", "default", "claude", "codex", "pi", "agy", "antigravity", "integration", "integrations", "sleep", "awake", "background", "alerts", "notification", "notifications", "notify", "banner", "banners", "badge", "completed", "complete", "finished", "intervention", "sound", "dock", "bell", "tracking", "session", "transcript", "transcripts", "subagent", "kqueue", "discover", "config", "home", "directory", "sessions", "claude_config_dir", "codex_home", "cli", "ready", "basic", "missing"]
         case .advanced:
             ["advanced", "shortcuts", "key bindings", "hotkey", "keyboard", "cmd", "palette", "switcher", "inbox", "zoom", "clear", "fullscreen", "config", "ghostty", "reload", "json", "reset", "maintenance", "storage", "files", "reveal", "themes", "diagnostics"]
         }
@@ -175,11 +175,9 @@ public enum TabStatusIndicatorStyle: String, CaseIterable, Codable, Sendable {
 // MARK: - Serializable Settings Payload
 
 public struct MewtySettingsValues: Codable, Equatable, Sendable {
-    public static let opacityRange: ClosedRange<Int> = 60 ... 100
     public static let currentSchemaVersion: Int = 2
 
     public enum GhosttyOverrideKey {
-        public static let fontFamily = "fontFamily"
         public static let fontSize = "fontSize"
         public static let fontThicken = "fontThicken"
         public static let cursorStyle = "cursorStyle"
@@ -255,26 +253,12 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
     public var cursorBlink: Bool = false
     public var windowPaddingX: Int = 10
     public var windowPaddingY: Int = 8
-    public var backgroundOpacityPercent: Int = 100
     public var customizedGhosttyKeys: Set<String> = []
 
     public init() {}
 
-    public var clampedBackgroundOpacityPercent: Int {
-        min(max(backgroundOpacityPercent, Self.opacityRange.lowerBound), Self.opacityRange.upperBound)
-    }
-
-    public var defaultAgentKind: AgentKind {
-        get {
-            AgentKind(rawValue: defaultAgent) ?? AgentClassifier.parseAgentAlias(defaultAgent) ?? .claude
-        }
-        set {
-            defaultAgent = newValue.rawValue
-        }
-    }
-
     public var resolvedDefaultAgent: AgentKind {
-        defaultAgentKind
+        AgentKind(rawValue: defaultAgent) ?? AgentClassifier.parseAgentAlias(defaultAgent) ?? .claude
     }
 
     /// Returns `true` when every non-theme preference field matches `other`, allowing UI
@@ -350,7 +334,6 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
     }
 
     mutating func recordCustomizedGhosttyKeys(comparedTo previous: MewtySettingsValues) {
-        if fontFamily != previous.fontFamily { customizedGhosttyKeys.insert(GhosttyOverrideKey.fontFamily) }
         if fontSize != previous.fontSize { customizedGhosttyKeys.insert(GhosttyOverrideKey.fontSize) }
         if fontThicken != previous.fontThicken { customizedGhosttyKeys.insert(GhosttyOverrideKey.fontThicken) }
         if cursorStyle != previous.cursorStyle { customizedGhosttyKeys.insert(GhosttyOverrideKey.cursorStyle) }
@@ -412,7 +395,6 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
         case cursorBlink
         case windowPaddingX
         case windowPaddingY
-        case backgroundOpacityPercent
         case customizedGhosttyKeys
     }
 
@@ -497,8 +479,8 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
         cursorBlink = Self.decodeField(Bool.self, from: container, forKey: .cursorBlink, default: defaults.cursorBlink)
         windowPaddingX = Self.decodeField(Int.self, from: container, forKey: .windowPaddingX, default: defaults.windowPaddingX)
         windowPaddingY = Self.decodeField(Int.self, from: container, forKey: .windowPaddingY, default: defaults.windowPaddingY)
-        backgroundOpacityPercent = Self.decodeField(Int.self, from: container, forKey: .backgroundOpacityPercent, default: defaults.backgroundOpacityPercent)
         customizedGhosttyKeys = Self.decodeField(Set<String>.self, from: container, forKey: .customizedGhosttyKeys, default: defaults.customizedGhosttyKeys)
+        customizedGhosttyKeys.remove("fontFamily")
         // Ensure Ghostty keys externally edited away from defaults in settings.json take effect
         // even if the user did not manually maintain `customizedGhosttyKeys`.
         recordCustomizedGhosttyKeys(comparedTo: defaults)
@@ -558,7 +540,6 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
         try container.encode(cursorBlink, forKey: .cursorBlink)
         try container.encode(windowPaddingX, forKey: .windowPaddingX)
         try container.encode(windowPaddingY, forKey: .windowPaddingY)
-        try container.encode(backgroundOpacityPercent, forKey: .backgroundOpacityPercent)
         // Encode sorted for deterministic JSON diffs.
         try container.encode(customizedGhosttyKeys.sorted(), forKey: .customizedGhosttyKeys)
     }
@@ -566,7 +547,7 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
 
 // MARK: - Live Settings Store
 
-/// Single source of truth for all Mewty settings across the 10 settings categories,
+/// Single source of truth for all Mewty settings across the 6 settings categories,
 /// persisted atomically as human-readable JSON at `~/.config/mewty/settings.json`.
 @MainActor
 public final class MewtySettings {
@@ -601,21 +582,19 @@ public final class MewtySettings {
     }
 
     public func resetToDefaults() {
-        values = MewtySettingsValues()
+        var next = MewtySettingsValues()
+        next.hasInitializedThemePreferences = true
+        values = next
         save()
         NotificationCenter.default.post(name: .mewtySettingsDidChange, object: self)
     }
 
     public func reloadFromDisk() {
         if let loaded = Self.load(from: configFileURL) {
-            var (migrated, didMigrate) = Self.migrateIfNeeded(loaded)
-            let previousCustomized = migrated.customizedGhosttyKeys
-            migrated.recordCustomizedGhosttyKeys(comparedTo: MewtySettingsValues())
-            let updatedCustomKeys = migrated.customizedGhosttyKeys != previousCustomized
-
+            let (migrated, didMigrate) = Self.migrateIfNeeded(loaded)
             if migrated != values {
                 values = migrated
-                if didMigrate || updatedCustomKeys {
+                if didMigrate {
                     save()
                 }
                 NotificationCenter.default.post(name: .mewtySettingsDidChange, object: self)

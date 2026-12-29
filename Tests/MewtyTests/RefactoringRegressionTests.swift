@@ -172,8 +172,7 @@ struct RefactoringRegressionTests {
         #expect(TerminalScreenTextHelper.displayColumnWidth(of: "中文🚀") == 6)
         #expect(
             TerminalScreenTextHelper.extractSubmittedPromptLine(
-                fromScreenTail: "~/proj → main ❯ git status",
-                isShellPrompt: true
+                fromScreenTail: "~/proj → main ❯ git status"
             ) == "git status"
         )
     }
@@ -198,9 +197,9 @@ struct RefactoringRegressionTests {
         [[profiles]]
         theme = "LeakedTheme"
         """
-        let prefs = OttyThemeMigrator.parseConfigPreferences(tomlWithArrayTable)
-        #expect(prefs.lightThemeName == "Paper")
-        #expect(prefs.darkThemeName == "Nord")
+        let sections = TOMLScanner.parseSections(tomlWithArrayTable)
+        #expect(sections[""]?["theme"]?.stringValue == "Paper")
+        #expect(sections[""]?["theme-dark"]?.stringValue == "Nord")
 
         // ThemeManager must keep embedded fallbacks even when a single custom theme exists
         let tempDir = FileManager.default.temporaryDirectory
@@ -363,7 +362,7 @@ struct RefactoringRegressionTests {
             id: "ansi",
             text: "\u{1B}[32mhello\u{1B}[0m \u{1B}]0;title\u{07}world\u{08}!",
             timestamp: Date(timeIntervalSince1970: 1_700_000_000),
-            source: .terminalInput,
+            source: .transcript,
             agentKind: .claude
         )
         #expect(ansiPrompt.preview == "hello world!")
@@ -393,7 +392,7 @@ struct RefactoringRegressionTests {
             id: UUID(),
             displayTitle: "mewty · agy",
             projectName: "mewty",
-            workingDirectory: "/Users/linyi/Developer/sandbox/mewty",
+            workingDirectory: "/tmp/mewty-test",
             gitBranch: "main",
             agentKind: .agy,
             status: .running,

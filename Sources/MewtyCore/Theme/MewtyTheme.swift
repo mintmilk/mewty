@@ -84,6 +84,11 @@ public struct MewtyColor: Hashable, Sendable {
         return (l1 + 0.05) / (l2 + 0.05)
     }
 
+    /// Returns `.white` or `.black`, whichever achieves higher WCAG contrast against `self`.
+    public var contrastingLabelColor: MewtyColor {
+        contrastRatio(with: .white) >= contrastRatio(with: .black) ? .white : .black
+    }
+
     public func withAlpha(_ newAlpha: Double) -> MewtyColor {
         MewtyColor(red: red, green: green, blue: blue, alpha: newAlpha)
     }
@@ -112,7 +117,6 @@ public struct MewtyColor: Hashable, Sendable {
     }
 
     private static func parseHex(_ hex: String) -> MewtyColor? {
-        // Reject leading signs (`+`/`-`), underscores, or non-ASCII digits.
         guard !hex.isEmpty, hex.allSatisfy({ $0.isASCII && $0.isHexDigit }) else {
             return nil
         }
@@ -161,7 +165,6 @@ public struct MewtyColor: Hashable, Sendable {
         let alphaToken: String?
 
         if body.contains(",") {
-            // Legacy comma-separated syntax cannot be mixed with `/`.
             guard !body.contains("/") else { return nil }
             let parts = body
                 .split(separator: ",", omittingEmptySubsequences: false)
@@ -172,7 +175,6 @@ public struct MewtyColor: Hashable, Sendable {
             rgbTokens = Array(parts.prefix(3))
             alphaToken = parts.count == 4 ? parts[3] : nil
         } else if body.contains("/") {
-            // CSS Color 4 space-separated syntax: `rgb(r g b / a)`
             let halves = body.split(separator: "/", omittingEmptySubsequences: false)
             guard halves.count == 2 else { return nil }
             let leftTokens = halves[0].split(whereSeparator: \.isWhitespace).map(String.init)
@@ -181,7 +183,6 @@ public struct MewtyColor: Hashable, Sendable {
             rgbTokens = leftTokens
             alphaToken = rightTokens[0]
         } else {
-            // CSS Color 4 space-separated opaque syntax: `rgb(r g b)`
             let tokens = body.split(whereSeparator: \.isWhitespace).map(String.init)
             guard tokens.count == 3 else { return nil }
             rgbTokens = tokens
@@ -225,105 +226,13 @@ public struct MewtyColor: Hashable, Sendable {
     }
 }
 
-/// Native backdrop material token parsed from `[window]`, `[sidebar]`, or `[mac]` theme sections.
-public enum MewtyMaterial: String, Hashable, Sendable {
-    case none
-    case vibrancyThin = "vibrancy-thin"
-    case vibrancyRegular = "vibrancy-regular"
-    case vibrancyThick = "vibrancy-thick"
-    case glass
-
-    public init(parsing raw: String?) {
-        guard let raw else {
-            self = .none
-            return
-        }
-        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        switch normalized {
-        case "vibrancy-thin", "thin":
-            self = .vibrancyThin
-        case "vibrancy-regular", "regular":
-            self = .vibrancyRegular
-        case "vibrancy-thick", "thick":
-            self = .vibrancyThick
-        case "glass", "acrylic", "mica":
-            self = .glass
-        default:
-            self = .none
-        }
-    }
-
-    public var isTranslucent: Bool {
-        self != .none
-    }
-}
-
 public enum MewtyTabIndicator: String, Hashable, Sendable {
     case none
     case bar
 }
 
-public struct MewtyEdgeInsets: Hashable, Sendable {
-    public let top: CGFloat
-    public let right: CGFloat
-    public let bottom: CGFloat
-    public let left: CGFloat
-
-    public static let zero = MewtyEdgeInsets(top: 0, right: 0, bottom: 0, left: 0)
-
-    public init(top: CGFloat, right: CGFloat, bottom: CGFloat, left: CGFloat) {
-        self.top = top
-        self.right = right
-        self.bottom = bottom
-        self.left = left
-    }
-
-    public var isZero: Bool {
-        top == 0 && right == 0 && bottom == 0 && left == 0
-    }
-}
-
-/// Terminal viewport card styling parsed from the theme `[container]` section (e.g. `Floating Card`).
-public struct MewtyContainerStyle: Hashable, Sendable {
-    public let background: MewtyColor?
-    public let cornerRadius: CGFloat
-    public let margin: MewtyEdgeInsets
-    public let borderColor: MewtyColor?
-    public let borderWidth: CGFloat
-    public let hasShadow: Bool
-
-    public static let flush = MewtyContainerStyle(
-        background: nil,
-        cornerRadius: 0,
-        margin: .zero,
-        borderColor: nil,
-        borderWidth: 0,
-        hasShadow: false
-    )
-
-    public init(
-        background: MewtyColor?,
-        cornerRadius: CGFloat,
-        margin: MewtyEdgeInsets,
-        borderColor: MewtyColor?,
-        borderWidth: CGFloat,
-        hasShadow: Bool
-    ) {
-        self.background = background
-        self.cornerRadius = cornerRadius
-        self.margin = margin
-        self.borderColor = borderColor
-        self.borderWidth = borderWidth
-        self.hasShadow = hasShadow
-    }
-
-    public var isCard: Bool {
-        cornerRadius > 0 || !margin.isZero || borderColor != nil || hasShadow
-    }
-}
-
-/// Complete resolved theme derived from a `.mewtytheme` or `.ottytheme` file (or built-in fallback),
-/// driving both terminal color configuration and every chrome surface.
+/// Complete resolved solid theme derived from a `.mewtytheme` file or built-in preset,
+/// driving both Ghostty terminal colors and every AppKit chrome surface.
 public struct MewtyTheme: Hashable, Sendable, Identifiable {
     public struct Metadata: Hashable, Sendable {
         public let id: String
@@ -352,7 +261,6 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
 
     public struct TerminalColors: Hashable, Sendable {
         public let background: MewtyColor
-        public let backgroundIsTransparent: Bool
         public let foreground: MewtyColor
         public let palette: [MewtyColor]
         public let cursor: MewtyColor?
@@ -362,7 +270,6 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
 
         public init(
             background: MewtyColor,
-            backgroundIsTransparent: Bool = false,
             foreground: MewtyColor,
             palette: [MewtyColor],
             cursor: MewtyColor? = nil,
@@ -371,7 +278,6 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
             selectionForeground: MewtyColor? = nil
         ) {
             self.background = background
-            self.backgroundIsTransparent = backgroundIsTransparent
             self.foreground = foreground
             self.palette = palette
             self.cursor = cursor
@@ -383,11 +289,8 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
 
     public struct ChromeColors: Hashable, Sendable {
         public let windowBackground: MewtyColor
-        public let windowMaterial: MewtyMaterial
         public let sidebarBackground: MewtyColor
-        public let sidebarMaterial: MewtyMaterial
         public let detailsBackground: MewtyColor
-        public let detailsMaterial: MewtyMaterial
         public let sidebarDivider: MewtyColor?
         public let detailsDivider: MewtyColor?
         public let panelBackground: MewtyColor
@@ -396,11 +299,8 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
 
         public init(
             windowBackground: MewtyColor,
-            windowMaterial: MewtyMaterial = .none,
             sidebarBackground: MewtyColor,
-            sidebarMaterial: MewtyMaterial = .none,
             detailsBackground: MewtyColor,
-            detailsMaterial: MewtyMaterial = .none,
             sidebarDivider: MewtyColor?,
             detailsDivider: MewtyColor?,
             panelBackground: MewtyColor,
@@ -408,11 +308,8 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
             panelBorder: MewtyColor
         ) {
             self.windowBackground = windowBackground
-            self.windowMaterial = windowMaterial
             self.sidebarBackground = sidebarBackground
-            self.sidebarMaterial = sidebarMaterial
             self.detailsBackground = detailsBackground
-            self.detailsMaterial = detailsMaterial
             self.sidebarDivider = sidebarDivider
             self.detailsDivider = detailsDivider
             self.panelBackground = panelBackground
@@ -491,124 +388,19 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
     public let chrome: ChromeColors
     public let semantic: SemanticColors
     public let tabs: TabStyleColors
-    public let container: MewtyContainerStyle
 
     public init(
         metadata: Metadata,
         terminal: TerminalColors,
         chrome: ChromeColors,
         semantic: SemanticColors,
-        tabs: TabStyleColors,
-        container: MewtyContainerStyle = .flush
+        tabs: TabStyleColors
     ) {
         self.metadata = metadata
         self.terminal = terminal
         self.chrome = chrome
         self.semantic = semantic
         self.tabs = tabs
-        self.container = container
-    }
-
-    public init(
-        id: String,
-        name: String,
-        author: String? = nil,
-        description: String? = nil,
-        sourcePath: String? = nil,
-        isDark: Bool,
-        terminalBackground: MewtyColor,
-        terminalBackgroundIsTransparent: Bool = false,
-        terminalForeground: MewtyColor,
-        terminalPalette: [MewtyColor],
-        cursorColor: MewtyColor? = nil,
-        cursorTextColor: MewtyColor? = nil,
-        selectionBackground: MewtyColor? = nil,
-        selectionForeground: MewtyColor? = nil,
-        windowBackground: MewtyColor,
-        windowMaterial: MewtyMaterial = .none,
-        sidebarBackground: MewtyColor,
-        sidebarMaterial: MewtyMaterial = .none,
-        detailsBackground: MewtyColor,
-        detailsMaterial: MewtyMaterial = .none,
-        sidebarDividerColor: MewtyColor?,
-        detailsDividerColor: MewtyColor?,
-        foreground: MewtyColor,
-        secondary: MewtyColor,
-        tertiary: MewtyColor,
-        accent: MewtyColor,
-        success: MewtyColor,
-        warning: MewtyColor,
-        danger: MewtyColor,
-        panelBackground: MewtyColor,
-        panelSurface: MewtyColor,
-        panelBorder: MewtyColor,
-        tabForeground: MewtyColor,
-        tabActiveBackground: MewtyColor,
-        tabActiveForeground: MewtyColor,
-        tabActiveBorder: MewtyColor? = nil,
-        tabHoverBackground: MewtyColor,
-        tabCornerRadius: CGFloat = 6,
-        tabIndicator: MewtyTabIndicator = .none,
-        tabIndicatorColor: MewtyColor,
-        tabIndicatorSize: CGFloat = 3,
-        tabActiveWeight: Int = 500,
-        container: MewtyContainerStyle = .flush
-    ) {
-        self.init(
-            metadata: Metadata(
-                id: id,
-                name: name,
-                author: author,
-                description: description,
-                sourcePath: sourcePath,
-                isDark: isDark
-            ),
-            terminal: TerminalColors(
-                background: terminalBackground,
-                backgroundIsTransparent: terminalBackgroundIsTransparent,
-                foreground: terminalForeground,
-                palette: terminalPalette,
-                cursor: cursorColor,
-                cursorText: cursorTextColor,
-                selectionBackground: selectionBackground,
-                selectionForeground: selectionForeground
-            ),
-            chrome: ChromeColors(
-                windowBackground: windowBackground,
-                windowMaterial: windowMaterial,
-                sidebarBackground: sidebarBackground,
-                sidebarMaterial: sidebarMaterial,
-                detailsBackground: detailsBackground,
-                detailsMaterial: detailsMaterial,
-                sidebarDivider: sidebarDividerColor,
-                detailsDivider: detailsDividerColor,
-                panelBackground: panelBackground,
-                panelSurface: panelSurface,
-                panelBorder: panelBorder
-            ),
-            semantic: SemanticColors(
-                foreground: foreground,
-                secondary: secondary,
-                tertiary: tertiary,
-                accent: accent,
-                success: success,
-                warning: warning,
-                danger: danger
-            ),
-            tabs: TabStyleColors(
-                foreground: tabForeground,
-                activeBackground: tabActiveBackground,
-                activeForeground: tabActiveForeground,
-                activeBorder: tabActiveBorder,
-                hoverBackground: tabHoverBackground,
-                cornerRadius: tabCornerRadius,
-                indicator: tabIndicator,
-                indicatorColor: tabIndicatorColor,
-                indicatorSize: tabIndicatorSize,
-                activeWeight: tabActiveWeight
-            ),
-            container: container
-        )
     }
 
     // MARK: - Ergonomic Forwarding Properties
@@ -621,7 +413,6 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
     public var isDark: Bool { metadata.isDark }
 
     public var terminalBackground: MewtyColor { terminal.background }
-    public var terminalBackgroundIsTransparent: Bool { terminal.backgroundIsTransparent }
     public var terminalForeground: MewtyColor { terminal.foreground }
     public var terminalPalette: [MewtyColor] { terminal.palette }
     public var cursorColor: MewtyColor? { terminal.cursor }
@@ -630,11 +421,8 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
     public var selectionForeground: MewtyColor? { terminal.selectionForeground }
 
     public var windowBackground: MewtyColor { chrome.windowBackground }
-    public var windowMaterial: MewtyMaterial { chrome.windowMaterial }
     public var sidebarBackground: MewtyColor { chrome.sidebarBackground }
-    public var sidebarMaterial: MewtyMaterial { chrome.sidebarMaterial }
     public var detailsBackground: MewtyColor { chrome.detailsBackground }
-    public var detailsMaterial: MewtyMaterial { chrome.detailsMaterial }
     public var sidebarDividerColor: MewtyColor? { chrome.sidebarDivider }
     public var detailsDividerColor: MewtyColor? { chrome.detailsDivider }
     public var panelBackground: MewtyColor { chrome.panelBackground }
@@ -670,13 +458,6 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
     public var tabIndicatorSize: CGFloat { tabs.indicatorSize }
     public var tabActiveWeight: Int { tabs.activeWeight }
 
-    public var usesAnyTranslucency: Bool {
-        windowMaterial.isTranslucent
-            || sidebarMaterial.isTranslucent
-            || detailsMaterial.isTranslucent
-            || terminalBackgroundIsTransparent
-    }
-
     /// Five compact preview swatch colors summarizing the theme palette.
     public var swatchColors: [MewtyColor] {
         let red = terminalPalette.count > 1 ? terminalPalette[1] : danger
@@ -699,8 +480,7 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
             terminal: terminal,
             chrome: chrome,
             semantic: semantic,
-            tabs: tabs,
-            container: container
+            tabs: tabs
         )
     }
 
@@ -732,10 +512,7 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
     }
 
     /// Unified subagent status dot color shared across the left rail, details inspector,
-    /// and command palette:
-    /// - error or `.waitingInput`: red (`danger`)
-    /// - `.running`: yellow (`warning`)
-    /// - finished or `.idle`: green (`success`)
+    /// and command palette.
     public func subagentDotColor(
         isFinished: Bool,
         isError: Bool,

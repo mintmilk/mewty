@@ -100,78 +100,13 @@ private final class SettingsInsetDividerView: NSView, PaletteUpdatable {
 enum SettingsStatusPillTone: Equatable, Sendable {
     case positive
     case warning
-    case danger
     case neutral
 
     func color(in palette: SurfacePalette) -> MewtyColor {
         switch self {
         case .positive: palette.success
         case .warning: palette.warning
-        case .danger: palette.danger
         case .neutral: palette.tertiaryText
-        }
-    }
-}
-
-@MainActor
-private final class SettingsNoticeBannerView: NSView, PaletteUpdatable {
-    private let tone: SettingsStatusPillTone
-    private let dotView = StatusDotView(diameter: 7)
-    private let titleLabel: NSTextField
-    private let messageLabel: NSTextField
-
-    init(title: String, message: String, tone: SettingsStatusPillTone, palette: SurfacePalette) {
-        self.tone = tone
-        self.titleLabel = NSTextField(labelWithString: title)
-        self.messageLabel = NSTextField(wrappingLabelWithString: message)
-        super.init(frame: .zero)
-
-        wantsLayer = true
-        layer?.cornerRadius = UIRadius.lg
-        layer?.borderWidth = 0.75
-        translatesAutoresizingMaskIntoConstraints = false
-
-        titleLabel.font = UITypography.controlLabel(weight: .semibold)
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        messageLabel.font = UITypography.rowSubtitle
-        messageLabel.maximumNumberOfLines = 2
-        messageLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        addSubview(dotView)
-        addSubview(titleLabel)
-        addSubview(messageLabel)
-
-        NSLayoutConstraint.activate([
-            dotView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: UISpacing.lg),
-            dotView.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
-
-            titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: UISpacing.md),
-            titleLabel.leadingAnchor.constraint(equalTo: dotView.trailingAnchor, constant: UISpacing.sm),
-            titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -UISpacing.lg),
-
-            messageLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
-            messageLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-            messageLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -UISpacing.lg),
-            messageLabel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -UISpacing.md),
-        ])
-
-        applyPalette(palette)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    func applyPalette(_ palette: SurfacePalette) {
-        let tint = tone.color(in: palette)
-        dotView.configure(color: tint.nsColor, glowOpacity: 0.45, glowRadius: 2.5)
-        CATransaction.withoutActions {
-            layer?.backgroundColor = tint.withAlpha(palette.isDark ? 0.12 : 0.09).cgColor
-            layer?.borderColor = tint.withAlpha(0.28).cgColor
-            titleLabel.textColor = tint.nsColor
-            messageLabel.textColor = palette.secondaryText.nsColor
         }
     }
 }
@@ -263,10 +198,6 @@ final class SettingsFormBuilder {
         expandableRows.removeAll()
     }
 
-    func registerPaletteUpdatable(_ item: any PaletteUpdatable) {
-        paletteUpdatables.append(item)
-    }
-
     func registerExpandableRow(_ row: SettingsExpandableRowView) {
         paletteUpdatables.append(row)
         expandableRows.append(row)
@@ -327,31 +258,6 @@ final class SettingsFormBuilder {
         let card = SettingsCardView(palette: palette)
         paletteUpdatables.append(card)
         return card
-    }
-
-    func makeNoticeBanner(
-        title: String,
-        message: String,
-        tone: SettingsStatusPillTone = .warning
-    ) -> NSView {
-        let banner = SettingsNoticeBannerView(
-            title: title,
-            message: message,
-            tone: tone,
-            palette: palette
-        )
-        paletteUpdatables.append(banner)
-        return banner
-    }
-
-    func makeStatusPill(text: String, tone: SettingsStatusPillTone) -> SettingsStatusPillView {
-        let pill = SettingsStatusPillView(text: text, tone: tone, palette: palette)
-        paletteUpdatables.append(pill)
-        return pill
-    }
-
-    func makeStatusPill(text: String, active: Bool) -> SettingsStatusPillView {
-        makeStatusPill(text: text, tone: active ? .positive : .neutral)
     }
 
     func makeEmptyStateRow(message: String) -> NSView {
@@ -543,6 +449,7 @@ final class SettingsFormBuilder {
             palette: palette,
             onChange: onChange
         )
+        slider.setAccessibilityLabel(title)
         return makeControlRow(title: title, subtitle: subtitle, helpTooltip: helpTooltip, control: slider)
     }
 

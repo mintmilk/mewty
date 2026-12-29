@@ -15,7 +15,7 @@ public final class PromptHistoryController {
 
     private struct ActiveSearchJump {
         let generation: UInt64
-        var currentNeedle: String
+        let currentNeedle: String
         var remainingNeedles: [String]
         let navigateAction: String
         let navigationSteps: Int
@@ -25,14 +25,18 @@ public final class PromptHistoryController {
     }
 
     private static let maxPromptHistoryCount = 200
+    private static let maxEvictedIDs = 500
     private static let maxLiveSubmissionHints = 8
-    private static let crossSourceMergeWindowSeconds: TimeInterval = 20.0
+    private static let anchorHintMatchWindowSeconds: TimeInterval = 20.0
 
     public private(set) var entries: [PromptHistoryEntry] = []
 
+    private var evictedPromptIDs: Set<String> = []
+    private var primaryNeedleCacheByID: [String: String] = [:]
     private var pendingSubmittedPromptText: String?
     private var liveSubmissionHints: [LiveSubmissionHint] = []
     private var activeSearchJump: ActiveSearchJump?
+    private var lastStartedSearchNeedle: String?
     private var isGhosttySearchActive = false
     private var searchGeneration: UInt64 = 0
     private nonisolated(unsafe) var clearSearchHighlightTask: Task<Void, Never>?
@@ -45,19 +49,13 @@ public final class PromptHistoryController {
 
     // MARK: - Live Screen Submission Hints (Internal Only — Never Pollutes `entries`)
 
-    /// Extracts the active user input line from the tail of the visible screen immediately
-    /// before Enter is dispatched, delegating to `TerminalScreenTextHelper`.
-    public static func extractInputPrompt(fromScreenTail screenTail: String, agentKind: AgentKind) -> String? {
-        TerminalScreenTextHelper.extractSubmittedPromptLine(
-            fromScreenTail: screenTail,
-            isShellPrompt: agentKind == .shell
-        )
+    public static func extractInputPrompt(fromScreenTail screenTail: String, agentKind _: AgentKind) -> String? {
+        TerminalScreenTextHelper.extractSubmittedPromptLine(fromScreenTail: screenTail)
     }
 
     /// Records the visible agent input line right before Return solely as an internal
-    /// `pendingSubmittedPromptText` (for exit-command & zero-hook turn detection) plus an
+    /// `pendingSubmittedPromptText` (for exit-command & screen turn detection) plus an
     /// optional row anchor hint that attaches once the authoritative transcript prompt arrives.
-    /// Does NOT insert unconfirmed `.terminalInput` text into `entries`.
     @discardableResult
     public func recordPendingSubmission(
         fromScreenTail screenTail: String?,
@@ -96,25 +94,29 @@ public final class PromptHistoryController {
         pendingSubmittedPromptText = nil
     }
 
-    /// Clears all recorded prompt entries and pending search state (used when switching to a
-    /// different Agent session or starting a fresh Agent run in the same tab).
+    /// Clears all recorded prompt entries and pending search state, ending any active Ghostty
+    /// search highlight when `terminalView` is supplied.
     @discardableResult
-    public func reset() -> Bool {
+    public func reset(
+        in terminalView: MewtyTerminalView? = nil,
+        surface: TerminalSurface? = nil
+    ) -> Bool {
         let hadEntries = !entries.isEmpty
         entries.removeAll()
+        evictedPromptIDs.removeAll()
+        primaryNeedleCacheByID.removeAll()
         liveSubmissionHints.removeAll()
         pendingSubmittedPromptText = nil
-        cancelSearchHighlight()
+        if let terminalView {
+            resetActiveSearch(in: terminalView, surface: surface)
+        } else {
+            cancelSearchHighlight()
+        }
         return hadEntries
     }
 
     // MARK: - Prompt Deduplication & Merging
 
-    /// Merges incoming prompt entries while:
-    /// 1. Deduplicating against FULL history by exact `id` (safe for bulk transcript backfills).
-    /// 2. Allowing cross-source upgrades within 20s across recent entries:
-    ///    - `.terminalInput` -> `.transcript` (exact or truncated-prefix match)
-    /// 3. Attaching any matching live submission `anchorRow` hint onto authoritative entries.
     @discardableResult
     public func merge(_ incoming: [PromptHistoryEntry]) -> Bool {
         guard !incoming.isEmpty else { return false }
@@ -128,13 +130,13 @@ public final class PromptHistoryController {
         for rawEntry in incoming {
             let trimmed = rawEntry.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
+            guard !evictedPromptIDs.contains(rawEntry.id) else { continue }
 
             var entry = rawEntry
-            if entry.anchorRow == nil, entry.source != .terminalInput {
+            if entry.anchorRow == nil {
                 entry.anchorRow = consumeMatchingAnchorHint(for: entry)
             }
 
-            // 1. Exact ID match across full history: upgrade metadata if richer while preserving anchorRow.
             if let idx = indexByID[entry.id] {
                 var existing = entries[idx]
                 if existing.anchorRow == nil, let anchor = entry.anchorRow {
@@ -147,42 +149,7 @@ public final class PromptHistoryController {
                     existing.preview = entry.preview
                     existing.source = entry.source
                     entries[idx] = existing
-                    changed = true
-                }
-                continue
-            }
-
-            // 2. Cross-source deduplication (recent tail window):
-            //    - `.terminalInput` -> `.transcript` (exact or truncated-prefix match within 20s)
-            //    Never merges two `.terminalInput` or two `.transcript` entries.
-            let recentRangeStart = max(0, entries.count - 6)
-            if entry.source == .transcript,
-               let matchIdx = entries[recentRangeStart...].firstIndex(where: { existing in
-                   guard existing.source == .terminalInput else { return false }
-                   let delta = abs(existing.timestamp.timeIntervalSince(entry.timestamp))
-                   guard delta < Self.crossSourceMergeWindowSeconds else { return false }
-                   return existing.preview == entry.preview
-                       || entry.preview.hasPrefix(existing.preview)
-                       || entry.text.hasPrefix(existing.text)
-               })
-            {
-                let existing = entries[matchIdx]
-                let mergedAnchor = existing.anchorRow ?? entry.anchorRow
-                let useIncomingText = entry.text.count >= existing.text.count
-
-                let upgraded = PromptHistoryEntry(
-                    id: entry.id,
-                    text: useIncomingText ? entry.text : existing.text,
-                    preview: useIncomingText ? entry.preview : existing.preview,
-                    timestamp: entry.timestamp,
-                    source: .transcript,
-                    anchorRow: mergedAnchor,
-                    agentKind: entry.agentKind != .shell ? entry.agentKind : existing.agentKind
-                )
-                if entries[matchIdx] != upgraded {
-                    indexByID.removeValue(forKey: existing.id)
-                    entries[matchIdx] = upgraded
-                    indexByID[upgraded.id] = matchIdx
+                    primaryNeedleCacheByID.removeValue(forKey: existing.id)
                     changed = true
                 }
                 continue
@@ -196,6 +163,13 @@ public final class PromptHistoryController {
 
         if entries.count > Self.maxPromptHistoryCount {
             let overflow = entries.count - Self.maxPromptHistoryCount
+            for evicted in entries.prefix(overflow) {
+                evictedPromptIDs.insert(evicted.id)
+                primaryNeedleCacheByID.removeValue(forKey: evicted.id)
+            }
+            if evictedPromptIDs.count > Self.maxEvictedIDs {
+                evictedPromptIDs.removeAll(keepingCapacity: true)
+            }
             entries.removeFirst(overflow)
         }
         return changed
@@ -221,10 +195,8 @@ public final class PromptHistoryController {
             return scrollToAnchorRow(entry.anchorRow, in: terminalView, surface: surface)
         }
 
-        // Compute occurrence rank among identical prompts so repeated short prompts (e.g. "继续")
-        // step toward the specific occurrence rather than always landing on the newest match.
-        let matchingIndices = entries.indices.filter {
-            entries[$0].searchNeedle.caseInsensitiveCompare(primaryNeedle) == .orderedSame
+        let matchingIndices = entries.indices.filter { idx in
+            cachedPrimaryNeedle(for: entries[idx]).caseInsensitiveCompare(primaryNeedle) == .orderedSame
         }
         let stepFromNewest: Int
         if let posInMatches = matchingIndices.firstIndex(of: targetIndex) {
@@ -233,9 +205,10 @@ public final class PromptHistoryController {
             stepFromNewest = 1
         }
 
-        // Ghostty's `navigate_search:next` starts from the bottom-most (newest) match and walks
-        // upward into scrollback (`previous` walks downward from top). Walking from the newest
-        // match by `stepFromNewest` lands accurately on both single and repeated prompts.
+        // Ghostty's `navigate_search:previous` starts from the top (oldest) match — ensuring a
+        // unique user prompt jumps to the original prompt above any later assistant quotes.
+        // For repeated identical prompts (`matchingIndices.count > 1`), walk upward from the
+        // bottom-most (newest) match via `navigate_search:next` by `stepFromNewest`.
         let navigateAction = (matchingIndices.count > 1) ? "navigate_search:next" : "navigate_search:previous"
         let navigationSteps = (matchingIndices.count > 1) ? stepFromNewest : 1
 
@@ -250,19 +223,14 @@ public final class PromptHistoryController {
         )
     }
 
-    /// Builds ordered display-column-capped fallback search needles for a clicked `SubagentNode`
-    /// in priority order: `task` -> non-generic `name` -> `activity` -> `id`, handling 2-cell
-    /// CJK/Emoji widths cleanly so wrapped TUI lines still match reliably in Ghostty scrollback.
     public static func searchNeedles(for node: SubagentNode) -> [String] {
         var fragments: [String] = []
         if let task = node.task?.trimmingCharacters(in: .whitespacesAndNewlines), !task.isEmpty {
             fragments.append(task)
         }
-        if let name = Optional(node.name.trimmingCharacters(in: .whitespacesAndNewlines)),
-           !name.isEmpty,
-           name.caseInsensitiveCompare("Subagent") != .orderedSame
-        {
-            fragments.append(name)
+        let trimmedName = node.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedName.isEmpty, trimmedName.caseInsensitiveCompare("Subagent") != .orderedSame {
+            fragments.append(trimmedName)
         }
         if let activity = node.activity?.trimmingCharacters(in: .whitespacesAndNewlines), !activity.isEmpty {
             fragments.append(activity)
@@ -283,15 +251,10 @@ public final class PromptHistoryController {
         return needles
     }
 
-    /// Selects the highest-signal search query for a clicked `SubagentNode` in priority order:
-    /// display-column-capped `task` -> non-generic `name` -> `activity` -> `id`.
     public static func searchQuery(for node: SubagentNode) -> String? {
         searchNeedles(for: node).first
     }
 
-    /// L1 subagent click jump: focuses the tab's terminal and searches scrollback for the most
-    /// recent mention of `node` using display-column-aware fallback needles, highlighting briefly
-    /// before clearing search chrome.
     @discardableResult
     public func jumpToSubagent(
         _ node: SubagentNode,
@@ -316,6 +279,12 @@ public final class PromptHistoryController {
         )
     }
 
+    /// Records the needle Ghostty most recently confirmed via `GHOSTTY_ACTION_START_SEARCH`,
+    /// preventing stale async `search_total` callbacks from earlier jumps from misattributing.
+    public func handleSearchStarted(needle: String?) {
+        lastStartedSearchNeedle = needle
+    }
+
     public func handleSearchTotalUpdated(
         _ total: Int?,
         in terminalView: MewtyTerminalView,
@@ -323,6 +292,9 @@ public final class PromptHistoryController {
         highlightSeconds: Double
     ) {
         guard var jump = activeSearchJump, jump.generation == searchGeneration else { return }
+        if let observedNeedle = lastStartedSearchNeedle, observedNeedle != jump.currentNeedle {
+            return
+        }
         guard !jump.didNavigate else { return }
         guard let total else { return }
 
@@ -348,14 +320,13 @@ public final class PromptHistoryController {
                 else { return }
                 self.clearSearchHighlightTask = nil
                 self.activeSearchJump = nil
+                self.lastStartedSearchNeedle = nil
                 self.isGhosttySearchActive = false
                 _ = self.performBindingAction("end_search", in: terminalView, surface: surface)
             }
             return
         }
 
-        // `total == 0`: try the next shorter candidate needle (handles narrow/boxed TUI wraps)
-        // before falling back to any recorded `anchorRow`.
         if !jump.remainingNeedles.isEmpty {
             let nextNeedle = jump.remainingNeedles.removeFirst()
             let fallbackRow = jump.fallbackAnchorRow
@@ -377,17 +348,22 @@ public final class PromptHistoryController {
             return
         }
 
-        // All candidate needles missed: close Ghostty search cleanly and fall back to anchorRow.
         let fallbackRow = jump.fallbackAnchorRow
         activeSearchJump = nil
+        lastStartedSearchNeedle = nil
         isGhosttySearchActive = false
         _ = performBindingAction("end_search", in: terminalView, surface: surface)
         _ = scrollToAnchorRow(fallbackRow, in: terminalView, surface: surface)
     }
 
     public func handleSearchEnded() {
+        // Ignore a delayed `end_search` belonging to an earlier search if a new search is pending.
+        guard activeSearchJump == nil || lastStartedSearchNeedle == nil else {
+            return
+        }
         isGhosttySearchActive = false
         activeSearchJump = nil
+        lastStartedSearchNeedle = nil
     }
 
     public func cancelTasks() {
@@ -395,6 +371,15 @@ public final class PromptHistoryController {
     }
 
     // MARK: - Private Helpers
+
+    private func cachedPrimaryNeedle(for entry: PromptHistoryEntry) -> String {
+        if let cached = primaryNeedleCacheByID[entry.id] {
+            return cached
+        }
+        let needle = entry.searchNeedle
+        primaryNeedleCacheByID[entry.id] = needle
+        return needle
+    }
 
     @discardableResult
     private func startScrollbackSearch(
@@ -419,11 +404,13 @@ public final class PromptHistoryController {
             fallbackAnchorRow: fallbackAnchorRow,
             highlightSeconds: max(0.5, highlightSeconds)
         )
+        // Mark search active BEFORE invoking `performBindingAction` so synchronous callbacks
+        // that close search on miss cannot be clobbered afterward.
+        isGhosttySearchActive = true
 
         let ok = performBindingAction("search:\(first)", in: terminalView, surface: surface)
-        if ok {
-            isGhosttySearchActive = true
-        } else {
+        if !ok {
+            isGhosttySearchActive = false
             activeSearchJump = nil
             return scrollToAnchorRow(fallbackAnchorRow, in: terminalView, surface: surface)
         }
@@ -437,6 +424,7 @@ public final class PromptHistoryController {
         cancelSearchHighlight()
         if isGhosttySearchActive {
             isGhosttySearchActive = false
+            lastStartedSearchNeedle = nil
             _ = performBindingAction("end_search", in: terminalView, surface: surface)
         }
     }
@@ -475,10 +463,11 @@ public final class PromptHistoryController {
     private func consumeMatchingAnchorHint(for entry: PromptHistoryEntry) -> UInt? {
         guard !liveSubmissionHints.isEmpty else { return nil }
         let now = Date()
-        liveSubmissionHints.removeAll { abs(now.timeIntervalSince($0.timestamp)) > Self.crossSourceMergeWindowSeconds }
+        liveSubmissionHints.removeAll { abs(now.timeIntervalSince($0.timestamp)) > Self.anchorHintMatchWindowSeconds }
 
-        guard let idx = liveSubmissionHints.lastIndex(where: { hint in
-            abs(entry.timestamp.timeIntervalSince(hint.timestamp)) <= Self.crossSourceMergeWindowSeconds
+        // FIFO (`firstIndex`) preserves chronological anchor matching for repeated identical prompts.
+        guard let idx = liveSubmissionHints.firstIndex(where: { hint in
+            abs(entry.timestamp.timeIntervalSince(hint.timestamp)) <= Self.anchorHintMatchWindowSeconds
                 && (entry.preview == hint.preview
                     || entry.preview.hasPrefix(hint.preview)
                     || entry.text.hasPrefix(hint.text))

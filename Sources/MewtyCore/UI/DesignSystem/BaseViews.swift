@@ -633,110 +633,6 @@ open class WindowDragHeaderView: NSView {
     }
 }
 
-// MARK: - Unified Translucent Panel Backdrop
-
-/// Combines behind-window `NSVisualEffectView` vibrancy with a theme-tinted overlay
-/// using `MewtySettingsValues.opacityRange` consistently across sidebars and inspectors.
-@MainActor
-public final class TranslucentPanelBackdropView: NSView {
-    public enum PanelRole: Sendable {
-        case sidebar
-        case details
-    }
-
-    private let visualEffectView = NSVisualEffectView()
-    private let tintOverlay = NSView()
-
-    public override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        wantsLayer = true
-        translatesAutoresizingMaskIntoConstraints = false
-
-        visualEffectView.blendingMode = .behindWindow
-        visualEffectView.state = .followsWindowActiveState
-        visualEffectView.isHidden = true
-        visualEffectView.translatesAutoresizingMaskIntoConstraints = false
-
-        tintOverlay.wantsLayer = true
-        tintOverlay.translatesAutoresizingMaskIntoConstraints = false
-
-        addSubview(visualEffectView)
-        addSubview(tintOverlay)
-
-        NSLayoutConstraint.activate([
-            visualEffectView.topAnchor.constraint(equalTo: topAnchor),
-            visualEffectView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            visualEffectView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            visualEffectView.bottomAnchor.constraint(equalTo: bottomAnchor),
-
-            tintOverlay.topAnchor.constraint(equalTo: topAnchor),
-            tintOverlay.leadingAnchor.constraint(equalTo: leadingAnchor),
-            tintOverlay.trailingAnchor.constraint(equalTo: trailingAnchor),
-            tintOverlay.bottomAnchor.constraint(equalTo: bottomAnchor),
-        ])
-    }
-
-    @available(*, unavailable)
-    public required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    public override func hitTest(_: NSPoint) -> NSView? {
-        nil
-    }
-
-    public func apply(theme: MewtyTheme, role: PanelRole, opacityPercent: Int = 100) {
-        switch role {
-        case .sidebar:
-            apply(
-                material: theme.sidebarMaterial,
-                background: theme.sidebarBackground,
-                windowUsesTranslucency: theme.windowMaterial.isTranslucent,
-                opacityPercent: opacityPercent
-            )
-        case .details:
-            apply(
-                material: theme.detailsMaterial,
-                background: theme.detailsBackground,
-                windowUsesTranslucency: theme.windowMaterial.isTranslucent,
-                opacityPercent: opacityPercent
-            )
-        }
-    }
-
-    public func apply(
-        material: MewtyMaterial,
-        background: MewtyColor,
-        windowUsesTranslucency: Bool,
-        opacityPercent: Int = 100
-    ) {
-        let range = MewtySettingsValues.opacityRange
-        let clampedOpacity = min(max(opacityPercent, range.lowerBound), range.upperBound)
-        let effectiveOpacity = Double(clampedOpacity) / 100.0
-        let customOpacityActive = clampedOpacity < range.upperBound && !windowUsesTranslucency
-
-        CATransaction.withoutActions {
-            layer?.backgroundColor = NSColor.clear.cgColor
-            if let sidebarMaterial = material.sidebarVisualEffectMaterial,
-               !windowUsesTranslucency,
-               !customOpacityActive
-            {
-                visualEffectView.material = sidebarMaterial
-                visualEffectView.isHidden = false
-                tintOverlay.layer?.backgroundColor = background.cgColor
-            } else {
-                visualEffectView.isHidden = true
-                if customOpacityActive && background.alpha > 0.05 {
-                    let scaledAlpha = min(background.alpha, max(0.76, effectiveOpacity))
-                    tintOverlay.layer?.backgroundColor = background.withAlpha(scaledAlpha).cgColor
-                } else {
-                    tintOverlay.layer?.backgroundColor = background.cgColor
-                }
-            }
-        }
-    }
-}
-
 // MARK: - Unified Status Dot Indicator
 
 /// Shared 3-state status dot supporting `.glowDot`, `.minimalDot`, and `.accentBar`
@@ -1164,13 +1060,15 @@ public final class CapsuleSearchField: NSView, NSTextFieldDelegate, PaletteUpdat
     }
 
     public func focus() {
-        window?.makeFirstResponder(textField)
-        setFocusedState(true)
+        if window?.makeFirstResponder(textField) == true {
+            setFocusedState(true)
+        }
     }
 
     public override func mouseDown(with event: NSEvent) {
-        window?.makeFirstResponder(textField)
-        setFocusedState(true)
+        if window?.makeFirstResponder(textField) == true {
+            setFocusedState(true)
+        }
         super.mouseDown(with: event)
     }
 

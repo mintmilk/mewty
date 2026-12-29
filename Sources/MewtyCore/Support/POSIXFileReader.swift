@@ -1,8 +1,8 @@
 import Darwin
 import Foundation
 
-/// Bounded, zero-full-load POSIX file reading utilities shared across log adapters and
-/// completion history scanners to stay strictly within Mewty's `< 60MB` memory ceiling.
+/// Bounded, zero-full-load POSIX file reading utilities shared across log adapters,
+/// transcript readers, and Git metadata readers to stay strictly within Mewty's memory ceiling.
 internal enum POSIXFileReader {
     /// Reads up to `maxBytes` from the end of a regular file without loading the entire file
     /// into memory. When `dropLeadingPartialLine` is `true` and reading starts mid-file, skips
@@ -76,6 +76,26 @@ internal enum POSIXFileReader {
             return nil
         }
         return (data, mtime, false)
+    }
+
+    /// Reads up to `maxBytes` from offset 0 of a regular file without loading the full file into memory.
+    static func readPrefix(
+        atPath path: String,
+        maxBytes: Int
+    ) -> Data? {
+        guard maxBytes > 0 else { return nil }
+        let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size > 0
+        else { return nil }
+
+        let readLength = Int(min(UInt64(st.st_size), UInt64(maxBytes)))
+        return readExact(fd: fd, byteCount: readLength)
     }
 
     /// Streams from offset 0 in small chunks up to the first `0x0A` newline (or `maxBytes`),

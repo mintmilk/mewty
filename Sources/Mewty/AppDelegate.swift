@@ -15,6 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var fallbackSettingsWindowController: SettingsWindowController?
 
     func applicationDidFinishLaunching(_: Notification) {
+        TerminalLaunchConfiguration.scrubInheritedForeignTerminalEnvironment()
         NSApp.setActivationPolicy(.regular)
         let builtMenu = MainMenu.make(settings: settings)
         menuDelegate = builtMenu.delegate
@@ -59,8 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let tabStore = TabStore(
-            settings: settings,
-            themeManager: themeManager
+            settings: settings
         )
         tabStore.launchProfiles(profiles)
 

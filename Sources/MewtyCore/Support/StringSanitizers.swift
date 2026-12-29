@@ -7,8 +7,17 @@ public enum StringSanitizers {
         charactersIn: "─━═┄┈┌┐└┘├┤┬┴┼╭╮╰╯│┃▏▕▎▍▌▋▊▉█ \t"
     )
 
-    /// Strips ANSI CSI/OSC escape sequences and stray C0/C1 control characters while preserving
-    /// newlines and tabs so terminal-scraped text never renders garbled glyphs.
+    /// Collapses arbitrary whitespace and control sequences into a clean single-line name,
+    /// returning `nil` if empty (shared by tab titles and UI labels).
+    public static func sanitizedSingleLineName(_ raw: String?, maxLength: Int = 120) -> String? {
+        guard let raw else { return nil }
+        let collapsed = collapseWhitespace(raw, maxLength: maxLength)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return collapsed.isEmpty ? nil : collapsed
+    }
+
+    /// Strips ANSI CSI/OSC/DCS/APC/charset escape sequences and stray C0/C1 control characters
+    /// while preserving newlines and tabs so terminal-scraped text never renders garbled glyphs.
     public static func stripTerminalControlSequences(_ raw: String) -> String {
         guard raw.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F || ($0.value >= 0x80 && $0.value <= 0x9F) }) else {
             return raw
@@ -20,6 +29,15 @@ public enum StringSanitizers {
         var i = 0
         while i < scalars.count {
             let v = scalars[i].value
+            if v == 0x9B { // 8-bit C1 CSI
+                i += 1
+                while i < scalars.count {
+                    let c = scalars[i].value
+                    i += 1
+                    if c >= 0x40 && c <= 0x7E { break }
+                }
+                continue
+            }
             if v == 0x1B { // ESC
                 if i + 1 < scalars.count {
                     let next = scalars[i + 1].value
@@ -31,11 +49,16 @@ public enum StringSanitizers {
                             if c >= 0x40 && c <= 0x7E { break }
                         }
                         continue
-                    } else if next == 0x5D { // OSC: ESC ] ... BEL or ESC \
+                    } else if next == 0x5D || next == 0x50 || next == 0x5F || next == 0x58 || next == 0x5E {
+                        // OSC (]), DCS (P), APC (_), SOS (X), PM (^) ... terminated by BEL or ST (ESC \)
                         i += 2
                         while i < scalars.count {
                             let c = scalars[i].value
-                            if c == 0x07 {
+                            if c == 0x07 && next == 0x5D {
+                                i += 1
+                                break
+                            }
+                            if c == 0x9C { // 8-bit ST
                                 i += 1
                                 break
                             }
@@ -43,6 +66,16 @@ public enum StringSanitizers {
                                 i += 2
                                 break
                             }
+                            i += 1
+                        }
+                        continue
+                    } else if next >= 0x20 && next <= 0x2F {
+                        // nF escape sequence (e.g. charset designation `ESC ( B`): intermediates 0x20..0x2F + final 0x30..0x7E
+                        i += 2
+                        while i < scalars.count && scalars[i].value >= 0x20 && scalars[i].value <= 0x2F {
+                            i += 1
+                        }
+                        if i < scalars.count {
                             i += 1
                         }
                         continue
@@ -142,14 +175,16 @@ public enum StringSanitizers {
 
     /// Matches a lowercased word or multi-word phrase inside `lowercasedText` with strict
     /// word-boundary enforcement for ASCII edges (preventing e.g. `"unblocked"` from matching
-    /// `"blocked"` or `"unfinished"` from matching `"finished"`).
+    /// `"blocked"` or `"api"` from matching `"pi"`).
     ///
     /// When `rejectNegated` is `true`, ignores occurrences immediately preceded by a negation
-    /// cue (e.g. `"no clarification needed"`, `"not yet completed"`, `"without approval"`, `"无需确认"`).
+    /// cue. Set `treatWithoutAsNegation = false` for approval/confirmation phrases where
+    /// `"cannot proceed without approval"` expresses a blocking requirement rather than absence.
     public static func containsPhrase(
         _ phrase: String,
         inLowercased lowercasedText: String,
-        rejectNegated: Bool = false
+        rejectNegated: Bool = false,
+        treatWithoutAsNegation: Bool = true
     ) -> Bool {
         guard !phrase.isEmpty else { return false }
 
@@ -174,7 +209,12 @@ public enum StringSanitizers {
                 }
             }
 
-            if rejectNegated && isPrecededByNegation(in: lowercasedText, before: range.lowerBound, isASCIIPhrase: isASCIIPhrase) {
+            if rejectNegated && isPrecededByNegation(
+                in: lowercasedText,
+                before: range.lowerBound,
+                isASCIIPhrase: isASCIIPhrase,
+                treatWithoutAsNegation: treatWithoutAsNegation
+            ) {
                 continue
             }
 
@@ -191,23 +231,27 @@ public enum StringSanitizers {
     private static func isPrecededByNegation(
         in text: String,
         before startIndex: String.Index,
-        isASCIIPhrase: Bool
+        isASCIIPhrase: Bool,
+        treatWithoutAsNegation: Bool
     ) -> Bool {
-        let prefix = text[..<startIndex]
-        if isASCIIPhrase {
-            // Require at least one whitespace character separating the negation word from the phrase.
-            var end = startIndex
-            while end > text.startIndex {
-                let prevIdx = text.index(before: end)
-                if text[prevIdx].isWhitespace {
-                    end = prevIdx
-                } else {
-                    break
-                }
+        var end = startIndex
+        while end > text.startIndex {
+            let prevIdx = text.index(before: end)
+            if text[prevIdx].isWhitespace {
+                end = prevIdx
+            } else {
+                break
             }
+        }
+        let trimmed = text[..<end]
+
+        if isASCIIPhrase {
             guard end < startIndex else { return false }
-            let trimmed = text[..<end]
-            for neg in asciiNegationWords where trimmed.hasSuffix(neg) {
+            for neg in asciiNegationWords {
+                if !treatWithoutAsNegation && neg == "without" {
+                    continue
+                }
+                guard trimmed.hasSuffix(neg) else { continue }
                 let negStart = text.index(end, offsetBy: -neg.count)
                 if negStart == text.startIndex {
                     return true
@@ -220,8 +264,6 @@ public enum StringSanitizers {
             return false
         }
 
-        let trimmedPrefix = prefix.reversed().drop(while: \.isWhitespace)
-        let cleanPrefix = String(trimmedPrefix.reversed())
-        return cjkNegationPrefixes.contains { cleanPrefix.hasSuffix($0) }
+        return cjkNegationPrefixes.contains { trimmed.hasSuffix($0) }
     }
 }

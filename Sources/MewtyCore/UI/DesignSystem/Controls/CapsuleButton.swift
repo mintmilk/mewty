@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import QuartzCore
 
-/// Tactile capsule action button (`Update Now`, `Install Hooks`, `Reset Defaults`)
+/// Tactile capsule action button (`Save Snapshot`, `Reload Now`, `Reset Defaults`)
 /// with `.secondary`, `.accent`, and `.destructive` styles, standard macOS `mouseUp`-inside-bounds
 /// click semantics, in-place `SurfacePalette` updates, and VoiceOver support.
 @MainActor

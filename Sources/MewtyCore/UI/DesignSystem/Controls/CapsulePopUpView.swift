@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import QuartzCore
 
-/// Full-capsule pop-up menu control (`Tab ↕`, `Escape Key ↕`) supporting in-place
+/// Full-capsule pop-up menu control supporting in-place
 /// `SurfacePalette` updates, hover/press feedback, and VoiceOver `.popUpButton` semantics.
 @MainActor
 public final class CapsulePopUpView: HoverTrackingView, PaletteUpdatable {

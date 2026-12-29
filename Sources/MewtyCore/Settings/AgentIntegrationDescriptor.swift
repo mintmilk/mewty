@@ -17,6 +17,7 @@ public struct AgentIntegrationSnapshot: Equatable, Sendable {
     public let cliName: String
     public let cliExecutablePath: String?
     public let configDirectoryPath: String
+    public let configDirectoryExists: Bool
     public let configEnvVarName: String?
     public let autoDiscoverEnabled: Bool
 
@@ -46,22 +47,12 @@ public struct AgentIntegrationSnapshot: Equatable, Sendable {
         case .cliMissing: "CLI Missing"
         }
     }
-
-    public var isHealthy: Bool {
-        integrationStatus == .ready
-    }
 }
 
 /// Canonical per-agent read-only metadata and readiness inspector (never mutates agent files).
 public enum AgentIntegrationDescriptor {
     public static func displayTitle(for kind: AgentKind) -> String {
-        switch kind {
-        case .claude: "Claude Code"
-        case .codex: "Codex"
-        case .pi: "Pi"
-        case .agy: "Agy"
-        case .shell: "Shell"
-        }
+        kind.displayTitle
     }
 
     public static func configEnvVarName(for kind: AgentKind) -> String? {
@@ -92,22 +83,22 @@ public enum AgentIntegrationDescriptor {
         case .claude:
             let custom = settings.claudeConfigDir.trimmingCharacters(in: .whitespacesAndNewlines)
             if !custom.isEmpty {
-                return PathUtils.normalize(PathUtils.expandTilde(custom))
+                return PathUtils.normalize(PathUtils.expandTilde(custom, homeDirectory: homeDirectory))
             }
             if let envDir = environment["CLAUDE_CONFIG_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
                !envDir.isEmpty
             {
-                return PathUtils.normalize(PathUtils.expandTilde(envDir))
+                return PathUtils.normalize(PathUtils.expandTilde(envDir, homeDirectory: homeDirectory))
             }
         case .codex:
             let custom = settings.codexHomeDir.trimmingCharacters(in: .whitespacesAndNewlines)
             if !custom.isEmpty {
-                return PathUtils.normalize(PathUtils.expandTilde(custom))
+                return PathUtils.normalize(PathUtils.expandTilde(custom, homeDirectory: homeDirectory))
             }
             if let envDir = environment["CODEX_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
                !envDir.isEmpty
             {
-                return PathUtils.normalize(PathUtils.expandTilde(envDir))
+                return PathUtils.normalize(PathUtils.expandTilde(envDir, homeDirectory: homeDirectory))
             }
         case .pi, .agy, .shell:
             break
@@ -123,9 +114,11 @@ public enum AgentIntegrationDescriptor {
         settings: MewtySettingsValues,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        checkDirectoryExists: Bool = true,
         cliLocator: (String) -> String? = { CLIBinaryLocator.locateCLI(named: $0) }
     ) -> [AgentIntegrationSnapshot] {
-        AgentKind.codingAgents.map { kind in
+        let fm = FileManager.default
+        return AgentKind.codingAgents.map { kind in
             let cliName = kind.cliName ?? kind.rawValue
             let configDir = resolvedConfigDirectory(
                 for: kind,
@@ -133,6 +126,13 @@ public enum AgentIntegrationDescriptor {
                 environment: environment,
                 homeDirectory: homeDirectory
             )
+            let dirExists: Bool
+            if checkDirectoryExists {
+                var isDir: ObjCBool = false
+                dirExists = fm.fileExists(atPath: configDir, isDirectory: &isDir) && isDir.boolValue
+            } else {
+                dirExists = true
+            }
 
             return AgentIntegrationSnapshot(
                 agentKind: kind,
@@ -140,6 +140,7 @@ public enum AgentIntegrationDescriptor {
                 cliName: cliName,
                 cliExecutablePath: cliLocator(cliName),
                 configDirectoryPath: configDir,
+                configDirectoryExists: dirExists,
                 configEnvVarName: configEnvVarName(for: kind),
                 autoDiscoverEnabled: settings.autoDiscoverTranscriptPrompts
             )

@@ -105,22 +105,10 @@ public struct CodexLogAdapter: AgentLogAdapter {
 
         let minModDate = context.minimumModificationDate
         let minCreationDate = context.minimumCreationDate
-        let dayDirs: [URL]
-        if context.isResuming || (minModDate == nil && minCreationDate == nil) {
-            dayDirs = Self.recentSessionDayDirectories(under: sessionsRoot, maxDirectories: 14)
-        } else {
-            let calendar = Calendar(identifier: .gregorian)
-            let now = Date()
-            dayDirs = (0 ... 2).compactMap { dayOffset -> URL? in
-                guard let day = calendar.date(byAdding: .day, value: -dayOffset, to: now) else { return nil }
-                let comps = calendar.dateComponents([.year, .month, .day], from: day)
-                guard let y = comps.year, let m = comps.month, let d = comps.day else { return nil }
-                return sessionsRoot.appendingPathComponent(
-                    String(format: "%04d/%02d/%02d", y, m, d),
-                    isDirectory: true
-                )
-            }
-        }
+        // Always scan actual newest `YYYY/MM/DD` directories on disk rather than computing
+        // local-calendar offsets (Codex writes UTC date directories which can cross midnight).
+        let maxDayDirs = (context.isResuming || (minModDate == nil && minCreationDate == nil)) ? 14 : 4
+        let dayDirs = Self.recentSessionDayDirectories(under: sessionsRoot, maxDirectories: maxDayDirs)
 
         var candidates: [(url: URL, date: Date)] = []
         for dayDir in dayDirs {
@@ -316,45 +304,25 @@ public struct CodexLogAdapter: AgentLogAdapter {
             options: [.skipsHiddenFiles]
         ) else { return nil }
 
-        return entries
-            .filter { url in
-                let name = url.lastPathComponent
-                return name.hasPrefix("state_") && name.hasSuffix(".sqlite")
-            }
-            .sorted { lhs, rhs in
-                let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                return lDate > rDate
-            }
-            .first
+        let dated: [(url: URL, date: Date)] = entries.compactMap { url in
+            let name = url.lastPathComponent
+            guard name.hasPrefix("state_") && name.hasSuffix(".sqlite") else { return nil }
+            let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return (url, date)
+        }
+        return dated.max(by: { $0.date < $1.date })?.url
     }
 
     private static func readTitleFromStateSQLite(at dbURL: URL, threadID: String) -> String? {
-        guard FileManager.default.fileExists(atPath: dbURL.path) else { return nil }
-        var db: OpaquePointer?
-        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
-        guard sqlite3_open_v2(dbURL.path, &db, flags, nil) == SQLITE_OK, let db else {
-            if let db { sqlite3_close(db) }
-            return nil
+        SQLiteReadOnly.withDatabase(atPath: dbURL.path) { db in
+            SQLiteReadOnly.withStatement(db: db, sql: "SELECT title FROM threads WHERE id = ? LIMIT 1") { stmt in
+                guard SQLiteReadOnly.bindText(stmt, index: 1, value: threadID),
+                      sqlite3_step(stmt) == SQLITE_ROW,
+                      let title = SQLiteReadOnly.columnString(stmt, index: 0)
+                else { return nil }
+                return AdapterJSON.compactSummary(title, maxLength: 120)
+            }
         }
-        defer { sqlite3_close(db) }
-        sqlite3_busy_timeout(db, 50)
-
-        let query = "SELECT title FROM threads WHERE id = ? LIMIT 1"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-            return nil
-        }
-        defer { sqlite3_finalize(stmt) }
-
-        let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-        guard sqlite3_bind_text(stmt, 1, threadID, -1, sqliteTransient) == SQLITE_OK else {
-            return nil
-        }
-        guard sqlite3_step(stmt) == SQLITE_ROW,
-              let titlePtr = sqlite3_column_text(stmt, 0)
-        else { return nil }
-        return AdapterJSON.compactSummary(String(cString: titlePtr), maxLength: 120)
     }
 
     /// Streams the first JSONL line up to `0x0A` (capped at 256KB) before UTF-8 decoding so
@@ -433,7 +401,7 @@ private final class CodexSessionParser: AgentSessionParser, @unchecked Sendable 
     let mainTranscriptPath: String
 
     private var trackedCalls: [String: TrackedCall] = [:]
-    private var lastEmittedUserPrompt: (preview: String, timestamp: Date)?
+    private var lastEmittedUserPrompt: (preview: String, timestamp: Date, sourceType: String)?
     private var sequence: Int = 0
 
     init(mainTranscriptPath: String) {
@@ -455,22 +423,24 @@ private final class CodexSessionParser: AgentSessionParser, @unchecked Sendable 
 
         // Single-pass user prompt extraction on the already-parsed JSON dict.
         // Codex rollouts frequently emit both `response_item` (role=user) and `event_msg`
-        // (user_message) back-to-back for the exact same user turn; deduplicate pairs within 2s.
+        // (user_message) back-to-back for the exact same user turn; deduplicate cross-type pairs
+        // within 2s while preserving intentional repeated prompts of the same record type.
         if extractPrompts,
            let prompt = PromptTranscriptReader.extractPrompt(fromObject: obj, agentKind: .codex)
         {
-            let isBackToBackDuplicate: Bool
+            let isBackToBackCrossTypeDuplicate: Bool
             if let last = lastEmittedUserPrompt,
+               last.sourceType != type,
                last.preview == prompt.preview,
                abs(prompt.timestamp.timeIntervalSince(last.timestamp)) <= 2.0
             {
-                isBackToBackDuplicate = true
+                isBackToBackCrossTypeDuplicate = true
             } else {
-                isBackToBackDuplicate = false
+                isBackToBackCrossTypeDuplicate = false
             }
 
-            if !isBackToBackDuplicate {
-                lastEmittedUserPrompt = (prompt.preview, prompt.timestamp)
+            if !isBackToBackCrossTypeDuplicate {
+                lastEmittedUserPrompt = (prompt.preview, prompt.timestamp, type)
                 events.append(.userPrompt(prompt))
             }
         }
@@ -503,13 +473,11 @@ private final class CodexSessionParser: AgentSessionParser, @unchecked Sendable 
                     let task = AdapterJSON.compactSummary(
                         AdapterJSON.firstString(in: payload, keys: ["prompt", "message"])
                     )
-                    let isProvisional = (primaryID == callID && AdapterJSON.string(payload["new_thread_id"]) == nil && AdapterJSON.string(payload["agent_id"]) == nil)
                     events.append(.subagentUpsert(.started(
                         id: primaryID,
                         aliasIDs: aliases,
                         name: name,
                         task: task,
-                        isProvisional: isProvisional,
                         timestamp: timestamp
                     )))
                 }
@@ -532,17 +500,14 @@ private final class CodexSessionParser: AgentSessionParser, @unchecked Sendable 
                               let statusStr = Self.extractCollabStatusString(from: rawState)
                         else { continue }
 
-                        let isError = statusStr.contains("error")
-                            || statusStr.contains("fail")
-                            || statusStr.contains("abort")
-                            || statusStr.contains("timeout")
+                        // Match exact/word-delimited status tokens so e.g. `"incomplete"` never
+                        // matches `"complete"` via raw substring search.
+                        let tokens = Set(statusStr.split { !$0.isLetter && !$0.isNumber }.map(String.init))
+                        let isError = !tokens.isDisjoint(with: Self.collabErrorTokens)
                             || statusStr.contains("timed_out")
+                            || statusStr.contains("timed out")
                         let isCompleted = isError
-                            || statusStr.contains("complete")
-                            || statusStr.contains("done")
-                            || statusStr.contains("shutdown")
-                            || statusStr.contains("closed")
-                            || statusStr.contains("cancel")
+                            || !tokens.isDisjoint(with: Self.collabCompletedTokens)
 
                         if isCompleted {
                             events.append(.subagentUpsert(.finished(
@@ -587,15 +552,14 @@ private final class CodexSessionParser: AgentSessionParser, @unchecked Sendable 
                         id: callID,
                         name: role,
                         task: task,
-                        isProvisional: true,
                         timestamp: timestamp
                     )))
                 } else if name == "close_agent" {
-                    if let targetID = AdapterJSON.firstString(in: args, keys: ["id", "agent_id"]) {
+                    if let targetID = AdapterJSON.firstString(in: args, keys: ["id", "agent_id", "thread_id", "receiver_thread_id"]) {
                         events.append(.subagentUpsert(.finished(id: targetID, timestamp: timestamp)))
                     }
                 } else if name == "send_input" {
-                    if let targetID = AdapterJSON.firstString(in: args, keys: ["id", "agent_id"]) {
+                    if let targetID = AdapterJSON.firstString(in: args, keys: ["id", "agent_id", "thread_id", "receiver_thread_id"]) {
                         let msg = AdapterJSON.compactSummary(AdapterJSON.string(args["message"]), maxLength: 60)
                         events.append(.subagentUpsert(.activity(
                             id: targetID,
@@ -607,7 +571,7 @@ private final class CodexSessionParser: AgentSessionParser, @unchecked Sendable 
 
             case "function_call_output":
                 guard let callID = AdapterJSON.string(payload["call_id"]),
-                      let tracked = trackedCalls[callID]
+                      let tracked = trackedCalls.removeValue(forKey: callID)
                 else { return events }
 
                 let rawOutput = payload["output"]
@@ -619,14 +583,12 @@ private final class CodexSessionParser: AgentSessionParser, @unchecked Sendable 
                 {
                     let aliases = spawnedID == callID ? [] : [callID]
                     let nickname = AdapterJSON.string(outDict["nickname"]) ?? tracked.name
-                    trackedCalls.removeValue(forKey: callID)
                     if tracked.isAsync && !outputIsError {
                         events.append(.subagentUpsert(.started(
                             id: spawnedID,
                             aliasIDs: aliases,
                             name: nickname,
                             task: tracked.task,
-                            isProvisional: false,
                             timestamp: timestamp
                         )))
                     } else {
@@ -642,7 +604,6 @@ private final class CodexSessionParser: AgentSessionParser, @unchecked Sendable 
                 } else if !tracked.isAsync || outputIsError {
                     // Either a synchronous call completed, or an async `spawn_agent` failed without
                     // returning an agent/thread ID — never leave a failed spawn stuck `.running`.
-                    trackedCalls.removeValue(forKey: callID)
                     events.append(.subagentUpsert(.finished(
                         id: callID,
                         name: tracked.name,
@@ -686,6 +647,15 @@ private final class CodexSessionParser: AgentSessionParser, @unchecked Sendable 
         return nil
     }
 
+    private static let collabErrorTokens: Set<String> = [
+        "error", "errored", "fail", "failed", "failure", "abort", "aborted", "timeout",
+    ]
+
+    private static let collabCompletedTokens: Set<String> = [
+        "complete", "completed", "done", "finished", "shutdown", "closed",
+        "cancel", "cancelled", "canceled",
+    ]
+
     private static func outputIndicatesError(
         payload: [String: Any],
         outDict: [String: Any]?,
@@ -709,8 +679,10 @@ private final class CodexSessionParser: AgentSessionParser, @unchecked Sendable 
             return false
         }
         if let text = AdapterJSON.string(rawOutput)?.lowercased() {
-            return text.hasPrefix("error")
-                || text.hasPrefix("failed")
+            return text == "error"
+                || text.hasPrefix("error:")
+                || text.hasPrefix("failed:")
+                || text.hasPrefix("failed to ")
                 || text.contains("failed to spawn")
                 || text.contains("cannot spawn")
         }

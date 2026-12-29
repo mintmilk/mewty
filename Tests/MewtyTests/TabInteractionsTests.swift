@@ -134,9 +134,9 @@ private func makeIsolatedSettings() throws -> (settings: MewtySettings, tempDir:
     return (settings, tempDir)
 }
 
-@Suite("Middle-Click Close, Tab Context Menu, Leading Tag Bar & Vector Layer Groups")
+@Suite("Middle-Click Close, Tab Context Menu, Hover × & Inbox")
 @MainActor
-struct TabInteractionsAndLayersTests {
+struct TabInteractionsTests {
     // MARK: - 1. Middle-Click Close & Close Confirmation Inheritance
 
     @Test("Middle-click closes idle tabs directly, inherits close confirmation for active/agent tabs, cancels on drag-off, and ignores side buttons")
@@ -247,10 +247,10 @@ struct TabInteractionsAndLayersTests {
         #expect(idleAgent.terminateCallCount == 1)
     }
 
-    // MARK: - 2. Right-Click Menu, Leading Tag Vertical Line, Inline Rename & Copy Folder Path
+    // MARK: - 2. Right-Click Menu, Inline Rename & Copy Folder Path
 
-    @Test("Right-click context menu supports Rename, Reset Name, Leading Tag Vertical Bar, Group, Copy live CWD, Subagents toggle, and Close Tab")
-    func rightClickMenuActionsAndLeadingTagStripeGeometry() throws {
+    @Test("Right-click context menu supports Rename, Reset Name, Copy live CWD, Subagents toggle, and Close Tab without legacy Tag/Group items")
+    func rightClickMenuActionsAndInlineRename() throws {
         let (settings, tempDir) = try makeIsolatedSettings()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
@@ -281,8 +281,8 @@ struct TabInteractionsAndLayersTests {
         let topTitles = menuA.items.filter { !$0.isSeparatorItem }.map(\.title)
         #expect(topTitles.contains("Rename…"))
         #expect(!topTitles.contains("Reset Name")) // not yet custom renamed
-        #expect(topTitles.contains("Tag"))
-        #expect(topTitles.contains("Group"))
+        #expect(!topTitles.contains("Tag"))
+        #expect(!topTitles.contains("Group"))
         #expect(topTitles.contains("Copy Working Folder Path"))
         #expect(topTitles.contains("Collapse Subagents (⌘⇧E)"))
         #expect(topTitles.contains("Close Tab"))
@@ -297,36 +297,8 @@ struct TabInteractionsAndLayersTests {
         triggerMenuItem(copyItem)
         #expect(copiedPaths == ["/Users/dev/frontend/packages/web"])
 
-        // 2. Tag submenu -> every Illustrator color has non-template vertical bar image; applying Red places vertical bar at start of tab!
-        let tagSubmenu = try #require(menuA.items.first { $0.title == "Tag" }?.submenu)
-        let redItem = try #require(tagSubmenu.items.first { $0.title == "Red" })
-        #expect(redItem.image != nil)
-        #expect(redItem.image?.isTemplate == false)
-        let clearItemBefore = try #require(tagSubmenu.items.first { $0.title == "Clear Tag" })
-        #expect(clearItemBefore.isEnabled == false)
-
-        triggerMenuItem(redItem)
-        window.contentView?.layoutSubtreeIfNeeded()
-
-        #expect(store.snapshots.first(where: { $0.id == tabA.id })?.tag == TabTag(color: .red))
-        #expect(rowA.tagStripeBarView.isHidden == false)
-        #expect(rowA.indicatorBarView.isHidden == true) // never overlaps tag vertical bar!
-        // Tag vertical bar MUST sit at the leading start of the tab, left of the status dot!
-        #expect(rowA.tagStripeBarView.frame.minX == 2)
-        #expect(rowA.tagStripeBarView.frame.width == 3)
-        #expect(rowA.tagStripeBarView.frame.maxX < rowA.statusDotView.frame.minX)
-
-        // Verify Tag menu now checks Red and enables Clear Tag; clearing hides tagStripeBarView.
-        let menuAfterTag = rowA.makeContextMenu()
-        let tagMenuAfter = try #require(menuAfterTag.items.first { $0.title == "Tag" }?.submenu)
-        #expect(tagMenuAfter.items.first { $0.title == "Red" }?.state == .on)
-        let clearItemAfter = try #require(tagMenuAfter.items.first { $0.title == "Clear Tag" })
-        #expect(clearItemAfter.isEnabled == true)
-        triggerMenuItem(clearItemAfter)
-        #expect(rowA.tagStripeBarView.isHidden == true)
-
-        // 3. Inline Rename -> commit updates tab title, window/stage header, and reveals Reset Name!
-        let renameItem = try #require(menuAfterTag.items.first { $0.title == "Rename…" })
+        // 2. Inline Rename -> commit updates tab title, window/stage header, and reveals Reset Name!
+        let renameItem = try #require(menuA.items.first { $0.title == "Rename…" })
         triggerMenuItem(renameItem)
         #expect(rowA.isEditingTitleForTesting == true)
         #expect(rowA.renameTextField.isHidden == false)
@@ -362,217 +334,14 @@ struct TabInteractionsAndLayersTests {
         rowA.finishInlineRename(commit: true)
         #expect(store.snapshots.first(where: { $0.id == tabA.id })?.customTitle == nil)
 
-        // 4. Close Tab in context menu inherits close confirmation!
+        // 3. Close Tab in context menu inherits close confirmation!
         let closeItem = try #require(menuRenamed.items.first { $0.title == "Close Tab" })
         triggerMenuItem(closeItem)
         #expect(closePromptCount == 1)
         #expect(tabA.terminateCallCount == 0)
     }
 
-    // MARK: - 3. Adobe Illustrator Vector Layer Grouping Model & Contiguity Invariants
-
-    @Test("TabStore maintains contiguous group ordering, sequential Illustrator layer colors, auto-pruning, and auto-expand on selection")
-    func vectorLayerGroupingInvariants() throws {
-        let store = TabStore { LayerTestSession(profile: $0) }
-        let a = store.createTab(profile: .shell(workingDirectory: "/tmp/a"))
-        let b = store.createTab(profile: .shell(workingDirectory: "/tmp/b"))
-        let c = store.createTab(profile: .shell(workingDirectory: "/tmp/c"))
-        let d = store.createTab(profile: .shell(workingDirectory: "/tmp/d"))
-
-        // 1. Default layer naming & Adobe Illustrator color cycle
-        let g1 = try #require(store.createGroup(tabIDs: [a.id, c.id]))
-        #expect(g1.name == "Layer 1")
-        #expect(g1.color == .lightBlue)
-        // Non-adjacent tabs [a, c] coalesce contiguously at a's anchor: [(G1: a, c), b, d]
-        #expect(store.sessions.map(\.id) == [a.id, c.id, b.id, d.id])
-
-        // 2. Assigning b into G1 places it at the end of G1: [(G1: a, c, b), d]
-        store.assignTab(id: b.id, toGroup: g1.id)
-        #expect(store.sessions.map(\.id) == [a.id, c.id, b.id, d.id])
-        #expect(store.tabIDs(inGroup: g1.id) == [a.id, c.id, b.id])
-
-        // 3. Removing MIDDLE tab c from G1 keeps G1 strictly contiguous: [(G1: a, b), c, d]!
-        store.removeTabFromGroup(id: c.id)
-        #expect(store.sessions.map(\.id) == [a.id, b.id, c.id, d.id])
-        #expect(store.tabIDs(inGroup: g1.id) == [a.id, b.id])
-
-        // 4. Creating Layer 2 from tagged tab c inherits c's tag color (Orange)!
-        store.setTag(TabTag(color: .orange), forTab: c.id)
-        let g2 = try #require(store.createGroup(tabIDs: [c.id]))
-        #expect(g2.name == "Layer 2")
-        #expect(g2.color == .orange)
-
-        // 5. Creating Layer 3 without tag picks next unused Illustrator color (Red, skipping Light Blue & Orange)!
-        let g3 = try #require(store.createGroup(tabIDs: [d.id]))
-        #expect(g3.name == "Layer 3")
-        #expect(g3.color == .red)
-
-        // 6. Splitting middle tab out of G1 into a new group keeps ALL groups contiguous!
-        store.assignTab(id: c.id, toGroup: g1.id) // g2 is now empty -> auto-pruned!
-        #expect(store.groups.map(\.id) == [g1.id, g3.id])
-        #expect(store.tabIDs(inGroup: g1.id) == [a.id, b.id, c.id])
-
-        let g4 = try #require(store.createGroup(name: "Split Middle", color: .violet, tabIDs: [b.id]))
-        #expect(store.tabIDs(inGroup: g1.id) == [a.id, c.id])
-        #expect(store.tabIDs(inGroup: g4.id) == [b.id])
-        #expect(store.sessions.map(\.id) == [a.id, c.id, b.id, d.id])
-
-        // 7. Collapsing G1 and selecting tab `a` inside it auto-expands G1!
-        store.selectTab(id: d.id)
-        store.setGroupCollapsed(id: g1.id, collapsed: true)
-        #expect(store.groups.first(where: { $0.id == g1.id })?.isCollapsed == true)
-        store.selectTabShortcut(slot: 1) // ⌘1 -> tab `a`
-        #expect(store.activeTabID == a.id)
-        #expect(store.groups.first(where: { $0.id == g1.id })?.isCollapsed == false)
-
-        // 8. Closing last member of g4 auto-prunes g4!
-        store.closeTab(id: b.id)
-        #expect(!store.groups.contains(where: { $0.id == g4.id }))
-
-        // 9. Creating a new tab inside G1 inherits G1 member's working directory even when another tab is active!
-        store.selectTab(id: d.id)
-        let newInG1 = store.createTab(profile: .shell(), inGroup: g1.id)
-        #expect(newInG1.workingDirectory == "/tmp/c")
-        #expect(store.tabIDs(inGroup: g1.id) == [a.id, c.id, newInG1.id])
-
-        // 10. Ungroup dissolves G1 while keeping every tab alive!
-        let countBeforeUngroup = store.sessions.count
-        store.ungroup(id: g1.id)
-        #expect(store.sessions.count == countBeforeUngroup)
-        #expect(!store.groups.contains(where: { $0.id == g1.id }))
-    }
-
-    // MARK: - 4. TabRailView Layer UI, Dual Group+Tag Vertical Stripes, Subagent Rail & Batch Group Close
-
-    @Test("TabRailView renders Illustrator layer headers, dual group+tag stripes, continuous subagent rails, collapsed alerts, Inbox inheritance, and group close confirmation")
-    func railViewVectorLayersVisualAndInteractiveBehavior() throws {
-        let (settings, tempDir) = try makeIsolatedSettings()
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        let store = TabStore(settings: settings) { LayerTestSession(profile: $0) }
-        let tabA = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/frontend")) as! LayerTestSession
-        tabA.status = .waitingInput
-        tabA.subagents = [SubagentNode(id: "sub-fe", name: "Explore", status: .running)]
-        let tabB = store.createTab(profile: .shell(workingDirectory: "/tmp/web")) as! LayerTestSession
-        let tabC = store.createTab(profile: .shell(workingDirectory: "/tmp/ops")) as! LayerTestSession
-
-        let controller = MainWindowController(tabStore: store, settings: settings)
-        defer { controller.close() }
-
-        let window = try #require(controller.window)
-        window.layoutIfNeeded()
-        window.contentView?.layoutSubtreeIfNeeded()
-
-        // Create "Frontend" layer via right-click Group -> New Group… hook!
-        controller.newGroupPromptHandlerForTesting = { _, _ in
-            (name: "Frontend", color: .cyan)
-        }
-        let rowABefore = try #require(controller.railView.rowViewsForTesting[tabA.id])
-        let groupSubmenu = try #require(rowABefore.makeContextMenu().items.first { $0.title == "Group" }?.submenu)
-        let newGroupItem = try #require(groupSubmenu.items.first { $0.title == "New Group…" })
-        triggerMenuItem(newGroupItem)
-
-        let frontendGroup = try #require(store.groups.first)
-        #expect(frontendGroup.name == "Frontend")
-        #expect(frontendGroup.color == .cyan)
-
-        // Move tabB into Frontend via tabB's right-click Group menu, and give tabA its own Magenta tag!
-        store.assignTab(id: tabB.id, toGroup: frontendGroup.id)
-        store.setTag(TabTag(color: .magenta), forTab: tabA.id)
-        window.contentView?.layoutSubtreeIfNeeded()
-
-        #expect(controller.railView.visibleGroupIDsForTesting == [frontendGroup.id])
-        #expect(controller.railView.visibleTabIDsForTesting == [tabA.id, tabB.id, tabC.id])
-        #expect(controller.railView.visibleSubagentIDsForTesting == ["sub-fe"])
-
-        // Verify Illustrator dual vertical lines on tagged+grouped tabA:
-        // outer group rail at x=2, inner tag stripe at x=9, status dot at x=17 (zero overlap!)
-        let rowA = try #require(controller.railView.rowViewsForTesting[tabA.id])
-        #expect(rowA.groupRailBarView.isHidden == false)
-        #expect(rowA.tagStripeBarView.isHidden == false)
-        #expect(rowA.indicatorBarView.isHidden == true)
-        #expect(rowA.groupRailBarView.frame.minX == 2)
-        #expect(rowA.tagStripeBarView.frame.minX == 9)
-        #expect(rowA.groupRailBarView.frame.maxX < rowA.tagStripeBarView.frame.minX)
-        #expect(rowA.tagStripeBarView.frame.maxX < rowA.statusDotView.frame.minX)
-
-        // Verify grouped-only tabB has outer group rail, no tag stripe, and indented status dot.
-        let rowB = try #require(controller.railView.rowViewsForTesting[tabB.id])
-        #expect(rowB.groupRailBarView.isHidden == false)
-        #expect(rowB.tagStripeBarView.isHidden == true)
-        #expect(rowB.statusDotView.frame.minX == 16)
-
-        // Verify subagent under grouped tabA continues the group rail seamlessly!
-        let subRow = try #require(controller.railView.subagentRowViewForTesting(tabID: tabA.id, subagentID: "sub-fe"))
-        #expect(subRow.groupRailBarView.isHidden == false)
-        #expect(subRow.groupRailBarView.frame.minX == 2)
-
-        // Verify Group Header collapse hides member tabs + subagents, surfaces collapsed attention dot,
-        // and keeps true shortcut badge `3` on ungrouped tabC!
-        let header = try #require(controller.railView.groupHeaderViewsForTesting[frontendGroup.id])
-        #expect(header.countTextField.stringValue == "2")
-        #expect(header.collapsedStatusDotView.isHidden == true)
-
-        header.performAction() // click header to collapse!
-        window.contentView?.layoutSubtreeIfNeeded()
-        #expect(controller.railView.visibleTabIDsForTesting == [tabC.id])
-        #expect(controller.railView.visibleSubagentIDsForTesting.isEmpty)
-        #expect(header.collapsedStatusDotView.isHidden == false) // tabA is waitingInput!
-        let rowC = try #require(controller.railView.rowViewsForTesting[tabC.id])
-        #expect(rowC.indexTextField.stringValue == "3")
-
-        // Inline rename on Group Header (ignores empty, commits valid name).
-        header.beginInlineRename()
-        header.renameTextField.stringValue = "   "
-        header.finishInlineRename(commit: true)
-        #expect(store.groups.first?.name == "Frontend")
-
-        header.beginInlineRename()
-        header.renameTextField.stringValue = "Client Layer"
-        header.finishInlineRename(commit: true)
-        #expect(store.groups.first?.name == "Client Layer")
-
-        // Inbox mode hides group headers and still shows leading vertical tag/layer color bar!
-        controller.railView.setInboxMode(true)
-        window.contentView?.layoutSubtreeIfNeeded()
-        #expect(controller.railView.visibleGroupIDsForTesting.isEmpty)
-        let inboxRowA = try #require(controller.railView.rowViewsForTesting[tabA.id])
-        #expect(inboxRowA.tagStripeBarView.isHidden == false)
-        #expect(inboxRowA.tagStripeBarView.frame.minX == 2)
-        controller.railView.setInboxMode(false)
-        window.contentView?.layoutSubtreeIfNeeded()
-
-        // QuickSwitcher indexes group name and tag color name!
-        let catalog = QuickSwitcherSearchEngine.buildCatalog(snapshots: store.snapshots)
-        let groupFiltered = QuickSwitcherSearchEngine.filter(items: catalog, query: "Client Layer")
-        #expect(groupFiltered.contains { $0.action == .selectTab(tabA.id) })
-        let tagFiltered = QuickSwitcherSearchEngine.filter(items: catalog, query: "Magenta")
-        #expect(tagFiltered.contains { $0.action == .selectTab(tabA.id) })
-
-        // Group Header right-click -> Close All Tabs in Group inherits close confirmation!
-        var groupClosePrompts: [(title: String, message: String, confirmTitle: String)] = []
-        var confirmGroupClose = false
-        controller.closeConfirmationHandlerForTesting = { title, message, confirmTitle in
-            groupClosePrompts.append((title, message, confirmTitle))
-            return confirmGroupClose
-        }
-
-        let headerMenu = header.makeContextMenu()
-        let closeAllItem = try #require(headerMenu.items.first { $0.title == "Close All Tabs in Group" })
-        triggerMenuItem(closeAllItem)
-        #expect(groupClosePrompts.count == 1)
-        #expect(groupClosePrompts[0].confirmTitle == "Close 2 Tabs")
-        #expect(store.sessions.count == 3) // cancelled!
-
-        confirmGroupClose = true
-        triggerMenuItem(closeAllItem)
-        #expect(store.sessions.map(\.id) == [tabC.id])
-        #expect(store.groups.isEmpty)
-        #expect(tabA.terminateCallCount == 1)
-        #expect(tabB.terminateCallCount == 1)
-    }
-
-    // MARK: - 5. Live TerminalSession Custom Title Override
+    // MARK: - 3. Live TerminalSession Custom Title Override
 
     @Test("TerminalSession.setCustomTitle overrides dynamic OSC/project titles and resets cleanly on blank input")
     func terminalSessionCustomTitleLifecycle() {
@@ -671,8 +440,8 @@ struct TabInteractionsAndLayersTests {
         #expect(tabA.terminateCallCount == 1)
     }
 
-    @Test("Inline rename respects CJK/IME marked text, hides collapsed group status dot, commits without collapsing header, and handles Inbox Rename Group fallback")
-    func inlineRenameIMEAndGroupHeaderInteractions() throws {
+    @Test("Inline rename respects CJK/IME marked text, preserves trailing spaces in paths, and commits on sidebar hide")
+    func inlineRenameIMEAndSidebarHideInteractions() throws {
         let (settings, tempDir) = try makeIsolatedSettings()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
@@ -680,7 +449,6 @@ struct TabInteractionsAndLayersTests {
         let tabA = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/my folder ")) as! LayerTestSession
         tabA.resolvedWorkingDirectory = "/tmp/my folder "
         tabA.status = .waitingInput
-        let group = try #require(store.createGroup(name: "Layer 1", color: .lightBlue, tabIDs: [tabA.id]))
 
         let controller = MainWindowController(tabStore: store, settings: settings)
         defer { controller.close() }
@@ -710,119 +478,16 @@ struct TabInteractionsAndLayersTests {
         tabEditor.unmarkText()
         rowA.finishInlineRename(commit: false)
 
-        // 3. IME marked text on TabGroupHeaderView + clicking header outside rename box commits WITHOUT collapsing!
-        let header = try #require(controller.railView.groupHeaderViewsForTesting[group.id])
-        header.beginInlineRename()
-        let groupEditor = try #require(header.renameTextField.currentEditor() as? NSTextView)
-        groupEditor.setMarkedText(
-            "tuceng",
-            selectedRange: NSRange(location: 6, length: 0),
-            replacementRange: NSRange(location: 0, length: groupEditor.string.utf16.count)
-        )
-        #expect(header.control(header.renameTextField, textView: groupEditor, doCommandBy: #selector(NSResponder.insertNewline(_:))) == false)
-        #expect(header.isEditingTitleForTesting == true)
-        groupEditor.unmarkText()
-        header.renameTextField.stringValue = "Vector Layer"
-
-        let chevronPt = NSPoint(x: 10, y: header.bounds.midY)
-        header.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, in: header, localPoint: chevronPt, buttonNumber: 0))
-        header.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, in: header, localPoint: chevronPt, buttonNumber: 0))
-        #expect(store.groups.first?.name == "Vector Layer")
-        #expect(store.groups.first?.isCollapsed == false)
-
-        // 4. Renaming a COLLAPSED group header hides collapsedStatusDot so it never overlaps renameField!
-        store.setGroupCollapsed(id: group.id, collapsed: true)
-        window.contentView?.layoutSubtreeIfNeeded()
-        #expect(header.collapsedStatusDotView.isHidden == false)
-        header.beginInlineRename()
-        #expect(header.collapsedStatusDotView.isHidden == true)
-        header.finishInlineRename(commit: false)
-        #expect(header.collapsedStatusDotView.isHidden == false)
-
-        // 5. Rename Group… from a tab's context menu while in Inbox mode uses fallback dialog cleanly!
-        var fallbackRenamePrompted: String?
-        controller.renameGroupPromptHandlerForTesting = { currentName in
-            fallbackRenamePrompted = currentName
-            return "Inbox Renamed Layer"
-        }
-        controller.railView.setInboxMode(true)
-        window.contentView?.layoutSubtreeIfNeeded()
-        let inboxRowA = try #require(controller.railView.rowViewsForTesting[tabA.id])
-        let inboxGroupMenu = try #require(inboxRowA.makeContextMenu().items.first { $0.title == "Group" }?.submenu)
-        let renameGroupItem = try #require(inboxGroupMenu.items.first { $0.title == "Rename Group…" })
-        triggerMenuItem(renameGroupItem)
-        #expect(fallbackRenamePrompted == "Vector Layer")
-        #expect(store.groups.first?.name == "Inbox Renamed Layer")
-        controller.railView.setInboxMode(false)
-        store.setGroupCollapsed(id: group.id, collapsed: false)
-        window.contentView?.layoutSubtreeIfNeeded()
-
-        // 6. Collapsing the sidebar while inline-renaming commits & exits rename cleanly.
-        let activeRowA = try #require(controller.railView.rowViewsForTesting[tabA.id])
-        activeRowA.beginInlineRename()
-        activeRowA.renameTextField.stringValue = "Committed On Hide"
+        // 3. Collapsing the sidebar while inline-renaming commits & exits rename cleanly.
+        rowA.beginInlineRename()
+        rowA.renameTextField.stringValue = "Committed On Hide"
         controller.toggleSidebar(nil)
-        #expect(activeRowA.isEditingTitleForTesting == false)
+        #expect(rowA.isEditingTitleForTesting == false)
         #expect(store.displayTitle(for: tabA) == "Committed On Hide")
         controller.toggleSidebar(nil)
     }
 
-    @Test("Illustrator layer rails maintain uniform 3pt width without colliding with rounded active pills, and NewLayerGroupAccessoryView aligns edge-to-edge")
-    func uniformIllustratorRailAndAccessoryLayout() throws {
-        let (settings, tempDir) = try makeIsolatedSettings()
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        let store = TabStore(settings: settings) { LayerTestSession(profile: $0) }
-        let tabA = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/a")) as! LayerTestSession
-        tabA.subagents = [SubagentNode(id: "sub-1", name: "Explore", status: .running)]
-        let tabB = store.createTab(profile: .shell(workingDirectory: "/tmp/b")) as! LayerTestSession
-        let group = try #require(store.createGroup(name: "Layer 1", color: .cyan, tabIDs: [tabA.id, tabB.id]))
-        store.setTag(TabTag(color: .magenta), forTab: tabA.id)
-
-        let controller = MainWindowController(tabStore: store, settings: settings)
-        defer { controller.close() }
-        let window = try #require(controller.window)
-        window.layoutIfNeeded()
-        window.contentView?.layoutSubtreeIfNeeded()
-
-        let header = try #require(controller.railView.groupHeaderViewsForTesting[group.id])
-        let rowA = try #require(controller.railView.rowViewsForTesting[tabA.id])
-        let rowB = try #require(controller.railView.rowViewsForTesting[tabB.id])
-        let subRow = try #require(controller.railView.subagentRowViewForTesting(tabID: tabA.id, subagentID: "sub-1"))
-
-        // Uniform 3.0pt outer vector layer rail across Header -> Tagged Tab -> Subagent -> Untagged Tab!
-        #expect(header.colorBarViewForTesting.frame.minX == 2)
-        #expect(header.colorBarViewForTesting.frame.width == 3)
-        #expect(rowA.groupRailBarView.frame.minX == 2)
-        #expect(rowA.groupRailBarView.frame.width == 3)
-        #expect(subRow.groupRailBarView.frame.minX == 2)
-        #expect(subRow.groupRailBarView.frame.width == 3)
-        #expect(rowB.groupRailBarView.frame.minX == 2)
-        #expect(rowB.groupRailBarView.frame.width == 3)
-
-        // Active/hover pill backgrounds sit strictly to the right of the outer layer rail (zero corner poke-out!).
-        #expect(header.pillBackgroundViewForTesting.frame.minX > header.colorBarViewForTesting.frame.maxX)
-        #expect(rowA.pillBackgroundViewForTesting.frame.minX > rowA.groupRailBarView.frame.maxX)
-        #expect(subRow.pillBackgroundViewForTesting.frame.minX > subRow.groupRailBarView.frame.maxX)
-        #expect(rowB.pillBackgroundViewForTesting.frame.minX > rowB.groupRailBarView.frame.maxX)
-
-        // NewLayerGroupAccessoryView swatches align edge-to-edge with the 280pt nameField inside NSAlert!
-        let accessory = NewLayerGroupAccessoryView(defaultName: "Layer 2", defaultColor: .red, isDark: true)
-        let alert = NSAlert()
-        alert.messageText = "New Layer Group"
-        alert.accessoryView = accessory
-        alert.addButton(withTitle: "Create Group")
-        alert.addButton(withTitle: "Cancel")
-        alert.layout()
-        let swatchStack = try #require(accessory.subviews.compactMap { $0 as? NSStackView }.first)
-        #expect(swatchStack.arrangedSubviews.count == TabTagColor.allCases.count)
-        let firstSwatch = try #require(swatchStack.arrangedSubviews.first)
-        let lastSwatch = try #require(swatchStack.arrangedSubviews.last)
-        #expect(firstSwatch.frame.minX == 0)
-        #expect(lastSwatch.frame.maxX == 280)
-    }
-
-    @Test("Control+Click opens context menus across TabRowView, SubagentDisclosureButton, TabGroupHeaderView, and SubagentRowView without firing primary click actions")
+    @Test("Control+Click opens context menus across TabRowView, SubagentDisclosureButton, and SubagentRowView without firing primary click actions")
     func controlClickAndRightClickDuringRenameEventPaths() throws {
         let (settings, tempDir) = try makeIsolatedSettings()
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -831,7 +496,6 @@ struct TabInteractionsAndLayersTests {
         let tabA = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/a")) as! LayerTestSession
         tabA.subagents = [SubagentNode(id: "sub-1", name: "Explore", status: .running)]
         let tabB = store.createTab(profile: .shell(workingDirectory: "/tmp/b")) as! LayerTestSession
-        let group = try #require(store.createGroup(name: "Layer 1", color: .lightBlue, tabIDs: [tabA.id]))
 
         let controller = MainWindowController(tabStore: store, settings: settings)
         defer { controller.close() }
@@ -853,16 +517,6 @@ struct TabInteractionsAndLayersTests {
         #expect(tabMenus.count == 1)
         #expect(store.activeTabID == tabB.id)
         #expect(tabA.isSubagentTreeExpanded == true)
-
-        // Control+Click on TabGroupHeaderView opens group menu WITHOUT collapsing the group!
-        let header = try #require(controller.railView.groupHeaderViewsForTesting[group.id])
-        var groupMenus: [NSMenu] = []
-        header.contextMenuPresenterForTesting = { groupMenus.append($0) }
-        let headerCenter = NSPoint(x: header.bounds.midX, y: header.bounds.midY)
-        header.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, in: header, localPoint: headerCenter, buttonNumber: 0, modifiers: [.control]))
-        header.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, in: header, localPoint: headerCenter, buttonNumber: 0, modifiers: [.control]))
-        #expect(groupMenus.count == 1)
-        #expect(store.groups.first?.isCollapsed == false)
 
         // Control+Click on SubagentRowView opens subagent menu WITHOUT selecting subagent/tab!
         let subRow = try #require(controller.railView.subagentRowViewForTesting(tabID: tabA.id, subagentID: "sub-1"))
@@ -938,7 +592,12 @@ struct TabInteractionsAndLayersTests {
         #expect(disclosure.acceptsFirstMouse(for: leftDown) == false)
         #expect(rowA.acceptsFirstMouse(for: nil) == false)
 
-        let nonClosingRow = TabRowView(tabID: UUID(), theme: ThemeManager.shared.activeTheme, onSelect: { _ in })
+        let nonClosingRow = TabRowView(
+            tabID: UUID(),
+            theme: ThemeManager.shared.activeTheme,
+            allowsClose: false,
+            onRailAction: { _ in }
+        )
         #expect(nonClosingRow.acceptsFirstMouse(for: middleDown) == false)
 
         // 3. mouseExited (e.g. window blur / focus loss) clears pressed state symmetrically so stray release won't close!
@@ -1109,7 +768,6 @@ struct TabInteractionsAndLayersTests {
         tabA.subagents = [SubagentNode(id: "sub-1", name: "Explore", status: .running)]
         let tabB = store.createTab(profile: .shell(workingDirectory: "/tmp/beta")) as! LayerTestSession
         let tabC = store.createTab(profile: .shell(workingDirectory: "/tmp/gamma")) as! LayerTestSession
-        let group = try #require(store.createGroup(name: "Layer 1", color: .lightBlue, tabIDs: [tabB.id]))
 
         let controller = MainWindowController(tabStore: store, settings: settings)
         defer { controller.close() }
@@ -1175,7 +833,7 @@ struct TabInteractionsAndLayersTests {
         rowB.otherMouseUp(with: try makeMouseEvent(type: .otherMouseUp, in: rowB, localPoint: rowBCenter, buttonNumber: 2))
         #expect(tabB.terminateCallCount == 0)
 
-        // Base HoverTrackingView, TabGroupHeaderView, SubagentRowView, and IconButton rightMouseDown also cancel active press.
+        // Base HoverTrackingView and SubagentRowView rightMouseDown also cancel active press.
         var basePrimaryCount = 0
         let baseView = HoverTrackingView(frame: NSRect(x: 0, y: 0, width: 100, height: 30))
         baseView.onAction = { basePrimaryCount += 1 }
@@ -1188,16 +846,6 @@ struct TabInteractionsAndLayersTests {
         baseView.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, in: baseView, localPoint: baseCenter, buttonNumber: 0))
         #expect(basePrimaryCount == 0)
         baseView.removeFromSuperview()
-
-        let header = try #require(controller.railView.groupHeaderViewsForTesting[group.id])
-        var headerPressedDuringMenu: Bool?
-        header.contextMenuPresenterForTesting = { _ in headerPressedDuringMenu = header.isPressed }
-        let headerCenter = NSPoint(x: header.bounds.midX, y: header.bounds.midY)
-        header.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, in: header, localPoint: headerCenter, buttonNumber: 0))
-        header.rightMouseDown(with: try makeMouseEvent(type: .rightMouseDown, in: header, localPoint: headerCenter, buttonNumber: 1))
-        #expect(headerPressedDuringMenu == false)
-        header.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, in: header, localPoint: headerCenter, buttonNumber: 0))
-        #expect(store.groups.first?.isCollapsed == false)
 
         let subRow = try #require(controller.railView.subagentRowViewForTesting(tabID: tabA.id, subagentID: "sub-1"))
         var subPressedDuringMenu: Bool?
@@ -1306,17 +954,7 @@ struct TabInteractionsAndLayersTests {
         #expect(inactiveView.isHovered == false)
         inactiveView.removeFromSuperview()
 
-        // 7. Collapsing a group or switching to Inbox mode mid-press resets pressed state cleanly.
-        rowB.otherMouseDown(with: try makeMouseEvent(type: .otherMouseDown, in: rowB, localPoint: rowBCenter, buttonNumber: 2))
-        #expect(rowB.isPressed == true)
-        store.setGroupCollapsed(id: group.id, collapsed: true)
-        window.contentView?.layoutSubtreeIfNeeded()
-        #expect(rowB.isPressed == false)
-        rowB.otherMouseUp(with: try makeMouseEvent(type: .otherMouseUp, in: rowB, localPoint: rowBCenter, buttonNumber: 2))
-        #expect(tabB.terminateCallCount == 0)
-
-        store.setGroupCollapsed(id: group.id, collapsed: false)
-        window.contentView?.layoutSubtreeIfNeeded()
+        // 7. Switching to Inbox mode mid-press resets pressed state cleanly.
         let rowCAgain = try #require(controller.railView.rowViewsForTesting[tabC.id])
         let rowCCenter = NSPoint(x: rowCAgain.bounds.midX, y: rowCAgain.bounds.midY)
         rowCAgain.otherMouseDown(with: try makeMouseEvent(type: .otherMouseDown, in: rowCAgain, localPoint: rowCCenter, buttonNumber: 2))
@@ -1527,8 +1165,13 @@ struct TabInteractionsAndLayersTests {
         #expect(idleCodex.terminateCallCount == 1)
         #expect(store.sessions.map(\.id) == [activeShell.id])
 
-        // 10. Non-closing TabRowView (onCloseTab == nil) never reveals × on hover and preserves badge!
-        let nonClosingRow = TabRowView(tabID: UUID(), theme: ThemeManager.shared.activeTheme, onSelect: { _ in })
+        // 10. Non-closing TabRowView (allowsClose == false) never reveals × on hover and preserves badge!
+        let nonClosingRow = TabRowView(
+            tabID: UUID(),
+            theme: ThemeManager.shared.activeTheme,
+            allowsClose: false,
+            onRailAction: { _ in }
+        )
         nonClosingRow.frame = NSRect(x: 0, y: 0, width: 172, height: 28)
         nonClosingRow.layoutSubtreeIfNeeded()
         nonClosingRow.mouseEntered(with: try makeEnterExitEvent(type: .mouseEntered, in: nonClosingRow, localPoint: NSPoint(x: 86, y: 14)))
@@ -1537,8 +1180,8 @@ struct TabInteractionsAndLayersTests {
         #expect(nonClosingRow.indexTextField.isHidden == false)
     }
 
-    @Test("Hover × works across Inbox mode, Grouped mode, Inline Rename, theme switches, and collapse/Inbox interrupts")
-    func hoverCloseButtonAcrossInboxGroupedRenameAndThemes() throws {
+    @Test("Hover × works across Inbox mode, Inline Rename, theme switches, and Inbox interrupts")
+    func hoverCloseButtonAcrossInboxRenameAndThemes() throws {
         let (settings, tempDir) = try makeIsolatedSettings()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
@@ -1549,9 +1192,6 @@ struct TabInteractionsAndLayersTests {
         tabA.subagents = [SubagentNode(id: "sub-1", name: "Explore", status: .running)]
         let tabB = store.createTab(profile: .shell(workingDirectory: "/tmp/backend")) as! LayerTestSession
         let tabC = store.createTab(profile: .shell(workingDirectory: "/tmp/ops")) as! LayerTestSession
-
-        let group = try #require(store.createGroup(name: "Layer 1", color: .cyan, tabIDs: [tabB.id]))
-        store.setTag(TabTag(color: .magenta), forTab: tabB.id)
 
         let controller = MainWindowController(tabStore: store, settings: settings)
         defer { controller.close() }
@@ -1635,57 +1275,40 @@ struct TabInteractionsAndLayersTests {
         #expect(closeA.isHidden == true)
         #expect(rowA.indexTextField.isHidden == false)
 
-        // 3. Clicking × on Tab B while Tab A is being inline-renamed commits Tab A's rename AND closes Tab B (auto-pruning empty group)!
+        // 3. Clicking × on Tab B while Tab A is being inline-renamed commits Tab A's rename AND closes Tab B!
         let rowB = try #require(controller.railView.rowViewsForTesting[tabB.id])
         let closeB = rowB.closeButtonView
         rowB.mouseEntered(with: try makeEnterExitEvent(type: .mouseEntered, in: rowB, localPoint: NSPoint(x: rowB.bounds.midX, y: rowB.bounds.midY)))
         window.contentView?.layoutSubtreeIfNeeded()
 
-        // Verify grouped geometry: × sits strictly inside grouped pillBackgroundView, clear of groupRail & tagStripe!
         #expect(closeB.frame.maxX <= rowB.pillBackgroundViewForTesting.frame.maxX)
-        #expect(rowB.groupRailBarView.frame.maxX < rowB.tagStripeBarView.frame.minX)
         #expect(!closeB.frame.intersects(rowB.titleTextField.frame))
 
-        // Collapsing group mid-press on closeB resets press cleanly so stray release does NOT close!
         let closeBCenter = NSPoint(x: closeB.bounds.midX, y: closeB.bounds.midY)
-        closeB.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, in: closeB, localPoint: closeBCenter, buttonNumber: 0))
-        #expect((closeB as? HoverTrackingView)?.isPressed == true)
-        store.setGroupCollapsed(id: group.id, collapsed: true)
-        window.contentView?.layoutSubtreeIfNeeded()
-        #expect((closeB as? HoverTrackingView)?.isPressed == false)
-        closeB.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, in: closeB, localPoint: closeBCenter, buttonNumber: 0))
-        #expect(tabB.terminateCallCount == 0)
-
-        store.setGroupCollapsed(id: group.id, collapsed: false)
-        window.contentView?.layoutSubtreeIfNeeded()
-        let rowBAgain = try #require(controller.railView.rowViewsForTesting[tabB.id])
-        let closeBAgain = rowBAgain.closeButtonView
-        rowBAgain.mouseEntered(with: try makeEnterExitEvent(type: .mouseEntered, in: rowBAgain, localPoint: NSPoint(x: rowBAgain.bounds.midX, y: rowBAgain.bounds.midY)))
 
         // Theme switching (dark <-> light) while hovering close button updates pill hover tint cleanly.
         if let lightTheme = ThemeManager.shared.lightThemes.first,
            let darkTheme = ThemeManager.shared.darkThemes.first
         {
-            closeBAgain.mouseEntered(with: try makeEnterExitEvent(type: .mouseEntered, in: closeBAgain, localPoint: closeBCenter))
-            rowBAgain.applyTheme(darkTheme)
-            let darkHoverBg = closeBAgain.layer?.backgroundColor
-            rowBAgain.applyTheme(lightTheme)
-            let lightHoverBg = closeBAgain.layer?.backgroundColor
+            closeB.mouseEntered(with: try makeEnterExitEvent(type: .mouseEntered, in: closeB, localPoint: closeBCenter))
+            rowB.applyTheme(darkTheme)
+            let darkHoverBg = closeB.layer?.backgroundColor
+            rowB.applyTheme(lightTheme)
+            let lightHoverBg = closeB.layer?.backgroundColor
             #expect(darkHoverBg != nil)
             #expect(lightHoverBg != nil)
             #expect(darkHoverBg != lightHoverBg)
-            rowBAgain.applyTheme(darkTheme)
+            rowB.applyTheme(darkTheme)
         }
 
-        // Start rename on Tab A, then click × on grouped Tab B -> commits Tab A, closes Tab B, and auto-prunes Layer 1!
+        // Start rename on Tab A, then click × on Tab B -> commits Tab A and closes Tab B!
         rowA.beginInlineRename()
         rowA.renameTextField.stringValue = "Committed Before Close"
-        closeBAgain.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, in: closeBAgain, localPoint: closeBCenter, buttonNumber: 0))
-        closeBAgain.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, in: closeBAgain, localPoint: closeBCenter, buttonNumber: 0))
+        closeB.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, in: closeB, localPoint: closeBCenter, buttonNumber: 0))
+        closeB.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, in: closeB, localPoint: closeBCenter, buttonNumber: 0))
         #expect(rowA.isEditingTitleForTesting == false)
         #expect(store.displayTitle(for: tabA) == "Committed Before Close")
         #expect(tabB.terminateCallCount == 1)
-        #expect(store.groups.isEmpty)
         #expect(store.sessions.map(\.id) == [tabA.id, tabC.id])
     }
 
@@ -2080,8 +1703,7 @@ struct TabInteractionsAndLayersTests {
                     indicatorColor: baseLight.tabs.indicatorColor,
                     indicatorSize: baseLight.tabs.indicatorSize,
                     activeWeight: baseLight.tabs.activeWeight
-                ),
-                container: baseLight.container
+                )
             )
             let activeRow = try #require(controller.railView.rowViewsForTesting[extraTabs.last!.id])
             let activeClose = try #require(activeRow.closeButtonView as? HoverTrackingView)
@@ -2250,17 +1872,7 @@ struct TabInteractionsAndLayersTests {
         #expect(controller.railView.inboxButton.showsBadgeDot == true)
         #expect(controller.railView.inboxButton.badgeColor?.hexRGB == theme.success.hexRGB)
 
-        // 5. Collapsed group containing ONLY an unread completed agent shows a green collapsed dot (not red!).
-        controller.railView.setInboxMode(false)
-        let group = try #require(store.createGroup(name: "Completed Layer", color: .green, tabIDs: [waitingPi.id]))
-        store.setGroupCollapsed(id: group.id, collapsed: true)
-        window.contentView?.layoutSubtreeIfNeeded()
-        let groupHeader = try #require(controller.railView.groupHeaderViewsForTesting[group.id])
-        #expect(groupHeader.collapsedStatusDotView.isHidden == false)
-        #expect(groupHeader.collapsedStatusDotView.layer?.backgroundColor == theme.statusColor(for: .idle, agentKind: .claude).cgColor)
-
-        // 6. When ONLY read completed agents exist (0 waiting, 0 running, 0 unread), Inbox STILL shows them!
-        store.ungroup(id: group.id)
+        // 5. When ONLY read completed agents exist (0 waiting, 0 running, 0 unread), Inbox STILL shows them!
         waitingPi.hasUnreadNotification = false
         runningCodex.status = .idle
         runningCodex.onChange?(runningCodex)
@@ -2274,7 +1886,7 @@ struct TabInteractionsAndLayersTests {
             waitingPi.id,
         ]))
 
-        // 7. Closing all agent tabs leaving only plain idleShell empties Inbox cleanly.
+        // 6. Closing all agent tabs leaving only plain idleShell empties Inbox cleanly.
         store.closeTabs(ids: [runningCodex.id, completedReadAgy.id, completedUnreadClaude.id, waitingPi.id])
         window.contentView?.layoutSubtreeIfNeeded()
         #expect(controller.railView.visibleTabIDsForTesting.isEmpty == true)

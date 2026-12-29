@@ -27,6 +27,7 @@ final class AgentsSectionBinder {
     weak var notificationBannerActionButton: CapsuleButton?
     var agentRows: [AgentKind: AgentRowRefs] = [:]
     var directoryRows: [AgentKind: DirectoryRowRefs] = [:]
+    var onIntegrationsApplied: (() -> Void)?
 
     private var inspectionGeneration: UInt64 = 0
     private var inspectionTask: Task<Void, Never>?
@@ -83,13 +84,37 @@ final class AgentsSectionBinder {
             let presentation = Self.presentation(for: item)
             refs.subtitleLabel?.stringValue = presentation.subtitle
             refs.statusPill?.update(text: item.statusBadgeText, tone: presentation.pillTone)
+            let metadataRows = Self.metadataItems(for: item)
             if let metadataList = refs.metadataList {
-                let rows = Self.metadataItems(for: item)
-                for (index, entry) in rows.enumerated() {
+                for (index, entry) in metadataRows.enumerated() {
                     metadataList.updateValue(entry.value, at: index)
                 }
             }
+            let extraHeaderSearchText = "\(item.cliName) \(item.statusBadgeText)"
+            let extraDrawerSearchText = metadataRows
+                .map { "\($0.key) \($0.value)" }
+                .joined(separator: " ")
+            refs.expandableRow?.updateSearchableText(
+                subtitle: presentation.subtitle,
+                extraHeader: extraHeaderSearchText,
+                extraDrawer: extraDrawerSearchText
+            )
+
+            if let dirRefs = directoryRows[item.agentKind] {
+                let rawValue: String = switch item.agentKind {
+                case .claude: values.claudeConfigDir
+                case .codex: values.codexHomeDir
+                default: ""
+                }
+                dirRefs.subtitleLabel?.stringValue = Self.directorySubtitle(
+                    rawValue: rawValue,
+                    envVarName: dirRefs.envVarName,
+                    defaultPathDisplay: dirRefs.defaultPathDisplay,
+                    directoryExists: item.configDirectoryExists
+                )
+            }
         }
+        onIntegrationsApplied?()
     }
 
     private func refreshDirectorySubtitles(values: MewtySettingsValues) {
@@ -104,7 +129,8 @@ final class AgentsSectionBinder {
             refs.subtitleLabel?.stringValue = Self.directorySubtitle(
                 rawValue: rawValue,
                 envVarName: refs.envVarName,
-                defaultPathDisplay: refs.defaultPathDisplay
+                defaultPathDisplay: refs.defaultPathDisplay,
+                directoryExists: nil
             )
         }
     }
@@ -227,18 +253,18 @@ final class AgentsSectionBinder {
     static func directorySubtitle(
         rawValue: String,
         envVarName: String,
-        defaultPathDisplay: String
+        defaultPathDisplay: String,
+        directoryExists: Bool? = nil
     ) -> String {
         let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return "Overrides \(envVarName) for new tabs and transcript discovery (default: \(defaultPathDisplay))"
         }
         let expanded = PathUtils.normalize(PathUtils.expandTilde(trimmed))
-        var isDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir), isDir.boolValue {
-            return "Using \(PathUtils.abbreviateHome(expanded)) (\(envVarName))"
+        if directoryExists == false {
+            return "Directory not found on disk (\(envVarName))"
         }
-        return "Directory not found on disk (\(envVarName))"
+        return "Using \(PathUtils.abbreviateHome(expanded)) (\(envVarName))"
     }
 }
 
@@ -413,7 +439,7 @@ extension SettingsWindowController {
             }
         }
 
-        let defaultAgentTitle = v.resolvedDefaultAgent.displayName.capitalized
+        let defaultAgentTitle = v.resolvedDefaultAgent.displayTitle
         formBuilder.addSubsectionHeading("Workspace Snapshots", to: detailStack, topGap: true)
         formBuilder.addCard(
             to: detailStack,
@@ -446,12 +472,17 @@ extension SettingsWindowController {
         let v = settings.values
         let agentKinds = AgentKind.codingAgents
         let binder = AgentsSectionBinder()
+        binder.onIntegrationsApplied = { [weak self] in
+            guard let self, !self.activeSearchQuery.isEmpty else { return }
+            self.formBuilder.updateSearchHighlights(query: self.activeSearchQuery)
+        }
         agentsSectionBinder = binder
 
         // Build lightweight placeholder snapshots immediately on `@MainActor` (zero stat calls),
-        // then populate live CLI detection off-MainActor via `binder.refreshInPlaceAsync`.
+        // then populate live CLI detection and directory checks off-MainActor via `binder.refreshInPlaceAsync`.
         let placeholderSnapshots = AgentIntegrationDescriptor.inspectAll(
             settings: v,
+            checkDirectoryExists: false,
             cliLocator: { _ in nil }
         )
 
@@ -473,7 +504,7 @@ extension SettingsWindowController {
         let (defaultAgentRow, defaultAgentSubtitle) = formBuilder.makeSegmentedRowWithSubtitleRef(
             title: "Default Coding Agent",
             subtitle: AgentsSectionBinder.defaultAgentSubtitle(for: selectedAgent, snapshot: nil),
-            options: agentKinds.map { $0.displayName.capitalized },
+            options: agentKinds.map(\.displayTitle),
             selectedIndex: agentKinds.firstIndex(of: selectedAgent) ?? 0
         ) { [weak self] idx in
             guard let self else { return }
@@ -499,7 +530,6 @@ extension SettingsWindowController {
                             isOn: v.preventSleepWhileProcessing
                         ) { [weak self] on in
                             self?.updateSettings { $0.preventSleepWhileProcessing = on }
-                            self?.onRequestSettingsSync?()
                         },
                     ]
                 ),
@@ -572,7 +602,7 @@ extension SettingsWindowController {
                             guard let self else { return }
                             self.updateSettings { $0.notifyWhenWaitingInput = on }
                             if on {
-                                self.notificationCenter.bootstrapIfNeeded(notificationsEnabled: true)
+                                self.notificationCenter.bootstrapIfNeeded()
                             }
                         },
                         formBuilder.makeToggleRow(
@@ -583,7 +613,7 @@ extension SettingsWindowController {
                             guard let self else { return }
                             self.updateSettings { $0.notifyWhenCompleted = on }
                             if on {
-                                self.notificationCenter.bootstrapIfNeeded(notificationsEnabled: true)
+                                self.notificationCenter.bootstrapIfNeeded()
                             }
                         },
                     ]
@@ -651,11 +681,7 @@ extension SettingsWindowController {
 
         // Populate live CLI readiness & macOS notification permission off-MainActor.
         binder.refreshInPlaceAsync(settings: v)
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let refreshed = await self.notificationCenter.refreshAuthorizationState()
-            self.agentsSectionBinder?.refreshNotificationPermissionInPlace(authState: refreshed)
-        }
+        refreshNotificationAuthorizationAsync()
     }
 
     private func makeExpandableAgentIntegrationRow(
@@ -923,7 +949,7 @@ extension SettingsWindowController {
             ),
             formBuilder.makeControlRow(
                 title: "Themes Directory",
-                subtitle: "\(themesDirPath)/ (\(themeManager.themes.count) loaded · .mewtytheme & .ottytheme)",
+                subtitle: "\(themesDirPath)/ (\(themeManager.themes.count) loaded · .mewtytheme)",
                 control: openThemesBtn
             ),
         ]

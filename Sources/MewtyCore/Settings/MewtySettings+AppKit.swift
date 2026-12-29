@@ -55,17 +55,22 @@ public extension MewtySettingsValues {
         size: CGFloat,
         weight: NSFont.Weight
     ) -> NSFont? {
+        // When requesting a non-regular weight (e.g. `fontThicken == true`), try the weighted
+        // family descriptor FIRST so families like "Menlo" or "Monaco" honor medium weight
+        // instead of short-circuiting to regular via `NSFont(name:)`.
+        if weight != .regular {
+            let weightedDescriptor = NSFontDescriptor(fontAttributes: [
+                .family: family,
+                .traits: [NSFontDescriptor.TraitKey.weight: weight],
+            ])
+            if let matched = NSFont(descriptor: weightedDescriptor, size: size),
+               matched.familyName?.caseInsensitiveCompare(family) == .orderedSame
+            {
+                return matched
+            }
+        }
         if let custom = NSFont(name: family, size: size) {
             return custom
-        }
-        let weightedDescriptor = NSFontDescriptor(fontAttributes: [
-            .family: family,
-            .traits: [NSFontDescriptor.TraitKey.weight: weight],
-        ])
-        if let matched = NSFont(descriptor: weightedDescriptor, size: size),
-           matched.familyName?.caseInsensitiveCompare(family) == .orderedSame
-        {
-            return matched
         }
         let familyDescriptor = NSFontDescriptor(fontAttributes: [.family: family])
         if let matched = NSFont(descriptor: familyDescriptor, size: size),

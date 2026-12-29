@@ -5,7 +5,7 @@ import Foundation
 
 @MainActor
 extension SettingsWindowController {
-    // 7. APPEARANCE
+    // 3. APPEARANCE
     func buildAppearanceSection(theme: MewtyTheme) {
         let v = settings.values
 
@@ -26,12 +26,6 @@ extension SettingsWindowController {
         // 2. Typography & Terminal with Live Preview Banner
         let fontSizes: [Double] = [11, 12, 13, 14, 15, 16, 17, 18, 20]
         let paddings: [Double] = [0, 4, 6, 8, 10, 12, 14, 18]
-        let opacityRange = MewtySettingsValues.opacityRange
-        let opacities: [Double] = stride(
-            from: Double(opacityRange.lowerBound),
-            through: Double(opacityRange.upperBound),
-            by: 5
-        ).map { $0 }
 
         formBuilder.addSubsectionHeading("Typography & Terminal", to: detailStack, topGap: true)
 
@@ -134,16 +128,6 @@ extension SettingsWindowController {
                             formatValue: { "\(Int($0)) pt" }
                         ) { [weak self] val in
                             self?.updateSettings { $0.windowPaddingY = Int(val) }
-                            refreshPreview()
-                        },
-                        formBuilder.makeSliderRow(
-                            title: "Background Opacity",
-                            subtitle: "Applies to opaque themes (glass themes use native translucency)",
-                            values: opacities,
-                            selectedValue: Double(v.clampedBackgroundOpacityPercent),
-                            formatValue: { "\(Int($0))%" }
-                        ) { [weak self] val in
-                            self?.updateSettings { $0.backgroundOpacityPercent = Int(val) }
                             refreshPreview()
                         },
                     ]

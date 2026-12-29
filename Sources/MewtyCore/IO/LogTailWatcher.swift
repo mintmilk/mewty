@@ -38,7 +38,7 @@ public final class LogTailWatcher: @unchecked Sendable {
     private static let readChunkSize = 64 * 1024
     private static let partialBufferResetThreshold = 64 * 1024
     private static let maxLinesPerBatch = 1024
-    private static let maxParentAncestorDepth = 4
+    private static let maxParentAncestorDepth = 8
     private static var fileEventMask: DispatchSource.FileSystemEvent {
         [.extend, .write, .delete, .rename, .revoke]
     }
@@ -61,6 +61,7 @@ public final class LogTailWatcher: @unchecked Sendable {
     private var attachedIdentity: VnodeIdentity?
 
     private var offset: UInt64 = 0
+    private var readScratchBuffer: [UInt8] = []
     private var partialLineBuffer = Data()
     private var discardingUntilNewline = false
     private var hasCompletedInitialRead = false
@@ -118,11 +119,12 @@ public final class LogTailWatcher: @unchecked Sendable {
     public func readPendingNow() {
         QueueDispatch.sync(on: ioQueue) {
             guard !self.stopped else { return }
+            self.started = true
             if self.fileMonitor == nil {
                 self.attachOnQueue(isInitialAttach: !self.hasCompletedInitialRead)
                 return
             }
-            self.readFromAttachedFDOnQueue(isInitial: !self.hasCompletedInitialRead)
+            self.readFromAttachedFDOnQueue(isInitial: !self.hasCompletedInitialRead, isFreshAttach: false)
             self.checkForReplacementOnQueue(flags: [])
         }
     }
@@ -161,6 +163,7 @@ public final class LogTailWatcher: @unchecked Sendable {
         stopped = true
         detachFileOnQueue()
         cancelParentMonitorOnQueue()
+        readScratchBuffer.removeAll(keepingCapacity: false)
         partialLineBuffer.removeAll(keepingCapacity: false)
         discardingUntilNewline = false
     }
@@ -190,6 +193,12 @@ public final class LogTailWatcher: @unchecked Sendable {
             guard Darwin.fstat(openedReadFD, &readStat) == 0 else {
                 let err = errno
                 Self.logger.error("fstat(readFD) failed for \(self.path, privacy: .public): errno=\(err)")
+                Darwin.close(openedReadFD)
+                attachParentMonitorForCreationOnQueue()
+                return
+            }
+            guard (readStat.st_mode & S_IFMT) == S_IFREG else {
+                Self.logger.warning("Refusing to tail non-regular file at \(self.path, privacy: .public)")
                 Darwin.close(openedReadFD)
                 attachParentMonitorForCreationOnQueue()
                 return
@@ -226,7 +235,10 @@ public final class LogTailWatcher: @unchecked Sendable {
 
             // `VnodeMonitor` resumed before reading so any concurrent write is guaranteed to fire
             // a follow-up kqueue callback on `ioQueue` right after this read completes.
-            readFromAttachedFDOnQueue(isInitial: isInitialAttach && !hasCompletedInitialRead)
+            readFromAttachedFDOnQueue(
+                isInitial: isInitialAttach && !hasCompletedInitialRead,
+                isFreshAttach: true
+            )
             return
         }
 
@@ -239,8 +251,10 @@ public final class LogTailWatcher: @unchecked Sendable {
 
         // Always drain any remaining bytes from the currently attached inode first (including
         // final writes appended to an old inode right before rename/unlink).
-        readFromAttachedFDOnQueue(isInitial: false)
-        checkForReplacementOnQueue(flags: flags)
+        readFromAttachedFDOnQueue(isInitial: false, isFreshAttach: false)
+        if flags.isEmpty || !flags.isDisjoint(with: [.delete, .rename, .revoke]) {
+            checkForReplacementOnQueue(flags: flags)
+        }
     }
 
     private func checkForReplacementOnQueue(flags: DispatchSource.FileSystemEvent) {
@@ -367,7 +381,7 @@ public final class LogTailWatcher: @unchecked Sendable {
 
     // MARK: - Bounded Streaming Reader & Line Framer
 
-    private func readFromAttachedFDOnQueue(isInitial: Bool) {
+    private func readFromAttachedFDOnQueue(isInitial: Bool, isFreshAttach: Bool) {
         guard !stopped, readFD >= 0 else { return }
 
         var st = stat()
@@ -393,6 +407,15 @@ public final class LogTailWatcher: @unchecked Sendable {
                 // a truncated line tail is never emitted as a corrupted bogus line.
                 discardingUntilNewline = true
             }
+        } else if isFreshAttach {
+            // Delayed creation or atomic rotation onto a new inode: still cap the initial catch-up
+            // read so a huge rotated/pre-populated file never blocks `ioQueue` with multi-MB sync I/O.
+            let attachCap = initialTailMaxBytes > 0 ? initialTailMaxBytes : Self.defaultInitialTailMaxBytes
+            if fileSize > attachCap {
+                offset = fileSize - attachCap
+                partialLineBuffer.removeAll(keepingCapacity: false)
+                discardingUntilNewline = true
+            }
         } else if fileSize < offset {
             // File was truncated or rewritten in place.
             resetFramingStateOnQueue()
@@ -406,14 +429,19 @@ public final class LogTailWatcher: @unchecked Sendable {
             return
         }
 
-        var chunk = [UInt8](repeating: 0, count: Self.readChunkSize)
+        if readScratchBuffer.count != Self.readChunkSize {
+            readScratchBuffer = [UInt8](repeating: 0, count: Self.readChunkSize)
+        }
         var pendingLines: [String] = []
 
         while !stopped {
-            let bytesRead = Darwin.read(readFD, &chunk, chunk.count)
+            let bytesRead = readScratchBuffer.withUnsafeMutableBufferPointer { buf -> Int in
+                guard let base = buf.baseAddress else { return 0 }
+                return Darwin.read(readFD, base, buf.count)
+            }
             if bytesRead > 0 {
                 offset += UInt64(bytesRead)
-                frameChunk(chunk[0 ..< bytesRead], into: &pendingLines)
+                frameChunk(readScratchBuffer[0 ..< bytesRead], into: &pendingLines)
                 if pendingLines.count >= Self.maxLinesPerBatch {
                     emitBatch(pendingLines, isInitial: isInitial)
                     pendingLines.removeAll(keepingCapacity: true)

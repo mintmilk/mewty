@@ -5,7 +5,7 @@ import QuartzCore
 // MARK: - Compact Key-Value Metadata Strip for Expandable Settings Drawers
 
 /// Compact read-only key-value inspection block displayed inside an expanded Settings
-/// disclosure drawer (e.g. CLI binary path, Hooks config file, session data directory).
+/// disclosure drawer (e.g. CLI binary path, observation mode, session data directory).
 @MainActor
 final class SettingsMetadataListView: NSView, PaletteUpdatable {
     private struct EntryViews {
@@ -82,11 +82,6 @@ final class SettingsMetadataListView: NSView, PaletteUpdatable {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
-    }
-
-    func valueLabel(at index: Int) -> NSTextField? {
-        guard entries.indices.contains(index) else { return nil }
-        return entries[index].valueLabel
     }
 
     func updateValue(_ value: String, at index: Int) {
@@ -284,14 +279,12 @@ final class SettingsExpandableRowView: NSView, PaletteUpdatable {
         isManuallyExpanded || isSearchForcedExpanded
     }
 
-    /// Exposed for unit tests & programmatic toggling without requiring synthetic mouse events.
-    var headerInteractiveView: HoverTrackingView { headerView }
-
     private var palette: SurfacePalette
     private var isManuallyExpanded: Bool
     private var isSearchForcedExpanded: Bool = false
-    private let headerSearchableText: String
-    private let drawerSearchableText: String
+    private let titleText: String
+    private var headerSearchableText: String
+    private var drawerSearchableText: String
     private let drawerSearchableRows: [SettingsRowContainerView]
     private var drawerPaletteChildren: [any PaletteUpdatable] = []
 
@@ -316,6 +309,7 @@ final class SettingsExpandableRowView: NSView, PaletteUpdatable {
     ) {
         self.palette = palette
         self.isManuallyExpanded = initiallyExpanded
+        self.titleText = title
         self.headerSearchableText = "\(title) \(subtitle) \(extraHeaderSearchText)".lowercased()
         self.drawerSearchableText = extraDrawerSearchText.lowercased()
         self.drawerSearchableRows = drawerSearchableRows
@@ -423,6 +417,11 @@ final class SettingsExpandableRowView: NSView, PaletteUpdatable {
         if notify && changed {
             onExpandedChange?(expanded)
         }
+    }
+
+    func updateSearchableText(subtitle: String, extraHeader: String, extraDrawer: String) {
+        headerSearchableText = "\(titleText) \(subtitle) \(extraHeader)".lowercased()
+        drawerSearchableText = extraDrawer.lowercased()
     }
 
     func applySearchQuery(_ lowercasedQuery: String) {

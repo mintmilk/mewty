@@ -67,7 +67,7 @@ public enum PaletteCommand: String, CaseIterable, Equatable, Sendable {
         case .reloadConfig: "⌘⇧,"
         case .openSettings: "⌘,"
         case .openThemes: nil
-        case .increaseFontSize: "⌘+"
+        case .increaseFontSize: "⌘="
         case .decreaseFontSize: "⌘-"
         case .resetFontSize: "⌘0"
         case .toggleFullScreen: "⌘⌃F"
@@ -143,7 +143,7 @@ public struct QuickSwitcherItem: Identifiable, Equatable, Sendable {
     public let action: QuickSwitcherAction
 
     public var isWaitingForInput: Bool {
-        !isFinished && status == .waitingInput
+        (!isFinished && status == .waitingInput) || isError
     }
 
     public init(
@@ -178,11 +178,6 @@ public struct QuickSwitcherItem: Identifiable, Equatable, Sendable {
 // MARK: - Pure Fuzzy Search & Ranking Engine
 
 /// Stateless, pure-domain fuzzy search engine powering `QuickSwitcherPanel` (`⌘⇧P`).
-///
-/// Supports:
-/// - `!` prefix (or `status:waiting`): filters exclusively to waiting-for-input tabs & subagents
-/// - `>` prefix: Command Palette mode (filters exclusively to commands & agent launchers)
-/// - Word-boundary + subsequence fuzzy matching across tabs, subagents, launchers, and commands
 public enum QuickSwitcherSearchEngine {
     public static func buildCatalog(
         snapshots: [TabSnapshot],
@@ -190,7 +185,6 @@ public enum QuickSwitcherSearchEngine {
     ) -> [QuickSwitcherItem] {
         var items: [QuickSwitcherItem] = []
 
-        // 1. Open Tabs & their Subagents
         for (index, snapshot) in snapshots.enumerated() {
             let slotHint: String?
             if index < 8 {
@@ -207,9 +201,6 @@ public enum QuickSwitcherSearchEngine {
             case .idle: "idle ready"
             }
             var subParts: [String] = []
-            if let groupName = snapshot.groupName, !groupName.isEmpty {
-                subParts.append(groupName)
-            }
             if snapshot.agentKind != .shell {
                 subParts.append(snapshot.agentKind.displayName)
             }
@@ -228,7 +219,7 @@ public enum QuickSwitcherSearchEngine {
                 isFinished: false,
                 isError: false,
                 shortcutHint: slotHint,
-                keywords: "\(snapshot.projectName) \(snapshot.agentTitle ?? "") \(snapshot.agentKind.displayName) \(snapshot.workingDirectory) \(snapshot.gitBranch ?? "") \(snapshot.groupName ?? "") \(snapshot.tag?.displayName ?? "") \(statusTag) \(snapshot.latestNotification ?? "")",
+                keywords: "\(snapshot.projectName) \(snapshot.agentTitle ?? "") \(snapshot.agentKind.displayName) \(snapshot.agentKind.displayTitle) \(snapshot.workingDirectory) \(snapshot.gitBranch ?? "") \(statusTag) \(snapshot.latestNotification ?? "")",
                 action: .selectTab(snapshot.id)
             ))
 
@@ -236,7 +227,7 @@ public enum QuickSwitcherSearchEngine {
                 let sub = treeItem.node
                 let subStatusTag: String
                 if sub.isError {
-                    subStatusTag = "error failed done"
+                    subStatusTag = "error failed attention"
                 } else if sub.isFinished {
                     subStatusTag = "done idle finished"
                 } else {
@@ -256,30 +247,30 @@ public enum QuickSwitcherSearchEngine {
                     title: sub.name,
                     subtitle: subDetail,
                     category: .subagent,
+                    agentKind: snapshot.agentKind,
                     status: sub.status,
                     isFinished: sub.isFinished,
                     isError: sub.isError,
                     shortcutHint: nil,
-                    keywords: "subagent \(sub.name) \(sub.task ?? "") \(sub.activity ?? "") \(snapshot.displayTitle) \(snapshot.projectName) \(subStatusTag)",
+                    keywords: "subagent \(sub.name) \(sub.task ?? "") \(sub.activity ?? "") \(snapshot.displayTitle) \(snapshot.projectName) \(snapshot.agentKind.displayName) \(snapshot.agentKind.displayTitle) \(subStatusTag)",
                     action: .selectSubagent(tabID: snapshot.id, subagentID: sub.id)
                 ))
             }
         }
 
-        // 2. Direct Agent & Shell Launchers
         let resolvedDefault: AgentKind = AgentKind.codingAgents.contains(defaultAgent) ? defaultAgent : .claude
         let orderedAgents = AgentKind.orderedCodingAgents(defaultFirst: resolvedDefault)
         for agent in orderedAgents {
             let isDefault = (agent == resolvedDefault)
-            let name = agent.displayName.capitalized
+            let title = agent.displayTitle
             items.append(QuickSwitcherItem(
                 id: "launch:\(agent.rawValue)",
-                title: "New \(name) Tab",
+                title: "New \(title) Tab",
                 subtitle: "Launch \(agent.displayName) coding agent in active directory",
                 category: .launch,
                 symbolName: "sparkles",
                 shortcutHint: isDefault ? "⌘⇧T" : nil,
-                keywords: "new launch start open agent \(agent.displayName) \(name)",
+                keywords: "new launch start open agent \(agent.displayName) \(title)",
                 action: .launchTab(.agent(agent))
             ))
         }
@@ -294,7 +285,6 @@ public enum QuickSwitcherSearchEngine {
             action: .launchTab(.shell())
         ))
 
-        // 3. Ghostty & Mewty Commands
         for cmd in PaletteCommand.allCases {
             items.append(QuickSwitcherItem(
                 id: "cmd:\(cmd.rawValue)",
@@ -317,9 +307,6 @@ public enum QuickSwitcherSearchEngine {
     ) -> [QuickSwitcherItem] {
         let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Parse optional prefix mode:
-        // `!` -> waiting-for-input tabs & subagents only
-        // `>` -> commands & launchers only (Command Palette mode)
         var waitingOnly = false
         var commandsOnly = false
         var effectiveQuery = trimmed
@@ -330,9 +317,13 @@ public enum QuickSwitcherSearchEngine {
         } else if effectiveQuery.hasPrefix(">") {
             commandsOnly = true
             effectiveQuery = String(effectiveQuery.dropFirst()).trimmingCharacters(in: .whitespaces)
-        } else if effectiveQuery.lowercased().hasPrefix("status:waiting") {
-            waitingOnly = true
-            effectiveQuery = String(effectiveQuery.dropFirst("status:waiting".count)).trimmingCharacters(in: .whitespaces)
+        } else {
+            let lower = effectiveQuery.lowercased()
+            let prefix = "status:waiting"
+            if lower == prefix || lower.hasPrefix(prefix + " ") {
+                waitingOnly = true
+                effectiveQuery = String(effectiveQuery.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+            }
         }
 
         let pool = items.filter { item in
@@ -376,7 +367,6 @@ public enum QuickSwitcherSearchEngine {
     }
 
     private static func defaultOrder(_ items: [QuickSwitcherItem]) -> [QuickSwitcherItem] {
-        // Surface waiting items at the very top while keeping natural order within each bucket.
         var waiting: [QuickSwitcherItem] = []
         var rest: [QuickSwitcherItem] = []
         for item in items {
@@ -392,30 +382,30 @@ public enum QuickSwitcherSearchEngine {
     private static func scoreItem(_ item: QuickSwitcherItem, tokens: [String]) -> Int? {
         let titleLower = item.title.lowercased()
         let subtitleLower = (item.subtitle ?? "").lowercased()
-        let keywordsLower = item.keywords.lowercased()
+        let keywordWords = item.keywords
+            .lowercased()
+            .split(whereSeparator: \.isWhitespace)
+            .map(String.init)
 
         var total = 0
         for token in tokens {
-            let titleScore = fuzzyScore(query: token, target: titleLower)
-            let subtitleScore = fuzzyScore(query: token, target: subtitleLower)
-            let keywordScore = fuzzyScore(query: token, target: keywordsLower)
-
-            let bestTokenScore: Int?
-            if let t = titleScore {
-                bestTokenScore = t * 3
-            } else if let s = subtitleScore {
-                bestTokenScore = s * 2
-            } else if let k = keywordScore {
-                bestTokenScore = k
-            } else {
-                bestTokenScore = nil
+            var bestTokenScore: Int?
+            if let t = fuzzyScore(query: token, target: titleLower) {
+                bestTokenScore = max(bestTokenScore ?? Int.min, t * 3)
+            }
+            if let s = fuzzyScore(query: token, target: subtitleLower) {
+                bestTokenScore = max(bestTokenScore ?? Int.min, s * 2)
+            }
+            for kw in keywordWords {
+                if let k = fuzzyScore(query: token, target: kw) {
+                    bestTokenScore = max(bestTokenScore ?? Int.min, k)
+                }
             }
 
             guard let matched = bestTokenScore else { return nil }
             total += matched
         }
 
-        // Priority tie-breakers: waiting > active tabs > active subagents > launchers > commands.
         if item.isWaitingForInput {
             total += 45
         } else if !item.isFinished && item.status == .running {
@@ -435,10 +425,23 @@ public enum QuickSwitcherSearchEngine {
         guard !query.isEmpty, !target.isEmpty else { return nil }
         if target == query { return 200 }
         if target.hasPrefix(query) { return 150 + min(query.count * 4, 40) }
-        if let range = target.range(of: query) {
+
+        // Check all substring occurrences so a later word-boundary match beats an earlier mid-word hit.
+        var searchStart = target.startIndex
+        var foundSubstring = false
+        var foundBoundary = false
+        while let range = target.range(of: query, range: searchStart ..< target.endIndex) {
+            foundSubstring = true
             let isBoundary = range.lowerBound == target.startIndex
                 || isWordSeparator(target[target.index(before: range.lowerBound)])
-            return (isBoundary ? 120 : 85) + min(query.count * 3, 30)
+            if isBoundary {
+                foundBoundary = true
+                break
+            }
+            searchStart = target.index(after: range.lowerBound)
+        }
+        if foundSubstring {
+            return (foundBoundary ? 120 : 85) + min(query.count * 3, 30)
         }
 
         let qChars = Array(query)
@@ -466,7 +469,7 @@ public enum QuickSwitcherSearchEngine {
         }
 
         guard qi == qChars.count else { return nil }
-        return max(1, score - (tChars.count - qChars.count) / 4)
+        return max(1, score - min(40, (tChars.count - qChars.count) / 4))
     }
 
     private static func isWordSeparator(_ ch: Character) -> Bool {

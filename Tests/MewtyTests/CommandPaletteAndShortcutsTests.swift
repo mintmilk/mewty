@@ -3,8 +3,8 @@ import Foundation
 import Testing
 @testable import MewtyCore
 
-@Suite("Phase 4: Ghostty-Aligned Shortcuts, Command Palette & Lifecycle Hygiene")
-struct Phase4CommandPaletteAndShortcutsTests {
+@Suite("Ghostty-Aligned Shortcuts, Command Palette & Lifecycle Hygiene")
+struct CommandPaletteAndShortcutsTests {
     // MARK: - 1. Ghostty Keybind Parity & Zero Diagnostics
 
     @Test("GhosttyConfigLoader aligns with Ghostty defaults: preserves ⌘K clear_screen and validates all host unbinds with 0 diagnostics")
@@ -117,9 +117,16 @@ struct Phase4CommandPaletteAndShortcutsTests {
         created[3].subagents = [
             SubagentNode(id: "sub-wait", name: "Explore", task: "Need confirmation", status: .waitingInput),
         ]
+        // Tab 6 hosts an errored subagent -> `⌘⇧U` also cycles to it and skips the currently active waiting tab!
+        created[5].status = .idle
+        created[5].subagents = [
+            SubagentNode(id: "sub-err", name: "Builder", task: "Build failed", status: .idle, isFinished: true, isError: true),
+        ]
         store.selectTabShortcut(slot: 1)
         #expect(store.selectNextWaitingTab() == true)
         #expect(store.activeTabID == created[3].id)
+        #expect(store.selectNextWaitingTab() == true)
+        #expect(store.activeTabID == created[5].id)
     }
 
     // MARK: - 3. QuickSwitcherSearchEngine (⌘⇧P Command Palette & Quick Switcher)
@@ -140,6 +147,7 @@ struct Phase4CommandPaletteAndShortcutsTests {
                 subagents: [
                     SubagentNode(id: "s1", name: "Explore", task: "Audit Ghostty shortcuts", status: .waitingInput),
                     SubagentNode(id: "s2", name: "Tester", task: "Run suite", status: .idle, isFinished: true),
+                    SubagentNode(id: "s3", name: "Builder", task: "Compile error", status: .idle, isFinished: true, isError: true),
                 ],
                 isSubagentTreeExpanded: true,
                 isActive: true
@@ -160,22 +168,30 @@ struct Phase4CommandPaletteAndShortcutsTests {
 
         let catalog = QuickSwitcherSearchEngine.buildCatalog(snapshots: snapshots, defaultAgent: .claude)
 
-        // 1. Default (empty query) floats waiting items (`Backend API` & waiting subagent `Explore`) to the top.
+        // 1. Default (empty query) floats waiting & errored items (`Backend API`, `Explore`, `Builder`) to the top.
         let defaultResults = QuickSwitcherSearchEngine.filter(items: catalog, query: "")
         #expect(defaultResults.count >= 10)
-        #expect(defaultResults[0].status == .waitingInput)
-        #expect(defaultResults[1].status == .waitingInput)
+        #expect(defaultResults[0].isWaitingForInput == true)
+        #expect(defaultResults[1].isWaitingForInput == true)
+        #expect(defaultResults[2].isWaitingForInput == true)
 
-        // 2. `!` prefix filters strictly to waiting tabs & subagents.
+        // 2. `!` prefix filters strictly to waiting/errored tabs & subagents.
         let waitingOnly = QuickSwitcherSearchEngine.filter(items: catalog, query: "!")
-        #expect(waitingOnly.count == 2)
-        #expect(waitingOnly.allSatisfy { $0.status == .waitingInput && !$0.isFinished })
+        #expect(waitingOnly.count == 3)
+        #expect(waitingOnly.allSatisfy { ($0.status == .waitingInput && !$0.isFinished) || $0.isError })
 
         // 3. `>` prefix filters strictly to commands & launchers (Command Palette mode).
         let commandsOnly = QuickSwitcherSearchEngine.filter(items: catalog, query: "> clear")
         #expect(commandsOnly.first?.action == .runCommand(.clearScreen))
         #expect(commandsOnly.first?.shortcutHint == "⌘K")
         #expect(commandsOnly.allSatisfy { $0.category == .command || $0.category == .launch })
+
+        let zoomInResults = QuickSwitcherSearchEngine.filter(items: catalog, query: "> increase font")
+        #expect(zoomInResults.first?.shortcutHint == "⌘=")
+
+        // Exact subtitle token (`feat/auth`) ranks Backend API at the top.
+        let branchResults = QuickSwitcherSearchEngine.filter(items: catalog, query: "feat/auth")
+        #expect(branchResults.first?.action == .selectTab(tab2))
 
         // 4. Fuzzy search finds Reload Configuration (`⌘⇧,`), subagent by task, and agent launchers.
         let reloadResults = QuickSwitcherSearchEngine.filter(items: catalog, query: "relcfg")

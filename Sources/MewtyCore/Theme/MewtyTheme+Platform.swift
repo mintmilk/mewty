@@ -14,30 +14,6 @@ public extension MewtyColor {
     }
 }
 
-// MARK: - AppKit Visual Effect Material Adapters
-
-public extension MewtyMaterial {
-    var windowVisualEffectMaterial: NSVisualEffectView.Material? {
-        switch self {
-        case .none: nil
-        case .vibrancyThin: .hudWindow
-        case .vibrancyRegular: .underWindowBackground
-        case .vibrancyThick: .popover
-        case .glass: .fullScreenUI
-        }
-    }
-
-    var sidebarVisualEffectMaterial: NSVisualEffectView.Material? {
-        switch self {
-        case .none: nil
-        case .vibrancyThin: .hudWindow
-        case .vibrancyRegular: .sidebar
-        case .vibrancyThick: .headerView
-        case .glass: .popover
-        }
-    }
-}
-
 // MARK: - AppKit & Ghostty Theme Adapters
 
 public extension MewtyTheme {
@@ -66,19 +42,13 @@ public extension MewtyTheme {
         subagentDotColor(for: node).nsColor
     }
 
-    /// Builds a Ghostty `TerminalConfiguration` applying this theme's terminal colors,
-    /// 16-color ANSI palette, cursor, selection, and background opacity.
-    func makeGhosttyConfiguration(opacityOverridePercent: Int = 100) -> TerminalConfiguration {
-        let range = MewtySettingsValues.opacityRange
-        let clampedOverride = min(max(opacityOverridePercent, range.lowerBound), range.upperBound)
-        let resolvedOpacity: Double = terminalBackgroundIsTransparent
-            ? 0.0
-            : terminalBackground.alpha * Double(clampedOverride) / 100.0
-
-        return TerminalConfiguration { builder in
+    /// Builds a solid Ghostty `TerminalConfiguration` applying this theme's terminal colors,
+    /// 16-color ANSI palette, cursor, and selection.
+    func makeGhosttyConfiguration() -> TerminalConfiguration {
+        TerminalConfiguration { builder in
             builder.withBackground(terminalBackground.hexRGB)
             builder.withForeground(terminalForeground.hexRGB)
-            builder.withBackgroundOpacity(resolvedOpacity)
+            builder.withBackgroundOpacity(1.0)
             if let cursorColor {
                 builder.withCursorColor(cursorColor.hexRGB)
             }

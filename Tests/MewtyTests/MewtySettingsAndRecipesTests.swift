@@ -4,7 +4,7 @@ import Testing
 @testable import MewtyCore
 
 @Suite("Settings, Recipes & Window Controls")
-struct OttySettingsAndAutocompleteTests {
+struct MewtySettingsAndRecipesTests {
     @Test("MewtySettings persists to JSON, protects corrupt files, fixes reloadFromDisk Ghostty inheritance, and validates overrides")
     @MainActor
     func settingsPersistenceCorruptionBackupAndReload() throws {
@@ -56,17 +56,20 @@ struct OttySettingsAndAutocompleteTests {
         #expect(runtime.controller.lastConfigurationIssue == nil)
 
         reloaded.resetToDefaults()
-        #expect(reloaded.values == MewtySettingsValues())
+        var expectedDefaults = MewtySettingsValues()
+        expectedDefaults.hasInitializedThemePreferences = true
+        #expect(reloaded.values == expectedDefaults)
     }
 
-    @Test("RecipeStore saves/reloads/deletes workspace recipes cleanly")
+    @Test("RecipeStore saves/reloads/deletes workspace recipes with owner-only permissions")
     @MainActor
     func recipesPersistence() throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("mewty-recipes-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let store = RecipeStore(directoryURL: tempDir.appendingPathComponent("recipes", isDirectory: true))
+        let recipesDir = tempDir.appendingPathComponent("recipes", isDirectory: true)
+        let store = RecipeStore(directoryURL: recipesDir)
         let snapshot = TabSnapshot(
             id: UUID(),
             displayTitle: "Mewty · claude",
@@ -81,7 +84,13 @@ struct OttySettingsAndAutocompleteTests {
         #expect(store.recipes.count == 1)
         #expect(saved.tabs.first?.resolvedAgentKind == .claude)
 
-        let reloaded = RecipeStore(directoryURL: tempDir.appendingPathComponent("recipes", isDirectory: true))
+        let dirPerms = (try FileManager.default.attributesOfItem(atPath: recipesDir.path)[.posixPermissions] as? Int)
+        #expect(dirPerms == 0o700)
+        let recipeFiles = try FileManager.default.contentsOfDirectory(at: recipesDir, includingPropertiesForKeys: nil)
+        let filePerms = (try FileManager.default.attributesOfItem(atPath: try #require(recipeFiles.first).path)[.posixPermissions] as? Int)
+        #expect(filePerms == 0o600)
+
+        let reloaded = RecipeStore(directoryURL: recipesDir)
         #expect(reloaded.recipes.count == 1)
         #expect(reloaded.recipes.first?.name == "Mewty Dev")
         reloaded.deleteRecipe(id: saved.id)
@@ -106,9 +115,16 @@ struct OttySettingsAndAutocompleteTests {
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
         let isolatedSettings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        let isolatedThemes = ThemeManager(
+            themeDirectories: [tempDir.appendingPathComponent("themes", isDirectory: true)],
+            settings: isolatedSettings,
+            observeSystemAppearance: false,
+            systemIsDarkProvider: { true }
+        )
         let isolatedRecipes = RecipeStore(directoryURL: tempDir.appendingPathComponent("recipes", isDirectory: true))
         let controller = SettingsWindowController(
             tabStore: nil,
+            themeManager: isolatedThemes,
             settings: isolatedSettings,
             recipeStore: isolatedRecipes,
             userDefaults: isolatedDefaults

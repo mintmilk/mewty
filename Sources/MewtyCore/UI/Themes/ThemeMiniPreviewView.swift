@@ -1,9 +1,7 @@
 import AppKit
 import Foundation
 
-/// High-craft CoreGraphics miniature terminal & chrome preview drawn inside each
-/// `ThemeSwatchCardView`. Shares its frosted-glass desktop backdrop palette with
-/// `TypographyPreviewView` via `FrostedBackdropPainter`.
+/// Miniature solid terminal & chrome preview drawn inside each `ThemeSwatchCardView`.
 @MainActor
 final class ThemeMiniPreviewView: NSView {
     private let previewTheme: MewtyTheme
@@ -44,32 +42,15 @@ final class ThemeMiniPreviewView: NSView {
         let rect = bounds
         let t = previewTheme
 
-        // 1. Window background (or shared frosted desktop mesh for Glass/Acrylic themes)
-        if t.windowMaterial.isTranslucent || t.terminalBackgroundIsTransparent {
-            FrostedBackdropPainter.draw(
-                in: ctx,
-                rect: rect,
-                isDark: t.isDark,
-                accent: t.accent,
-                includeLuminousOrb: true,
-                angle: -32
-            )
-        } else {
-            ctx.setFillColor(t.windowBackground.cgColor)
-            ctx.fill(rect)
-        }
+        // 1. Solid window background
+        ctx.setFillColor(t.windowBackground.cgColor)
+        ctx.fill(rect)
 
         // 2. Left Sidebar
         let sidebarWidth: CGFloat = 46
         let sidebarRect = CGRect(x: 0, y: 0, width: sidebarWidth, height: rect.height)
-        if t.sidebarBackground.alpha > 0.04 {
-            ctx.setFillColor(t.sidebarBackground.cgColor)
-            ctx.fill(sidebarRect)
-        } else if t.sidebarMaterial.isTranslucent {
-            let tint = (t.isDark ? MewtyColor.white : MewtyColor.black).withAlpha(t.isDark ? 0.09 : 0.045)
-            ctx.setFillColor(tint.cgColor)
-            ctx.fill(sidebarRect)
-        }
+        ctx.setFillColor(t.sidebarBackground.cgColor)
+        ctx.fill(sidebarRect)
 
         // Traffic lights
         let dotY = rect.height - 10.5
@@ -124,39 +105,10 @@ final class ThemeMiniPreviewView: NSView {
             ctx.fill(CGRect(x: sidebarWidth, y: 0, width: 0.75, height: rect.height))
         }
 
-        // 3. Terminal Stage (Flush or Floating Card)
-        let stageRect = CGRect(x: sidebarWidth + 0.75, y: 0, width: rect.width - sidebarWidth - 0.75, height: rect.height)
-        let termRect: CGRect
-        if t.container.isCard {
-            termRect = stageRect.insetBy(dx: 7, dy: 6.5)
-            let cardRadius = min(7.5, max(4, t.container.cornerRadius * 0.45))
-            let cardPath = CGPath(roundedRect: termRect, cornerWidth: cardRadius, cornerHeight: cardRadius, transform: nil)
-            ctx.saveGState()
-            if t.container.hasShadow {
-                ctx.setShadow(
-                    offset: CGSize(width: 0, height: -1.5),
-                    blur: 4,
-                    color: NSColor.black.withAlphaComponent(t.isDark ? 0.35 : 0.16).cgColor
-                )
-            }
-            ctx.setFillColor((t.container.background ?? t.terminalBackground).cgColor)
-            ctx.addPath(cardPath)
-            ctx.fillPath()
-            ctx.restoreGState()
-
-            if let border = t.container.borderColor {
-                ctx.setStrokeColor(border.cgColor)
-                ctx.setLineWidth(0.75)
-                ctx.addPath(cardPath)
-                ctx.strokePath()
-            }
-        } else {
-            termRect = stageRect
-            if !t.terminalBackgroundIsTransparent {
-                ctx.setFillColor(t.terminalBackground.cgColor)
-                ctx.fill(termRect)
-            }
-        }
+        // 3. Flush Terminal Stage
+        let termRect = CGRect(x: sidebarWidth + 0.75, y: 0, width: rect.width - sidebarWidth - 0.75, height: rect.height)
+        ctx.setFillColor(t.terminalBackground.cgColor)
+        ctx.fill(termRect)
 
         // 4. Stylized syntax-highlighted terminal lines
         let p = t.terminalPalette
@@ -205,44 +157,14 @@ final class ThemeMiniPreviewView: NSView {
         ctx.addPath(cursorPath)
         ctx.fillPath()
 
-        // 5. Optional subtle material micro-pill (bottom-right) for Card / Glass styles
-        let specialTag: String? = {
-            if t.container.isCard { return "Card" }
-            if t.terminalBackgroundIsTransparent || t.windowMaterial.isTranslucent || t.sidebarMaterial.isTranslucent {
-                return "Glass"
-            }
-            return nil
-        }()
-        if let specialTag {
-            let attr = NSAttributedString(
-                string: specialTag,
-                attributes: [
-                    .font: NSFont.systemFont(ofSize: 8.5, weight: .semibold),
-                    .foregroundColor: (t.isDark ? MewtyColor.white : MewtyColor.black).withAlpha(0.78).nsColor,
-                ]
-            )
-            let size = attr.size()
-            let pillRect = CGRect(
-                x: rect.maxX - size.width - 14,
-                y: 6,
-                width: size.width + 9,
-                height: 14
-            )
-            let pillPath = CGPath(roundedRect: pillRect, cornerWidth: 7, cornerHeight: 7, transform: nil)
-            let pillBg = (t.isDark ? MewtyColor.black : MewtyColor.white).withAlpha(t.isDark ? 0.52 : 0.78)
-            ctx.setFillColor(pillBg.cgColor)
-            ctx.addPath(pillPath)
-            ctx.fillPath()
-            attr.draw(at: NSPoint(x: pillRect.minX + 4.5, y: pillRect.minY + (pillRect.height - size.height) / 2))
-        }
-
-        // 6. Top-right active selection badge (checkmark circle OR Light/Dark dual-slot pill)
+        // 5. Top-right active selection badge (WCAG-contrasting foreground over accentColor)
+        let badgeForeground = accentColor.contrastingLabelColor
         if let badgeText, !badgeText.isEmpty {
             let attr = NSAttributedString(
                 string: badgeText,
                 attributes: [
-                    .font: NSFont.systemFont(ofSize: 9, weight: .semibold),
-                    .foregroundColor: NSColor.white,
+                    .font: UITypography.microLabel,
+                    .foregroundColor: badgeForeground.nsColor,
                 ]
             )
             let size = attr.size()
@@ -254,7 +176,7 @@ final class ThemeMiniPreviewView: NSView {
             )
             let pillPath = CGPath(roundedRect: pillRect, cornerWidth: 8, cornerHeight: 8, transform: nil)
             ctx.saveGState()
-            ctx.setShadow(offset: CGSize(width: 0, height: -1), blur: 3, color: NSColor.black.withAlphaComponent(0.32).cgColor)
+            ctx.setShadow(offset: CGSize(width: 0, height: -1), blur: 3, color: NSColor.black.withAlphaComponent(0.28).cgColor)
             ctx.setFillColor(accentColor.cgColor)
             ctx.addPath(pillPath)
             ctx.fillPath()
@@ -263,12 +185,12 @@ final class ThemeMiniPreviewView: NSView {
         } else if showCheckmark {
             let circleRect = CGRect(x: rect.maxX - 24, y: rect.maxY - 24, width: 18, height: 18)
             ctx.saveGState()
-            ctx.setShadow(offset: CGSize(width: 0, height: -1), blur: 3, color: NSColor.black.withAlphaComponent(0.35).cgColor)
+            ctx.setShadow(offset: CGSize(width: 0, height: -1), blur: 3, color: NSColor.black.withAlphaComponent(0.30).cgColor)
             ctx.setFillColor(accentColor.cgColor)
             ctx.fillEllipse(in: circleRect)
             ctx.restoreGState()
 
-            ctx.setStrokeColor(NSColor.white.cgColor)
+            ctx.setStrokeColor(badgeForeground.cgColor)
             ctx.setLineWidth(1.8)
             ctx.setLineCap(.round)
             ctx.setLineJoin(.round)

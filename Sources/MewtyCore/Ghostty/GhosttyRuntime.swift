@@ -51,9 +51,7 @@ public final class GhosttyRuntime {
         currentTheme = initialTheme
         currentSettings = initialSettings
 
-        let themeConfig = initialTheme.makeGhosttyConfiguration(
-            opacityOverridePercent: initialSettings.clampedBackgroundOpacityPercent
-        )
+        let themeConfig = initialTheme.makeGhosttyConfiguration()
         let terminalTheme = TerminalTheme(light: themeConfig, dark: themeConfig)
         let overrides = initialSettings.makeGhosttyOverrides(
             respectingUserConfig: !initial.loadedUserFiles.isEmpty
@@ -77,13 +75,11 @@ public final class GhosttyRuntime {
         }
     }
 
-    /// Hot-reloads terminal colors, 16-color palette, cursor/selection, and opacity across
+    /// Hot-reloads terminal colors, 16-color palette, and cursor/selection across
     /// all open Ghostty surfaces without restarting any shell or agent session.
     public func applyTheme(_ theme: MewtyTheme) {
         currentTheme = theme
-        let cfg = theme.makeGhosttyConfiguration(
-            opacityOverridePercent: currentSettings.clampedBackgroundOpacityPercent
-        )
+        let cfg = theme.makeGhosttyConfiguration()
         let terminalTheme = TerminalTheme(light: cfg, dark: cfg)
         _ = controller.setTheme(terminalTheme)
         if let issue = controller.lastConfigurationIssue {
@@ -92,13 +88,10 @@ public final class GhosttyRuntime {
         syncColorSchemeWithSystem()
     }
 
-    /// Hot-reloads font, cursor, padding, scrollback, clipboard, and opacity settings live,
+    /// Hot-reloads font, cursor, padding, scrollback, and clipboard settings live,
     /// preserving lossless user `~/.config/ghostty/config` inheritance and coalescing
-    /// unchanged overrides/opacity to avoid redundant Ghostty reloads.
+    /// unchanged overrides to avoid redundant Ghostty reloads.
     public func applySettings(_ settings: MewtySettingsValues) {
-        let previousOpacity = currentSettings.clampedBackgroundOpacityPercent
-        let nextOpacity = settings.clampedBackgroundOpacityPercent
-        let opacityChanged = previousOpacity != nextOpacity
         currentSettings = settings
 
         let overrides = settings.makeGhosttyOverrides(
@@ -106,16 +99,6 @@ public final class GhosttyRuntime {
         )
         if overrides != controller.terminalConfiguration {
             _ = controller.setTerminalConfiguration(overrides)
-        }
-
-        if opacityChanged {
-            let cfg = currentTheme.makeGhosttyConfiguration(
-                opacityOverridePercent: nextOpacity
-            )
-            let nextTheme = TerminalTheme(light: cfg, dark: cfg)
-            if nextTheme != controller.theme {
-                _ = controller.setTheme(nextTheme)
-            }
         }
 
         if let issue = controller.lastConfigurationIssue {
@@ -166,9 +149,7 @@ public final class GhosttyRuntime {
             _ = controller.setTerminalConfiguration(overrides)
         }
 
-        let cfg = currentTheme.makeGhosttyConfiguration(
-            opacityOverridePercent: currentSettings.clampedBackgroundOpacityPercent
-        )
+        let cfg = currentTheme.makeGhosttyConfiguration()
         let nextTheme = TerminalTheme(light: cfg, dark: cfg)
         if nextTheme != controller.theme {
             _ = controller.setTheme(nextTheme)

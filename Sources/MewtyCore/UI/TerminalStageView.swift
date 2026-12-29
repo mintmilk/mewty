@@ -29,10 +29,9 @@ private final class RightEdgeHoverSensorView: HoverTrackingView {
 
 /// Integrated minimal header bar across the top of the terminal stage:
 /// - Exact same height & vertical centerline as macOS `.unifiedCompact` traffic lights.
-/// - Displays the active tab / agent title (synced live with agent-returned OSC 0/2 titles) + status dot.
+/// - Displays the active tab / agent title + status dot.
 /// - Hosts hover-revealed `Show Left Sidebar` (when left rail is collapsed) and
 ///   `Show Details Panel` (when right panel is hidden) controls aligned with traffic lights.
-/// - Inherits window dragging & double-click zoom from `WindowDragHeaderView`.
 @MainActor
 public final class StageHeaderView: WindowDragHeaderView {
     private struct HeaderSignature: Equatable {
@@ -47,6 +46,9 @@ public final class StageHeaderView: WindowDragHeaderView {
     public var onToggleDetailsPanel: (() -> Void)?
 
     public private(set) var currentTitleText: String = ""
+    var currentAgentSuffixForTesting: String? {
+        agentSuffixLabel.isHidden ? nil : agentSuffixLabel.stringValue
+    }
 
     private var theme: MewtyTheme
     private var displayPreferences: ChromeDisplayPreferences
@@ -91,7 +93,7 @@ public final class StageHeaderView: WindowDragHeaderView {
         )
         super.init(frame: .zero)
         setup()
-        applyTheme(theme, opacityPercent: displayPreferences.backgroundOpacityPercent)
+        applyTheme(theme)
     }
 
     @available(*, unavailable)
@@ -206,7 +208,6 @@ public final class StageHeaderView: WindowDragHeaderView {
         updateTitleLeadingClearance()
     }
 
-    /// Exposes header subviews for exact pixel-alignment verification against macOS traffic lights.
     public var leftSidebarButtonForTesting: NSView { showLeftSidebarButton }
     public var rightSidebarButtonForTesting: NSView { toggleDetailsButton }
     public var titleContainerForTesting: NSView { titleStack }
@@ -234,9 +235,6 @@ public final class StageHeaderView: WindowDragHeaderView {
         let previous = displayPreferences
         displayPreferences = preferences
 
-        if previous.backgroundOpacityPercent != preferences.backgroundOpacityPercent {
-            applyTheme(theme, opacityPercent: preferences.backgroundOpacityPercent)
-        }
         if previous.statusIndicatorStyle != preferences.statusIndicatorStyle,
            let snapshot = currentSnapshot
         {
@@ -271,10 +269,11 @@ public final class StageHeaderView: WindowDragHeaderView {
         currentTitleText = snapshot.displayTitle
         titleLabel.stringValue = snapshot.displayTitle
 
-        // Show subtle `· agent` tag when displaying a custom agent-returned title that does not
-        // already contain the agent name (e.g. `Fix sidebar layout · claude`).
-        let showSeparateAgentTag = snapshot.agentKind != .shell
-            && !snapshot.displayTitle.lowercased().contains(snapshot.agentKind.displayName.lowercased())
+        // Whole-word check so project names like `api` or `pipeline` do not suppress `· pi`.
+        let lowerTitle = snapshot.displayTitle.lowercased()
+        let agentWord = snapshot.agentKind.displayName.lowercased()
+        let titleMentionsAgent = StringSanitizers.containsPhrase(agentWord, inLowercased: lowerTitle)
+        let showSeparateAgentTag = snapshot.agentKind != .shell && !titleMentionsAgent
         if showSeparateAgentTag {
             agentSuffixLabel.stringValue = "· \(snapshot.agentKind.displayName)"
             agentSuffixLabel.isHidden = false
@@ -287,23 +286,11 @@ public final class StageHeaderView: WindowDragHeaderView {
         applyStatusStyle(for: snapshot)
     }
 
-    public func applyTheme(_ theme: MewtyTheme, opacityPercent: Int? = nil) {
+    public func applyTheme(_ theme: MewtyTheme) {
         self.theme = theme
-        if let opacityPercent {
-            displayPreferences = displayPreferences.withBackgroundOpacityPercent(opacityPercent)
-        }
-        let range = MewtySettingsValues.opacityRange
-        let clampedOpacity = displayPreferences.backgroundOpacityPercent
-        let isCard = theme.container.isCard
-        let customOpacityActive = clampedOpacity < range.upperBound && !theme.terminalBackgroundIsTransparent
 
         CATransaction.withoutActions {
-            if isCard || theme.windowMaterial.isTranslucent || theme.terminalBackgroundIsTransparent || customOpacityActive {
-                layer?.backgroundColor = NSColor.clear.cgColor
-            } else {
-                layer?.backgroundColor = theme.terminalBackground.cgColor
-            }
-
+            layer?.backgroundColor = theme.terminalBackground.cgColor
             titleLabel.textColor = theme.foreground.withAlpha(0.84).nsColor
             agentSuffixLabel.textColor = theme.tertiary.nsColor
         }
@@ -328,7 +315,6 @@ public final class StageHeaderView: WindowDragHeaderView {
     }
 
     private func updateTitleLeadingClearance() {
-        // When the left sidebar is collapsed, keep clear of traffic lights + Show Sidebar button.
         let minLeading: CGFloat = isLeftSidebarCollapsed
             ? (chromeLayout.trafficLightsMaxX + 10 + 24 + 10)
             : 16
@@ -387,12 +373,6 @@ public final class StageHeaderView: WindowDragHeaderView {
 /// Pure AppKit host keeping every open tab's `MewtyTerminalView` attached to the window
 /// hierarchy so `libghostty` keeps draining background PTY I/O, while pausing Metal
 /// rendering (`setSurfaceVisible(false)`) on all hidden tabs.
-///
-/// Hosts:
-/// - Top `StageHeaderView` (aligned to Apple's traffic lights, displaying the active
-///   tab/agent title and left/right sidebar toggle buttons)
-/// - Theme `[container]` card styling (e.g. `Floating Card` rounded shadowed viewport) and
-///   transparent glass / background-opacity terminal surfaces.
 @MainActor
 public final class TerminalStageView: NSView {
     public let headerView: StageHeaderView
@@ -401,15 +381,8 @@ public final class TerminalStageView: NSView {
     /// window activation from yanking focus out of an active search/text input.
     public var shouldPreserveExternalFocus: (() -> Bool)?
 
-    private let cardShadowHost = NSView()
-    private let cardClipHost = NSView()
     private let terminalHostView = NSView()
     private let rightEdgeHoverSensor = RightEdgeHoverSensorView()
-
-    private var cardTopConstraint: NSLayoutConstraint?
-    private var cardLeadingConstraint: NSLayoutConstraint?
-    private var cardTrailingConstraint: NSLayoutConstraint?
-    private var cardBottomConstraint: NSLayoutConstraint?
 
     private var mountedViews: [UUID: MewtyTerminalView] = [:]
     private var activeTabID: UUID?
@@ -417,10 +390,6 @@ public final class TerminalStageView: NSView {
     private var displayPreferences: ChromeDisplayPreferences
     private weak var observedWindow: NSWindow?
     public private(set) var isWindowOccluded: Bool = false
-
-    // Clean internal test accessors (Wave 4 migration away from subviews positional indexing).
-    var cardShadowHostForTesting: NSView { cardShadowHost }
-    var cardClipHostForTesting: NSView { cardClipHost }
 
     public init(
         frame frameRect: NSRect = .zero,
@@ -432,7 +401,7 @@ public final class TerminalStageView: NSView {
         super.init(frame: frameRect)
         wantsLayer = true
         setAccessibilityIdentifier("terminalStage.container")
-        setupCardHierarchy()
+        setupHierarchy()
     }
 
     @available(*, unavailable)
@@ -444,26 +413,13 @@ public final class TerminalStageView: NSView {
         NotificationCenter.default.removeObserver(self)
     }
 
-    private func setupCardHierarchy() {
-        // Keep `headerView` at subviews[0] and `cardShadowHost` at subviews[1] for existing tests.
+    private func setupHierarchy() {
         addSubview(headerView)
-
-        cardShadowHost.wantsLayer = true
-        cardShadowHost.layer?.masksToBounds = false
-        cardShadowHost.translatesAutoresizingMaskIntoConstraints = false
-        cardShadowHost.setAccessibilityIdentifier("terminalStage.cardShadowHost")
-        addSubview(cardShadowHost)
-
-        cardClipHost.wantsLayer = true
-        cardClipHost.layer?.masksToBounds = true
-        cardClipHost.translatesAutoresizingMaskIntoConstraints = false
-        cardClipHost.setAccessibilityIdentifier("terminalStage.cardClipHost")
-        cardShadowHost.addSubview(cardClipHost)
 
         terminalHostView.wantsLayer = true
         terminalHostView.translatesAutoresizingMaskIntoConstraints = false
         terminalHostView.setAccessibilityIdentifier("terminalStage.terminalHostView")
-        cardClipHost.addSubview(terminalHostView)
+        addSubview(terminalHostView)
 
         rightEdgeHoverSensor.translatesAutoresizingMaskIntoConstraints = false
         rightEdgeHoverSensor.onHoverChanged = { [weak self] hovered in
@@ -471,34 +427,15 @@ public final class TerminalStageView: NSView {
         }
         addSubview(rightEdgeHoverSensor)
 
-        let top = cardShadowHost.topAnchor.constraint(equalTo: headerView.bottomAnchor)
-        let leading = cardShadowHost.leadingAnchor.constraint(equalTo: leadingAnchor)
-        let trailing = cardShadowHost.trailingAnchor.constraint(equalTo: trailingAnchor)
-        let bottom = cardShadowHost.bottomAnchor.constraint(equalTo: bottomAnchor)
-        cardTopConstraint = top
-        cardLeadingConstraint = leading
-        cardTrailingConstraint = trailing
-        cardBottomConstraint = bottom
-
         NSLayoutConstraint.activate([
             headerView.topAnchor.constraint(equalTo: topAnchor),
             headerView.leadingAnchor.constraint(equalTo: leadingAnchor),
             headerView.trailingAnchor.constraint(equalTo: trailingAnchor),
 
-            top,
-            leading,
-            trailing,
-            bottom,
-
-            cardClipHost.topAnchor.constraint(equalTo: cardShadowHost.topAnchor),
-            cardClipHost.leadingAnchor.constraint(equalTo: cardShadowHost.leadingAnchor),
-            cardClipHost.trailingAnchor.constraint(equalTo: cardShadowHost.trailingAnchor),
-            cardClipHost.bottomAnchor.constraint(equalTo: cardShadowHost.bottomAnchor),
-
-            terminalHostView.topAnchor.constraint(equalTo: cardClipHost.topAnchor),
-            terminalHostView.leadingAnchor.constraint(equalTo: cardClipHost.leadingAnchor),
-            terminalHostView.trailingAnchor.constraint(equalTo: cardClipHost.trailingAnchor),
-            terminalHostView.bottomAnchor.constraint(equalTo: cardClipHost.bottomAnchor),
+            terminalHostView.topAnchor.constraint(equalTo: headerView.bottomAnchor),
+            terminalHostView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            terminalHostView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            terminalHostView.bottomAnchor.constraint(equalTo: bottomAnchor),
 
             rightEdgeHoverSensor.topAnchor.constraint(equalTo: headerView.bottomAnchor),
             rightEdgeHoverSensor.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -522,89 +459,19 @@ public final class TerminalStageView: NSView {
 
     public func applyDisplayPreferences(_ preferences: ChromeDisplayPreferences) {
         guard displayPreferences != preferences else { return }
-        let opacityChanged = displayPreferences.backgroundOpacityPercent != preferences.backgroundOpacityPercent
         displayPreferences = preferences
         headerView.applyDisplayPreferences(preferences)
-        if opacityChanged, let currentTheme {
-            applyTheme(currentTheme, opacityPercent: preferences.backgroundOpacityPercent)
-        }
     }
 
-    public func applyTheme(_ theme: MewtyTheme, opacityPercent: Int? = nil) {
+    public func applyTheme(_ theme: MewtyTheme) {
+        guard currentTheme != theme else { return }
         currentTheme = theme
-        if let opacityPercent {
-            displayPreferences = displayPreferences.withBackgroundOpacityPercent(opacityPercent)
-        }
-
-        let range = MewtySettingsValues.opacityRange
-        let clampedOpacity = displayPreferences.backgroundOpacityPercent
-        let customOpacityActive = clampedOpacity < range.upperBound && !theme.terminalBackgroundIsTransparent
-        let effectiveAlpha = Double(clampedOpacity) / 100.0
-
-        headerView.applyTheme(theme, opacityPercent: clampedOpacity)
-
-        let container = theme.container
-        let isCard = container.isCard
+        headerView.applyTheme(theme)
 
         CATransaction.withoutActions {
-            // Stage backdrop: transparent when window carries vibrancy/glass or user reduced opacity;
-            // solid window bg otherwise.
-            if theme.windowMaterial.isTranslucent || customOpacityActive {
-                layer?.backgroundColor = NSColor.clear.cgColor
-            } else {
-                layer?.backgroundColor = theme.windowBackground.cgColor
-            }
-
-            // Terminal container fill: must be clear when opacity < 100% so Ghostty's Metal
-            // `background-opacity` actually renders translucency through the window.
-            if theme.terminalBackgroundIsTransparent || customOpacityActive {
-                cardClipHost.layer?.backgroundColor = NSColor.clear.cgColor
-            } else if let explicitBg = container.background {
-                cardClipHost.layer?.backgroundColor = explicitBg.cgColor
-            } else {
-                cardClipHost.layer?.backgroundColor = theme.terminalBackground.cgColor
-            }
-
-            cardClipHost.layer?.cornerRadius = isCard ? container.cornerRadius : 0
-            if isCard, let border = container.borderColor, container.borderWidth > 0 {
-                cardClipHost.layer?.borderWidth = container.borderWidth
-                cardClipHost.layer?.borderColor = border.cgColor
-            } else {
-                cardClipHost.layer?.borderWidth = 0
-                cardClipHost.layer?.borderColor = nil
-            }
-
-            // Shadow on outer host so inner corner clip never clips the shadow.
-            if isCard && container.hasShadow {
-                cardShadowHost.layer?.cornerRadius = container.cornerRadius
-                let baseShadowBg = container.background ?? theme.terminalBackground
-                cardShadowHost.layer?.backgroundColor = customOpacityActive
-                    ? baseShadowBg.withAlpha(min(baseShadowBg.alpha, effectiveAlpha)).cgColor
-                    : baseShadowBg.cgColor
-                cardShadowHost.layer?.shadowColor = NSColor.black.cgColor
-                cardShadowHost.layer?.shadowOpacity = theme.isDark ? 0.36 : 0.14
-                cardShadowHost.layer?.shadowRadius = 7
-                cardShadowHost.layer?.shadowOffset = CGSize(width: 0, height: -2)
-            } else {
-                cardShadowHost.layer?.backgroundColor = NSColor.clear.cgColor
-                cardShadowHost.layer?.shadowOpacity = 0
-                cardShadowHost.layer?.shadowRadius = 0
-            }
+            layer?.backgroundColor = theme.terminalBackground.cgColor
+            terminalHostView.layer?.backgroundColor = theme.terminalBackground.cgColor
         }
-
-        applyContainerLayout()
-    }
-
-    private func applyContainerLayout() {
-        let isCard = currentTheme?.container.isCard ?? false
-        let margin = currentTheme?.container.margin ?? .zero
-        // HeaderView already occupies the titlebar zone; card themes add gentle breathing room below it.
-        let topOffset: CGFloat = isCard ? max(4, margin.top) : 0
-        cardTopConstraint?.constant = topOffset
-        cardLeadingConstraint?.constant = margin.left
-        cardTrailingConstraint?.constant = -margin.right
-        cardBottomConstraint?.constant = -margin.bottom
-        needsLayout = true
     }
 
     public func sync(sessions: [TerminalSession], activeID: UUID?) {
@@ -612,8 +479,6 @@ public final class TerminalStageView: NSView {
         let mountedSetMatches = (mountedViews.count == validIDs.count)
             && validIDs.allSatisfy { mountedViews[$0] != nil }
 
-        // Fast path: when mounted session set and active tab are unchanged, skip all
-        // layout, surface resize, and focus stealing.
         if activeTabID == activeID && mountedSetMatches {
             return
         }
@@ -645,9 +510,6 @@ public final class TerminalStageView: NSView {
         }
 
         activeTabID = activeID
-
-        // Only update visibility, resize, and focus when the active tab actually changed
-        // (never yank focus away from DetailsPanelView search inputs on background tab ticks).
         guard activeSelectionChanged else { return }
 
         for (id, view) in mountedViews where id != activeID {
@@ -664,15 +526,13 @@ public final class TerminalStageView: NSView {
             layoutSubtreeIfNeeded()
             if !isWindowOccluded {
                 activeView.fitToSize()
-                if window?.isKeyWindow == true {
+                if window?.isKeyWindow == true && shouldFocusTerminalOnWindowActivation() {
                     activeView.focusTerminal()
                 }
             }
         }
     }
 
-    /// Pauses the active tab's Metal `DisplayLink` whenever the window is minimized, hidden,
-    /// or completely occluded while keeping every surface mounted to drain background PTY I/O.
     public func setWindowOccluded(_ occluded: Bool) {
         guard isWindowOccluded != occluded else { return }
         isWindowOccluded = occluded
@@ -713,7 +573,11 @@ public final class TerminalStageView: NSView {
         }
 
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.shouldFocusTerminalOnWindowActivation() else { return }
+            guard let self,
+                  self.window?.isKeyWindow == true,
+                  self.window?.attachedSheet == nil,
+                  self.shouldFocusTerminalOnWindowActivation()
+            else { return }
             self.focusActiveTerminal()
         }
     }

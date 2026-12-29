@@ -2,16 +2,17 @@ import AppKit
 import Darwin
 import Foundation
 import GhosttyTerminal
+import os
 import Testing
 @testable import MewtyCore
 
 @Suite("Comprehensive Audit Fixes Regression Suite")
 struct AuditFixRegressionTests {
-    // MARK: - Item 1: TabSessionProviding Mutual Recursion Guard
+    // MARK: - Item 1: TabSessionProviding Default Properties
 
-    @Test("TabSessionProviding foregroundPid forwards one-way to foregroundPID without stack overflow")
+    @Test("TabSessionProviding default hasCompletedTurn distinguishes completed agents from idle shells")
     @MainActor
-    func tabSessionProvidingForegroundPIDNoRecursion() {
+    func tabSessionProvidingDefaultsAndForegroundPID() {
         final class MinimalPIDSession: TabSessionProviding {
             let id = UUID()
             var workingDirectory = "/tmp"
@@ -44,9 +45,11 @@ struct AuditFixRegressionTests {
 
         let session = MinimalPIDSession()
         #expect(session.foregroundPID == 4242)
-        #expect(session.foregroundPid == 4242)
+        #expect(session.hasCompletedTurn == false)
+        session.agentKind = .claude
+        #expect(session.hasCompletedTurn == true)
         session.foregroundPID = nil
-        #expect(session.foregroundPid == nil)
+        #expect(session.foregroundPID == nil)
     }
 
     // MARK: - Item 2: TerminalSession Read-Only Transcript Toggle
@@ -99,8 +102,6 @@ struct AuditFixRegressionTests {
         let themeManager = ThemeManager(
             themeDirectories: [themesDir],
             settings: settings,
-            userDefaults: defaults,
-            ottyConfigURL: tempDir.appendingPathComponent("nonexistent.toml"),
             observeSystemAppearance: false,
             systemIsDarkProvider: { true }
         )
@@ -215,8 +216,6 @@ struct AuditFixRegressionTests {
         let manager = ThemeManager(
             themeDirectories: [themesDir],
             settings: settings,
-            userDefaults: defaults,
-            ottyConfigURL: tempDir.appendingPathComponent("missing.toml"),
             observeSystemAppearance: false,
             systemIsDarkProvider: { true }
         )
@@ -480,8 +479,7 @@ struct AuditFixRegressionTests {
         // Surface environment never injects MEWTY_* hook variables and respects Ghostty term config by default.
         let env = TerminalLaunchConfiguration.surfaceEnvironment(
             settings: MewtySettingsValues(),
-            respectingUserGhosttyConfig: true,
-            environment: ["LANG": "ja_JP.UTF-8"]
+            respectingUserGhosttyConfig: true
         )
         #expect(env["MEWTY_TAB_ID"] == nil)
         #expect(env["MEWTY_SOCKET"] == nil)
@@ -802,8 +800,6 @@ struct AuditFixRegressionTests {
         let manager = ThemeManager(
             themeDirectories: [themesDir],
             settings: settings,
-            userDefaults: defaults,
-            ottyConfigURL: tempDir.appendingPathComponent("missing.toml"),
             observeSystemAppearance: false,
             systemIsDarkProvider: { true }
         )
@@ -932,5 +928,162 @@ struct AuditFixRegressionTests {
         #expect(settings.values.sidebarWidth == 228)
         controller.window?.contentView?.layoutSubtreeIfNeeded()
         #expect(abs(controller.railView.frame.width - 228) < 1.5)
+    }
+
+    // MARK: - Post-Refactor Deep Audit Regression Tests
+
+    @Test("SubagentTracker prevents finished-node resurrection from late activity, and LogTailWatcher caps delayed file creation")
+    @MainActor
+    func subagentNoResurrectionAndLogTailDelayedCap() async throws {
+        // 1. Late `.activity(...)` update must NEVER resurrect an already-finished subagent.
+        let tracker = SubagentTracker(autoCollapseDelaySeconds: 0)
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        tracker.applyLogEvents([
+            .subagentUpsert(.started(id: "sub-1", name: "Researcher", activity: "Read A", timestamp: t0)),
+            .subagentUpsert(.finished(id: "sub-1", activity: "Done", timestamp: t0 + 10)),
+            .subagentUpsert(.activity(id: "sub-1", activity: "Read B (late)", timestamp: t0 + 5)),
+        ], origin: .liveLog)
+        let node = try #require(tracker.nodes.first { $0.id == "sub-1" })
+        #expect(node.isFinished == true)
+        #expect(node.status == .idle)
+        #expect(node.activity == "Done")
+
+        // 2. LogTailWatcher enforces `initialTailMaxBytes` even on delayed file creation.
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mewty-delayed-cap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let targetURL = tempDir.appendingPathComponent("huge-later.jsonl")
+        let receivedLines = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let watcher = LogTailWatcher(path: targetURL.path, initialTailMaxBytes: 256) { batch in
+            receivedLines.withLock { $0.append(contentsOf: batch.lines) }
+        }
+        watcher.start()
+        defer { watcher.stop() }
+
+        try await Task.sleep(for: .milliseconds(40))
+        // Write 50 lines (~2KB) at once after start -> delayed attach must cap to the last ~256 bytes!
+        let payload = (1 ... 50).map { #"{"seq":\#($0),"pad":"xxxxxxxxxxxxxxxxxxxxxxxxxxxx"}"# }.joined(separator: "\n") + "\n"
+        try payload.write(to: targetURL, atomically: true, encoding: .utf8)
+
+        for _ in 0 ..< 80 {
+            if receivedLines.withLock({ !$0.isEmpty }) { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        let captured = receivedLines.withLock { $0 }
+        #expect(!captured.isEmpty)
+        #expect(captured.count < 15)
+        #expect(captured.last?.contains(#""seq":50"#) == true)
+    }
+
+    @Test("Claude multi-tool_result does not cross-alias, Codex collab incomplete is not finished, and Claude <system-reminder> preserves user prompt")
+    func adapterMultiToolResultCollabTokensAndSystemReminderBlock() throws {
+        // 1. ClaudeLogAdapter: two tracked Agent calls finishing in one `user` message must NOT
+        //    cross-alias a single top-level `toolUseResult.agentId` onto both calls.
+        let claudeParser = ClaudeLogAdapter().makeSessionParser(mainTranscriptPath: "/tmp/proj/s1.jsonl")
+        let spawnTwo = """
+        {"type":"assistant","timestamp":"2026-12-29T00:00:01Z","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"call_1","name":"Agent","input":{"subagent_type":"A","description":"First"}},{"type":"tool_use","id":"call_2","name":"Agent","input":{"subagent_type":"B","description":"Second"}}]}}
+        """
+        _ = claudeParser.parseMainTranscriptLine(spawnTwo)
+
+        let twoResults = """
+        {"type":"user","timestamp":"2026-12-29T00:00:05Z","toolUseResult":{"agentId":"shared-wrong-id","status":"completed"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"ok1"},{"type":"tool_result","tool_use_id":"call_2","content":"ok2"}]}}
+        """
+        let resultEvents = claudeParser.parseMainTranscriptLine(twoResults)
+        let finishedIDs = resultEvents.compactMap { event -> String? in
+            if case let .subagentUpsert(u) = event, u.isFinished == true { return u.id }
+            return nil
+        }
+        #expect(finishedIDs == ["call_1", "call_2"])
+        #expect(!finishedIDs.contains("shared-wrong-id"))
+
+        // Claude `agent_progress` with `AskUserQuestion` surfaces `.waitingInput`, and `max_tokens` maps to `.idle`.
+        let progressAsk = """
+        {"type":"progress","timestamp":"2026-12-29T00:00:06Z","data":{"type":"agent_progress","agentId":"sub-ask","message":{"message":{"content":[{"type":"tool_use","id":"t1","name":"AskUserQuestion","input":{}}]}}}}
+        """
+        let progressEvents = claudeParser.parseMainTranscriptLine(progressAsk)
+        let askUpdate = progressEvents.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }.first
+        #expect(askUpdate?.status == .waitingInput)
+
+        let maxTokensTurn = #"{"type":"assistant","timestamp":"2026-12-29T00:00:07Z","message":{"role":"assistant","stop_reason":"max_tokens","content":[{"type":"text","text":"truncated"}]}}"#
+        #expect(claudeParser.parseMainTranscriptLine(maxTokensTurn).contains(.sessionStatus(.idle)))
+
+        // 2. CodexLogAdapter: `"incomplete"` status in `collab_waiting_end` must NOT mark subagent finished!
+        let codexParser = CodexLogAdapter().makeSessionParser(mainTranscriptPath: "/tmp/codex/rollout.jsonl")
+        let incompleteLine = #"{"type":"event_msg","timestamp":"2026-12-29T00:00:08Z","payload":{"type":"collab_waiting_end","statuses":{"agent-1":"incomplete","agent-2":"completed"}}}"#
+        let codexEvents = codexParser.parseMainTranscriptLine(incompleteLine)
+        let upserts = codexEvents.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }
+        let u1 = try #require(upserts.first { $0.id == "agent-1" })
+        let u2 = try #require(upserts.first { $0.id == "agent-2" })
+        #expect(u1.isFinished != true)
+        #expect(u2.isFinished == true)
+        #expect(u2.isError == false)
+
+        // 3. PromptTranscriptReader: Claude user message with leading `<system-reminder>` block + real text extracts real prompt!
+        let multiBlockClaude = """
+        {"type":"user","uuid":"u-rem-1","timestamp":"2026-12-29T00:00:09Z","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>Internal hint</system-reminder>"},{"type":"text","text":"Fix the sidebar layout bug"}]}}
+        """
+        let extracted = try #require(PromptTranscriptReader.extractPrompt(fromJSONLLine: multiBlockClaude, agentKind: .claude))
+        #expect(extracted.text == "Fix the sidebar layout bug")
+    }
+
+    @Test("PathUtils.canonicalPath resolves symlinked parent directories for not-yet-created files and Settings Agents live search updates after async inspection")
+    @MainActor
+    func canonicalPathForMissingLeafAndAgentsLiveSearchUpdate() throws {
+        // 1. `/tmp/nonexistent-.../log.jsonl` resolves `/tmp -> /private/tmp` consistently before and after creation.
+        let uniqueName = "mewty-canon-\(UUID().uuidString)"
+        let beforeCreation = PathUtils.canonicalPath("/tmp/\(uniqueName)/sub/log.jsonl")
+        #expect(beforeCreation.hasPrefix("/private/tmp/\(uniqueName)/sub/log.jsonl"))
+
+        // 2. Settings -> Agents live search refreshes searchable text after `applyIntegrations` completes.
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mewty-agents-search-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let suiteName = "dev.mewty.agents.search.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        let controller = SettingsWindowController(tabStore: nil, settings: settings, userDefaults: defaults)
+        defer { controller.close() }
+        controller.selectSection(.agents)
+        let binder = try #require(controller.agentsSectionBinder)
+        binder.cancelPendingInspection()
+
+        // Search "ready" while placeholders show CLI Missing -> then apply real Ready integration for Claude.
+        controller.applySidebarSearch("ready")
+        let claudeRow = try #require(binder.agentRows[.claude]?.expandableRow)
+        let codexRow = try #require(binder.agentRows[.codex]?.expandableRow)
+
+        let readyClaude = AgentIntegrationSnapshot(
+            agentKind: .claude,
+            displayTitle: "Claude Code",
+            cliName: "claude",
+            cliExecutablePath: "/usr/local/bin/claude",
+            configDirectoryPath: tempDir.path,
+            configDirectoryExists: true,
+            configEnvVarName: "CLAUDE_CONFIG_DIR",
+            autoDiscoverEnabled: true
+        )
+        let missingCodex = AgentIntegrationSnapshot(
+            agentKind: .codex,
+            displayTitle: "Codex",
+            cliName: "codex",
+            cliExecutablePath: nil,
+            configDirectoryPath: tempDir.path,
+            configDirectoryExists: false,
+            configEnvVarName: "CODEX_HOME",
+            autoDiscoverEnabled: true
+        )
+        binder.applyIntegrations([readyClaude, missingCodex], values: settings.values)
+        #expect(binder.agentRows[.claude]?.subtitleLabel?.stringValue.contains("Automatic read-only") == true)
+        #expect(binder.agentRows[.codex]?.subtitleLabel?.stringValue.contains("not detected on PATH") == true)
+        // Search for metadata string updated asynchronously ("/usr/local/bin/claude") expands Claude drawer!
+        controller.applySidebarSearch("/usr/local/bin/claude")
+        #expect(claudeRow.isExpanded == true)
+        #expect(codexRow.isExpanded == false)
     }
 }

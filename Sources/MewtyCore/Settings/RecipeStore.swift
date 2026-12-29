@@ -172,12 +172,17 @@ public final class RecipeStore {
     public func persist(_ recipe: MewtyRecipe) {
         let targetURL = fileURLsByRecipeID[recipe.id]?.first ?? safeFileURL(forRecipeID: recipe.id)
         do {
-            try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(
+                at: directoryURL,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             encoder.dateEncodingStrategy = .iso8601
             let data = try encoder.encode(recipe)
             try data.write(to: targetURL, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: targetURL.path)
 
             // Remove any duplicate sibling files previously loaded under the same recipe ID.
             if let existingURLs = fileURLsByRecipeID[recipe.id] {

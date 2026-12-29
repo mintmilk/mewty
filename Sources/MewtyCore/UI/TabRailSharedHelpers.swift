@@ -1,37 +1,21 @@
 import AppKit
 import Foundation
 
-/// Shared menu builder for 9-color vertical bar submenus (Tab Tag, Group Color, Layer Color),
-/// eliminating duplicate menu construction across `TabRowView` and `TabGroupHeaderView`.
-@MainActor
-enum TabTagMenuBuilder {
-    static func makeColorSubmenu(
-        title: String,
-        selectedColor: TabTagColor?,
-        isDark: Bool,
-        target: AnyObject,
-        action: Selector,
-        representedObject: (TabTagColor) -> Any
-    ) -> NSMenu {
-        let menu = NSMenu(title: title)
-        for color in TabTagColor.allCases {
-            let item = NSMenuItem(
-                title: color.displayName,
-                action: action,
-                keyEquivalent: ""
-            )
-            item.target = target
-            item.representedObject = representedObject(color)
-            item.image = TabTagSwatchRenderer.verticalBarImage(color: color.color(isDark: isDark))
-            item.state = (selectedColor == color) ? .on : .off
-            menu.addItem(item)
-        }
-        return menu
-    }
+/// Single typed action channel flowing upward from sidebar rows (`TabRowView`, `SubagentRowView`)
+/// through `TabRailView` to `MainWindowController`, replacing dozens of per-action closures.
+public enum TabRailAction: Equatable, Sendable {
+    case selectTab(UUID)
+    case selectSubagent(tabID: UUID, subagentID: String)
+    case createTab(TabLaunchProfile)
+    case closeTab(UUID)
+    case toggleSubagentTree(UUID)
+    case renameTab(id: UUID, title: String?)
+    case copyWorkingDirectory(UUID)
+    case hideSidebar
+    case finishInlineRename
 }
 
-/// Shared IME-safe Return / Escape command handler for inline rename text fields in
-/// `TabRowView` and `TabGroupHeaderView`.
+/// Shared IME-safe Return / Escape command handler for inline rename text fields.
 @MainActor
 enum InlineRenameCommandHandler {
     static func handle(

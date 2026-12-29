@@ -70,12 +70,8 @@ public struct AgyLogAdapter: AgentLogAdapter {
             context.excludedTranscriptPaths.map { PathUtils.canonicalPath($0) }.filter { !$0.isEmpty }
         )
 
-        // Tier 0: Exact conversation ID match (from Hook `conversationId` or CLI `-r <id>`).
-        if let explicitID = context.sessionID?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !explicitID.isEmpty,
-           !explicitID.contains("/"),
-           !explicitID.contains("..")
-        {
+        // Tier 0: Exact conversation ID match (from CLI `-r <id>` / `--conversation <id>`).
+        if let explicitID = Self.validatedConversationID(context.sessionID) {
             let direct = Self.transcriptURL(forConversationID: explicitID, agyHome: agyHome)
             let canonicalDirect = PathUtils.canonicalPath(direct.path)
             if FileManager.default.fileExists(atPath: direct.path),
@@ -92,7 +88,8 @@ public struct AgyLogAdapter: AgentLogAdapter {
             : [canonicalCwd, normalizedCwd]
         let candidateCWDSet = Set(candidateCWDs.filter { !$0.isEmpty })
 
-        let defaultCutoff = Date().addingTimeInterval(-60 * 60 * 24 * 3)
+        let ignoreMaxAge = context.isResuming || (context.sessionID?.isEmpty == false)
+        let defaultCutoff = ignoreMaxAge ? Date.distantPast : Date().addingTimeInterval(-60 * 60 * 24 * 3)
         let effectiveCutoff: Date
         if let minModDate = context.minimumModificationDate {
             effectiveCutoff = max(defaultCutoff, minModDate)
@@ -107,7 +104,7 @@ public struct AgyLogAdapter: AgentLogAdapter {
         if !candidateCWDSet.isEmpty,
            let fromHistory = Self.discoverFromHistoryJSONL(
                historyURL: agyHome.appendingPathComponent("history.jsonl"),
-               brainDir: brainDir,
+               agyHome: agyHome,
                candidateCWDSet: candidateCWDSet,
                effectiveCutoff: effectiveCutoff,
                minCreationDate: minCreationDate,
@@ -118,11 +115,12 @@ public struct AgyLogAdapter: AgentLogAdapter {
         }
 
         // Tier 2: Read-only query against `~/.gemini/antigravity-cli/conversation_summaries.db`
-        // (covers resumed or newly created conversations with authoritative `workspace_uris`).
+        // (covers resumed or newly created conversations with authoritative `workspace_uris`
+        // and top-level `parent_conversation_id` / `non_top_level` columns).
         if !candidateCWDSet.isEmpty,
            let fromSummaries = Self.discoverFromConversationSummariesDB(
                dbURL: agyHome.appendingPathComponent("conversation_summaries.db"),
-               brainDir: brainDir,
+               agyHome: agyHome,
                candidateCWDSet: candidateCWDSet,
                effectiveCutoff: effectiveCutoff,
                minCreationDate: minCreationDate,
@@ -172,6 +170,17 @@ public struct AgyLogAdapter: AgentLogAdapter {
         return transcriptURL(forConversationID: conversationID, agyHome: agyHome)
     }
 
+    /// Validates a conversation ID against path traversal before constructing a `brain/<cid>` URL.
+    fileprivate static func validatedConversationID(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains("..")
+        else { return nil }
+        return trimmed
+    }
+
     private static func transcriptURL(forConversationID conversationID: String, agyHome: URL) -> URL {
         agyHome
             .appendingPathComponent("brain", isDirectory: true)
@@ -190,62 +199,47 @@ public struct AgyLogAdapter: AgentLogAdapter {
         let agyHomePath = String(mainPath[..<brainRange.lowerBound])
         guard !agyHomePath.isEmpty else { return nil }
         let afterBrain = mainPath[brainRange.upperBound...]
-        let cid = String(afterBrain.prefix { $0 != "/" }).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cid.isEmpty, !cid.contains("..") else { return nil }
+        let rawCID = String(afterBrain.prefix { $0 != "/" })
+        guard let cid = validatedConversationID(rawCID) else { return nil }
         return (URL(fileURLWithPath: agyHomePath, isDirectory: true), cid)
     }
 
     /// Reads the live conversation title (falling back to `preview` while the summarizer has not
     /// written a title yet) from `<agyHome>/conversation_summaries.db` using a read-only primary-key lookup.
     public func readSessionTitle(forMainTranscriptPath mainPath: String) -> String? {
+        readSessionTitleLookup(forMainTranscriptPath: mainPath)?.title
+    }
+
+    public func readSessionTitleLookup(forMainTranscriptPath mainPath: String) -> SessionTitleLookup? {
         guard let ctx = Self.conversationContext(fromMainTranscriptPath: mainPath) else {
             return nil
         }
-        let dbURL = ctx.agyHome.appendingPathComponent("conversation_summaries.db")
-        guard FileManager.default.fileExists(atPath: dbURL.path) else { return nil }
-
-        var db: OpaquePointer?
-        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
-        guard sqlite3_open_v2(dbURL.path, &db, flags, nil) == SQLITE_OK, let db else {
-            if let db { sqlite3_close(db) }
-            return nil
-        }
-        defer { sqlite3_close(db) }
-        sqlite3_busy_timeout(db, 50)
-
+        let dbPath = ctx.agyHome.appendingPathComponent("conversation_summaries.db").path
         let query = """
         SELECT title, preview
         FROM conversation_summaries
         WHERE conversation_id = ?
         LIMIT 1
         """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-            return nil
-        }
-        defer { sqlite3_finalize(stmt) }
+        return SQLiteReadOnly.withDatabase(atPath: dbPath) { db in
+            SQLiteReadOnly.withStatement(db: db, sql: query) { stmt in
+                guard SQLiteReadOnly.bindText(stmt, index: 1, value: ctx.conversationID),
+                      sqlite3_step(stmt) == SQLITE_ROW
+                else { return nil }
 
-        let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-        guard sqlite3_bind_text(stmt, 1, ctx.conversationID, -1, sqliteTransient) == SQLITE_OK else {
-            return nil
-        }
-        guard sqlite3_step(stmt) == SQLITE_ROW else {
-            return nil
-        }
-
-        if let titlePtr = sqlite3_column_text(stmt, 0) {
-            let rawTitle = String(cString: titlePtr)
-            if let cleaned = AdapterJSON.compactSummary(rawTitle, maxLength: 120) {
-                return cleaned
+                if let rawTitle = SQLiteReadOnly.columnString(stmt, index: 0),
+                   let cleaned = AdapterJSON.compactSummary(rawTitle, maxLength: 120)
+                {
+                    return SessionTitleLookup(title: cleaned, isProvisional: false)
+                }
+                if let rawPreview = SQLiteReadOnly.columnString(stmt, index: 1),
+                   let cleaned = AdapterJSON.compactSummary(rawPreview, maxLength: 120)
+                {
+                    return SessionTitleLookup(title: cleaned, isProvisional: true)
+                }
+                return nil
             }
         }
-        if let previewPtr = sqlite3_column_text(stmt, 1) {
-            let rawPreview = String(cString: previewPtr)
-            if let cleaned = AdapterJSON.compactSummary(rawPreview, maxLength: 120) {
-                return cleaned
-            }
-        }
-        return nil
     }
 
     public func sessionTitleWatchPaths(forMainTranscriptPath mainPath: String) -> [String] {
@@ -262,7 +256,7 @@ public struct AgyLogAdapter: AgentLogAdapter {
 
     private static func discoverFromHistoryJSONL(
         historyURL: URL,
-        brainDir: URL,
+        agyHome: URL,
         candidateCWDSet: Set<String>,
         effectiveCutoff: Date,
         minCreationDate: Date?,
@@ -277,7 +271,7 @@ public struct AgyLogAdapter: AgentLogAdapter {
             let line = String(rawLine)
             guard line.contains("conversationId"),
                   let obj = AdapterJSON.parseObject(line),
-                  let cid = AdapterJSON.string(obj["conversationId"]),
+                  let cid = validatedConversationID(AdapterJSON.string(obj["conversationId"])),
                   let workspace = AdapterJSON.string(obj["workspace"])
             else { continue }
 
@@ -292,9 +286,7 @@ public struct AgyLogAdapter: AgentLogAdapter {
             guard matchesWorkspacePath(workspace, against: candidateCWDSet) else { continue }
             guard checkedConversationIDs.insert(cid).inserted else { continue }
 
-            let transcriptURL = brainDir
-                .appendingPathComponent(cid, isDirectory: true)
-                .appendingPathComponent(".system_generated/logs/transcript.jsonl")
+            let transcriptURL = transcriptURL(forConversationID: cid, agyHome: agyHome)
             if isEligibleMainTranscriptMetadata(
                 at: transcriptURL,
                 effectiveCutoff: effectiveCutoff,
@@ -309,23 +301,12 @@ public struct AgyLogAdapter: AgentLogAdapter {
 
     private static func discoverFromConversationSummariesDB(
         dbURL: URL,
-        brainDir: URL,
+        agyHome: URL,
         candidateCWDSet: Set<String>,
         effectiveCutoff: Date,
         minCreationDate: Date?,
         excludedCanonical: Set<String>
     ) -> URL? {
-        guard FileManager.default.fileExists(atPath: dbURL.path) else { return nil }
-
-        var db: OpaquePointer?
-        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
-        guard sqlite3_open_v2(dbURL.path, &db, flags, nil) == SQLITE_OK, let db else {
-            if let db { sqlite3_close(db) }
-            return nil
-        }
-        defer { sqlite3_close(db) }
-        sqlite3_busy_timeout(db, 50)
-
         let query = """
         SELECT conversation_id, workspace_uris
         FROM conversation_summaries
@@ -334,36 +315,31 @@ public struct AgyLogAdapter: AgentLogAdapter {
         ORDER BY last_modified_time DESC
         LIMIT 40
         """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-            return nil
-        }
-        defer { sqlite3_finalize(stmt) }
+        return SQLiteReadOnly.withDatabase(atPath: dbURL.path) { db in
+            SQLiteReadOnly.withStatement(db: db, sql: query) { stmt in
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    guard let rawCID = SQLiteReadOnly.columnString(stmt, index: 0),
+                          let cid = validatedConversationID(rawCID),
+                          let urisRaw = SQLiteReadOnly.columnString(stmt, index: 1),
+                          workspaceURIsMatch(urisRaw, against: candidateCWDSet)
+                    else { continue }
 
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            guard let cidPtr = sqlite3_column_text(stmt, 0),
-                  let urisPtr = sqlite3_column_text(stmt, 1)
-            else { continue }
-
-            let cid = String(cString: cidPtr).trimmingCharacters(in: .whitespacesAndNewlines)
-            let urisRaw = String(cString: urisPtr)
-            guard !cid.isEmpty,
-                  workspaceURIsMatch(urisRaw, against: candidateCWDSet)
-            else { continue }
-
-            let transcriptURL = brainDir
-                .appendingPathComponent(cid, isDirectory: true)
-                .appendingPathComponent(".system_generated/logs/transcript.jsonl")
-            if isEligibleMainTranscriptMetadata(
-                at: transcriptURL,
-                effectiveCutoff: effectiveCutoff,
-                minCreationDate: minCreationDate,
-                excludedCanonical: excludedCanonical
-            ) {
-                return transcriptURL
+                    let transcriptURL = transcriptURL(forConversationID: cid, agyHome: agyHome)
+                    // Tier 2 already filters top-level main conversations via SQLite schema
+                    // (`parent_conversation_id = '' AND non_top_level = 0`), so verify file
+                    // eligibility directly without fragile transcript text heuristics.
+                    if eligibleTranscriptModificationDate(
+                        at: transcriptURL,
+                        effectiveCutoff: effectiveCutoff,
+                        minCreationDate: minCreationDate,
+                        excludedCanonical: excludedCanonical
+                    ) != nil {
+                        return transcriptURL
+                    }
+                }
+                return nil
             }
         }
-        return nil
     }
 
     private static func eligibleTranscriptModificationDate(
@@ -406,13 +382,11 @@ public struct AgyLogAdapter: AgentLogAdapter {
         ) != nil else {
             return false
         }
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
-        defer { try? handle.close() }
-        guard let prefixData = try? handle.read(upToCount: 8 * 1024), !prefixData.isEmpty else {
+        guard let firstLineData = POSIXFileReader.readFirstLine(atPath: url.path, maxBytes: 64 * 1024) else {
             return false
         }
-        let prefixText = String(decoding: prefixData, as: UTF8.self)
-        return !isLikelySubagentTranscript(prefixText: prefixText)
+        let firstLineText = String(decoding: firstLineData, as: UTF8.self)
+        return !isLikelySubagentTranscript(prefixText: firstLineText)
     }
 
     private static func matchesWorkspacePath(_ rawWorkspace: String, against candidateCWDSet: Set<String>) -> Bool {
@@ -498,9 +472,9 @@ public struct AgyLogAdapter: AgentLogAdapter {
         _ url: URL,
         workingDirectories: [String]
     ) -> Bool {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
-        defer { try? handle.close() }
-        guard let prefixData = try? handle.read(upToCount: 16 * 1024), !prefixData.isEmpty else {
+        guard let prefixData = POSIXFileReader.readPrefix(atPath: url.path, maxBytes: 16 * 1024),
+              !prefixData.isEmpty
+        else {
             return false
         }
         let prefixText = String(decoding: prefixData, as: UTF8.self)
@@ -620,6 +594,17 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
         "aborted",
         "crashed",
     ]
+
+    private static let explicitCompletionStatusCues: [String] = [
+        "status=done",
+        "status=completed",
+        "status=finished",
+        "status=failed",
+        "status=error",
+    ]
+
+    private static let maxPendingInvocations = 64
+    private static let maxKnownSubagentIDs = 512
 
     let agentKind: AgentKind = .agy
     let mainTranscriptPath: String
@@ -747,6 +732,20 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
         return "\(prefix)-\(sequence)"
     }
 
+    private func appendPendingInvocation(_ invocation: PendingInvocation) {
+        if pendingInvocations.count >= Self.maxPendingInvocations {
+            pendingInvocations.removeFirst(pendingInvocations.count - Self.maxPendingInvocations + 1)
+        }
+        pendingInvocations.append(invocation)
+    }
+
+    private func recordKnownSubagentID(_ id: String) {
+        if knownSubagentIDs.count >= Self.maxKnownSubagentIDs && !knownSubagentIDs.contains(id) {
+            knownSubagentIDs.removeAll(keepingCapacity: true)
+        }
+        knownSubagentIDs.insert(id)
+    }
+
     private func recordInvokeSubagent(
         explicitCallID: String?,
         args: [String: Any],
@@ -758,7 +757,7 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
         let tempID = explicitCallID ?? nextSequenceID(prefix: "agy-sub")
         let displayName = role ?? typeName ?? "Subagent"
 
-        pendingInvocations.append(
+        appendPendingInvocation(
             PendingInvocation(
                 tempID: tempID,
                 role: role,
@@ -766,13 +765,12 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
                 task: prompt
             )
         )
-        knownSubagentIDs.insert(tempID)
+        recordKnownSubagentID(tempID)
 
         return .subagentUpsert(.started(
             id: tempID,
             name: displayName,
             task: prompt,
-            isProvisional: true,
             timestamp: timestamp
         ))
     }
@@ -790,12 +788,19 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
                 var spawnedIDs: [String] = []
                 let updates: [LogStreamEvent] = tasks.enumerated().map { idx, slice in
                     let workerName = "\(baseName)-\(idx + 1)"
+                    let resolvedTask = AdapterJSON.compactSummary(slice) ?? brief
                     spawnedIDs.append(workerName)
-                    knownSubagentIDs.insert(workerName)
+                    recordKnownSubagentID(workerName)
+                    appendPendingInvocation(PendingInvocation(
+                        tempID: workerName,
+                        role: workerName,
+                        typeName: "swarm",
+                        task: resolvedTask
+                    ))
                     return .subagentUpsert(.started(
                         id: workerName,
                         name: workerName,
-                        task: AdapterJSON.compactSummary(slice) ?? brief,
+                        task: resolvedTask,
                         timestamp: timestamp
                     ))
                 }
@@ -809,7 +814,13 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
                 let updates: [LogStreamEvent] = (1 ... capped).map { idx in
                     let workerName = "\(baseName)-\(idx)"
                     spawnedIDs.append(workerName)
-                    knownSubagentIDs.insert(workerName)
+                    recordKnownSubagentID(workerName)
+                    appendPendingInvocation(PendingInvocation(
+                        tempID: workerName,
+                        role: workerName,
+                        typeName: "swarm",
+                        task: brief
+                    ))
                     return .subagentUpsert(.started(
                         id: workerName,
                         name: workerName,
@@ -821,7 +832,13 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
                 return updates
             }
 
-            knownSubagentIDs.insert(baseName)
+            recordKnownSubagentID(baseName)
+            appendPendingInvocation(PendingInvocation(
+                tempID: baseName,
+                role: baseName,
+                typeName: "swarm",
+                task: brief
+            ))
             registerSwarmGroup(baseName: baseName, workerIDs: [baseName])
             return [.subagentUpsert(.started(
                 id: baseName,
@@ -893,14 +910,13 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
             let matchedPending = popMatchingPending(role: role, typeName: typeName)
             let aliases = matchedPending.map { [$0.tempID] } ?? []
             let childTranscript = siblingTranscriptPath(forConversationID: cid)
-            knownSubagentIDs.insert(cid)
+            recordKnownSubagentID(cid)
             events.append(.subagentUpsert(.started(
                 id: cid,
                 aliasIDs: aliases,
                 name: role ?? matchedPending?.role ?? typeName ?? "Subagent",
                 task: matchedPending?.task,
                 transcriptPath: childTranscript,
-                isProvisional: false,
                 timestamp: timestamp
             )))
         }
@@ -917,7 +933,7 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
                     let role = AdapterJSON.firstString(in: item, keys: ["role", "type"])
                     let rawState = AdapterJSON.string(item["state"])?.lowercased()
                     let transcriptPath = siblingTranscriptPath(forConversationID: cid)
-                    knownSubagentIDs.insert(cid)
+                    recordKnownSubagentID(cid)
 
                     switch rawState {
                     case "waiting", "blocked", "waiting_input", "needs_input":
@@ -969,7 +985,22 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
                 let bodySummary = AdapterJSON.compactSummary(messageBody, maxLength: 72)
                 let lower = (messageBody ?? content).lowercased()
 
-                if Self.waitingMessageCues.contains(where: {
+                // Check explicit machine-readable completion markers (`status=done`, `status=failed`)
+                // before prose waiting cues so completion summaries mentioning "blocked" in prose
+                // are not falsely flagged as waiting for input.
+                if Self.explicitCompletionStatusCues.contains(where: {
+                    StringSanitizers.containsPhrase($0, inLowercased: lower, rejectNegated: false)
+                }) {
+                    let isError = Self.failureMessageCues.contains(where: {
+                        StringSanitizers.containsPhrase($0, inLowercased: lower, rejectNegated: true)
+                    })
+                    events.append(.subagentUpsert(.finished(
+                        id: senderID,
+                        activity: bodySummary,
+                        isError: isError,
+                        timestamp: timestamp
+                    )))
+                } else if Self.waitingMessageCues.contains(where: {
                     StringSanitizers.containsPhrase($0, inLowercased: lower, rejectNegated: true)
                 }) {
                     events.append(.subagentUpsert(.waitingInput(
@@ -1052,12 +1083,14 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
     }
 
     private func siblingTranscriptPath(forConversationID conversationID: String) -> String? {
-        guard !conversationID.isEmpty, !mainTranscriptPath.isEmpty else { return nil }
+        guard let validID = AgyLogAdapter.validatedConversationID(conversationID),
+              !mainTranscriptPath.isEmpty
+        else { return nil }
         guard let brainRange = mainTranscriptPath.range(of: "/brain/", options: .backwards) else {
             return nil
         }
         let brainRoot = String(mainTranscriptPath[..<brainRange.upperBound])
-        return "\(brainRoot)\(conversationID)/.system_generated/logs/transcript.jsonl"
+        return "\(brainRoot)\(validID)/.system_generated/logs/transcript.jsonl"
     }
 
     private func parseStringArrayArg(_ raw: Any?) -> [String] {

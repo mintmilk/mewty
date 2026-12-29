@@ -28,8 +28,8 @@ enum TOMLValue: Equatable, Sendable {
     }
 }
 
-/// Zero-dependency, quote/escape-aware TOML subset scanner used for `.mewtytheme`/`.ottytheme`
-/// theme definitions and legacy `config.toml` imports.
+/// Zero-dependency, quote/escape-aware TOML subset scanner used for `.mewtytheme`
+/// theme definitions.
 enum TOMLScanner {
     private enum QuoteState {
         case none

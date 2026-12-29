@@ -85,7 +85,7 @@ struct AgentClassifierTests {
         #expect(AgentClassifier.classify(process: envWrapped) == .pi)
     }
 
-    @Test("Rejects plain shells, unrelated tools mentioning agent names, and mewty-hook")
+    @Test("Rejects plain shells, unrelated tools mentioning agent names, and Mewty itself")
     func rejectsFalsePositives() {
         let loginShell = ProcessDescriptor(
             pid: 301,
@@ -123,12 +123,45 @@ struct AgentClassifierTests {
         )
         #expect(AgentClassifier.classify(process: shellGrep) == nil)
 
-        let mewtyHook = ProcessDescriptor(
+        let mewtyApp = ProcessDescriptor(
             pid: 306,
-            executablePath: "/Applications/Mewty.app/Contents/Helpers/mewty-hook",
-            arguments: ["mewty-hook", "--agent", "claude", "--event", "running"]
+            executablePath: "/Applications/Mewty.app/Contents/MacOS/Mewty",
+            arguments: ["Mewty", "--agent", "claude"]
         )
-        #expect(AgentClassifier.classify(process: mewtyHook) == nil)
+        #expect(AgentClassifier.classify(process: mewtyApp) == nil)
+
+        // Inline Python `-c` code mentioning agent names and user repos named after an agent must NOT false-match.
+        let pythonInline = ProcessDescriptor(
+            pid: 307,
+            executablePath: "/usr/bin/python3",
+            arguments: ["python3", "-c", "import sys", "claude"]
+        )
+        #expect(AgentClassifier.classify(process: pythonInline) == nil)
+
+        let userPiRepo = ProcessDescriptor(
+            pid: 308,
+            executablePath: "/opt/homebrew/bin/node",
+            arguments: ["node", "/Users/dev/repos/pi-coding-agent/scripts/build.js"]
+        )
+        #expect(AgentClassifier.classify(process: userPiRepo) == nil)
+
+        // Login shell `-zsh -c "claude --resume abc"` and `env -S "claude -r sess-1"` parse resume info cleanly.
+        let loginShellResume = AgentClassifier.parseResumeInfo(
+            arguments: ["-zsh", "-c", "claude --resume abc"],
+            agentKind: .claude
+        )
+        #expect(loginShellResume.isResuming == true)
+        #expect(loginShellResume.sessionID == "abc")
+
+        let envSplitResume = AgentClassifier.parseResumeInfo(
+            arguments: ["env", "-S", "claude -r sess-1"],
+            agentKind: .claude
+        )
+        #expect(envSplitResume.isResuming == true)
+        #expect(envSplitResume.sessionID == "sess-1")
+
+        // Value-taking flag `--agent resume` must NOT be mistaken for the `resume` subcommand.
+        #expect(AgentClassifier.isResumingSession(arguments: ["claude", "--agent", "resume"], agentKind: .claude) == false)
     }
 
     @Test("Derives project name from Git root, home tilde, or directory basename")
@@ -138,7 +171,7 @@ struct AgentClassifierTests {
             "/Users/dev/.git",
         ]
         let resolver: (String) -> String? = { dir in
-            AgentClassifier.defaultGitRoot(for: dir, fileExists: { gitMarkers.contains($0) })
+            GitInfoReader.findGitRoot(for: dir, fileExists: { gitMarkers.contains($0) })
         }
 
         // Subdirectory inside git repo -> repo root basename.

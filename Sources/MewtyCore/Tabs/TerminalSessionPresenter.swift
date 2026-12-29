@@ -11,10 +11,12 @@ public protocol TerminalSessionPresenter: AnyObject {
     func session(_ session: TerminalSession, didEmitNotification payload: AgentNotificationPayload)
     func sessionDidClearNotifications(_ session: TerminalSession)
     func session(_ session: TerminalSession, didClearSubagentNotification subagentID: String)
+    func sessionDidTerminate(_ session: TerminalSession)
 }
 
 public extension TerminalSessionPresenter {
     func session(_: TerminalSession, didEmitNotification _: AgentNotificationPayload) {}
     func sessionDidClearNotifications(_: TerminalSession) {}
     func session(_: TerminalSession, didClearSubagentNotification _: String) {}
+    func sessionDidTerminate(_: TerminalSession) {}
 }

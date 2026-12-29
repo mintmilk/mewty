@@ -1,7 +1,7 @@
 import Foundation
 import GhosttyTerminal
 
-/// Explicit priority hierarchy for status signal sources, replacing ad-hoc boolean flags.
+/// Explicit priority hierarchy for status signal sources.
 public enum SignalAuthority: Int, Comparable, Equatable, Sendable {
     case none = 0
     case screenOrLog = 1
@@ -14,23 +14,20 @@ public enum SignalAuthority: Int, Comparable, Equatable, Sendable {
 }
 
 /// Side-effect directives emitted by `AgentSessionStateMachine` transitions so `TerminalSession`
-/// can coordinate presenter alerts, macOS notifications, and zero-hook turn monitoring without
-/// duplicating status logic.
+/// can coordinate presenter alerts, macOS notifications, and screen turn monitoring cleanly.
 public struct AgentStatusTransitionOutcome: Equatable, Sendable {
     public let changed: Bool
     public let shouldRequestUserAttention: Bool
     public let notificationTrigger: AgentNotificationTrigger?
     public let shouldClearDeliveredNotification: Bool
-    public let shouldStopZeroHookTurnTracking: Bool
-    public let shouldStartZeroHookTurnObserver: Bool
+    public let shouldStopScreenTurnMonitor: Bool
 
     public static let noChange = AgentStatusTransitionOutcome(
         changed: false,
         shouldRequestUserAttention: false,
         notificationTrigger: nil,
         shouldClearDeliveredNotification: false,
-        shouldStopZeroHookTurnTracking: false,
-        shouldStartZeroHookTurnObserver: false
+        shouldStopScreenTurnMonitor: false
     )
 
     public init(
@@ -38,15 +35,13 @@ public struct AgentStatusTransitionOutcome: Equatable, Sendable {
         shouldRequestUserAttention: Bool = false,
         notificationTrigger: AgentNotificationTrigger? = nil,
         shouldClearDeliveredNotification: Bool = false,
-        shouldStopZeroHookTurnTracking: Bool = false,
-        shouldStartZeroHookTurnObserver: Bool = false
+        shouldStopScreenTurnMonitor: Bool = false
     ) {
         self.changed = changed
         self.shouldRequestUserAttention = shouldRequestUserAttention
         self.notificationTrigger = notificationTrigger
         self.shouldClearDeliveredNotification = shouldClearDeliveredNotification
-        self.shouldStopZeroHookTurnTracking = shouldStopZeroHookTurnTracking
-        self.shouldStartZeroHookTurnObserver = shouldStartZeroHookTurnObserver
+        self.shouldStopScreenTurnMonitor = shouldStopScreenTurnMonitor
     }
 }
 
@@ -65,6 +60,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
     public private(set) var titleBeforeLastCommand: String?
     public private(set) var latestNotification: String?
     public private(set) var hasUnreadNotification: Bool
+    public private(set) var hasCompletedTurn: Bool
 
     public init(agentKind: AgentKind = .shell, status: AgentStatus = .idle) {
         self.agentKind = agentKind
@@ -76,6 +72,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         self.titleBeforeLastCommand = nil
         self.latestNotification = nil
         self.hasUnreadNotification = false
+        self.hasCompletedTurn = false
     }
 
     public var hasProgressOwnership: Bool {
@@ -100,28 +97,27 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
     public mutating func resetTelemetryFlagsForNewAgentRun(clearAgentTitle: Bool) {
         authority = .none
         titleHadActiveSpinner = false
+        hasCompletedTurn = false
         if clearAgentTitle {
             agentTitle = nil
         }
     }
 
-    @discardableResult
-    public mutating func clearAgentTitle() -> Bool {
-        guard agentTitle != nil else { return false }
-        agentTitle = nil
-        return true
-    }
-
     /// Updates `agentTitle` from a transcript or sidecar metadata store (e.g. Agy
     /// `conversation_summaries.db`, Claude `custom-title`, Codex `session_index.jsonl`,
-    /// Pi `session_info`). During `.initialReplay`, preserves any live OSC title already set.
+    /// Pi `session_info`). Authoritative live updates always take effect; during initial replay,
+    /// preserves a non-nil OSC title only when `allowOverrideExisting` is false.
     @discardableResult
-    public mutating func applyLogTitle(_ rawTitle: String, isInitialReplay: Bool) -> Bool {
+    public mutating func applyLogTitle(
+        _ rawTitle: String,
+        isInitialReplay: Bool,
+        allowOverrideExisting: Bool = false
+    ) -> Bool {
         guard agentKind != .shell else { return false }
         guard let cleaned = AgentStatusTelemetry.sanitizedAgentTitle(rawTitle, agentKind: agentKind) else {
             return false
         }
-        if isInitialReplay && agentTitle != nil {
+        if isInitialReplay && !allowOverrideExisting && agentTitle != nil {
             return false
         }
         guard agentTitle != cleaned else { return false }
@@ -143,6 +139,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         authority = .none
         titleHadActiveSpinner = false
         titleBeforeLastCommand = nil
+        hasCompletedTurn = false
 
         if agentTitle != nil {
             agentTitle = nil
@@ -175,7 +172,10 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
 
     /// Fuses an OSC 9;4 progress report. Strictly ignored when `agentKind == .shell`
     /// so plain shell commands (`brew`, `cargo`) never pollute shell status or block
-    /// zero-hook detection for a coding agent launched later in the same tab.
+    /// telemetry for a coding agent launched later in the same tab.
+    ///
+    /// Releases `.progressOSC94` authority back to `.none` on `.remove` so a single progress
+    /// burst from a sub-tool never permanently disables title/log/screen telemetry afterward.
     public mutating func applyProgressReport(
         state: TerminalProgressState,
         isTabSelected: Bool,
@@ -185,7 +185,11 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
     ) -> AgentStatusTransitionOutcome {
         guard agentKind != .shell else { return .noChange }
 
-        if authority < .progressOSC94 {
+        if state == .remove {
+            if authority == .progressOSC94 {
+                authority = .none
+            }
+        } else if authority < .progressOSC94 {
             authority = .progressOSC94
         }
 
@@ -207,13 +211,12 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
             shouldRequestUserAttention: result.shouldRequestUserAttention,
             notificationTrigger: result.notificationTrigger,
             shouldClearDeliveredNotification: result.shouldClearDeliveredNotification,
-            shouldStopZeroHookTurnTracking: true,
-            shouldStartZeroHookTurnObserver: false
+            shouldStopScreenTurnMonitor: true
         )
     }
 
     /// Fuses an OSC 0/2 window title update into `oscTitle`, sanitized `agentTitle`, and
-    /// optional title-spinner telemetry when neither Hooks nor OSC 9;4 own the session.
+    /// optional title-spinner telemetry when OSC 9;4 does not currently own the session.
     public mutating func applyTitle(
         _ rawTitle: String,
         allowShellProgramsToSetTitle: Bool,
@@ -224,10 +227,13 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         notifyWhenCompleted: Bool = false
     ) -> AgentStatusTransitionOutcome {
         let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, oscTitle != trimmed else { return .noChange }
+        guard !trimmed.isEmpty else { return .noChange }
+        let titleChanged = (oscTitle != trimmed)
+        let needsAgentTitleRestore = (agentKind != .shell && agentTitle == nil)
+        guard titleChanged || needsAgentTitleRestore else { return .noChange }
         oscTitle = trimmed
 
-        var changed = (agentKind == .shell && allowShellProgramsToSetTitle)
+        var changed = (titleChanged && agentKind == .shell && allowShellProgramsToSetTitle)
 
         if agentKind != .shell {
             if let nextAgentTitle = AgentStatusTelemetry.sanitizedAgentTitle(trimmed, agentKind: agentKind),
@@ -238,7 +244,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
             }
         }
 
-        guard !hasProgressOwnership && (agentKind != .shell || hasTrackedAgent) else {
+        guard titleChanged, !hasProgressOwnership, (agentKind != .shell || hasTrackedAgent) else {
             return AgentStatusTransitionOutcome(changed: changed)
         }
 
@@ -265,6 +271,11 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
               let latestOsc = oscTitle,
               latestOsc != titleBeforeLastCommand
         else { return .noChange }
+
+        // Avoid promoting a bare filesystem path emitted by the shell prompt before agent startup.
+        if latestOsc.hasPrefix("/") || latestOsc.hasPrefix("~/") || latestOsc == "~" {
+            return .noChange
+        }
 
         var changed = false
         if let cleaned = AgentStatusTelemetry.sanitizedAgentTitle(latestOsc, agentKind: detectedAgent) {
@@ -325,8 +336,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
             shouldRequestUserAttention: result.shouldRequestUserAttention,
             notificationTrigger: result.notificationTrigger,
             shouldClearDeliveredNotification: result.shouldClearDeliveredNotification,
-            shouldStopZeroHookTurnTracking: result.shouldStopZeroHookTurnTracking,
-            shouldStartZeroHookTurnObserver: nextStatus == .running && !signal.hasActiveSpinner
+            shouldStopScreenTurnMonitor: result.shouldStopScreenTurnMonitor
         )
     }
 
@@ -345,6 +355,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         let inferred = AgentStatusTelemetry.classifyNotification(title: title, body: body)
 
         if agentKind != .shell || hasTrackedAgent {
+            let previousNotification = latestNotification
             let result = transitionStatus(
                 to: inferred,
                 notification: summary,
@@ -355,25 +366,49 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
                 notifyWhenCompleted: notifyWhenCompleted,
                 isAppActive: isAppActive
             )
-            // Only emit a desktop notification banner when the transition actually warrants one
-            // (prevents duplicate alerts when already idle or already waitingInput).
-            let trigger: AgentNotificationTrigger? = (result.notificationTrigger != nil)
+            if inferred == .idle {
+                hasCompletedTurn = true
+            }
+            // Emit the desktop notification banner on genuine state transitions OR when a distinct
+            // waiting/completion message arrives while unfocused (e.g. a second approval prompt or
+            // an OSC 9 completion arriving milliseconds after a title spinner already flipped idle).
+            let distinctUnfocusedMessage = isUnfocused && summary != previousNotification
+            let warrantsBanner: Bool = if result.notificationTrigger != nil {
+                true
+            } else if distinctUnfocusedMessage && inferred == .waitingInput && notifyWhenWaitingInput {
+                true
+            } else if distinctUnfocusedMessage && inferred == .idle && notifyWhenCompleted && !hasUnreadNotification {
+                true
+            } else {
+                false
+            }
+            var changed = result.changed
+            var shouldRequestAttention = result.shouldRequestUserAttention
+            if warrantsBanner && isUnfocused {
+                if !hasUnreadNotification {
+                    hasUnreadNotification = true
+                    changed = true
+                }
+                if inferred == .waitingInput && !isAppActive {
+                    shouldRequestAttention = true
+                }
+            }
+            let trigger: AgentNotificationTrigger? = warrantsBanner
                 ? .desktopNotification(title: title, body: body)
                 : nil
             return AgentStatusTransitionOutcome(
-                changed: result.changed,
-                shouldRequestUserAttention: result.shouldRequestUserAttention,
+                changed: changed,
+                shouldRequestUserAttention: shouldRequestAttention,
                 notificationTrigger: trigger,
                 shouldClearDeliveredNotification: result.shouldClearDeliveredNotification,
-                shouldStopZeroHookTurnTracking: result.shouldStopZeroHookTurnTracking,
-                shouldStartZeroHookTurnObserver: result.shouldStartZeroHookTurnObserver
+                shouldStopScreenTurnMonitor: result.shouldStopScreenTurnMonitor
             )
         }
 
         // Plain shell OSC 9 / 777 notification: respect user notification toggles before
         // lighting unread badges or emitting alerts.
         var changed = false
-        if latestNotification != summary {
+        if isUnfocused, latestNotification != summary {
             latestNotification = summary
             changed = true
         }
@@ -401,6 +436,8 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
 
     /// Fuses lower-priority telemetry (JSONL log status, visible screen tail, bell fallback,
     /// or user prompt submission) when OSC 9;4 does not own the session.
+    /// Respects `.titleSpinner` ownership for `.idle` transitions while still allowing
+    /// `.waitingInput` escalation (e.g. permission prompt appearing mid-spinner).
     public mutating func applyTelemetryStatus(
         _ nextStatus: AgentStatus,
         notification: String?,
@@ -411,6 +448,9 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         notifyWhenCompleted: Bool = false
     ) -> AgentStatusTransitionOutcome {
         guard !hasProgressOwnership else { return .noChange }
+        if authority == .titleSpinner && nextStatus == .idle {
+            return .noChange
+        }
         if authority < .screenOrLog {
             authority = .screenOrLog
         }
@@ -495,6 +535,12 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
                 status = .idle
                 changed = true
             }
+            if wasRunning && markUnreadWhenUnfocused && agentKind != .shell {
+                if !hasCompletedTurn {
+                    hasCompletedTurn = true
+                    changed = true
+                }
+            }
             if let nonEmptyNote {
                 if latestNotification != nonEmptyNote {
                     latestNotification = nonEmptyNote
@@ -507,7 +553,13 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
                 }
             }
 
-            let shouldNotifyCompletion = wasRunning && agentKind != .shell && notifyWhenCompleted && isUnfocused
+            // Honor `markUnreadWhenUnfocused` so user-cancelled turns (Esc / Ctrl+C) never fire
+            // a false "Task finished" alert.
+            let shouldNotifyCompletion = wasRunning
+                && markUnreadWhenUnfocused
+                && agentKind != .shell
+                && notifyWhenCompleted
+                && isUnfocused
             if shouldNotifyCompletion {
                 notificationTrigger = .completed(message: nonEmptyNote)
                 if !hasUnreadNotification {
@@ -525,8 +577,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
             shouldRequestUserAttention: shouldRequestAttention,
             notificationTrigger: notificationTrigger,
             shouldClearDeliveredNotification: shouldClearDelivered,
-            shouldStopZeroHookTurnTracking: shouldStopTracking,
-            shouldStartZeroHookTurnObserver: false
+            shouldStopScreenTurnMonitor: shouldStopTracking
         )
     }
 }

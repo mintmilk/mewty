@@ -12,7 +12,6 @@ public struct SubagentUpdate: Equatable, Sendable {
     public let isFinished: Bool?
     public let isError: Bool
     public let transcriptPath: String?
-    public var isProvisional: Bool
     public let timestamp: Date
 
     public init(
@@ -26,7 +25,6 @@ public struct SubagentUpdate: Equatable, Sendable {
         isFinished: Bool? = nil,
         isError: Bool = false,
         transcriptPath: String? = nil,
-        isProvisional: Bool = false,
         timestamp: Date = Date()
     ) {
         self.id = id
@@ -39,7 +37,6 @@ public struct SubagentUpdate: Equatable, Sendable {
         self.isFinished = isFinished
         self.isError = isError
         self.transcriptPath = transcriptPath
-        self.isProvisional = isProvisional
         self.timestamp = timestamp
     }
 
@@ -51,7 +48,6 @@ public struct SubagentUpdate: Equatable, Sendable {
         task: String? = nil,
         activity: String? = nil,
         transcriptPath: String? = nil,
-        isProvisional: Bool = false,
         timestamp: Date = Date()
     ) -> SubagentUpdate {
         SubagentUpdate(
@@ -65,11 +61,12 @@ public struct SubagentUpdate: Equatable, Sendable {
             isFinished: false,
             isError: false,
             transcriptPath: transcriptPath,
-            isProvisional: isProvisional,
             timestamp: timestamp
         )
     }
 
+    /// Intermediate progress/tool activity update. Leaves `isFinished` as `nil` so late
+    /// child-stream activity never resurrects a subagent that has already finished.
     public static func activity(
         id: String,
         aliasIDs: [String] = [],
@@ -88,10 +85,9 @@ public struct SubagentUpdate: Equatable, Sendable {
             task: task,
             activity: activity,
             status: .running,
-            isFinished: false,
+            isFinished: nil,
             isError: false,
             transcriptPath: transcriptPath,
-            isProvisional: false,
             timestamp: timestamp
         )
     }
@@ -117,7 +113,6 @@ public struct SubagentUpdate: Equatable, Sendable {
             isFinished: false,
             isError: false,
             transcriptPath: transcriptPath,
-            isProvisional: false,
             timestamp: timestamp
         )
     }
@@ -144,9 +139,20 @@ public struct SubagentUpdate: Equatable, Sendable {
             isFinished: true,
             isError: isError,
             transcriptPath: transcriptPath,
-            isProvisional: false,
             timestamp: timestamp
         )
+    }
+}
+
+/// Sidecar title lookup distinguishing provisional fallback previews (e.g. Agy `preview`)
+/// from final summarized/explicit session titles so monitors keep watching for upgrades.
+public struct SessionTitleLookup: Equatable, Sendable {
+    public let title: String
+    public let isProvisional: Bool
+
+    public init(title: String, isProvisional: Bool = false) {
+        self.title = title
+        self.isProvisional = isProvisional
     }
 }
 
@@ -234,13 +240,16 @@ public protocol AgentLogAdapter: Sendable {
         transcriptPath: String
     ) -> [LogStreamEvent]
 
-    /// Best-effort 1-shot transcript discovery for an active tab when Hooks did not provide `transcript_path`.
+    /// Best-effort 1-shot transcript discovery for an active tab.
     func discoverLatestTranscript(context: TranscriptDiscoveryContext) -> URL?
 
     /// Optional out-of-band session title lookup for agents that persist conversation/thread titles
     /// in a sidecar database or index (e.g. Agy `conversation_summaries.db`, Codex `session_index.jsonl`)
     /// rather than emitting OSC 0/2 window titles. Always invoked off-MainActor.
     func readSessionTitle(forMainTranscriptPath mainPath: String) -> String?
+
+    /// Structured sidecar title lookup distinguishing provisional previews from final titles.
+    func readSessionTitleLookup(forMainTranscriptPath mainPath: String) -> SessionTitleLookup?
 
     /// Optional file paths watched via `kqueue` for live out-of-band title updates.
     func sessionTitleWatchPaths(forMainTranscriptPath mainPath: String) -> [String]
@@ -249,6 +258,11 @@ public protocol AgentLogAdapter: Sendable {
 public extension AgentLogAdapter {
     func readSessionTitle(forMainTranscriptPath _: String) -> String? {
         nil
+    }
+
+    func readSessionTitleLookup(forMainTranscriptPath mainPath: String) -> SessionTitleLookup? {
+        guard let title = readSessionTitle(forMainTranscriptPath: mainPath) else { return nil }
+        return SessionTitleLookup(title: title, isProvisional: false)
     }
 
     func sessionTitleWatchPaths(forMainTranscriptPath _: String) -> [String] {
@@ -292,28 +306,6 @@ public enum AgentLogAdapterRegistry {
         context: TranscriptDiscoveryContext
     ) -> URL? {
         adapter(for: agentKind)?.discoverLatestTranscript(context: context)
-    }
-
-    public static func discoverLatestTranscript(
-        agentKind: AgentKind,
-        workingDirectory: String,
-        claudeConfigDir: String? = nil,
-        codexHomeDir: String? = nil,
-        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
-        excludedTranscriptPaths: Set<String> = [],
-        minimumModificationDate: Date? = nil
-    ) -> URL? {
-        discoverLatestTranscript(
-            agentKind: agentKind,
-            context: TranscriptDiscoveryContext(
-                workingDirectory: workingDirectory,
-                claudeConfigDir: claudeConfigDir,
-                codexHomeDir: codexHomeDir,
-                homeDirectory: homeDirectory,
-                excludedTranscriptPaths: excludedTranscriptPaths,
-                minimumModificationDate: minimumModificationDate
-            )
-        )
     }
 }
 

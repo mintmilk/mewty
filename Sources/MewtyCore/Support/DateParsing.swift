@@ -19,12 +19,6 @@ public enum DateParsing {
             }
             return parseEpoch(num.doubleValue)
         }
-        if let doubleVal = raw as? Double {
-            return parseEpoch(doubleVal)
-        }
-        if let intVal = raw as? Int {
-            return parseEpoch(Double(intVal))
-        }
         return nil
     }
 

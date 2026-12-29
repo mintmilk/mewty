@@ -20,8 +20,10 @@ public enum GitInfoReader {
         maxDepth: Int = 32,
         fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
     ) -> String? {
-        var current = PathUtils.normalize(path)
-        guard current.hasPrefix("/"), maxDepth > 0 else { return nil }
+        let expanded = PathUtils.expandTilde(path)
+        guard expanded.hasPrefix("/"), maxDepth > 0 else { return nil }
+        var current = PathUtils.normalize(URL(fileURLWithPath: expanded).standardizedFileURL.path)
+        guard current.hasPrefix("/") else { return nil }
 
         for _ in 0 ..< maxDepth {
             if current == "/" || current.isEmpty {
@@ -50,8 +52,9 @@ public enum GitInfoReader {
 
     public static func readHeadBranch(gitRoot: String) -> String? {
         guard let gitDir = resolveGitDirectory(gitRoot: gitRoot) else { return nil }
-        let headURL = URL(fileURLWithPath: gitDir, isDirectory: true).appendingPathComponent("HEAD")
-        guard let raw = try? String(contentsOf: headURL, encoding: .utf8) else { return nil }
+        let headPath = URL(fileURLWithPath: gitDir, isDirectory: true).appendingPathComponent("HEAD").path
+        guard let data = POSIXFileReader.readPrefix(atPath: headPath, maxBytes: 4096) else { return nil }
+        let raw = String(decoding: data, as: UTF8.self)
         return parseHeadContents(raw)
     }
 
@@ -92,9 +95,12 @@ public enum GitInfoReader {
         if isDir.boolValue {
             return dotGitPath
         }
-        // Git worktree / submodule `.git` pointer file: read only the first non-empty line.
-        guard let content = try? String(contentsOfFile: dotGitPath, encoding: .utf8),
-              let firstLine = firstNonEmptyLine(in: content),
+        // Git worktree / submodule `.git` pointer file: bounded read of the first non-empty line.
+        guard let data = POSIXFileReader.readPrefix(atPath: dotGitPath, maxBytes: 4096) else {
+            return nil
+        }
+        let content = String(decoding: data, as: UTF8.self)
+        guard let firstLine = firstNonEmptyLine(in: content),
               firstLine.lowercased().hasPrefix("gitdir:")
         else {
             return nil

@@ -227,7 +227,7 @@ public enum PromptTranscriptReader {
               (message["role"] as? String) == "user"
         else { return nil }
 
-        guard let rawText = extractTextContent(from: message["content"]) else { return nil }
+        guard let rawText = extractTextContent(from: message["content"], filterNoiseFor: .claude) else { return nil }
         let cleaned = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty, !isInternalNoisePrompt(cleaned, agentKind: .claude) else { return nil }
 
@@ -296,7 +296,7 @@ public enum PromptTranscriptReader {
         if type == "response_item",
            let payload = obj["payload"] as? [String: Any],
            (payload["role"] as? String) == "user",
-           let rawText = extractTextContent(from: payload["content"])
+           let rawText = extractTextContent(from: payload["content"], filterNoiseFor: .codex)
         {
             let cleaned = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleaned.isEmpty, !isInternalNoisePrompt(cleaned, agentKind: .codex) else { return nil }
@@ -331,16 +331,21 @@ public enum PromptTranscriptReader {
         let rawContent = obj["content"] ?? (obj["message"] as? [String: Any])?["content"] ?? obj["text"]
         guard let extracted = extractTextContent(from: rawContent) else { return nil }
 
+        let trimmedExtracted = extracted.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Reject system-message envelopes up front even if they quote a `<USER_REQUEST>` snippet.
+        if trimmedExtracted.hasPrefix("<SYSTEM_MESSAGE>") {
+            return nil
+        }
+
         let cleaned: String
-        if let unwrapped = StringSanitizers.extractXMLTag("USER_REQUEST", from: extracted) {
+        if let unwrapped = StringSanitizers.extractXMLTag("USER_REQUEST", from: trimmedExtracted) {
             cleaned = unwrapped
         } else {
-            let trimmed = extracted.trimmingCharacters(in: .whitespacesAndNewlines)
             // Reject internal system/subagent notification envelopes when no <USER_REQUEST> is present.
-            if isInternalNoisePrompt(trimmed, agentKind: .agy) {
+            if isInternalNoisePrompt(trimmedExtracted, agentKind: .agy) {
                 return nil
             }
-            cleaned = trimmed
+            cleaned = trimmedExtracted
         }
         guard !cleaned.isEmpty else { return nil }
 
@@ -361,7 +366,10 @@ public enum PromptTranscriptReader {
 
     // MARK: - Helpers
 
-    private static func extractTextContent(from raw: Any?) -> String? {
+    private static func extractTextContent(
+        from raw: Any?,
+        filterNoiseFor agentKind: AgentKind? = nil
+    ) -> String? {
         if let str = raw as? String {
             return str
         }
@@ -374,6 +382,9 @@ public enum PromptTranscriptReader {
                     continue
                 }
                 if let text = block["text"] as? String, !text.isEmpty {
+                    if let agentKind, isInternalNoisePrompt(text, agentKind: agentKind) {
+                        continue
+                    }
                     parts.append(text)
                 }
             }
@@ -447,27 +458,40 @@ public enum PromptTranscriptReader {
 
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: dir,
-            includingPropertiesForKeys: [.isRegularFileKey],
+            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
             options: [.skipsHiddenFiles]
         ) else {
             return nil
         }
 
+        var newestMatch: (url: URL, date: Date)?
         for url in entries where url.pathExtension == "jsonl" {
             let name = url.lastPathComponent
             if name.hasPrefix("agent-") { continue }
-            guard name.contains(sessionID) else { continue }
+            let stem = url.deletingPathExtension().lastPathComponent
+            let matchesBoundary = stem == sessionID
+                || stem.hasSuffix("-\(sessionID)")
+                || stem.hasSuffix("_\(sessionID)")
+                || stem.contains("-\(sessionID)-")
+                || stem.contains("_\(sessionID)_")
+            guard matchesBoundary else { continue }
             if !excludedCanonicalPaths.isEmpty {
                 let canonical = PathUtils.canonicalPath(url.path)
                 if excludedCanonicalPaths.contains(canonical) { continue }
             }
-            if let values = try? url.resourceValues(forKeys: [.isRegularFileKey]),
-               values.isRegularFile == true
-            {
-                return url
+            guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey]),
+                  values.isRegularFile == true
+            else { continue }
+            let modified = values.contentModificationDate ?? .distantPast
+            if let existing = newestMatch {
+                if modified > existing.date {
+                    newestMatch = (url, modified)
+                }
+            } else {
+                newestMatch = (url, modified)
             }
         }
-        return nil
+        return newestMatch?.url
     }
 
     private static func newestTranscript(

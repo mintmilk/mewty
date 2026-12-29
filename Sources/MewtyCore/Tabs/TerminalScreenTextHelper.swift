@@ -1,42 +1,32 @@
-import Darwin
 import Foundation
 
-/// Pure screen-text utilities for extracting submitted prompt lines before Enter
-/// and computing Unicode/Emoji/CJK terminal display column widths for scrollback search needles.
+/// Pure screen-text utilities for extracting submitted agent TUI prompt lines before Enter
+/// and computing locale-independent Unicode/Emoji/CJK terminal display column widths.
 public enum TerminalScreenTextHelper {
-    /// Tier 1: Dedicated prompt glyphs that rarely occur inside command text.
-    private static let dedicatedPromptMarkers: [String] = [
-        "❯ ", "➜ ", "λ ", "▶ ",
-    ]
-
-    /// Tier 2: Secondary Unicode prompt glyphs used when no Tier 1 marker is present.
-    private static let secondaryUnicodeMarkers: [String] = [
-        "› ", "» ", "→ ",
-    ]
-
-    /// Tier 3: Classic POSIX shell prompt endings.
-    private static let classicShellMarkers: [String] = [
-        "% ", "$ ", "# ",
-    ]
-
-    /// Direct line-start prompt markers used by TUI agents (Claude, Codex, Pi) and bare prompts.
+    /// Direct line-start prompt markers used by coding agent TUIs (Claude `❯`, Codex `›`, Pi `>`).
     private static let directPromptPrefixes: [String] = [
-        "❯ ", "› ", "> ", "» ", "$ ", "% ",
+        "❯ ", "› ", "> ", "» ",
     ]
 
-    /// Extracts a submitted user prompt line from screen text (for shell sessions and
-    /// AI TUI prompts such as Claude `❯`, Codex `›`, and Pi `>`).
+    /// Embedded prompt markers used by rich shell prompts (e.g. Starship / Powerlevel10k: `~/proj ❯ cmd`).
+    private static let embeddedPromptMarkers: [String] = [
+        " ❯ ", " › ", " » ",
+    ]
+
+    /// Box-drawing vertical borders trimmed when inspecting boxed TUI prompt inputs (`│ ❯ text │`).
+    private static let boxBorderTrimSet = CharacterSet(charactersIn: "│┃▏▕ \t")
+
+    /// Extracts a submitted user prompt line from an active coding agent TUI's screen tail.
     public static func extractSubmittedPromptLine(
         fromScreenTail screenTail: String,
-        isShellPrompt: Bool,
         maxLinesFromBottom: Int = 8,
-        minimumLength: Int = 2
+        minimumDisplayColumns: Int = 2
     ) -> String? {
         let lines = screenTail
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\u{00A0}", with: " ")
             .split(whereSeparator: \.isNewline)
-            .map { String($0).trimmingCharacters(in: .whitespaces) }
+            .map { String($0).trimmingCharacters(in: boxBorderTrimSet) }
             .filter { !$0.isEmpty }
 
         guard !lines.isEmpty else { return nil }
@@ -45,51 +35,41 @@ public enum TerminalScreenTextHelper {
             if isLikelyDecoratorOrStatusBar(line) {
                 continue
             }
-            if let extracted = stripPromptPrefix(from: line, allowEmbeddedShellPrompt: isShellPrompt) {
+            if let extracted = stripPromptPrefix(from: line) {
                 let cleaned = extracted.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard cleaned.count >= minimumLength else { return nil }
+                // Display column width >= 2 allows valid 1-char CJK prompts (e.g. "好", "做")
+                // while still rejecting stray 1-char ASCII noise (e.g. "y" / "n").
+                guard displayColumnWidth(of: cleaned) >= minimumDisplayColumns else { return nil }
                 return cleaned
             }
         }
         return nil
     }
 
-    /// Strips a leading TUI prompt prefix (or embedded shell prompt prefix when
-    /// `allowEmbeddedShellPrompt` is true) and any trailing unquoted RPROMPT.
-    public static func stripPromptPrefix(
-        from line: String,
-        allowEmbeddedShellPrompt: Bool
-    ) -> String? {
+    /// Strips a leading TUI prompt marker (`❯ `, `› `, `> `, `» `) or embedded shell prompt
+    /// marker (`~/proj ❯ cmd`) from `line`.
+    public static func stripPromptPrefix(from line: String) -> String? {
         for prefix in directPromptPrefixes where line.hasPrefix(prefix) {
-            var body = String(line.dropFirst(prefix.count))
-            if allowEmbeddedShellPrompt, let gap = findUnquotedRPromptGap(in: body, minimumSpaces: 4) {
-                let afterGap = body[gap.upperBound...].trimmingCharacters(in: .whitespaces)
-                if !afterGap.isEmpty {
-                    body = String(body[..<gap.lowerBound])
+            return String(line.dropFirst(prefix.count))
+        }
+        var bestUpperBound: String.Index?
+        for marker in embeddedPromptMarkers {
+            if let range = line.range(of: marker, options: .backwards) {
+                if bestUpperBound == nil || range.upperBound > bestUpperBound! {
+                    bestUpperBound = range.upperBound
                 }
             }
-            return body
         }
-
-        guard allowEmbeddedShellPrompt,
-              let markerRange = findShellPromptMarkerRange(in: line)
-        else { return nil }
-
-        var body = String(line[markerRange.upperBound...])
-        if let gap = findUnquotedRPromptGap(in: body, minimumSpaces: 4) {
-            let afterGap = body[gap.upperBound...].trimmingCharacters(in: .whitespaces)
-            if !afterGap.isEmpty {
-                body = String(body[..<gap.lowerBound])
-            }
+        if let upper = bestUpperBound {
+            return String(line[upper...])
         }
-        return body
+        return nil
     }
 
-    /// Computes terminal display column width for `text`, properly accounting for:
-    /// - Emoji (`0x1F300...0x1FAFF`, `0x2600...0x27BF` emoji presentations, ZWJ sequences, flags, keycaps) -> width 2
+    /// Locale-independent terminal display column width for `text`, properly accounting for:
+    /// - Emoji (`0x1F300...0x1FAFF`, ZWJ sequences, flags, keycaps) -> width 2
     /// - Combining marks, ZWJ, variation selectors, and format/control scalars -> width 0
     /// - East Asian Wide / Fullwidth CJK characters -> width 2
-    /// - POSIX `wcwidth` fallback for remaining scalars.
     public static func displayColumnWidth<S: StringProtocol>(of text: S) -> Int {
         var total = 0
         for ch in text {
@@ -98,205 +78,7 @@ public enum TerminalScreenTextHelper {
         return total
     }
 
-    // MARK: - Prompt Boundary Detection
-
-    private static func findShellPromptMarkerRange(in line: String) -> Range<String.Index>? {
-        if let range = findRightmostMarker(
-            in: line,
-            markers: dedicatedPromptMarkers,
-            requireLeadingBoundary: true
-        ) {
-            return range
-        }
-
-        if let range = findRightmostMarker(
-            in: line,
-            markers: secondaryUnicodeMarkers,
-            requireLeadingBoundary: true
-        ) {
-            return range
-        }
-
-        if let range = findLeftmostClassicShellMarker(in: line) {
-            return range
-        }
-
-        if line.hasPrefix("> ") {
-            return line.startIndex ..< line.index(line.startIndex, offsetBy: 2)
-        }
-
-        return nil
-    }
-
-    private static func findRightmostMarker(
-        in line: String,
-        markers: [String],
-        requireLeadingBoundary: Bool
-    ) -> Range<String.Index>? {
-        var best: Range<String.Index>?
-        for marker in markers {
-            var searchEnd = line.endIndex
-            while let range = line.range(of: marker, options: .backwards, range: line.startIndex ..< searchEnd) {
-                searchEnd = range.lowerBound
-                if requireLeadingBoundary && !hasValidLeadingPromptBoundary(in: line, at: range.lowerBound) {
-                    continue
-                }
-                if isInsideQuotes(in: line, at: range.lowerBound) {
-                    continue
-                }
-                if best == nil || range.lowerBound > best!.lowerBound {
-                    best = range
-                }
-                break
-            }
-        }
-        return best
-    }
-
-    private static func findLeftmostClassicShellMarker(in line: String) -> Range<String.Index>? {
-        var best: Range<String.Index>?
-        for marker in classicShellMarkers {
-            var searchStart = line.startIndex
-            while let range = line.range(of: marker, range: searchStart ..< line.endIndex) {
-                searchStart = range.upperBound
-
-                if marker == "$ " {
-                    if range.lowerBound > line.startIndex {
-                        let prev = line[line.index(before: range.lowerBound)]
-                        let validBashPrev = prev.isWhitespace || prev == "~" || prev == "/"
-                            || prev == ")" || prev == "]" || prev == ":" || prev.isLetter || prev.isNumber
-                        if !validBashPrev { continue }
-                    }
-                } else if !hasValidLeadingPromptBoundary(in: line, at: range.lowerBound) {
-                    continue
-                }
-
-                if isInsideQuotes(in: line, at: range.lowerBound) {
-                    continue
-                }
-
-                if best == nil || range.lowerBound < best!.lowerBound {
-                    best = range
-                }
-                break
-            }
-        }
-        return best
-    }
-
-    private static func hasValidLeadingPromptBoundary(in line: String, at index: String.Index) -> Bool {
-        guard index > line.startIndex else { return true }
-        let prev = line[line.index(before: index)]
-        return prev.isWhitespace
-    }
-
-    private static func isInsideQuotes(in line: String, at targetIndex: String.Index) -> Bool {
-        var inSingle = false
-        var inDouble = false
-        var escaped = false
-        var prevChar: Character?
-
-        var idx = line.startIndex
-        while idx < targetIndex {
-            let ch = line[idx]
-            if escaped {
-                escaped = false
-            } else if ch == "\\" && !inSingle {
-                escaped = true
-            } else if ch == "'" && !inDouble {
-                if inSingle {
-                    inSingle = false
-                } else if prevChar == nil || prevChar!.isWhitespace || prevChar == "=" || prevChar == "(" || prevChar == ":" {
-                    inSingle = true
-                }
-            } else if ch == "\"" && !inSingle {
-                inDouble.toggle()
-            }
-            prevChar = ch
-            idx = line.index(after: idx)
-        }
-        return inSingle || inDouble
-    }
-
-    private static func findUnquotedRPromptGap(
-        in text: String,
-        minimumSpaces: Int
-    ) -> Range<String.Index>? {
-        var inSingle = false
-        var inDouble = false
-        var escaped = false
-        var runStart: String.Index?
-        var runLength = 0
-
-        var idx = text.startIndex
-        while idx < text.endIndex {
-            let ch = text[idx]
-            if escaped {
-                escaped = false
-                runStart = nil
-                runLength = 0
-                idx = text.index(after: idx)
-                continue
-            }
-            if ch == "\\" && !inSingle {
-                escaped = true
-                runStart = nil
-                runLength = 0
-                idx = text.index(after: idx)
-                continue
-            }
-            if ch == "'" && !inDouble {
-                inSingle.toggle()
-                runStart = nil
-                runLength = 0
-                idx = text.index(after: idx)
-                continue
-            }
-            if ch == "\"" && !inSingle {
-                inDouble.toggle()
-                runStart = nil
-                runLength = 0
-                idx = text.index(after: idx)
-                continue
-            }
-
-            if !inSingle && !inDouble && ch == " " {
-                if runStart == nil {
-                    runStart = idx
-                    runLength = 1
-                } else {
-                    runLength += 1
-                }
-                if runLength >= minimumSpaces, let start = runStart {
-                    var end = text.index(after: idx)
-                    while end < text.endIndex, text[end] == " " {
-                        end = text.index(after: end)
-                    }
-                    return start ..< end
-                }
-            } else {
-                runStart = nil
-                runLength = 0
-            }
-
-            idx = text.index(after: idx)
-        }
-        return nil
-    }
-
-    private static func isLikelyDecoratorOrStatusBar(_ line: String) -> Bool {
-        let stripped = line.trimmingCharacters(in: StringSanitizers.boxDrawingAndWhitespace)
-        if stripped.isEmpty { return true }
-        let lower = line.lowercased()
-        if lower.contains("bypass permissions") || lower.contains("shift+tab") || lower.contains("esc to interrupt") {
-            return true
-        }
-        return false
-    }
-
-    // MARK: - Terminal Cell Display Width
-
-    private static func graphemeDisplayWidth(_ ch: Character) -> Int {
+    public static func graphemeDisplayWidth(_ ch: Character) -> Int {
         let scalars = ch.unicodeScalars
         guard let first = scalars.first else { return 0 }
 
@@ -349,6 +131,15 @@ public enum TerminalScreenTextHelper {
         return min(2, width)
     }
 
+    private static func isLikelyDecoratorOrStatusBar(_ line: String) -> Bool {
+        let stripped = line.trimmingCharacters(in: StringSanitizers.boxDrawingAndWhitespace)
+        if stripped.isEmpty { return true }
+        let lower = line.lowercased()
+        return lower.contains("bypass permissions")
+            || lower.contains("shift+tab")
+            || lower.contains("esc to interrupt")
+    }
+
     private static func scalarDisplayWidth(_ scalar: Unicode.Scalar) -> Int {
         let v = scalar.value
 
@@ -384,9 +175,6 @@ public enum TerminalScreenTextHelper {
             return 2
         }
 
-        let w = Darwin.wcwidth(Int32(v))
-        if w == 2 { return 2 }
-        if w == 0 { return 0 }
         return 1
     }
 
@@ -403,7 +191,8 @@ public enum TerminalScreenTextHelper {
         (0x1100 ... 0x115F).contains(v)
             || v == 0x2329 || v == 0x232A
             || (0x2E80 ... 0x303E).contains(v)
-            || (0x3040 ... 0xA4CF).contains(v)
+            || (0x3040 ... 0x4DBF).contains(v) // excludes Yijing Hexagram Symbols 0x4DC0...0x4DFF
+            || (0x4E00 ... 0xA4CF).contains(v)
             || (0xA960 ... 0xA97C).contains(v)
             || (0xAC00 ... 0xD7A3).contains(v)
             || (0xF900 ... 0xFAFF).contains(v)
@@ -416,6 +205,7 @@ public enum TerminalScreenTextHelper {
             || (0x18800 ... 0x18CD5).contains(v)
             || (0x18D00 ... 0x18D08).contains(v)
             || (0x1AFF0 ... 0x1B2FB).contains(v)
-            || (0x20000 ... 0x3FFFF).contains(v)
+            || (0x20000 ... 0x2FFFD).contains(v)
+            || (0x30000 ... 0x3FFFD).contains(v)
     }
 }

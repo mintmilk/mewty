@@ -94,8 +94,9 @@ final class SettingsActionCoordinator {
 
         let handleResponse: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard response == .alertFirstButtonReturn else { return }
-            _ = self?.recipeStore.saveRecipe(name: input.stringValue, snapshots: snapshots)
-            onSaved()
+            if self?.recipeStore.saveRecipe(name: input.stringValue, snapshots: snapshots) != nil {
+                onSaved()
+            }
         }
 
         if let window {
