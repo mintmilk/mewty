@@ -63,6 +63,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     weak var advancedCompletionSubtitleLabel: NSTextField?
     weak var customStartDirectoryRow: SettingsRowContainerView?
     var agentsSectionBinder: AgentsSectionBinder?
+    var expandedAgentIntegrations: Set<AgentKind>?
 
     private var needsRefreshOnPresent = false
     private var needsThemeSyncOnPresent = false
@@ -450,7 +451,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
 
     // MARK: - Live Sidebar Search (In-Place Highlighting)
 
-    private func applySidebarSearch(_ rawQuery: String) {
+    func applySidebarSearch(_ rawQuery: String) {
         let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         activeSearchQuery = query
 

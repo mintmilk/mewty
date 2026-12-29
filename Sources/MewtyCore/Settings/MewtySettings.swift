@@ -66,7 +66,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .editor:
             ["editor", "preferred", "vscode", "cursor", "zed", "windsurf", "xcode", "click", "file", "finder", "highlight", "prompt", "jump", "info", "seconds"]
         case .agents:
-            ["agents", "claude", "codex", "pi", "agy", "hooks", "integration", "sleep", "awake", "notification", "intervention", "sound", "dock", "bell", "transcript", "subagent", "kqueue", "discover", "config", "directory", "claude_config_dir", "codex_home"]
+            ["agents", "workflow", "launch", "default", "claude", "codex", "pi", "agy", "hooks", "realtime", "integration", "integrations", "sleep", "awake", "background", "alerts", "notification", "notify", "intervention", "sound", "dock", "bell", "tracking", "session", "transcript", "transcripts", "subagent", "kqueue", "discover", "config", "home", "directory", "sessions", "claude_config_dir", "codex_home", "cli", "ready", "basic", "missing"]
         case .view:
             ["view", "sidebar", "rail", "chrome", "details", "width", "tabs", "shortcut", "numbers", "title", "status", "indicator", "dot", "glow", "minimal", "accent", "bar", "launch"]
         case .appearance:

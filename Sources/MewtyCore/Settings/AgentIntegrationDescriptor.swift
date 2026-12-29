@@ -8,6 +8,22 @@ public enum AgentIntegrationMechanism: Equatable, Sendable {
     case zeroHookTelemetry
 }
 
+/// Semantic readiness state of one coding agent integration shown in Settings -> Agents.
+public enum AgentIntegrationStatus: Equatable, Sendable {
+    /// Lifecycle hooks installed and session transcript tracking enabled.
+    case hooksActive
+    /// Lifecycle hooks installed while local transcript tracking is paused.
+    case hooksOnly
+    /// Agent CLI detected on PATH and automatic transcript/status tracking is active.
+    case ready
+    /// Agent CLI detected on PATH, but transcript tracking is paused (terminal status only).
+    case basic
+    /// Agent supports lifecycle hooks, but the bundled `mewty-hook` helper binary was not found.
+    case helperMissing
+    /// Agent CLI executable was not detected on PATH or standard install directories.
+    case cliMissing
+}
+
 /// Live inspection snapshot of one coding agent's integration readiness shown in Settings -> Agents.
 public struct AgentIntegrationSnapshot: Equatable, Sendable {
     public let agentKind: AgentKind
@@ -25,28 +41,53 @@ public struct AgentIntegrationSnapshot: Equatable, Sendable {
         cliExecutablePath != nil
     }
 
+    public var abbreviatedCLIPath: String? {
+        cliExecutablePath.map { PathUtils.abbreviateHome($0) }
+    }
+
     public var abbreviatedConfigDirectory: String {
         PathUtils.abbreviateHome(configDirectoryPath)
     }
 
-    public var statusBadgeText: String {
+    public var integrationStatus: AgentIntegrationStatus {
         switch mechanism {
         case .lifecycleHooks:
-            if hooksInstalled { return "Hooks Active" }
-            if !hookBinaryAvailable { return "Helper Missing" }
-            return autoDiscoverEnabled ? "Auto" : "Not Installed"
+            if hooksInstalled {
+                return autoDiscoverEnabled ? .hooksActive : .hooksOnly
+            }
+            guard isCLIInstalled else {
+                return .cliMissing
+            }
+            if !hookBinaryAvailable {
+                return .helperMissing
+            }
+            return autoDiscoverEnabled ? .ready : .basic
+
         case .zeroHookTelemetry:
-            if !autoDiscoverEnabled { return "Transcripts Off" }
-            return isCLIInstalled ? "Auto" : "Not Found"
+            guard isCLIInstalled else {
+                return .cliMissing
+            }
+            return autoDiscoverEnabled ? .ready : .basic
+        }
+    }
+
+    public var statusBadgeText: String {
+        switch integrationStatus {
+        case .hooksActive: "Hooks Active"
+        case .hooksOnly: "Hooks Only"
+        case .ready: "Ready"
+        case .basic: "Basic"
+        case .helperMissing: "Helper Missing"
+        case .cliMissing: "CLI Missing"
         }
     }
 
     public var isHealthy: Bool {
-        switch mechanism {
-        case .lifecycleHooks:
-            return hooksInstalled
-        case .zeroHookTelemetry:
-            return autoDiscoverEnabled && isCLIInstalled
+        switch integrationStatus {
+        case .hooksActive, .hooksOnly, .ready:
+            return true
+        case .basic, .helperMissing, .cliMissing:
+            return false
         }
     }
 }

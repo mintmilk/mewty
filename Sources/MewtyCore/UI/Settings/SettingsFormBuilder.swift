@@ -249,6 +249,7 @@ final class SettingsFormBuilder {
 
     private(set) var paletteUpdatables: [any PaletteUpdatable] = []
     private(set) var searchableRows: [SettingsRowContainerView] = []
+    private(set) var expandableRows: [SettingsExpandableRowView] = []
 
     init(palette: SurfacePalette) {
         self.palette = palette
@@ -259,10 +260,19 @@ final class SettingsFormBuilder {
         self.activeSearchQuery = searchQuery
         paletteUpdatables.removeAll()
         searchableRows.removeAll()
+        expandableRows.removeAll()
     }
 
     func registerPaletteUpdatable(_ item: any PaletteUpdatable) {
         paletteUpdatables.append(item)
+    }
+
+    func registerExpandableRow(_ row: SettingsExpandableRowView) {
+        paletteUpdatables.append(row)
+        expandableRows.append(row)
+        if !activeSearchQuery.isEmpty {
+            row.applySearchQuery(activeSearchQuery)
+        }
     }
 
     /// Propagates a new `SurfacePalette` to every mounted view in the active section in place.
@@ -278,6 +288,9 @@ final class SettingsFormBuilder {
         activeSearchQuery = query
         for row in searchableRows {
             row.setSearchMatch(row.matchesSearchQuery(query))
+        }
+        for expandable in expandableRows {
+            expandable.applySearchQuery(query)
         }
     }
 
@@ -474,6 +487,28 @@ final class SettingsFormBuilder {
         return makeControlRow(title: title, subtitle: subtitle, helpTooltip: helpTooltip, control: popup)
     }
 
+    func makeSegmentedRowWithSubtitleRef(
+        title: String,
+        subtitle: String,
+        helpTooltip: String? = nil,
+        options: [String],
+        selectedIndex: Int,
+        onSelectIndex: @escaping (Int) -> Void
+    ) -> (row: SettingsRowContainerView, subtitleLabel: NSTextField) {
+        let seg = SegmentedPillControl(
+            titles: options,
+            selectedIndex: selectedIndex,
+            palette: palette,
+            onSelectIndex: onSelectIndex
+        )
+        return makeControlRowWithSubtitleRef(
+            title: title,
+            subtitle: subtitle,
+            helpTooltip: helpTooltip,
+            control: seg
+        )
+    }
+
     func makeSegmentedRow(
         title: String,
         subtitle: String,
@@ -482,13 +517,14 @@ final class SettingsFormBuilder {
         selectedIndex: Int,
         onSelectIndex: @escaping (Int) -> Void
     ) -> SettingsRowContainerView {
-        let seg = SegmentedPillControl(
-            titles: options,
+        makeSegmentedRowWithSubtitleRef(
+            title: title,
+            subtitle: subtitle,
+            helpTooltip: helpTooltip,
+            options: options,
             selectedIndex: selectedIndex,
-            palette: palette,
             onSelectIndex: onSelectIndex
-        )
-        return makeControlRow(title: title, subtitle: subtitle, helpTooltip: helpTooltip, control: seg)
+        ).row
     }
 
     func makeSliderRow(
@@ -528,9 +564,14 @@ final class SettingsFormBuilder {
         title: String,
         subtitle: String,
         helpTooltip: String? = nil,
-        control: NSView
+        control: NSView,
+        leadingInset: CGFloat = UISpacing.xl,
+        extraSearchText: String? = nil,
+        registerInFormBuilder: Bool = true
     ) -> (row: SettingsRowContainerView, subtitleLabel: NSTextField) {
-        let searchableText = "\(title) \(subtitle)"
+        let searchableText = [title, subtitle, extraSearchText]
+            .compactMap { $0 }
+            .joined(separator: " ")
         let isMatch = !activeSearchQuery.isEmpty && searchableText.lowercased().contains(activeSearchQuery)
         let row = SettingsRowContainerView(
             palette: palette,
@@ -583,11 +624,11 @@ final class SettingsFormBuilder {
             row.heightAnchor.constraint(greaterThanOrEqualToConstant: 62),
 
             titleRow.topAnchor.constraint(equalTo: row.topAnchor, constant: 13),
-            titleRow.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: UISpacing.xl),
+            titleRow.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: leadingInset),
             titleRow.trailingAnchor.constraint(lessThanOrEqualTo: control.leadingAnchor, constant: -UISpacing.xl),
 
             subtitleLabel.topAnchor.constraint(equalTo: titleRow.bottomAnchor, constant: 3),
-            subtitleLabel.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: UISpacing.xl),
+            subtitleLabel.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: leadingInset),
             subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: control.leadingAnchor, constant: -UISpacing.xl),
             subtitleLabel.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -13),
 
@@ -595,8 +636,10 @@ final class SettingsFormBuilder {
             control.centerYAnchor.constraint(equalTo: row.centerYAnchor),
         ])
 
-        paletteUpdatables.append(row)
-        searchableRows.append(row)
+        if registerInFormBuilder {
+            paletteUpdatables.append(row)
+            searchableRows.append(row)
+        }
         return (row, subtitleLabel)
     }
 

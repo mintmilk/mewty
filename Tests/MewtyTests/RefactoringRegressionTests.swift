@@ -813,9 +813,68 @@ struct RefactoringRegressionTests {
             cliLocator: { $0 == "codex" ? fakeCodex.path : nil }
         )
         #expect(snapshots.map(\.agentKind) == [.claude, .codex, .pi, .agy])
-        #expect(snapshots.first(where: { $0.agentKind == .codex })?.isCLIInstalled == true)
-        #expect(snapshots.first(where: { $0.agentKind == .codex })?.statusBadgeText == "Auto")
-        #expect(snapshots.first(where: { $0.agentKind == .claude })?.configDirectoryPath == PathUtils.normalize(vals.claudeConfigDir))
+        let codexSnap = try #require(snapshots.first(where: { $0.agentKind == .codex }))
+        let claudeSnap = try #require(snapshots.first(where: { $0.agentKind == .claude }))
+        let piSnap = try #require(snapshots.first(where: { $0.agentKind == .pi }))
+        #expect(codexSnap.isCLIInstalled == true)
+        #expect(codexSnap.integrationStatus == .ready)
+        #expect(codexSnap.statusBadgeText == "Ready")
+        #expect(claudeSnap.integrationStatus == .cliMissing)
+        #expect(claudeSnap.statusBadgeText == "CLI Missing")
+        #expect(piSnap.integrationStatus == .cliMissing)
+        #expect(piSnap.statusBadgeText == "CLI Missing")
+        #expect(claudeSnap.configDirectoryPath == PathUtils.normalize(vals.claudeConfigDir))
+
+        // Verify clean semantic statuses across transcript toggle, helper presence, and Claude hooks.
+        var pausedVals = vals
+        pausedVals.autoDiscoverTranscriptPrompts = false
+        let pausedSnapshots = AgentIntegrationDescriptor.inspectAll(
+            settings: pausedVals,
+            homeDirectory: tempDir,
+            hookBinaryPath: "/usr/local/bin/mewty-hook",
+            cliLocator: { $0 == "codex" ? fakeCodex.path : nil }
+        )
+        #expect(pausedSnapshots.first(where: { $0.agentKind == .codex })?.integrationStatus == .basic)
+        #expect(pausedSnapshots.first(where: { $0.agentKind == .codex })?.statusBadgeText == "Basic")
+        // Missing CLI must still report CLI Missing even when transcripts are paused.
+        #expect(pausedSnapshots.first(where: { $0.agentKind == .pi })?.integrationStatus == .cliMissing)
+
+        let fakeClaude = fakeBin.appendingPathComponent("claude")
+        try "#!/bin/sh\nexit 0\n".write(to: fakeClaude, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeClaude.path)
+
+        let missingHelperSnapshots = AgentIntegrationDescriptor.inspectAll(
+            settings: vals,
+            homeDirectory: tempDir,
+            hookBinaryPath: nil,
+            cliLocator: { $0 == "claude" ? fakeClaude.path : nil }
+        )
+        #expect(missingHelperSnapshots.first(where: { $0.agentKind == .claude })?.integrationStatus == .helperMissing)
+        #expect(missingHelperSnapshots.first(where: { $0.agentKind == .claude })?.statusBadgeText == "Helper Missing")
+
+        let fakeHookBin = fakeBin.appendingPathComponent("mewty-hook")
+        try "#!/bin/sh\nexit 0\n".write(to: fakeHookBin, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeHookBin.path)
+        let claudeSettingsURL = ClaudeHookInstaller.settingsURL(claudeConfigDir: vals.claudeConfigDir)
+        #expect(ClaudeHookInstaller.install(hookBinaryPath: fakeHookBin.path, settingsURL: claudeSettingsURL) == true)
+
+        let hookedSnapshots = AgentIntegrationDescriptor.inspectAll(
+            settings: vals,
+            homeDirectory: tempDir,
+            hookBinaryPath: fakeHookBin.path,
+            cliLocator: { $0 == "claude" ? fakeClaude.path : nil }
+        )
+        #expect(hookedSnapshots.first(where: { $0.agentKind == .claude })?.integrationStatus == .hooksActive)
+        #expect(hookedSnapshots.first(where: { $0.agentKind == .claude })?.statusBadgeText == "Hooks Active")
+
+        let hookedPausedSnapshots = AgentIntegrationDescriptor.inspectAll(
+            settings: pausedVals,
+            homeDirectory: tempDir,
+            hookBinaryPath: fakeHookBin.path,
+            cliLocator: { $0 == "claude" ? fakeClaude.path : nil }
+        )
+        #expect(hookedPausedSnapshots.first(where: { $0.agentKind == .claude })?.integrationStatus == .hooksOnly)
+        #expect(hookedPausedSnapshots.first(where: { $0.agentKind == .claude })?.statusBadgeText == "Hooks Only")
 
         let settingsFile = tempDir.appendingPathComponent("settings.json")
         let settingsStore = MewtySettings(configFileURL: settingsFile)
@@ -828,18 +887,45 @@ struct RefactoringRegressionTests {
             return res
         }
 
-        // Agents page: shows all 4 agents cleanly under Integrations, no raw env-var titles or duplicate metric card.
+        // Agents page: 3-tier functional hierarchy (Workflow, Session Tracking, Agent Integrations)
+        // with per-agent expandable accordion rows and no raw env-var titles or duplicate metric card.
         controller.selectSection(.agents)
         let agentsLabels = collectLabels(try #require(controller.window?.contentView))
+        #expect(agentsLabels.contains("Workflow"))
+        #expect(agentsLabels.contains("Launch"))
+        #expect(agentsLabels.contains("Background & Alerts"))
+        #expect(agentsLabels.contains("Session Tracking"))
+        #expect(agentsLabels.contains("Track Session Transcripts"))
+        #expect(agentsLabels.contains("Agent Integrations"))
         #expect(agentsLabels.contains("Claude Code"))
         #expect(agentsLabels.contains("Codex"))
         #expect(agentsLabels.contains("Pi"))
         #expect(agentsLabels.contains("Agy"))
-        #expect(agentsLabels.contains("Claude Config Directory"))
-        #expect(agentsLabels.contains("Codex Home Directory"))
+        #expect(agentsLabels.contains("Config Directory"))
+        #expect(agentsLabels.contains("Home Directory"))
         #expect(!agentsLabels.contains("CLAUDE_CONFIG_DIR"))
         #expect(!agentsLabels.contains("CODEX_HOME"))
         #expect(!agentsLabels.contains("Local Event Socket"))
+
+        // Default expansion: Claude Code starts expanded while Codex/Pi/Agy start collapsed.
+        let binder = try #require(controller.agentsSectionBinder)
+        #expect(binder.agentRows[.claude]?.expandableRow?.isExpanded == true)
+        #expect(binder.agentRows[.codex]?.expandableRow?.isExpanded == false)
+        #expect(binder.agentRows[.pi]?.expandableRow?.isExpanded == false)
+        #expect(binder.agentRows[.agy]?.expandableRow?.isExpanded == false)
+
+        // Live sidebar search for a collapsed drawer item auto-expands Codex, then restores on clear.
+        controller.applySidebarSearch("codex_home")
+        #expect(binder.agentRows[.codex]?.expandableRow?.isExpanded == true)
+        controller.applySidebarSearch("")
+        #expect(binder.agentRows[.codex]?.expandableRow?.isExpanded == false)
+
+        // Manual expand toggle persists across section navigation.
+        binder.agentRows[.agy]?.expandableRow?.toggleExpanded()
+        #expect(binder.agentRows[.agy]?.expandableRow?.isExpanded == true)
+        controller.selectSection(.general)
+        controller.selectSection(.agents)
+        #expect(controller.agentsSectionBinder?.agentRows[.agy]?.expandableRow?.isExpanded == true)
 
         // General page: no longer duplicates "Open With App" (owned by Editor -> Preferred Editor).
         controller.selectSection(.general)
@@ -970,7 +1056,7 @@ struct RefactoringRegressionTests {
         }
 
         // Pressing mouseDown on Install Hooks must commit Claude Config Directory IN PLACE
-        // while keeping `hookButton` attached to the window so mouseUp executes on the FIRST click!
+        // while keeping `hookButton` attached to the window AND keeping Claude expanded!
         let buttonPoint = hookButton.convert(NSPoint(x: 10, y: 10), to: nil)
         let downEvent = try #require(NSEvent.mouseEvent(
             with: .leftMouseDown,
@@ -989,6 +1075,7 @@ struct RefactoringRegressionTests {
         #expect(hookButton.superview != nil)
         #expect(hookButton.window === win)
         #expect(controller.agentsSectionBinder === firstBinder)
+        #expect(firstBinder.agentRows[.claude]?.expandableRow?.isExpanded == true)
 
         // 3. TextInputView dirty-check + Escape revert + windowWillClose commit
         var commitCount = 0
@@ -1021,7 +1108,10 @@ struct RefactoringRegressionTests {
         #expect(input.stringValue == "initial")
         #expect(commitCount == 0)
 
-        // Edit Codex Home Directory and simulate closing Settings window -> windowWillClose commits it!
+        // Expand Codex drawer, edit Codex Home Directory, and simulate closing Settings window -> windowWillClose commits it!
+        let codexExpandable = try #require(firstBinder.agentRows[.codex]?.expandableRow)
+        codexExpandable.setExpanded(true, notify: true)
+        win.layoutIfNeeded()
         let codexInput = try #require(inputs.first { $0.textField.accessibilityLabel() == "Codex Home Directory" })
         let customCodexPath = tempDir.appendingPathComponent("codex-custom").path
         win.makeFirstResponder(codexInput.textField)
