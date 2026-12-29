@@ -39,7 +39,7 @@ public enum PaletteCommand: String, CaseIterable, Equatable, Sendable {
 
     public var subtitle: String {
         switch self {
-        case .nextWaitingTab: "Focus next tab or subagent waiting for input"
+        case .nextWaitingTab: "Focus next tab that needs your attention"
         case .toggleSubagentTree: "Expand or collapse subagents under the active tab"
         case .toggleSidebar: "Hide or show the conversation rail"
         case .toggleInbox: "Filter sidebar to waiting, completed & running agents"
@@ -137,14 +137,13 @@ public struct QuickSwitcherItem: Identifiable, Equatable, Sendable {
     public let status: AgentStatus?
     public let isFinished: Bool
     public let isError: Bool
+    /// Whether this row itself asks for the user. A tab whose subagent needs attention is
+    /// represented by that subagent's own row.
+    public let needsAttention: Bool
     public let symbolName: String?
     public let shortcutHint: String?
     public let keywords: String
     public let action: QuickSwitcherAction
-
-    public var isWaitingForInput: Bool {
-        (!isFinished && status == .waitingInput) || isError
-    }
 
     public init(
         id: String,
@@ -155,6 +154,7 @@ public struct QuickSwitcherItem: Identifiable, Equatable, Sendable {
         status: AgentStatus? = nil,
         isFinished: Bool = false,
         isError: Bool = false,
+        needsAttention: Bool = false,
         symbolName: String? = nil,
         shortcutHint: String? = nil,
         keywords: String = "",
@@ -168,6 +168,7 @@ public struct QuickSwitcherItem: Identifiable, Equatable, Sendable {
         self.status = status
         self.isFinished = isFinished
         self.isError = isError
+        self.needsAttention = needsAttention
         self.symbolName = symbolName
         self.shortcutHint = shortcutHint
         self.keywords = keywords
@@ -218,6 +219,10 @@ public enum QuickSwitcherSearchEngine {
                 status: snapshot.status,
                 isFinished: false,
                 isError: false,
+                needsAttention: TabAttention.isNeededByTabItself(
+                    status: snapshot.status,
+                    hasUnreadNotification: snapshot.hasUnreadNotification
+                ),
                 shortcutHint: slotHint,
                 keywords: "\(snapshot.projectName) \(snapshot.agentTitle ?? "") \(snapshot.agentKind.displayName) \(snapshot.agentKind.displayTitle) \(snapshot.workingDirectory) \(snapshot.gitBranch ?? "") \(statusTag) \(snapshot.latestNotification ?? "")",
                 action: .selectTab(snapshot.id)
@@ -251,6 +256,7 @@ public enum QuickSwitcherSearchEngine {
                     status: sub.status,
                     isFinished: sub.isFinished,
                     isError: sub.isError,
+                    needsAttention: sub.needsAttention,
                     shortcutHint: nil,
                     keywords: "subagent \(sub.name) \(sub.task ?? "") \(sub.activity ?? "") \(snapshot.displayTitle) \(snapshot.projectName) \(snapshot.agentKind.displayName) \(snapshot.agentKind.displayTitle) \(subStatusTag)",
                     action: .selectSubagent(tabID: snapshot.id, subagentID: sub.id)
@@ -307,12 +313,12 @@ public enum QuickSwitcherSearchEngine {
     ) -> [QuickSwitcherItem] {
         let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        var waitingOnly = false
+        var attentionOnly = false
         var commandsOnly = false
         var effectiveQuery = trimmed
 
         if effectiveQuery.hasPrefix("!") {
-            waitingOnly = true
+            attentionOnly = true
             effectiveQuery = String(effectiveQuery.dropFirst()).trimmingCharacters(in: .whitespaces)
         } else if effectiveQuery.hasPrefix(">") {
             commandsOnly = true
@@ -321,15 +327,15 @@ public enum QuickSwitcherSearchEngine {
             let lower = effectiveQuery.lowercased()
             let prefix = "status:waiting"
             if lower == prefix || lower.hasPrefix(prefix + " ") {
-                waitingOnly = true
+                attentionOnly = true
                 effectiveQuery = String(effectiveQuery.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
             }
         }
 
         let pool = items.filter { item in
-            if waitingOnly {
+            if attentionOnly {
                 guard item.category == .tab || item.category == .subagent else { return false }
-                return item.isWaitingForInput
+                return item.needsAttention
             }
             if commandsOnly {
                 return item.category == .command || item.category == .launch
@@ -370,7 +376,7 @@ public enum QuickSwitcherSearchEngine {
         var waiting: [QuickSwitcherItem] = []
         var rest: [QuickSwitcherItem] = []
         for item in items {
-            if (item.category == .tab || item.category == .subagent), item.isWaitingForInput {
+            if (item.category == .tab || item.category == .subagent), item.needsAttention {
                 waiting.append(item)
             } else {
                 rest.append(item)
@@ -406,7 +412,7 @@ public enum QuickSwitcherSearchEngine {
             total += matched
         }
 
-        if item.isWaitingForInput {
+        if item.needsAttention {
             total += 45
         } else if !item.isFinished && item.status == .running {
             total += 20

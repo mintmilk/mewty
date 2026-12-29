@@ -171,9 +171,9 @@ struct CommandPaletteAndShortcutsTests {
         // 1. Default (empty query) floats waiting & errored items (`Backend API`, `Explore`, `Builder`) to the top.
         let defaultResults = QuickSwitcherSearchEngine.filter(items: catalog, query: "")
         #expect(defaultResults.count >= 10)
-        #expect(defaultResults[0].isWaitingForInput == true)
-        #expect(defaultResults[1].isWaitingForInput == true)
-        #expect(defaultResults[2].isWaitingForInput == true)
+        #expect(defaultResults[0].needsAttention == true)
+        #expect(defaultResults[1].needsAttention == true)
+        #expect(defaultResults[2].needsAttention == true)
 
         // 2. `!` prefix filters strictly to waiting/errored tabs & subagents.
         let waitingOnly = QuickSwitcherSearchEngine.filter(items: catalog, query: "!")

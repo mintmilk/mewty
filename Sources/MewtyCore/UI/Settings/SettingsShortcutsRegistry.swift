@@ -80,7 +80,7 @@ public enum SettingsShortcutsRegistry {
                     ),
                     ShortcutEntry(
                         title: "Next Waiting Tab",
-                        subtitle: "Jump to the next tab or subagent waiting for input",
+                        subtitle: "Jump to the next tab that needs your attention",
                         shortcut: "⌘⇧U"
                     ),
                 ]

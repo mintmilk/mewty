@@ -88,7 +88,7 @@ mewty/
 │                                       # TerminalStageView, DetailsPanelView, QuickSwitcherPanel,
 │                                       # ChromeDisplayPreferences, Details/, DesignSystem/, Settings/, Themes/
 └── Tests/
-    └── MewtyTests/                     # 14 个 Swift Testing 测试套件
+    └── MewtyTests/                     # 15 个 Swift Testing 测试套件
 ```
 
 ---
@@ -148,7 +148,7 @@ flowchart LR
   - `.idle`：绿色（已完成回合的 Agent / Subagent；纯 Shell 空闲为静默灰点）
   - `.waitingInput`：红色（需要用户确认 / 审批 / Subagent 报错）
 - **权威层级 (`AgentSessionStateMachine`)**：
-  1. **OSC 9;4 Progress Report**（最高优先级）：直接驱动 `.running` / `.waitingInput` / `.idle`，`.remove` 时自动释放所有权，避免单次工具进度条锁死后续信号。
+  1. **OSC 9;4 Progress Report**（最高优先级）：直接驱动 `.running` / `.waitingInput` / `.idle`，`.remove` 时自动释放所有权，避免单次工具进度条锁死后续信号；未持有所有权时收到的 `.remove` 会被忽略。
   2. **OSC 0/2 窗口标题 Spinner**（次优先级）：识别盲文/旋转字符、`✳` 就绪标记与注意力标题，同时提取净化后的两行 Tab 会话标题（Line 1 固定工作目录/项目名，Line 2 展示实时任务标题）。
   3. **JSONL 增量流 + 侧边标题库 + 可见屏幕尾部兜底**：
      - `SubagentTracker` 通过 `LogTailWatcher` 单次 `JSONSerialization` 解析主会话 `.jsonl`，同时产出 `PromptHistoryEntry`、主会话状态与 `SubagentNode` 树，并在需要时按上限 (`maxChildWatchers`) 监听子 Subagent 日志；
@@ -170,4 +170,4 @@ flowchart LR
 | 终端渲染 | `GhosttyTerminal.AppTerminalView` + `.exec` | 隐藏 Tab 与窗口最小化/遮挡时立即停帧；中键粘贴在终端表面禁用以免误触 |
 | 进程与 CWD | Darwin `libproc` (`PROC_PIDTBSDINFO` / `PROC_PIDVNODEPATHINFO` / `proc_pidpath` / `proc_listchildpids`) + `sysctl(KERN_PROCARGS2)` | 命中 Agent 即终止 BFS、跳过非包装子进程的 `argv` 读取、检测 `SZOMB` 僵尸态，零 `/bin/ps` 子进程 |
 | 退出与文件监听 | `kqueue` (`EVFILT_PROC / NOTE_EXIT` + `EVFILT_VNODE`) | 全程零轮询定时器；`LogTailWatcher` 复用 64KB 缓冲并限制首次/延迟创建/轮转读取上限，关闭 Tab 同步回收全部 fd |
-| 通知与焦点 | `UNUserNotificationCenter` + `NSApp.dockTile` | 按 Tab/Subagent 槽位代际去重与自动撤回；点击通知或 `⌘⇧U` 精准定位到目标 Tab / 展开折叠 Subagent 树 |
+| 通知与焦点 | `UNUserNotificationCenter` + `NSApp.dockTile` | 按 Tab/Subagent 槽位代际去重与自动撤回；Dock 徽标、Inbox 提示点、`⌘⇧U` 与命令面板 `!` 共用 `TabAttention` 判断，Subagent 报错在查看该 Tab 后不再计入；点击通知或 `⌘⇧U` 精准定位到目标 Tab / 展开折叠 Subagent 树 |

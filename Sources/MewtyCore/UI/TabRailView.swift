@@ -418,9 +418,7 @@ public final class TabRailView: NSView {
                 selectedSubagentByTab[snapshot.id] = selectedID
             }
 
-            let displayableSubagents = isInboxMode
-                ? snapshot.subagents.filter(\.isActive)
-                : snapshot.subagents
+            let displayableSubagents = snapshot.listedSubagents(inInbox: isInboxMode)
             displayableSubagentCountByTab[snapshot.id] = displayableSubagents.count
             parentTreeExpandedByTab[snapshot.id] = snapshot.isSubagentTreeExpanded
 

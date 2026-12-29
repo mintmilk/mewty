@@ -63,7 +63,7 @@ enum TabRowFormatter {
         if snapshot.subagents.contains(where: \.isWaitingInput) {
             return agentSubtitle.map { "Subagent waiting · \($0)" } ?? "Subagent waiting for input"
         }
-        if snapshot.subagents.contains(where: \.isError) {
+        if snapshot.subagents.contains(where: \.hasUnseenError) {
             return agentSubtitle.map { "Subagent error · \($0)" } ?? "Subagent reported an error"
         }
         if snapshot.status == .running {
@@ -730,9 +730,7 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
         effectiveSubagentExpanded: Bool? = nil,
         displayPreferences: ChromeDisplayPreferences
     ) -> Bool {
-        let displayableSubagents = isInboxMode
-            ? snapshot.subagents.filter(\.isActive)
-            : snapshot.subagents
+        let displayableSubagents = snapshot.listedSubagents(inInbox: isInboxMode)
         let subagentCount = displayableSubagentCount ?? displayableSubagents.count
         let activeSubagentCount = displayableSubagents.reduce(into: 0) { count, node in
             if node.isActive { count += 1 }

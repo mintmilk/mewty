@@ -207,11 +207,12 @@ public final class TabStore {
         return fallback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : fallback
     }
 
-    /// Unified attention predicate matching `TabSnapshot.needsAttention`.
     public static func sessionNeedsAttention(_ session: any TabSessionProviding) -> Bool {
-        session.status == .waitingInput
-            || session.hasUnreadNotification
-            || session.subagents.contains(where: \.needsAttention)
+        TabAttention.isNeeded(
+            status: session.status,
+            hasUnreadNotification: session.hasUnreadNotification,
+            subagents: session.subagents
+        )
     }
 
     /// Number of tabs currently needing user attention (waiting for input, unread alert, or waiting/errored subagent).
@@ -395,8 +396,10 @@ public final class TabStore {
         selectedSubagent = nil
         syncSelectionFlags()
         let hadUnread = target.hasUnreadNotification
+        let neededAttention = Self.sessionNeedsAttention(target)
         target.markNotificationsRead(notify: false)
-        if !wasActive || hadUnread || hadSelectedSubagent {
+        let attentionChanged = neededAttention != Self.sessionNeedsAttention(target)
+        if !wasActive || hadUnread || attentionChanged || hadSelectedSubagent {
             emitChange(.activeSelection)
         }
     }
@@ -469,7 +472,7 @@ public final class TabStore {
         selectTab(id: sessions[prevIndex].id)
     }
 
-    /// Jumps to the next tab currently waiting for user input or hosting a waiting/errored subagent (`⌘⇧U`).
+    /// Jumps to the next tab that needs the user (`⌘⇧U`): every tab counted by the Dock badge is reachable.
     @discardableResult
     public func selectNextWaitingTab() -> Bool {
         guard !sessions.isEmpty else { return false }
@@ -480,13 +483,11 @@ public final class TabStore {
             startIndex = 0
         }
 
-        // Prefer switching to another waiting tab before falling back to the already-active tab.
+        // Prefer switching to another tab before falling back to the already-active one.
         var fallbackActiveMatch: UUID?
         for offset in 0 ..< sessions.count {
             let candidate = sessions[(startIndex + offset) % sessions.count]
-            let isWaiting = candidate.status == .waitingInput
-                || candidate.subagents.contains(where: \.needsAttention)
-            guard isWaiting else { continue }
+            guard Self.sessionNeedsAttention(candidate) else { continue }
             if candidate.id == activeTabID {
                 fallbackActiveMatch = candidate.id
                 continue

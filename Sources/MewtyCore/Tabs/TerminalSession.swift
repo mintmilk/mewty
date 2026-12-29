@@ -91,6 +91,7 @@ public final class TerminalSession: TabSessionProviding {
 
     private let launchAgentKind: AgentKind
     private let settings: MewtySettings
+    private let isAppActiveProvider: @MainActor () -> Bool
     private let sessionCreatedAt: Date
     private let exitWatcher = ProcessExitWatcher()
     private let promptController = PromptHistoryController()
@@ -126,7 +127,11 @@ public final class TerminalSession: TabSessionProviding {
     private var lastScrollbarActivityAt: ContinuousClock.Instant?
 
     private var isApplicationActive: Bool {
-        NSApp?.isActive ?? false
+        isAppActiveProvider()
+    }
+
+    private var isViewedByUser: Bool {
+        isTabSelected && isApplicationActive
     }
 
     /// Authoritative CWD for inheriting into new sibling tabs:
@@ -188,10 +193,12 @@ public final class TerminalSession: TabSessionProviding {
         runtime: GhosttyRuntime = .shared,
         settings: MewtySettings = .shared,
         presenter: (any TerminalSessionPresenter)? = nil,
-        claimedTranscriptPathsProvider: ((UUID) -> Set<String>)? = nil
+        claimedTranscriptPathsProvider: ((UUID) -> Set<String>)? = nil,
+        isAppActiveProvider: @escaping @MainActor () -> Bool = { NSApp?.isActive ?? false }
     ) {
         self.id = id
         self.settings = settings
+        self.isAppActiveProvider = isAppActiveProvider
         self.presenter = presenter
         self.claimedTranscriptPathsProvider = claimedTranscriptPathsProvider
         self.sessionCreatedAt = Date()
@@ -326,15 +333,28 @@ public final class TerminalSession: TabSessionProviding {
     }
 
     public func markNotificationsRead(notify: Bool) {
+        let changed = markAttentionSeen()
+        if changed && notify {
+            onChange?(self)
+        }
+    }
+
+    private func markAttentionSeen() -> Bool {
         lastDeliveredTabNotification = nil
         if hasDeliveredNotification || stateMachine.hasUnreadNotification {
             hasDeliveredNotification = false
             presenter?.sessionDidClearNotifications(self)
         }
-        guard stateMachine.markNotificationsRead() else { return }
-        if notify {
-            onChange?(self)
-        }
+        let clearedUnread = stateMachine.markNotificationsRead()
+        let acknowledgedErrors = markSubagentAttentionSeen()
+        return clearedUnread || acknowledgedErrors
+    }
+
+    /// Records everything subagents currently ask for as already seen, so leaving the tab later
+    /// does not announce it again.
+    private func markSubagentAttentionSeen() -> Bool {
+        notifiedWaitingSubagentIDs.formUnion(subagentTracker.nodes.filter(\.isWaitingInput).map(\.id))
+        return subagentTracker.acknowledgeErrors()
     }
 
     public func setSubagentTreeExpanded(_ expanded: Bool, notify: Bool) {
@@ -875,9 +895,7 @@ public final class TerminalSession: TabSessionProviding {
         if agentKind == .shell {
             stateMachine.recordTitleBeforeCommand()
         } else {
-            let hadUnread = hasUnreadNotification
-            markNotificationsRead(notify: false)
-            var changed = hadUnread
+            var changed = markAttentionSeen()
 
             if !stateMachine.hasProgressOwnership {
                 if status == .waitingInput {
@@ -1198,7 +1216,7 @@ public final class TerminalSession: TabSessionProviding {
         let clearedWaitingIDs = notifiedWaitingSubagentIDs.subtracting(activeWaitingIDs)
         notifiedWaitingSubagentIDs.formIntersection(activeWaitingIDs)
 
-        let currentlyErrored = subagentTracker.nodes.filter(\.isError)
+        let currentlyErrored = subagentTracker.nodes.filter(\.hasUnseenError)
         let activeErrorIDs = Set(currentlyErrored.map(\.id))
         let clearedErrorIDs = notifiedErrorSubagentIDs.subtracting(activeErrorIDs)
         notifiedErrorSubagentIDs.formIntersection(activeErrorIDs)
@@ -1209,8 +1227,11 @@ public final class TerminalSession: TabSessionProviding {
             presenter?.session(self, didClearSubagentNotification: clearedID)
         }
 
-        let isUnfocused = !isTabSelected || !isApplicationActive
-        guard settings.values.notifyWhenWaitingInput, isUnfocused else { return }
+        guard !isViewedByUser else {
+            _ = markSubagentAttentionSeen()
+            return
+        }
+        guard settings.values.notifyWhenWaitingInput else { return }
 
         for node in currentlyWaiting where notifiedWaitingSubagentIDs.insert(node.id).inserted {
             let detail = node.displayDetail ?? "Waiting for input"
@@ -1541,8 +1562,6 @@ extension TerminalSession: TerminalSurfaceBellDelegate {
     public func terminalDidRingBell() {
         guard !hasExited, !isTerminating else { return }
 
-        let isUnfocused = !isTabSelected || !isApplicationActive
-
         if agentKind != .shell {
             if !stateMachine.hasProgressOwnership,
                let tail = attachedSurface?.readScreenText(fromRow: activeViewportStartRow()),
@@ -1574,7 +1593,7 @@ extension TerminalSession: TerminalSurfaceBellDelegate {
             }
         }
 
-        if isUnfocused, settings.values.notifyWhenWaitingInput {
+        if !isViewedByUser, settings.values.notifyWhenWaitingInput {
             emitNotification(trigger: .bell, bounceDock: !isApplicationActive)
         }
     }

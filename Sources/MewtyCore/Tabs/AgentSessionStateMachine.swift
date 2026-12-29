@@ -51,6 +51,8 @@ public struct AgentStatusTransitionOutcome: Equatable, Sendable {
 /// log-inferred statuses, and visible screen-tail fallbacks under a single status transition
 /// reducer and explicit `SignalAuthority` without modifying external agents.
 public struct AgentSessionStateMachine: Equatable, Sendable {
+    private static let defaultWaitingNote = "Waiting for input"
+
     public private(set) var agentKind: AgentKind
     public private(set) var status: AgentStatus
     public private(set) var authority: SignalAuthority
@@ -176,6 +178,8 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
     ///
     /// Releases `.progressOSC94` authority back to `.none` on `.remove` so a single progress
     /// burst from a sub-tool never permanently disables title/log/screen telemetry afterward.
+    /// A `.remove` with no progress to end says nothing about the agent, so it is ignored rather
+    /// than overriding the status another signal reported.
     public mutating func applyProgressReport(
         state: TerminalProgressState,
         isTabSelected: Bool,
@@ -186,9 +190,8 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         guard agentKind != .shell else { return .noChange }
 
         if state == .remove {
-            if authority == .progressOSC94 {
-                authority = .none
-            }
+            guard hasProgressOwnership else { return .noChange }
+            authority = .none
         } else if authority < .progressOSC94 {
             authority = .progressOSC94
         }
@@ -513,7 +516,10 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
                 status = .waitingInput
                 changed = true
             }
-            let resolvedNote = nonEmptyNote ?? latestNotification ?? "Waiting for input"
+            // Only an already-waiting tab keeps its earlier, more specific message; a message left
+            // over from another state (e.g. "Task complete") would describe the wrong thing.
+            let ongoingNote = wasWaiting ? latestNotification : nil
+            let resolvedNote = nonEmptyNote ?? ongoingNote ?? Self.defaultWaitingNote
             if latestNotification != resolvedNote {
                 latestNotification = resolvedNote
                 changed = true
@@ -546,7 +552,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
                     latestNotification = nonEmptyNote
                     changed = true
                 }
-            } else if wasWaiting || latestNotification == "Waiting for input" {
+            } else if wasWaiting || latestNotification == Self.defaultWaitingNote {
                 if latestNotification != nil {
                     latestNotification = nil
                     changed = true

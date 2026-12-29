@@ -29,6 +29,8 @@ public final class SubagentTracker {
     }
 
     public static let defaultMaxFinishedNodes = 64
+    /// How long after a subagent finishes its final log lines may still reach disk.
+    private static let finishedWriteGraceSeconds: TimeInterval = 2
 
     public private(set) var nodes: [SubagentNode] = []
     public private(set) var isExpanded: Bool = true
@@ -381,6 +383,22 @@ public final class SubagentTracker {
         }
     }
 
+    /// Records that the user has seen every current failure. Does not notify observers.
+    @discardableResult
+    public func acknowledgeErrors() -> Bool {
+        var changed = false
+        for index in nodes.indices where nodes[index].hasUnseenError {
+            nodes[index].isErrorAcknowledged = true
+            changed = true
+        }
+        return changed
+    }
+
+    private static func clearError(on node: inout SubagentNode) {
+        node.isError = false
+        node.isErrorAcknowledged = false
+    }
+
     /// Marks every tracked subagent finished, releases all file/directory watchers immediately,
     /// and collapses completed items if the user didn't pin the tree open.
     @discardableResult
@@ -522,6 +540,9 @@ public final class SubagentTracker {
                     && origin == .initialReplay
                     && update.timestamp < existing.updatedAt
                 if !isStaleReopen {
+                    if existing.isFinished && !isFinished {
+                        Self.clearError(on: &existing)
+                    }
                     existing.isFinished = isFinished
                     if isFinished {
                         existing.status = .idle
@@ -644,12 +665,18 @@ public final class SubagentTracker {
                 if target.task == nil { target.task = oldNode.task }
                 if target.activity == nil { target.activity = oldNode.activity }
                 if target.transcriptPath == nil { target.transcriptPath = oldNode.transcriptPath }
-                target.isError = target.isError || oldNode.isError
                 target.startedAt = min(target.startedAt, oldNode.startedAt)
 
                 if oldNode.updatedAt > target.updatedAt {
                     target.isFinished = oldNode.isFinished
                     target.status = oldNode.status
+                }
+                if target.isFinished {
+                    let hasUnseenError = target.hasUnseenError || oldNode.hasUnseenError
+                    target.isError = target.isError || oldNode.isError
+                    target.isErrorAcknowledged = target.isError && !hasUnseenError
+                } else {
+                    Self.clearError(on: &target)
                 }
                 target.updatedAt = max(target.updatedAt, oldNode.updatedAt)
 
@@ -665,6 +692,7 @@ public final class SubagentTracker {
                     status: oldNode.status,
                     isFinished: oldNode.isFinished,
                     isError: oldNode.isError,
+                    isErrorAcknowledged: oldNode.isErrorAcknowledged,
                     transcriptPath: oldNode.transcriptPath,
                     startedAt: oldNode.startedAt,
                     updatedAt: oldNode.updatedAt
@@ -728,8 +756,17 @@ public final class SubagentTracker {
                 changed = true
             }
             // If a previously dormant/historical file receives a live write, wake it up so
-            // its child tailer attaches and streams the active turn.
-            if isLiveWrite && nodes[idx].isFinished && childWatchers[canonicalTranscriptPath] == nil {
+            // its child tailer attaches and streams the active turn. Directory scans also report
+            // writes from before the subagent finished; those must not revive it.
+            let isWrittenAfterFinish = fileModDate.map {
+                $0.timeIntervalSince(nodes[idx].updatedAt) > Self.finishedWriteGraceSeconds
+            } ?? true
+            if isLiveWrite,
+               isWrittenAfterFinish,
+               nodes[idx].isFinished,
+               childWatchers[canonicalTranscriptPath] == nil
+            {
+                Self.clearError(on: &nodes[idx])
                 nodes[idx].isFinished = false
                 nodes[idx].status = .running
                 nodes[idx].updatedAt = max(nodes[idx].updatedAt, fileModDate ?? Date())

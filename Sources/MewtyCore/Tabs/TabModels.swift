@@ -196,7 +196,11 @@ public struct SubagentNode: Identifiable, Equatable, Sendable {
     public var activity: String?
     public var status: AgentStatus
     public var isFinished: Bool
+    /// Whether the most recent run failed. Cleared when the subagent starts running again.
     public var isError: Bool
+    /// Whether the user has already seen the current failure. A seen failure keeps its red dot
+    /// but no longer asks for attention.
+    public var isErrorAcknowledged: Bool
     public var transcriptPath: String?
     public var startedAt: Date
     public var updatedAt: Date
@@ -210,6 +214,7 @@ public struct SubagentNode: Identifiable, Equatable, Sendable {
         status: AgentStatus = .running,
         isFinished: Bool? = nil,
         isError: Bool = false,
+        isErrorAcknowledged: Bool = false,
         transcriptPath: String? = nil,
         startedAt: Date = Date(),
         updatedAt: Date = Date()
@@ -222,6 +227,7 @@ public struct SubagentNode: Identifiable, Equatable, Sendable {
         self.status = status
         self.isFinished = isFinished ?? (status == .idle)
         self.isError = isError
+        self.isErrorAcknowledged = isErrorAcknowledged
         self.transcriptPath = transcriptPath
         self.startedAt = startedAt
         self.updatedAt = updatedAt
@@ -235,8 +241,12 @@ public struct SubagentNode: Identifiable, Equatable, Sendable {
         !isFinished && status == .waitingInput
     }
 
+    public var hasUnseenError: Bool {
+        isError && !isErrorAcknowledged
+    }
+
     public var needsAttention: Bool {
-        isWaitingInput || isError
+        isWaitingInput || hasUnseenError
     }
 
     /// Concise detail string shown alongside the subagent's name in the compact left rail.
@@ -387,6 +397,24 @@ public struct TabLaunchProfile: Equatable, Sendable {
     }
 }
 
+/// Single definition of "this tab needs the user", shared by the Dock badge, the Inbox indicator,
+/// `⌘⇧U`, and the command palette's `!` filter so they never disagree about which tabs count.
+public enum TabAttention {
+    /// The tab itself is blocked on input or has an unread notification, ignoring its subagents.
+    public static func isNeededByTabItself(status: AgentStatus, hasUnreadNotification: Bool) -> Bool {
+        status == .waitingInput || hasUnreadNotification
+    }
+
+    public static func isNeeded(
+        status: AgentStatus,
+        hasUnreadNotification: Bool,
+        subagents: [SubagentNode]
+    ) -> Bool {
+        isNeededByTabItself(status: status, hasUnreadNotification: hasUnreadNotification)
+            || subagents.contains(where: \.needsAttention)
+    }
+}
+
 /// Immutable UI snapshot rendered by `TabRailView`, `DetailsPanelView`, and `QuickSwitcherPanel`.
 public struct TabSnapshot: Identifiable, Equatable, Sendable {
     public let id: UUID
@@ -412,15 +440,23 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
     public let selectedSubagentID: String?
     public let isActive: Bool
 
-    /// Whether this tab or any of its subagents is currently blocked waiting for user input or errored.
+    /// Whether this tab or any of its subagents is blocked waiting for user input or has an unseen failure.
     public var isWaitingForIntervention: Bool {
         status == .waitingInput || subagents.contains(where: \.needsAttention)
     }
 
-    /// Single canonical predicate for whether this tab requires user attention across
-    /// the Dock badge, Inbox dot, Inbox filter, and QuickSwitcher `!` filter.
     public var needsAttention: Bool {
-        isWaitingForIntervention || hasUnreadNotification
+        TabAttention.isNeeded(
+            status: status,
+            hasUnreadNotification: hasUnreadNotification,
+            subagents: subagents
+        )
+    }
+
+    /// Subagents listed under this tab. The Inbox narrows the tree to those still working or
+    /// asking for attention, so whatever put the tab there is always visible beneath it.
+    public func listedSubagents(inInbox: Bool) -> [SubagentNode] {
+        inInbox ? subagents.filter { $0.isActive || $0.needsAttention } : subagents
     }
 
     /// Whether this tab or any of its subagents is actively running.
