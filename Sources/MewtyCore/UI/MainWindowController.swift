@@ -47,7 +47,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     private var lastAppliedTheme: MewtyTheme
     private var lastAppliedSettings: MewtySettingsValues
     private var detailsNeedsThemeSync = false
-    private var isReloadingConfiguration = false
 
     private var isSidebarCollapsed: Bool
     private var isDetailsPanelVisible: Bool
@@ -215,7 +214,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     }
 
     @objc private func handleThemeDidChange(_ notification: Notification) {
-        guard !isReloadingConfiguration else { return }
         let nextTheme = themeManager.activeTheme
         guard notification.mewtyActiveThemeDidChange || nextTheme != lastAppliedTheme else {
             return
@@ -224,7 +222,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     }
 
     @objc private func handleSettingsDidChange(_: Notification) {
-        guard !isReloadingConfiguration, settings.values != lastAppliedSettings else { return }
+        guard settings.values != lastAppliedSettings else { return }
         if settings.values.matchesExcludingThemePreferences(lastAppliedSettings) {
             lastAppliedSettings = settings.values
             return
@@ -811,16 +809,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
 
     /// Ghostty-aligned `⌘⇧,` Reload Configuration (hot-reloads Ghostty config, Mewty settings & themes in one pass).
     @objc public func reloadConfiguration(_: Any?) {
-        isReloadingConfiguration = true
-        defer { isReloadingConfiguration = false }
-
         settings.reloadFromDisk()
         themeManager.reloadThemes()
-
-        _ = runtime.reloadUserConfiguration(settings: settings.values, theme: themeManager.activeTheme)
-        tabStore.syncSleepPrevention()
-        applySettings()
-        applyTheme(themeManager.activeTheme, syncGhostty: false)
+        runtime.reloadUserConfiguration(settings: settings.values, theme: themeManager.activeTheme)
+        layOutTerminal()
         renderState(scope: .tabMetadata)
     }
 

@@ -53,7 +53,6 @@ public final class ThemeManager {
     private let settings: MewtySettings
     private let systemIsDarkProvider: () -> Bool
     private var reloadGeneration: UInt64 = 0
-    private var isMutatingSettings = false
 
     private nonisolated(unsafe) var appearanceObservation: NSKeyValueObservation?
     private nonisolated(unsafe) var launchObserver: (any NSObjectProtocol)?
@@ -87,11 +86,11 @@ public final class ThemeManager {
             guard let manager = self else { return }
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
-                    manager.syncAfterExternalSettingsChange()
+                    manager.handleSettingsDidChange()
                 }
             } else {
                 Task { @MainActor [weak manager] in
-                    manager?.syncAfterExternalSettingsChange()
+                    manager?.handleSettingsDidChange()
                 }
             }
         }
@@ -165,22 +164,12 @@ public final class ThemeManager {
             nextSelected = target.name
         }
 
-        let preferencesChanged = nextFollow != followSystemAppearance
-            || nextSelected != selectedThemeName
-            || nextLight != lightThemeName
-            || nextDark != darkThemeName
-
-        if preferencesChanged {
-            mutateThemeSettings { values in
-                values.themeFollowsSystem = nextFollow
-                values.selectedThemeName = nextSelected
-                values.lightThemeName = nextLight
-                values.darkThemeName = nextDark
-                values.hasInitializedThemePreferences = true
-            }
+        updatePreferences { values in
+            values.themeFollowsSystem = nextFollow
+            values.selectedThemeName = nextSelected
+            values.lightThemeName = nextLight
+            values.darkThemeName = nextDark
         }
-
-        applyResolvedTheme(forceNotify: false, preferencesChanged: preferencesChanged)
         return true
     }
 
@@ -188,34 +177,23 @@ public final class ThemeManager {
     @discardableResult
     public func setSlotTheme(named name: String, forDark: Bool) -> Bool {
         guard let target = findTheme(named: name) else { return false }
-        let preferencesChanged = forDark
-            ? (darkThemeName != target.name)
-            : (lightThemeName != target.name)
-
-        if preferencesChanged {
-            mutateThemeSettings { values in
-                if forDark {
-                    values.darkThemeName = target.name
-                } else {
-                    values.lightThemeName = target.name
-                }
-                values.hasInitializedThemePreferences = true
+        updatePreferences { values in
+            if forDark {
+                values.darkThemeName = target.name
+            } else {
+                values.lightThemeName = target.name
             }
         }
-
-        applyResolvedTheme(forceNotify: false, preferencesChanged: preferencesChanged)
         return true
     }
 
     public func setFollowSystemAppearance(_ enabled: Bool) {
         guard followSystemAppearance != enabled else { return }
         let pinnedSelection = enabled ? selectedThemeName : activeTheme.name
-        mutateThemeSettings { values in
+        updatePreferences { values in
             values.themeFollowsSystem = enabled
             values.selectedThemeName = pinnedSelection
-            values.hasInitializedThemePreferences = true
         }
-        applyResolvedTheme(forceNotify: false, preferencesChanged: true)
     }
 
     public func syncWithSystemAppearance() {
@@ -242,12 +220,11 @@ public final class ThemeManager {
         let light = resolvedDefaultLightName()
         let dark = resolvedDefaultDarkName()
         let selected = systemIsDarkProvider() ? dark : light
-        mutateThemeSettings { values in
+        updatePreferences { values in
             values.themeFollowsSystem = true
             values.lightThemeName = light
             values.darkThemeName = dark
             values.selectedThemeName = selected
-            values.hasInitializedThemePreferences = true
         }
     }
 
@@ -264,17 +241,16 @@ public final class ThemeManager {
             ?? Self.defaultDarkThemeName
     }
 
-    /// Re-syncs active theme whenever `MewtySettings` updates externally (e.g. `reloadFromDisk()`
-    /// or `resetToDefaults()`), without triggering a redundant second write/notification.
-    private func syncAfterExternalSettingsChange() {
-        guard !isMutatingSettings else { return }
+    private func handleSettingsDidChange() {
         applyResolvedTheme(forceNotify: false, preferencesChanged: true)
     }
 
-    private func mutateThemeSettings(_ mutate: (inout MewtySettingsValues) -> Void) {
-        isMutatingSettings = true
-        defer { isMutatingSettings = false }
-        settings.update(mutate)
+    /// Stores a choice of theme, which `handleSettingsDidChange()` applies like one made elsewhere.
+    private func updatePreferences(_ change: (inout MewtySettingsValues) -> Void) {
+        settings.update { values in
+            change(&values)
+            values.hasInitializedThemePreferences = true
+        }
     }
 
     private func reconcileAndApplyAfterReload() {
@@ -282,37 +258,25 @@ public final class ThemeManager {
         var nextSelected = selectedThemeName
         var nextLight = lightThemeName
         var nextDark = darkThemeName
-        var didReconcile = false
 
-        if !followSystemAppearance, findTheme(named: nextSelected) == nil {
-            nextSelected = fallback.name
-            didReconcile = true
-        }
         if followSystemAppearance {
             if findTheme(named: nextLight) == nil {
                 nextLight = resolvedDefaultLightName()
-                didReconcile = true
             }
             if findTheme(named: nextDark) == nil {
                 nextDark = resolvedDefaultDarkName()
-                didReconcile = true
-            }
-            if findTheme(named: nextSelected) == nil {
-                nextSelected = fallback.name
-                didReconcile = true
             }
         }
-
-        if didReconcile {
-            mutateThemeSettings { values in
-                values.selectedThemeName = nextSelected
-                values.lightThemeName = nextLight
-                values.darkThemeName = nextDark
-                values.hasInitializedThemePreferences = true
-            }
+        if findTheme(named: nextSelected) == nil {
+            nextSelected = fallback.name
         }
 
-        applyResolvedTheme(forceNotify: true, preferencesChanged: didReconcile)
+        updatePreferences { values in
+            values.selectedThemeName = nextSelected
+            values.lightThemeName = nextLight
+            values.darkThemeName = nextDark
+        }
+        applyResolvedTheme(forceNotify: true, preferencesChanged: false)
     }
 
     private func resolveActiveTheme() -> MewtyTheme {

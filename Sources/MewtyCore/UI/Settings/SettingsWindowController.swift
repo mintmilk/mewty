@@ -67,8 +67,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     private var needsThemeSyncOnPresent = false
     private var hasBeenPresented = false
     private var isObservingNotifications = false
-    private var internalSettingsMutationDepth = 0
-    private var isRebuildingSection = false
     private var lastObservedSettings: MewtySettingsValues
     var notificationAuthRefreshTask: Task<Void, Never>?
 
@@ -336,11 +334,11 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
 
     // MARK: - Internal Helpers for Section Builders
 
+    /// For the controls of this window, which already show the change they make.
     func updateSettings(_ mutate: (inout MewtySettingsValues) -> Void) {
-        internalSettingsMutationDepth += 1
-        defer { internalSettingsMutationDepth -= 1 }
-        settings.update(mutate)
-        lastObservedSettings = settings.values
+        let next = settings.values.changed(by: mutate)
+        lastObservedSettings = next
+        settings.replaceValues(with: next)
     }
 
     func ensureThemeSwatchGrid() -> ThemeSwatchGridView {
@@ -361,10 +359,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     }
 
     func rebuildCurrentSection() {
-        guard !isRebuildingSection else { return }
-        isRebuildingSection = true
-        defer { isRebuildingSection = false }
-
         lastObservedSettings = settings.values
 
         // Detach cached swatch grid cleanly so its reusable card pool stays intact across visits.
@@ -454,9 +448,8 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     @objc private func handleSettingsChanged() {
         let latest = settings.values
         let previous = lastObservedSettings
+        guard latest != previous else { return }
         lastObservedSettings = latest
-
-        guard internalSettingsMutationDepth == 0 else { return }
 
         // Clicking a theme swatch or toggling Auto Light/Dark persists theme slot fields
         // into `MewtySettings` via `ThemeManager`; `handleThemeChanged` already updates
@@ -476,7 +469,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     }
 
     @objc private func handleRecipesChanged() {
-        guard !isRebuildingSection else { return }
         guard window?.isVisible == true else {
             needsRefreshOnPresent = true
             return

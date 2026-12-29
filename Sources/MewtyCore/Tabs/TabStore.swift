@@ -63,7 +63,6 @@ public final class TabStore {
 
     private var selectedSubagent: (tabID: UUID, subagentID: String)?
     private var groupIDByTab: [UUID: UUID] = [:]
-    private var isMutatingSessionMetadata = false
 
     /// Currently highlighted subagent ID for the active tab (cleared when switching tabs or
     /// clicking a main tab row directly).
@@ -318,7 +317,7 @@ public final class TabStore {
         }
 
         session.onChange = { [weak self] _ in
-            guard let self, !self.isMutatingSessionMetadata else { return }
+            guard let self else { return }
             self.syncSleepPrevention()
             self.emitChange(.tabMetadata)
         }
@@ -542,12 +541,7 @@ public final class TabStore {
         guard let session = sessions.first(where: { $0.id == id }) else { return }
         let resolved = StringSanitizers.sanitizedSingleLineName(title)
         guard session.customTitle != resolved else { return }
-
-        isMutatingSessionMetadata = true
         session.setCustomTitle(resolved)
-        isMutatingSessionMetadata = false
-
-        emitChange(.tabMetadata)
     }
 
     // MARK: - Tab Groups

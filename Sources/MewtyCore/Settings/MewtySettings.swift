@@ -288,7 +288,15 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
         customizedGhosttyKeys.contains(setting.key)
     }
 
-    mutating func recordCustomizedGhosttyKeys(comparedTo previous: MewtySettingsValues) {
+    /// The settings after a change by the user, who from then on decides over the Ghostty settings that differ.
+    func changed(by mutate: (inout MewtySettingsValues) -> Void) -> MewtySettingsValues {
+        var next = self
+        mutate(&next)
+        next.recordCustomizedGhosttyKeys(comparedTo: self)
+        return next
+    }
+
+    private mutating func recordCustomizedGhosttyKeys(comparedTo previous: MewtySettingsValues) {
         customizedGhosttyKeys.formUnion(GhosttySetting.all.filter { $0.differs(self, previous) }.map(\.key))
     }
 
@@ -388,9 +396,11 @@ public final class MewtySettings {
     }
 
     public func update(_ mutate: (inout MewtySettingsValues) -> Void) {
-        var next = values
-        mutate(&next)
-        next.recordCustomizedGhosttyKeys(comparedTo: values)
+        replaceValues(with: values.changed(by: mutate))
+    }
+
+    /// Stores what `MewtySettingsValues.changed(by:)` returned.
+    func replaceValues(with next: MewtySettingsValues) {
         guard next != values else { return }
         values = next
         save()

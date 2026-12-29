@@ -187,7 +187,7 @@ struct GhosttyConfigLoaderTests {
         values.copyOnSelect = true
         values.pasteProtection = true
         values.termValue = "xterm-256color"
-        values.recordCustomizedGhosttyKeys(comparedTo: defaults)
+        values = defaults.changed { $0 = values }
 
         // The settings file refers to them by the names of their properties.
         let file = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(defaults)) as? [String: Any])
