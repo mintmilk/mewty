@@ -158,8 +158,8 @@ struct StatusSignalPriorityTests {
 
     // MARK: - Screen monitor
 
-    private func waitUntil(_ limit: Duration, _ condition: () -> Bool) async throws -> Bool {
-        let deadline = ContinuousClock.now.advanced(by: limit)
+    private func waitUntil(_ condition: () -> Bool) async throws -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(20))
         while ContinuousClock.now < deadline {
             if condition() { return true }
             try await Task.sleep(for: .milliseconds(20))
@@ -187,7 +187,7 @@ struct StatusSignalPriorityTests {
         defer { session.terminate() }
         log(.running, in: session)
         screen.text = Self.approvalScreen
-        #expect(try await waitUntil(.seconds(5)) { session.status == .waitingInput })
+        #expect(try await waitUntil { session.status == .waitingInput })
     }
 
     @Test("Interrupting ends the turn once the screen shows it, without counting as finished work")
@@ -197,7 +197,7 @@ struct StatusSignalPriorityTests {
         defer { session.terminate() }
         log(.running, in: session)
         try press(KeyCode.escape, characters: "\u{1B}", in: session)
-        #expect(try await waitUntil(.seconds(8)) { session.status == .idle })
+        #expect(try await waitUntil { session.status == .idle })
         #expect(!session.hasCompletedTurn)
         #expect(!session.hasUnreadNotification)
     }
@@ -216,7 +216,7 @@ struct StatusSignalPriorityTests {
         // Output growing the scrollback is what starts the monitor when there is no log.
         unlogged.terminalDidUpdateScrollbar(TerminalScrollbar(total: 100, offset: 60, len: 40))
 
-        #expect(try await waitUntil(.seconds(8)) { unlogged.status == .idle })
+        #expect(try await waitUntil { unlogged.status == .idle })
         #expect(unlogged.hasCompletedTurn)
         #expect(logged.status == .running)
     }

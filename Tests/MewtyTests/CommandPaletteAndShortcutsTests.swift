@@ -272,14 +272,20 @@ struct CommandPaletteAndShortcutsTests {
     @Test("The palette stays on the screen when its window does not")
     @MainActor
     func paletteStaysOnScreen() {
-        if let screen = NSScreen.main ?? NSScreen.screens.first {
-            let visible = screen.visibleFrame
+        if let mainScreen = NSScreen.main ?? NSScreen.screens.first {
             let offscreenParent = NSWindow(
-                contentRect: NSRect(x: visible.minX - 2000, y: visible.minY - 2000, width: 600, height: 400),
+                contentRect: NSRect(
+                    x: mainScreen.visibleFrame.minX - 2000,
+                    y: mainScreen.visibleFrame.minY - 2000,
+                    width: 600,
+                    height: 400
+                ),
                 styleMask: [.titled],
                 backing: .buffered,
                 defer: false
             )
+            // With several displays, the system may move the window to another one.
+            let visible = (offscreenParent.screen ?? mainScreen).visibleFrame
             let palette = QuickSwitcherPanel()
             palette.present(
                 snapshots: [],

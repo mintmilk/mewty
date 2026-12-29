@@ -204,7 +204,7 @@ struct PromptHistoryTests {
         printf 'Assistant quoted PROMPT_ALPHA_START: 逐项检查目前的所有实现 below\\r\\n'
         i=1; while [ "$i" -le 35 ]; do printf 'filler-line-C-%02d\\r\\n' "$i"; i=$((i+1)); done
         printf 'BOTTOM_MARKER_END\\r\\n'
-        sleep 5
+        sleep 60
         """
         try script.write(to: tempScript, atomically: true, encoding: .utf8)
         defer { try? FileManager.default.removeItem(at: tempScript) }
