@@ -245,4 +245,72 @@ struct TabStoreTests {
         #expect(multiMsg.contains("repo-a · claude"))
         #expect(multiMsg.contains("repo-b · pi"))
     }
+
+    @Test("A running subagent keeps the Mac awake")
+    func subagentPreventsSleep() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        let tab = StubSession(profile: .agent(.claude, workingDirectory: "/tmp/repo"))
+        tab.trackedAgentPID = 777_001
+        let store = TabStore(settings: settings) { _ in tab }
+        _ = store.createTab()
+
+        tab.status = .idle
+        tab.subagents = [SubagentNode(id: "s1", name: "Worker", state: .running)]
+        store.syncSleepPrevention()
+        #expect(store.isPreventingSleep == true)
+
+        tab.subagents = [SubagentNode(id: "s1", name: "Worker", state: .done)]
+        store.syncSleepPrevention()
+        #expect(store.isPreventingSleep == false)
+    }
+
+    @Test("The tabs of a recipe open in one change")
+    func recipeOpensAtOnce() {
+        let store = TabStore { StubSession(profile: $0) }
+        var structuralCount = 0
+        store.onScopedChange = { scope in
+            if scope == .structural { structuralCount += 1 }
+        }
+        let multiRecipe = MewtyRecipe(
+            name: "Multi",
+            tabs: [
+                RecipeTabItem(workingDirectory: "/tmp", agentKind: .claude),
+                RecipeTabItem(workingDirectory: "/tmp", agentKind: .shell),
+                RecipeTabItem(workingDirectory: "/tmp", agentKind: .pi),
+            ]
+        )
+        store.launchRecipe(multiRecipe)
+        #expect(structuralCount == 1)
+        #expect(store.sessions.count == 3)
+    }
+
+    @Test("Clicking a subagent selects its tab and jumps to it")
+    func clickOnSubagent() {
+        let stubA = StubSession(profile: .agent(.claude))
+        let stubB = StubSession(profile: .agent(.claude))
+        for stub in [stubA, stubB] {
+            stub.subagents = [
+                SubagentNode(id: "sub-42", name: "Explore", task: "Audit GhosttyRuntime lifecycle", state: .running),
+            ]
+        }
+        var queue = [stubA, stubB]
+        let store = TabStore { _ in queue.removeFirst() }
+        _ = store.createTab(profile: .agent(.claude))
+        _ = store.createTab(profile: .agent(.claude))
+        #expect(store.activeTabID == stubB.id)
+
+        // Clicking sub-42 under stubA switches to stubA, highlights sub-42, and invokes jumpToSubagent.
+        let ok = store.jumpToSubagent(tabID: stubA.id, subagentID: "sub-42")
+        #expect(ok == true)
+        #expect(store.activeTabID == stubA.id)
+        #expect(store.selectedSubagentID == "sub-42")
+        #expect(store.snapshots.first(where: { $0.id == stubA.id })?.selectedSubagentID == "sub-42")
+        #expect(stubA.jumpedSubagentIDs == ["sub-42"])
+
+        // Selecting main tab clears subagent selection highlight.
+        store.selectTab(id: stubA.id)
+        #expect(store.selectedSubagentID == nil)
+    }
 }

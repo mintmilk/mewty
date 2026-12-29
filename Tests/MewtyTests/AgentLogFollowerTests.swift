@@ -471,4 +471,77 @@ struct AgentLogFollowerTests {
         }
         #expect(tracker.nodes.map(\.id) == ["active", "third", "second"])
     }
+
+    @Test("A subagent of an old session without an end is over")
+    func orphanOfOldSession() async throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let subDir = tempDir.appendingPathComponent("sess-old/subagents", isDirectory: true)
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+
+        let mainJSONL = tempDir.appendingPathComponent("sess-old.jsonl")
+        try "{}\n".write(to: mainJSONL, atomically: true, encoding: .utf8)
+        // Orphan subagent file without end_turn and without meta.json
+        let orphanChild = subDir.appendingPathComponent("agent-orphan99.jsonl")
+        try "{}\n".write(to: orphanChild, atomically: true, encoding: .utf8)
+
+        let tracker = SubagentTracker(autoCollapseDelaySeconds: 0)
+        let follower = AgentLogFollower(subagents: tracker)
+        defer { follower.stop() }
+        follower.follow(transcriptPath: mainJSONL.path, agentKind: .claude)
+
+        for _ in 0 ..< 60 {
+            if !tracker.nodes.isEmpty { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+
+        let orphan = try #require(tracker.nodes.first { $0.id == "orphan99" })
+        #expect(orphan.state == .done)
+    }
+
+    @Test("Following another session forgets the subagents of the last")
+    func subagentsOfAnotherSession() async throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let logA = tempDir.appendingPathComponent("sess-A.jsonl")
+        let logB = tempDir.appendingPathComponent("sess-B.jsonl")
+        try (#"{"type":"assistant","timestamp":"2026-12-28T13:00:00Z","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_A","name":"Agent","input":{"subagent_type":"OldAgent","description":"From session A","run_in_background":true}}]}}"# + "\n")
+            .write(to: logA, atomically: true, encoding: .utf8)
+        try (#"{"type":"assistant","timestamp":"2026-12-28T13:05:00Z","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_B","name":"Agent","input":{"subagent_type":"NewAgent","description":"From session B","run_in_background":true}}]}}"# + "\n")
+            .write(to: logB, atomically: true, encoding: .utf8)
+
+        let tracker = SubagentTracker(autoCollapseDelaySeconds: 0)
+        let follower = AgentLogFollower(subagents: tracker)
+        defer { follower.stop() }
+
+        follower.follow(transcriptPath: logA.path, agentKind: .claude)
+        for _ in 0 ..< 50 {
+            if tracker.nodes.contains(where: { $0.id == "toolu_A" }) { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(tracker.nodes.map(\.id) == ["toolu_A"])
+
+        // Switching to session B must clear session A's subagents cleanly!
+        follower.follow(transcriptPath: logB.path, agentKind: .claude)
+        for _ in 0 ..< 50 {
+            if tracker.nodes.contains(where: { $0.id == "toolu_B" }) { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(tracker.nodes.map(\.id) == ["toolu_B"])
+    }
+
+    @Test("Late activity does not bring a finished subagent back")
+    func lateActivity() throws {
+        let tracker = SubagentTracker(autoCollapseDelaySeconds: 0)
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        tracker.apply([
+            .updated(.started(id: "sub-1", name: "Researcher", activity: "Read A", timestamp: t0)),
+            .updated(.finished(id: "sub-1", activity: "Done", timestamp: t0 + 10)),
+            .updated(.activity(id: "sub-1", activity: "Read B (late)", timestamp: t0 + 5)),
+        ], origin: .liveLog)
+        let node = try #require(tracker.nodes.first { $0.id == "sub-1" })
+        #expect(node.state == .done)
+        #expect(node.activity == "Done")
+    }
 }

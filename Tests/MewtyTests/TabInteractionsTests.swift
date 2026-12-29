@@ -1835,4 +1835,15 @@ struct TabInteractionsTests {
         window.contentView?.layoutSubtreeIfNeeded()
         #expect(controller.railView.visibleTabIDs.isEmpty == true)
     }
+
+    @Test("The last tab has shortcut 9, and those before it 1 to 8")
+    func shortcutBadges() {
+        #expect(TabRowView.shortcutBadge(oneBasedIndex: 1, totalCount: 12, showNumbers: true, isInboxMode: false) == "1")
+        #expect(TabRowView.shortcutBadge(oneBasedIndex: 8, totalCount: 12, showNumbers: true, isInboxMode: false) == "8")
+        #expect(TabRowView.shortcutBadge(oneBasedIndex: 9, totalCount: 12, showNumbers: true, isInboxMode: false) == "")
+        #expect(TabRowView.shortcutBadge(oneBasedIndex: 11, totalCount: 12, showNumbers: true, isInboxMode: false) == "")
+        #expect(TabRowView.shortcutBadge(oneBasedIndex: 12, totalCount: 12, showNumbers: true, isInboxMode: false) == "9")
+        #expect(TabRowView.shortcutBadge(oneBasedIndex: 9, totalCount: 9, showNumbers: true, isInboxMode: false) == "9")
+        #expect(TabRowView.shortcutBadge(oneBasedIndex: 5, totalCount: 5, showNumbers: true, isInboxMode: false) == "5")
+    }
 }

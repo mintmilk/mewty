@@ -15,6 +15,37 @@ func prompts(in log: String, of agentKind: AgentKind) -> [PromptHistoryEntry] {
     }
 }
 
+/// Makes an empty directory, which the test removes when it is done.
+func makeTemporaryDirectory() throws -> URL {
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("mewty-tests-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    return directory
+}
+
+/// Every view of a type inside another one, including itself.
+@MainActor
+func views<View: NSView>(of type: View.Type, in root: NSView) -> [View] {
+    ((root as? View).map { [$0] } ?? []) + root.subviews.flatMap { views(of: type, in: $0) }
+}
+
+/// The text of every label inside a view.
+@MainActor
+func labels(in root: NSView) -> [String] {
+    views(of: NSTextField.self, in: root).map(\.stringValue)
+}
+
+/// Types into a field as if by hand, without pressing Return.
+@MainActor
+func type(_ text: String, into field: NSTextField) {
+    field.window?.makeFirstResponder(field)
+    if let editor = field.window?.firstResponder as? NSTextView {
+        editor.string = text
+    } else {
+        field.stringValue = text
+    }
+}
+
 /// A tab without a terminal. Everything about it can be set.
 @MainActor
 final class StubSession: TabSessionProviding {

@@ -5,7 +5,7 @@ import QuartzCore
 // MARK: - Pooled Prompt History Row (Prompts / Outline Tab)
 
 @MainActor
-private final class PromptHistoryRowView: HoverTrackingView {
+final class PromptHistoryRowView: HoverTrackingView {
     private(set) var currentEntry: PromptHistoryEntry?
     var onCopyPrompt: ((String) -> Void)?
 

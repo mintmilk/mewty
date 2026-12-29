@@ -36,6 +36,13 @@ struct AgyLogAdapterTests {
         #expect(report(from: "sub-0") == ["sub-0"])
     }
 
+    @Test("A subagent that says it needs no help is still working")
+    func negatedRequestForHelp() {
+        _ = updates(#"{"type":"GENERIC","content":"Created the following subagent:\n{\"conversationId\":\"sub-msg-1\",\"role\":\"Worker\"}"}"#)
+        let message = #"{"type":"USER_INPUT","content":"[Message] sender=sub-msg-1 content=Unblocked and proceeding, no clarification needed, work is still unfinished"}"#
+        #expect(updates(message).first?.change == .progressed)
+    }
+
     @Test("Subagents nobody talked to for long are forgotten")
     func numberOfRememberedSubagentsIsLimited() {
         for index in 0 ..< 600 {

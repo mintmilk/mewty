@@ -205,4 +205,213 @@ struct ThemeTests {
         #expect(invalid.enumerated().filter { $0.offset != 1 }.map(\.element)
             == valid.enumerated().filter { $0.offset != 1 }.map(\.element))
     }
+
+    @Test("Nord is the default dark theme")
+    @MainActor
+    func defaultDarkTheme() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        let manager = ThemeManager(
+            themeDirectories: [tempDir],
+            settings: settings,
+            observeSystemAppearance: false,
+            systemIsDarkProvider: { true }
+        )
+        #expect(MewtySettingsValues().darkThemeName == "Nord")
+        #expect(manager.darkThemeName == "Nord")
+        #expect(manager.activeTheme.name == "Nord")
+    }
+
+    @Test("Choosing the theme for the other appearance keeps the active one")
+    @MainActor
+    func inactiveSlot() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Add a second light theme so switching inactive light slot in dark mode is observable
+        let secondLightTOML = """
+        [meta]
+        name = "Ivory"
+        mode = "light"
+        [terminal]
+        foreground = "#222222"
+        background = "#FFFFF8"
+        palette = ["#222222","#CC0000","#00AA00","#AA8800","#0055CC","#8800AA","#0088AA","#CCCCCC","#666666","#FF3333","#33CC33","#CCAA33","#3388FF","#AA33CC","#33AACC","#FFFFFF"]
+        """
+        try secondLightTOML.write(to: tempDir.appendingPathComponent("ivory.mewtytheme"), atomically: true, encoding: .utf8)
+        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        let manager = ThemeManager(
+            themeDirectories: [tempDir],
+            settings: settings,
+            observeSystemAppearance: false,
+            systemIsDarkProvider: { true }
+        )
+
+        // Clicking an inactive Light slot in Dark mode posts `.mewtyThemeDidChange` with `activeThemeChanged == false`
+        final class NotificationRecorder: @unchecked Sendable {
+            var events: [(name: String?, activeChanged: Bool)] = []
+        }
+        let recorder = NotificationRecorder()
+        let token = NotificationCenter.default.addObserver(
+            forName: .mewtyThemeDidChange,
+            object: manager,
+            queue: nil
+        ) { note in
+            recorder.events.append((note.mewtyTheme?.name, note.mewtyActiveThemeDidChange))
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+
+        #expect(manager.selectTheme(named: "Ivory", respectAutoSlots: true) == true)
+        #expect(manager.lightThemeName == "Ivory")
+        #expect(manager.activeTheme.name == "Nord")
+        #expect(recorder.events.last?.activeChanged == false)
+    }
+
+    @Test("No longer following the system keeps the active theme")
+    @MainActor
+    func stopFollowingSystem() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        let manager = ThemeManager(
+            themeDirectories: [tempDir],
+            settings: settings,
+            observeSystemAppearance: false,
+            systemIsDarkProvider: { true }
+        )
+
+        #expect(manager.selectTheme(named: "One Dark", respectAutoSlots: false) == true)
+        manager.setFollowSystemAppearance(true) // back to auto (dark -> Nord or One Dark; slot is One Dark now)
+        #expect(manager.setSlotTheme(named: "Nord", forDark: true) == true)
+        #expect(manager.activeTheme.name == "Nord")
+        manager.setFollowSystemAppearance(false)
+        #expect(manager.activeTheme.name == "Nord")
+        #expect(manager.selectedThemeName == "Nord")
+    }
+
+    @Test("A theme chosen by editing the settings file is applied")
+    @MainActor
+    func themeInSettingsFile() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        let manager = ThemeManager(
+            themeDirectories: [tempDir],
+            settings: settings,
+            observeSystemAppearance: false,
+            systemIsDarkProvider: { true }
+        )
+
+        let externalJSON = """
+        {
+          "hasInitializedThemePreferences": true,
+          "themeFollowsSystem": false,
+          "selectedThemeName": "Paper",
+          "lightThemeName": "Paper",
+          "darkThemeName": "Nord"
+        }
+        """
+        try externalJSON.write(to: settings.configFileURL, atomically: true, encoding: .utf8)
+        settings.reloadFromDisk()
+        #expect(manager.activeTheme.name == "Paper")
+        #expect(manager.followSystemAppearance == false)
+    }
+
+    @Test("A settings file that only names a theme is enough")
+    @MainActor
+    func minimalSettingsFile() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        let manager = ThemeManager(
+            themeDirectories: [tempDir],
+            settings: settings,
+            observeSystemAppearance: false,
+            systemIsDarkProvider: { true }
+        )
+
+        try """
+        {
+          "themeFollowsSystem": false,
+          "selectedThemeName": "Paper"
+        }
+        """.write(to: settings.configFileURL, atomically: true, encoding: .utf8)
+        settings.reloadFromDisk()
+        #expect(manager.followSystemAppearance == false)
+        #expect(manager.activeTheme.name == "Paper")
+    }
+
+    @Test("Colors are parsed strictly and have the luminance of WCAG")
+    func colors() throws {
+        let midGray = try #require(MewtyColor(parsing: "#808080"))
+        #expect(abs(midGray.relativeLuminance - 0.2159) < 0.005)
+        #expect(MewtyColor(parsing: "#+ff") == nil)
+        #expect(MewtyColor(parsing: "rgb(nan, inf, 0)") == nil)
+        #expect(MewtyColor(parsing: "rgba(255,255,255,bogus)") == nil)
+        let pctAlpha = try #require(MewtyColor(parsing: "rgba(255, 255, 255, 50%)"))
+        #expect(abs(pctAlpha.alpha - 0.5) < 0.01)
+    }
+
+    @Test("An array of tables stays out of the root table")
+    func arrayOfTables() {
+        let tomlWithArrayTable = """
+        theme = "Paper"
+        theme-dark = "Nord"
+
+        [[profiles]]
+        theme = "LeakedTheme"
+        """
+        let sections = TOMLScanner.parseSections(tomlWithArrayTable)
+        #expect(sections[""]?["theme"]?.stringValue == "Paper")
+        #expect(sections[""]?["theme-dark"]?.stringValue == "Nord")
+    }
+
+    @Test("The built-in themes stay when there is one of the user")
+    @MainActor
+    func builtInThemesStay() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try """
+        [meta]
+        name = "Custom Night"
+        mode = "dark"
+        [terminal]
+        foreground = "#E5E7EB"
+        background = "#111827"
+        """.write(to: tempDir.appendingPathComponent("custom.mewtytheme"), atomically: true, encoding: .utf8)
+
+        let loaded = ThemeManager.loadThemes(from: [tempDir])
+        let names = Set(loaded.map(\.name))
+        #expect(names.contains("Custom Night"))
+        #expect(names.contains("Paper"))
+        #expect(names.contains("Nord"))
+        #expect(names.contains("One Dark"))
+    }
+
+    @Test("Yellow is running, green is done, and red needs the user")
+    func statusColors() {
+        let theme = ThemeManager.fallbackOneDark
+        #expect(theme.statusRunning == theme.warning)
+        #expect(theme.statusIdle == theme.success)
+        #expect(theme.statusWaiting == theme.danger)
+
+        #expect(theme.dotColor(for: .running).hexRGB == theme.warning.hexRGB)
+        #expect(theme.dotColor(for: .idle).hexRGB == theme.success.hexRGB)
+        #expect(theme.dotColor(for: .waitingInput).hexRGB == theme.danger.hexRGB)
+
+        // Plain idle shell stays quiet neutral gray while completed coding agents render green.
+        #expect(theme.dotColor(for: .idle, agentKind: .shell).hexRGB == theme.tertiary.hexRGB)
+        #expect(theme.dotColor(for: .idle, agentKind: .claude).hexRGB == theme.success.hexRGB)
+
+        // Subagent dot colors: working = yellow, completed = green, waiting/error = red.
+        let runningSub = SubagentNode(id: "s1", name: "Explore", state: .running)
+        let doneSub = SubagentNode(id: "s2", name: "Explore", state: .done)
+        let waitingSub = SubagentNode(id: "s3", name: "Explore", state: .waitingInput)
+        let errorSub = SubagentNode(id: "s4", name: "Explore", state: .failed(seen: false))
+        #expect(theme.subagentDotColor(for: runningSub.state).hexRGB == theme.warning.hexRGB)
+        #expect(theme.subagentDotColor(for: doneSub.state).hexRGB == theme.success.hexRGB)
+        #expect(theme.subagentDotColor(for: waitingSub.state).hexRGB == theme.danger.hexRGB)
+        #expect(theme.subagentDotColor(for: errorSub.state).hexRGB == theme.danger.hexRGB)
+    }
 }

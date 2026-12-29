@@ -511,4 +511,53 @@ struct PromptHistoryTests {
         )
         #expect(discoveredViaDB.map { PathUtils.canonicalPath($0.path) } == PathUtils.canonicalPath(transcriptURL.path))
     }
+
+    @Test("Text to search a subagent by fits on a line, also in Chinese")
+    @MainActor
+    func needlesInChinese() throws {
+        let cjkNode = SubagentNode(
+            id: "sub-cjk-1",
+            name: "架构审查员",
+            task: "全面检查整个项目的并发安全模型以及跨会话隔离逻辑并输出完整修复清单和回归测试方案",
+            activity: "Read TerminalSession.swift"
+        )
+        let needles = PromptHistoryController.searchNeedles(for: cjkNode)
+        #expect(needles.count >= 4)
+        let primary = try #require(needles.first)
+        #expect(TerminalScreenTextHelper.displayColumnWidth(of: primary) <= 48)
+        #expect(needles.contains("架构审查员"))
+        #expect(needles.contains("sub-cjk-1"))
+    }
+
+    @Test("A subagent is searched by its task, or else by its name")
+    @MainActor
+    func searchQueryOfSubagent() {
+        let withTask = SubagentNode(id: "id-1", name: "Explore", task: "Audit GhosttyRuntime lifecycle", state: .running)
+        #expect(PromptHistoryController.searchQuery(for: withTask) == "Audit GhosttyRuntime lifecycle")
+        let nameOnly = SubagentNode(id: "id-2", name: "Reviewer", state: .running)
+        #expect(PromptHistoryController.searchQuery(for: nameOnly) == "Reviewer")
+    }
+
+    @Test("Emoji take two columns, and the prompt starts after the last marker")
+    func emojiAndMarkers() {
+        #expect(TerminalScreenTextHelper.displayColumnWidth(of: "🚀 ~/mewty ❯ git") == 16)
+        #expect(TerminalScreenTextHelper.displayColumnWidth(of: "中文🚀") == 6)
+        #expect(
+            TerminalScreenTextHelper.extractSubmittedPromptLine(
+                fromScreenTail: "~/proj → main ❯ git status"
+            ) == "git status"
+        )
+    }
+
+    @Test("The preview of a prompt has no escape sequences")
+    func previewWithoutEscapes() {
+        let ansiPrompt = PromptHistoryEntry(
+            id: "ansi",
+            text: "\u{1B}[32mhello\u{1B}[0m \u{1B}]0;title\u{07}world\u{08}!",
+            timestamp: Date(timeIntervalSince1970: 1_700_000_000),
+            source: .transcript,
+            agentKind: .claude
+        )
+        #expect(ansiPrompt.preview == "hello world!")
+    }
 }

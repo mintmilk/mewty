@@ -164,4 +164,98 @@ struct MewtySettingsAndRecipesTests {
             }
         }
     }
+
+    @Test("A Ghostty setting edited on disk counts as customized")
+    @MainActor
+    func ghosttySettingEditedOnDisk() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let settingsURL = tempDir.appendingPathComponent("settings.json")
+        let store = MewtySettings(configFileURL: settingsURL)
+        #expect(!store.values.customizedGhosttyKeys.contains("fontSize"))
+
+        // Hand-edit fontSize on disk without touching customizedGhosttyKeys
+        try #"{"fontSize": 18}"#.write(to: settingsURL, atomically: true, encoding: .utf8)
+        store.reloadFromDisk()
+        #expect(store.values.fontSize == 18)
+        #expect(store.values.customizedGhosttyKeys.contains("fontSize"))
+        #expect(store.values.makeGhosttyOverrides(respectingUserConfig: true).rendered.contains("font-size = 18"))
+    }
+
+    @Test("Missing settings get their default and leave Ghostty alone")
+    @MainActor
+    func partialSettingsFile() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let tempFile = tempDir.appendingPathComponent("settings.json")
+        try #"{"fontSize": 16, "quitWhenLastWindowClosed": false}"#
+            .write(to: tempFile, atomically: true, encoding: .utf8)
+
+        let store = MewtySettings(configFileURL: tempFile)
+        #expect(store.values.fontSize == 16)
+        #expect(store.values.quitWhenLastWindowClosed == false)
+        // Missing keys cleanly fall back to defaults instead of wiping the whole file!
+        #expect(store.values.sidebarWidth == 188)
+
+        // When respecting user Ghostty config, uncustomized keys are NOT overridden
+        let uncustomized = store.values.makeGhosttyOverrides(respectingUserConfig: true).rendered
+        #expect(!uncustomized.contains("window-padding-x"))
+
+        // Once explicitly modified via `update`, only the modified key joins `customizedGhosttyKeys`
+        store.update { $0.windowPaddingX = 14 }
+        #expect(store.values.customizedGhosttyKeys.contains("windowPaddingX"))
+        let customized = store.values.makeGhosttyOverrides(respectingUserConfig: true).rendered
+        #expect(customized.contains("window-padding-x = 14"))
+    }
+
+    @Test("Of two files for one recipe the newer counts, and deleting it deletes both")
+    @MainActor
+    func duplicateRecipes() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let recipesDir = tempDir.appendingPathComponent("recipes", isDirectory: true)
+        try FileManager.default.createDirectory(at: recipesDir, withIntermediateDirectories: true)
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let r1 = MewtyRecipe(id: "dup-id", name: "Older", tabs: [RecipeTabItem(workingDirectory: "/tmp")], createdAt: Date(timeIntervalSince1970: 1000))
+        let r2 = MewtyRecipe(id: "dup-id", name: "Newer", tabs: [RecipeTabItem(workingDirectory: "/tmp")], createdAt: Date(timeIntervalSince1970: 2000))
+        try encoder.encode(r1).write(to: recipesDir.appendingPathComponent("alpha.json"))
+        try encoder.encode(r2).write(to: recipesDir.appendingPathComponent("beta.json"))
+
+        let store = RecipeStore(directoryURL: recipesDir)
+        #expect(store.recipes.count == 1)
+        #expect(store.recipes.first?.name == "Newer")
+
+        // Delete removes BOTH backing files so reload does NOT resurrect the deleted recipe
+        store.deleteRecipe(id: "dup-id")
+        #expect(store.recipes.isEmpty)
+        store.reload(notify: false)
+        #expect(store.recipes.isEmpty)
+    }
+
+    @Test("The ID of a recipe cannot lead out of the folder")
+    @MainActor
+    func recipeIDWithPath() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = RecipeStore(directoryURL: tempDir.appendingPathComponent("recipes", isDirectory: true))
+
+        let traversal = MewtyRecipe(id: "../../outside-escape", name: "Safe", tabs: [RecipeTabItem(workingDirectory: "/tmp")])
+        store.persist(traversal)
+        #expect(store.recipes.contains { $0.id == traversal.id })
+        let escapedOutside = tempDir.appendingPathComponent("outside-escape.json")
+        #expect(!FileManager.default.fileExists(atPath: escapedOutside.path))
+    }
+
+    @Test("The starter recipe has an agent and a shell")
+    @MainActor
+    func starterRecipe() {
+        let starter = MewtyRecipe.agentShellStarter(agent: .pi, workingDirectory: "/tmp/proj")
+        #expect(starter.tabs.count == 2)
+        #expect(starter.tabs[0].resolvedAgentKind == .pi)
+        #expect(starter.tabs[1].resolvedAgentKind == .shell)
+    }
 }

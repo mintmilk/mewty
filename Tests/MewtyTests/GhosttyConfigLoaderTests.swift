@@ -208,4 +208,57 @@ struct GhosttyConfigLoaderTests {
         """)
         #expect(defaults.makeGhosttyOverrides(respectingUserConfig: true).rendered.isEmpty)
     }
+
+    @Test("Lines that only conflict with another are dropped too")
+    func conflictingLines() {
+        let raw = """
+        good-a = 1
+        bad-single = nope
+        good-b = 2
+        conflict-with-a = 3
+        """
+
+        let validator: (String) -> [String] = { snippet in
+            var diags: [String] = []
+            if snippet.contains("bad-single") {
+                diags.append("unknown field: bad-single")
+            }
+            if snippet.contains("good-a") && snippet.contains("conflict-with-a") {
+                diags.append("cross-line conflict between good-a and conflict-with-a")
+            }
+            return diags
+        }
+
+        let result = GhosttyConfigLoader.sanitize(configText: raw, validator: validator)
+        #expect(validator(result.mergedConfig).isEmpty)
+        #expect(result.mergedConfig.contains("good-a = 1"))
+        #expect(result.mergedConfig.contains("good-b = 2"))
+        #expect(!result.mergedConfig.contains("bad-single"))
+        #expect(!result.mergedConfig.contains("conflict-with-a"))
+        #expect(result.droppedLines.count == 2)
+    }
+
+    @Test("The font family is the first one after the last reset")
+    func fontFamily() {
+        let fontCfg = """
+        # font-family = Commented Out
+        font-family = "Berkeley Mono"
+        font-size = 14
+        """
+        #expect(GhosttyConfigLoader.extractFontFamily(from: fontCfg) == "Berkeley Mono")
+        #expect(GhosttyConfigLoader.extractFontFamily(from: fontCfg + "\nfont-family =\n") == nil)
+        let multiFontCfg = """
+        font-family = JetBrains Mono
+        font-family = Symbols Nerd Font Mono
+        font-family = PingFang SC
+        """
+        #expect(GhosttyConfigLoader.extractFontFamily(from: multiFontCfg) == "JetBrains Mono")
+        let resetThenMulti = """
+        font-family = Old Font
+        font-family =
+        font-family = "Berkeley Mono"
+        font-family = Apple Color Emoji
+        """
+        #expect(GhosttyConfigLoader.extractFontFamily(from: resetThenMulti) == "Berkeley Mono")
+    }
 }

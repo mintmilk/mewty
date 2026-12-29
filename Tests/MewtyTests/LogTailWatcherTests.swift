@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 import Testing
 @testable import MewtyCore
 
@@ -232,5 +233,58 @@ struct LogTailWatcherTests {
 
         watcher.stop()
         #expect(openFileDescriptorPaths(matchingPrefix: tempDir.path).isEmpty)
+    }
+
+    @Test("A file created later is read")
+    func fileCreatedLater() async throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let targetURL = tempDir.appendingPathComponent("later.jsonl")
+        let collected = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let watcher = LogTailWatcher(path: targetURL.path) { batch in
+            collected.withLock { $0.append(contentsOf: batch.lines) }
+        }
+        watcher.start()
+        defer { watcher.stop() }
+
+        // Create file AFTER start() — parent kqueue monitor should attach automatically!
+        try await Task.sleep(nanoseconds: 40_000_000)
+        try "{\"hello\":\"delayed\"}\n".write(to: targetURL, atomically: true, encoding: .utf8)
+
+        for _ in 0 ..< 80 {
+            if collected.withLock({ $0.count }) >= 1 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        let captured = collected.withLock { $0 }
+        #expect(captured == ["{\"hello\":\"delayed\"}"])
+    }
+
+    @Test("Only the end of a large file created later is read")
+    func largeFileCreatedLater() async throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let targetURL = tempDir.appendingPathComponent("huge-later.jsonl")
+        let receivedLines = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let watcher = LogTailWatcher(path: targetURL.path, initialTailMaxBytes: 256) { batch in
+            receivedLines.withLock { $0.append(contentsOf: batch.lines) }
+        }
+        watcher.start()
+        defer { watcher.stop() }
+
+        try await Task.sleep(for: .milliseconds(40))
+        // Write 50 lines (~2KB) at once after start -> delayed attach must cap to the last ~256 bytes!
+        let payload = (1 ... 50).map { #"{"seq":\#($0),"pad":"xxxxxxxxxxxxxxxxxxxxxxxxxxxx"}"# }.joined(separator: "\n") + "\n"
+        try payload.write(to: targetURL, atomically: true, encoding: .utf8)
+
+        for _ in 0 ..< 80 {
+            if receivedLines.withLock({ !$0.isEmpty }) { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        let captured = receivedLines.withLock { $0 }
+        #expect(!captured.isEmpty)
+        #expect(captured.count < 15)
+        #expect(captured.last?.contains(#""seq":50"#) == true)
     }
 }

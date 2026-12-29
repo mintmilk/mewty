@@ -268,4 +268,61 @@ struct CommandPaletteAndShortcutsTests {
             "⌘\\", "⌘⇧E", "⌘⇧I", "⌘⇧R", "⌘,",
         ])
     }
+
+    @Test("The palette stays on the screen when its window does not")
+    @MainActor
+    func paletteStaysOnScreen() {
+        if let screen = NSScreen.main ?? NSScreen.screens.first {
+            let visible = screen.visibleFrame
+            let offscreenParent = NSWindow(
+                contentRect: NSRect(x: visible.minX - 2000, y: visible.minY - 2000, width: 600, height: 400),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            let palette = QuickSwitcherPanel()
+            palette.present(
+                snapshots: [],
+                defaultAgent: .claude,
+                theme: ThemeManager.fallbackNord,
+                in: offscreenParent
+            )
+            defer { palette.dismiss(restoreParentFocus: false) }
+
+            let frame = palette.panelFrame
+            #expect(frame.minX >= visible.minX - 1)
+            #expect(frame.minY >= visible.minY - 1)
+            #expect(frame.maxX <= visible.maxX + 1)
+            #expect(frame.maxY <= visible.maxY + 1)
+        }
+    }
+
+    @Test("Only a palette closed by hand gives the focus back")
+    @MainActor
+    func focusAfterPalette() {
+        let panel = QuickSwitcherPanel(theme: ThemeManager.fallbackOneDark)
+        let host = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        host.isReleasedWhenClosed = false
+        defer { host.close() }
+
+        var restoreCalls = 0
+        panel.onDismiss = { restoreCalls += 1 }
+        panel.present(snapshots: [], theme: ThemeManager.fallbackOneDark, in: host)
+        #expect(panel.isVisible == true)
+
+        // Simulating resignation to Settings/another app must NOT invoke terminal focus restore.
+        panel.dismiss(restoreParentFocus: false)
+        #expect(panel.isVisible == false)
+        #expect(restoreCalls == 0)
+
+        // Explicit Esc/close dismiss SHOULD restore focus.
+        panel.present(snapshots: [], theme: ThemeManager.fallbackOneDark, in: host)
+        panel.dismiss(restoreParentFocus: true)
+        #expect(restoreCalls == 1)
+    }
 }

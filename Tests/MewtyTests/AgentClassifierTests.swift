@@ -288,4 +288,37 @@ struct AgentClassifierTests {
         #expect(exitedPID == childPID)
         #expect(watcher.watchedPID == nil)
     }
+
+    @Test("Resuming is recognized whatever runs the agent")
+    func resumingThroughWrappers() {
+        // `-c` is `--continue` to an agent, but not to the shell that runs it.
+        #expect(AgentClassifier.isResumingSession(arguments: ["claude", "-c"]) == true)
+        #expect(AgentClassifier.isResumingSession(arguments: ["sh", "-c", "claude -c"]) == true)
+        #expect(AgentClassifier.isResumingSession(arguments: ["sh", "-c", "claude"]) == false)
+
+        #expect(AgentClassifier.isResumingSession(arguments: ["node", "--", "/opt/claude.js", "--resume"]) == true)
+        #expect(AgentClassifier.isResumingSession(arguments: ["npx", "-y", "@anthropic-ai/claude-code", "--resume"]) == true)
+
+        // No agent has a `resume` subcommand, so this is a prompt.
+        #expect(AgentClassifier.isResumingSession(arguments: ["claude", "resume", "abc"]) == false)
+        // Agy's `--sandbox` takes no value.
+        #expect(AgentClassifier.resumedSessionID(arguments: ["agy", "--sandbox", "-r", "abc"]) == "abc")
+    }
+
+    @Test("A script named like an agent is none, and a shell may run one")
+    func scriptsAndShells() {
+        // `python3 pi.py` must NOT be misclassified as `.pi` agent; `sh -c "env -u FOO claude"` MUST match `.claude`
+        let piScript = ProcessDescriptor(pid: 10, ppid: 1, executablePath: "/usr/bin/python3", processName: "python3", arguments: ["python3", "pi.py"])
+        #expect(AgentClassifier.classify(process: piScript) == nil)
+
+        let envInShell = ProcessDescriptor(pid: 11, ppid: 1, executablePath: "/bin/sh", processName: "sh", arguments: ["sh", "-c", "env -u FOO claude"])
+        #expect(AgentClassifier.classify(process: envInShell) == .claude)
+
+        // Chained shell wrapper `sh -c "cd /repo && claude --resume abc"` classifies accurately.
+        let chainedShell = ProcessDescriptor(pid: 12, ppid: 1, executablePath: "/bin/sh", processName: "sh", arguments: ["sh", "-c", "cd /repo && claude --resume abc"])
+        #expect(AgentClassifier.classify(process: chainedShell) == .claude)
+        #expect(AgentClassifier.resumedSessionID(arguments: chainedShell.arguments) == "abc")
+        // Whitespace in resume query is rejected as a session ID.
+        #expect(AgentClassifier.resumedSessionID(arguments: ["claude", "--resume", "fix login bug"]) == nil)
+    }
 }

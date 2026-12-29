@@ -128,4 +128,18 @@ struct SubagentStateTests {
         #expect(states == [.running])
         #expect(tracker.nodes.count == 1)
     }
+
+    @Test("The tree survives duplicate IDs and parents that form a circle")
+    func brokenTrees() {
+        let t0 = Date(timeIntervalSince1970: 100)
+        let nodes = [
+            SubagentNode(id: "dup", name: "First", state: .running, startedAt: t0, updatedAt: t0),
+            SubagentNode(id: "dup", name: "Duplicate", state: .running, startedAt: t0 + 1, updatedAt: t0 + 1),
+            SubagentNode(id: "cyc-a", parentID: "cyc-b", name: "Cycle A", state: .running, startedAt: t0 + 2, updatedAt: t0 + 2),
+            SubagentNode(id: "cyc-b", parentID: "cyc-a", name: "Cycle B", state: .running, startedAt: t0 + 3, updatedAt: t0 + 3),
+        ]
+        let flattened = nodes.flattenedTreeItems()
+        let ids = Set(flattened.map(\.node.id))
+        #expect(ids == Set(["dup", "cyc-a", "cyc-b"]))
+    }
 }
