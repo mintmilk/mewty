@@ -4,6 +4,7 @@ import MewtyCore
 @MainActor
 final class MainMenuDelegate: NSObject, NSMenuDelegate {
     private let settings: MewtySettings
+    weak var groupMenu: NSMenu?
 
     init(settings: MewtySettings) {
         self.settings = settings
@@ -16,7 +17,15 @@ final class MainMenuDelegate: NSObject, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         let controller = (NSApp.keyWindow?.windowController as? MainWindowController)
             ?? (NSApp.mainWindow?.windowController as? MainWindowController)
+        if menu === groupMenu {
+            controller?.updateGroupMenu(menu)
+            return
+        }
         for item in menu.items {
+            if let submenu = item.submenu, submenu === groupMenu {
+                item.isHidden = controller == nil
+                continue
+            }
             switch item.action {
             case #selector(MainWindowController.newDefaultAgentTab(_:)):
                 item.title = newAgentTitle
@@ -101,6 +110,9 @@ enum MainMenu {
             let title = slot == 9 ? "Last Tab" : "Tab \(slot)"
             jump.command(title, #selector(MainWindowController.selectTabByMenuItem(_:)), "\(slot)").tag = slot
         }
+        let group = menu.submenu("Group")
+        group.delegate = delegate
+        delegate.groupMenu = group
 
         menu.addItem(.separator())
         menu.command("Close Tab", #selector(MainWindowController.closeActiveTab(_:)), "w")

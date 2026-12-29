@@ -862,9 +862,37 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             case .toggleFullScreen:
                 toggleWindowFullScreen(nil)
                 stageView.focusActiveTerminal()
+            case .newGroup:
+                performOnActiveTab { .createGroup(tabID: $0) }
+            case .removeFromGroup:
+                performOnActiveTab { .removeTabFromGroup($0) }
             case .closeActiveTab:
                 closeActiveTab(nil)
             }
+
+        case let .moveActiveTabToGroup(groupID):
+            performOnActiveTab { .moveTabToGroup(tabID: $0, groupID: groupID) }
+        }
+    }
+
+    private func performOnActiveTab(_ action: (UUID) -> TabRailAction) {
+        if let tabID = tabStore.activeTabID {
+            handleRailAction(action(tabID))
+        }
+        stageView.focusActiveTerminal()
+    }
+
+    /// Fills the menu bar's list of groups for the active tab.
+    public func updateGroupMenu(_ menu: NSMenu) {
+        guard let tabID = tabStore.activeTabID else { return menu.removeAllItems() }
+        TabGroupMenu.fill(
+            menu,
+            tabID: tabID,
+            groups: tabStore.groups,
+            currentGroupID: tabStore.group(forTabID: tabID)?.id,
+            theme: themeManager.activeTheme
+        ) { [weak self] in
+            self?.handleRailAction($0)
         }
     }
 

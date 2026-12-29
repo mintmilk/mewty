@@ -935,4 +935,55 @@ struct TabGroupTests {
             #expect(header.titleTextField.textColor == groupColor.color(for: ThemeManager.fallbackPaper).nsColor)
         }
     }
+
+    @Test("The active tab can be grouped from the menu bar and the command palette")
+    @MainActor
+    func groupingWithoutTheContextMenu() throws {
+        let store = TabStore { StubSession(profile: $0) }
+        let first = store.createTab(profile: .shell(workingDirectory: "/tmp/alpha"))
+        let second = store.createTab(profile: .shell(workingDirectory: "/tmp/beta"))
+        let controller = MainWindowController(tabStore: store)
+        defer { controller.close() }
+
+        func paletteTitles() -> [String] {
+            QuickSwitcherSearchEngine.buildCatalog(snapshots: store.snapshots).map(\.title).filter { $0.contains("Group") }
+        }
+        let menu = NSMenu()
+        func menuTitles() -> [String] {
+            controller.updateGroupMenu(menu)
+            return menu.items.filter { !$0.isSeparatorItem }.map(\.title)
+        }
+        #expect(paletteTitles() == ["New Group"])
+        #expect(menuTitles() == ["New Group"])
+
+        // The palette puts the active tab, not the first one, into a group.
+        controller.executeQuickSwitcherAction(.runCommand(.newGroup))
+        let beta = try #require(store.group(forTabID: second.id))
+        #expect(store.group(forTabID: first.id) == nil)
+        #expect(paletteTitles() == ["New Group", "Remove from Group"])
+        #expect(menuTitles() == ["beta", "New Group", "Remove from Group"])
+        #expect(menu.items[0].state == .on)
+
+        store.selectTab(id: first.id)
+        #expect(paletteTitles() == ["Move to Group “beta”", "New Group"])
+        controller.executeQuickSwitcherAction(.moveActiveTabToGroup(beta.id))
+        #expect(store.group(forTabID: first.id)?.id == beta.id)
+
+        #expect(menuTitles() == ["beta", "New Group", "Remove from Group"])
+        triggerGroupTestMenuItem(try #require(menu.item(withTitle: "Remove from Group")))
+        #expect(store.group(forTabID: first.id) == nil)
+        #expect(menuTitles() == ["beta", "New Group"])
+        #expect(menu.items[0].state == .off)
+        triggerGroupTestMenuItem(menu.items[0])
+        #expect(store.group(forTabID: first.id)?.id == beta.id)
+        controller.executeQuickSwitcherAction(.runCommand(.removeFromGroup))
+        #expect(store.group(forTabID: first.id) == nil)
+
+        // Without tabs there is nothing to group.
+        store.closeTab(id: first.id)
+        store.closeTab(id: second.id)
+        #expect(menuTitles().isEmpty)
+        controller.executeQuickSwitcherAction(.runCommand(.newGroup))
+        #expect(store.groups.isEmpty)
+    }
 }

@@ -16,6 +16,8 @@ public enum PaletteCommand: String, CaseIterable, Equatable, Sendable {
     case decreaseFontSize
     case resetFontSize
     case toggleFullScreen
+    case newGroup
+    case removeFromGroup
     case closeActiveTab
 
     public var title: String {
@@ -33,6 +35,8 @@ public enum PaletteCommand: String, CaseIterable, Equatable, Sendable {
         case .decreaseFontSize: "Decrease Font Size"
         case .resetFontSize: "Reset Font Size"
         case .toggleFullScreen: "Toggle Full Screen"
+        case .newGroup: "New Group"
+        case .removeFromGroup: "Remove from Group"
         case .closeActiveTab: "Close Active Tab"
         }
     }
@@ -52,6 +56,8 @@ public enum PaletteCommand: String, CaseIterable, Equatable, Sendable {
         case .decreaseFontSize: "Zoom active terminal font smaller"
         case .resetFontSize: "Restore configured terminal font size"
         case .toggleFullScreen: "Enter or exit macOS native full screen"
+        case .newGroup: "Put the active tab into a group of its own"
+        case .removeFromGroup: "Take the active tab out of its group"
         case .closeActiveTab: "Terminate and close the active tab"
         }
     }
@@ -66,7 +72,7 @@ public enum PaletteCommand: String, CaseIterable, Equatable, Sendable {
         case .clearScreen: "⌘K"
         case .reloadConfig: "⌘⇧,"
         case .openSettings: "⌘,"
-        case .openThemes: nil
+        case .openThemes, .newGroup, .removeFromGroup: nil
         case .increaseFontSize: "⌘="
         case .decreaseFontSize: "⌘-"
         case .resetFontSize: "⌘0"
@@ -90,6 +96,8 @@ public enum PaletteCommand: String, CaseIterable, Equatable, Sendable {
         case .decreaseFontSize: "minus.magnifyingglass"
         case .resetFontSize: "textformat.size"
         case .toggleFullScreen: "arrow.up.left.and.arrow.down.right"
+        case .newGroup: "folder.badge.plus"
+        case .removeFromGroup: "folder.badge.minus"
         case .closeActiveTab: "xmark.circle"
         }
     }
@@ -109,6 +117,8 @@ public enum PaletteCommand: String, CaseIterable, Equatable, Sendable {
         case .decreaseFontSize: "font zoom smaller decrease"
         case .resetFontSize: "font zoom reset default size"
         case .toggleFullScreen: "fullscreen window maximize"
+        case .newGroup: "group tabs organize create"
+        case .removeFromGroup: "group ungroup tabs organize leave"
         case .closeActiveTab: "close tab kill exit"
         }
     }
@@ -119,6 +129,7 @@ public enum QuickSwitcherAction: Equatable, Sendable {
     case selectSubagent(tabID: UUID, subagentID: String)
     case launchTab(TabLaunchProfile)
     case runCommand(PaletteCommand)
+    case moveActiveTabToGroup(UUID)
 }
 
 public struct QuickSwitcherItem: Identifiable, Equatable, Sendable {
@@ -285,7 +296,21 @@ public enum QuickSwitcherSearchEngine {
             action: .launchTab(.shell())
         ))
 
-        for cmd in PaletteCommand.allCases {
+        let activeGroup = snapshots.first(where: \.isActive)?.group
+        var listedGroups = Set([activeGroup?.id])
+        for group in snapshots.compactMap(\.group) where listedGroups.insert(group.id).inserted {
+            items.append(QuickSwitcherItem(
+                id: "group:\(group.id.uuidString)",
+                title: "Move to Group “\(group.name)”",
+                subtitle: "Put the active tab into this group",
+                category: .command,
+                symbolName: "folder",
+                keywords: "command group tabs organize join",
+                action: .moveActiveTabToGroup(group.id)
+            ))
+        }
+
+        for cmd in PaletteCommand.allCases where cmd != .removeFromGroup || activeGroup != nil {
             items.append(QuickSwitcherItem(
                 id: "cmd:\(cmd.rawValue)",
                 title: cmd.title,
