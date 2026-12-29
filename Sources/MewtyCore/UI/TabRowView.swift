@@ -484,7 +484,8 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
         let workingDirectory: String
         let agentKind: AgentKind
         let status: AgentStatus
-        let latestNotification: String?
+        let subtitle: String?
+        let isCompletedAgent: Bool
         let hasUnreadNotification: Bool
         let group: TabGroup?
         let isActive: Bool
@@ -788,6 +789,10 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
             isInboxMode: isInboxMode
         )
 
+        let subtitle = isInboxMode
+            ? TabRowFormatter.inboxSubtitle(for: snapshot)
+            : TabRowFormatter.resolvedAgentSubtitle(for: snapshot)
+
         let signature = RenderSignature(
             themeID: theme.id,
             displayTitle: snapshot.displayTitle,
@@ -797,7 +802,8 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
             workingDirectory: snapshot.workingDirectory,
             agentKind: snapshot.agentKind,
             status: snapshot.status,
-            latestNotification: snapshot.latestNotification,
+            subtitle: subtitle,
+            isCompletedAgent: snapshot.isCompletedAgent,
             hasUnreadNotification: snapshot.hasUnreadNotification,
             group: snapshot.group,
             isActive: snapshot.isActive,
@@ -820,8 +826,7 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
         self.hasDisplayableSubagents = subagentCount > 0
         self.effectiveSubagentExpanded = resolvedExpanded
 
-        let agentSubtitle = TabRowFormatter.resolvedAgentSubtitle(for: snapshot, isInboxMode: isInboxMode)
-        let nextShowsTwoLines = isInboxMode || (agentSubtitle != nil)
+        let nextShowsTwoLines = (subtitle != nil)
 
         indexField.stringValue = badge
         closeButton.setTabTitle(TabRowFormatter.primaryLineText(for: snapshot))
@@ -838,13 +843,7 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
             )
         }
 
-        if isInboxMode {
-            subtitleField.stringValue = TabRowFormatter.inboxSubtitle(for: snapshot)
-        } else if let agentSubtitle {
-            subtitleField.stringValue = agentSubtitle
-        } else {
-            subtitleField.stringValue = ""
-        }
+        subtitleField.stringValue = subtitle ?? ""
 
         var heightChanged = false
         if isEditingTitle {

@@ -32,6 +32,41 @@ private func expectAllFilesClosed(under prefix: String, sourceLocation: SourceLo
 struct SubagentTrackerAndUITests {
     // MARK: - 1. Per-Agent Adapter Tests
 
+    @Test("An Inbox row keeps up when what its subagents want changes but their number does not")
+    @MainActor
+    func inboxRowFollowsSubagentStates() {
+        let id = UUID()
+        let start = Date()
+        func show(_ states: [SubagentState], completed: Bool = true, in row: TabRowView) {
+            row.configure(
+                snapshot: TabSnapshot(
+                    id: id, displayTitle: "repo · claude", projectName: "repo", workingDirectory: "/repo",
+                    agentKind: .claude, status: .idle, hasCompletedTurn: completed,
+                    subagents: states.enumerated().map { index, state in
+                        SubagentNode(id: "\(index)", name: "sub", state: state, startedAt: start, updatedAt: start)
+                    },
+                    isSubagentTreeExpanded: true, isActive: false
+                ),
+                index: 1, isInboxMode: true, displayPreferences: .default
+            )
+        }
+        func makeRow() -> TabRowView {
+            TabRowView(tabID: id, theme: ThemeManager.fallbackOneDark, onRailAction: { _ in })
+        }
+
+        let row = makeRow()
+        show([.failed(seen: false), .running], in: row)
+        #expect(row.subtitleTextField.stringValue == "Subagent reported an error")
+        show([.failed(seen: false), .waitingInput], in: row)
+        #expect(row.subtitleTextField.stringValue == "Subagent waiting for input")
+
+        let (reused, fresh) = (makeRow(), makeRow())
+        show([], completed: false, in: reused)
+        show([], in: reused)
+        show([], in: fresh)
+        #expect(reused.subtitleTextField.textColor == fresh.subtitleTextField.textColor)
+    }
+
     @Test("ClaudeLogAdapter tracks sync Agent tool, async_launched background subagent, meta.json, child JSONL, and task-notification")
     func claudeAdapterFullLifecycle() throws {
         let adapter = ClaudeLogAdapter()
