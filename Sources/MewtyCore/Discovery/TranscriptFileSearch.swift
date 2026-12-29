@@ -7,9 +7,8 @@ enum TranscriptFileSearch {
     /// - Parameter projectDirectory: Where the agent keeps the logs of a working directory.
     static func find(for context: TranscriptDiscoveryContext, in projectDirectory: (String) -> URL) -> URL? {
         let sessionID = context.sessionID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let ignoresAge = context.isResuming || context.sessionID?.isEmpty == false
         let oldest = max(
-            ignoresAge ? .distantPast : Date().addingTimeInterval(-maxAge),
+            context.isResuming ? .distantPast : Date().addingTimeInterval(-maxAge),
             context.minimumModificationDate ?? .distantPast
         )
         let excluded = Set(context.excludedTranscriptPaths.map { PathUtils.canonicalPath($0) }.filter { !$0.isEmpty })
@@ -19,6 +18,8 @@ enum TranscriptFileSearch {
             if !sessionID.isEmpty, let exact = transcript(of: sessionID, in: directory, excluding: excluded) {
                 return exact
             }
+            // The agent was told which session to write and has not begun it, so no other log is its own.
+            if !sessionID.isEmpty, !context.isResuming { continue }
             if let newest = newestTranscript(
                 in: directory,
                 modifiedSince: oldest,

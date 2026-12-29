@@ -148,6 +148,22 @@ struct AgentClassifierTests {
         #expect(AgentClassifier.isResumingSession(arguments: ["claude", "--agent", "--resume"]) == false)
     }
 
+    @Test("An ID given with --session-id names the session without resuming one", arguments: [
+        ["claude", "--session-id", "sess-1"],
+        ["pi", "--session-id=sess-1"],
+        ["sh", "-c", "claude --model opus --session-id sess-1"],
+    ])
+    func sessionIDDoesNotResume(arguments: [String]) {
+        let info = AgentClassifier.parseResumeInfo(arguments: arguments)
+        #expect(info == .init(isResuming: false, sessionID: "sess-1"))
+    }
+
+    @Test("A session is still resumed when --session-id comes with a flag that resumes one")
+    func sessionIDBesideResume() {
+        #expect(AgentClassifier.isResumingSession(arguments: ["claude", "--session-id", "sess-1", "--continue"]))
+        #expect(AgentClassifier.isResumingSession(arguments: ["claude", "--continue", "--session-id=sess-1"]))
+    }
+
     @Test("Derives project name from Git root, home tilde, or directory basename")
     func derivesProjectName() {
         let gitMarkers: Set<String> = [

@@ -107,13 +107,13 @@ public enum AgentClassifier {
     private static let resumeFlags: Set<String> = [
         "--resume", "-r", "--continue", "-c",
         "--conversation", "--conversation-id",
-        "--session-id", "--session",
+        "--session",
     ]
 
     private static let resumeEqualsPrefixes: [String] = [
         "--resume=", "--continue=",
         "--conversation=", "--conversation-id=",
-        "--session-id=", "--session=",
+        "--session=",
     ]
 
     /// Agent CLI flags that consume a value argument (so e.g. `claude -p "--resume"` is not
@@ -143,20 +143,24 @@ public enum AgentClassifier {
         let agentArguments: [String]
     }
 
-    private static let resumeIDValueFlags: Set<String> = [
+    /// Names the session to write, which the agent creates unless it exists.
+    private static let sessionIDFlag = "--session-id"
+
+    private static let sessionIDValueFlags: Set<String> = [
         "--resume", "-r",
         "--conversation", "--conversation-id",
-        "--session-id", "--session",
+        sessionIDFlag, "--session",
     ]
 
-    private static let resumeIDEqualsPrefixes: [String] = [
+    private static let sessionIDEqualsPrefixes: [String] = [
         "--resume=",
         "--conversation=", "--conversation-id=",
-        "--session-id=", "--session=",
+        "\(sessionIDFlag)=", "--session=",
     ]
 
     /// Parses both whether an agent invocation explicitly resumes/continues an older session
-    /// and any explicit conversation/session ID in one unified pass.
+    /// and any explicit conversation/session ID in one unified pass. An ID given with `--session-id`
+    /// does not count as resuming.
     /// Properly unwraps login shells (`-zsh -c "..."`), `sh -c "..."`, `env`, package runners,
     /// and script runtimes.
     public static func parseResumeInfo(arguments: [String]) -> ResumeInvocationInfo {
@@ -201,8 +205,8 @@ public enum AgentClassifier {
                 break
             }
             let lower = arg.lowercased()
-            if resumeIDValueFlags.contains(lower) {
-                isResuming = true
+            if sessionIDValueFlags.contains(lower) {
+                isResuming = isResuming || lower != sessionIDFlag
                 if extractedID == nil,
                    idx + 1 < agentArgs.count,
                    let id = validSessionID(agentArgs[idx + 1])
@@ -219,8 +223,8 @@ public enum AgentClassifier {
                 idx += 1
                 continue
             }
-            if let prefix = resumeIDEqualsPrefixes.first(where: { lower.hasPrefix($0) }) {
-                isResuming = true
+            if let prefix = sessionIDEqualsPrefixes.first(where: { lower.hasPrefix($0) }) {
+                isResuming = isResuming || prefix != "\(sessionIDFlag)="
                 if extractedID == nil {
                     let rawValue = String(arg.dropFirst(prefix.count))
                     extractedID = validSessionID(rawValue)
@@ -243,13 +247,13 @@ public enum AgentClassifier {
     }
 
     /// Returns `true` if a coding agent's CLI `arguments` explicitly resume or continue an older
-    /// session (`--resume`, `-r`, `--continue`, `-c`, `--conversation`, `--session-id`).
+    /// session (`--resume`, `-r`, `--continue`, `-c`, `--conversation`, `--session`).
     public static func isResumingSession(arguments: [String]) -> Bool {
         parseResumeInfo(arguments: arguments).isResuming
     }
 
-    /// Extracts an explicitly resumed conversation/session ID from agent CLI arguments
-    /// (e.g. `agy -r <cid>`, `agy --conversation=<cid>`, `claude --resume <sid>`).
+    /// Extracts the conversation/session ID named in agent CLI arguments
+    /// (e.g. `agy -r <cid>`, `agy --conversation=<cid>`, `claude --resume <sid>`, `pi --session-id <sid>`).
     public static func resumedSessionID(arguments: [String]) -> String? {
         parseResumeInfo(arguments: arguments).sessionID
     }

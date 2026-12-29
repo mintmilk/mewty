@@ -61,6 +61,23 @@ final class ClaudeSessionDiscoveryTests {
         adapter.discoverLatestTranscript(context: context(pid)).map { PathUtils.canonicalPath($0.path) }
     }
 
+    @Test("Without a record, a session that was given an ID never takes over another one's log")
+    func givenSessionID() throws {
+        _ = try makeTranscript("another")
+        func search(resuming: Bool = false) -> String? {
+            var context = context(nil)
+            context.sessionID = "given"
+            context.isResuming = resuming
+            return adapter.discoverLatestTranscript(context: context).map { PathUtils.canonicalPath($0.path) }
+        }
+        #expect(search() == nil)
+        // What follows `--resume` may be a name or a search term, so there the latest log is the best guess.
+        #expect(search(resuming: true) != nil)
+
+        let given = try makeTranscript("given")
+        #expect(search() == given)
+    }
+
     @Test("Sessions started in one directory at once are told apart, and followed when the user moves to another")
     func simultaneousSessions() throws {
         let first = try makeTranscript("first")
