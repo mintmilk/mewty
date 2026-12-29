@@ -15,16 +15,21 @@ public enum SignalAuthority: Int, Comparable, Equatable, Sendable {
 }
 
 /// Side-effect directives emitted by `AgentSessionStateMachine` transitions so `TerminalSession`
-/// can coordinate presenter alerts and zero-hook turn monitoring without duplicating status logic.
+/// can coordinate presenter alerts, macOS notifications, and zero-hook turn monitoring without
+/// duplicating status logic.
 public struct AgentStatusTransitionOutcome: Equatable, Sendable {
     public let changed: Bool
     public let shouldRequestUserAttention: Bool
+    public let notificationTrigger: AgentNotificationTrigger?
+    public let shouldClearDeliveredNotification: Bool
     public let shouldStopZeroHookTurnTracking: Bool
     public let shouldStartZeroHookTurnObserver: Bool
 
     public static let noChange = AgentStatusTransitionOutcome(
         changed: false,
         shouldRequestUserAttention: false,
+        notificationTrigger: nil,
+        shouldClearDeliveredNotification: false,
         shouldStopZeroHookTurnTracking: false,
         shouldStartZeroHookTurnObserver: false
     )
@@ -32,11 +37,15 @@ public struct AgentStatusTransitionOutcome: Equatable, Sendable {
     public init(
         changed: Bool,
         shouldRequestUserAttention: Bool = false,
+        notificationTrigger: AgentNotificationTrigger? = nil,
+        shouldClearDeliveredNotification: Bool = false,
         shouldStopZeroHookTurnTracking: Bool = false,
         shouldStartZeroHookTurnObserver: Bool = false
     ) {
         self.changed = changed
         self.shouldRequestUserAttention = shouldRequestUserAttention
+        self.notificationTrigger = notificationTrigger
+        self.shouldClearDeliveredNotification = shouldClearDeliveredNotification
         self.shouldStopZeroHookTurnTracking = shouldStopZeroHookTurnTracking
         self.shouldStartZeroHookTurnObserver = shouldStartZeroHookTurnObserver
     }
@@ -174,10 +183,13 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         _ event: HookEvent,
         isTabSelected: Bool,
         isAppActive: Bool,
-        notifyWhenWaitingInput: Bool
+        notifyWhenWaitingInput: Bool,
+        notifyWhenCompleted: Bool = false
     ) -> AgentStatusTransitionOutcome {
         var changed = false
         var shouldRequestAttention = false
+        var notificationTrigger: AgentNotificationTrigger?
+        var shouldClearDelivered = false
         var shouldStopTracking = false
         let isUnfocused = !isTabSelected || !isAppActive
 
@@ -201,9 +213,11 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
                 markUnreadWhenUnfocused: false,
                 isUnfocused: isUnfocused,
                 notifyWhenWaitingInput: notifyWhenWaitingInput,
+                notifyWhenCompleted: notifyWhenCompleted,
                 isAppActive: isAppActive
             )
             changed = changed || result.changed
+            shouldClearDelivered = result.shouldClearDeliveredNotification
 
         case .waitingInput:
             authority = .hook
@@ -215,10 +229,12 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
                 markUnreadWhenUnfocused: true,
                 isUnfocused: isUnfocused,
                 notifyWhenWaitingInput: notifyWhenWaitingInput,
+                notifyWhenCompleted: notifyWhenCompleted,
                 isAppActive: isAppActive
             )
             changed = changed || result.changed
             shouldRequestAttention = result.shouldRequestUserAttention
+            notificationTrigger = result.notificationTrigger
 
         case .idle:
             authority = .hook
@@ -231,14 +247,17 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
                 markUnreadWhenUnfocused: shouldMarkUnread,
                 isUnfocused: isUnfocused,
                 notifyWhenWaitingInput: notifyWhenWaitingInput,
+                notifyWhenCompleted: notifyWhenCompleted,
                 isAppActive: isAppActive
             )
             changed = changed || result.changed
+            notificationTrigger = result.notificationTrigger
 
         case .sessionEnd:
             authority = .none
             titleHadActiveSpinner = false
             shouldStopTracking = true
+            shouldClearDelivered = true
             if hasUnreadNotification {
                 hasUnreadNotification = false
                 changed = true
@@ -263,9 +282,11 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
                     markUnreadWhenUnfocused: false,
                     isUnfocused: isUnfocused,
                     notifyWhenWaitingInput: notifyWhenWaitingInput,
+                    notifyWhenCompleted: notifyWhenCompleted,
                     isAppActive: isAppActive
                 )
                 changed = changed || result.changed
+                shouldClearDelivered = result.shouldClearDeliveredNotification
             } else if let nonEmptyNote, latestNotification != nonEmptyNote {
                 latestNotification = nonEmptyNote
                 changed = true
@@ -282,6 +303,8 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         return AgentStatusTransitionOutcome(
             changed: changed,
             shouldRequestUserAttention: shouldRequestAttention,
+            notificationTrigger: notificationTrigger,
+            shouldClearDeliveredNotification: shouldClearDelivered,
             shouldStopZeroHookTurnTracking: shouldStopTracking,
             shouldStartZeroHookTurnObserver: false
         )
@@ -294,7 +317,8 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         state: TerminalProgressState,
         isTabSelected: Bool,
         isAppActive: Bool,
-        notifyWhenWaitingInput: Bool
+        notifyWhenWaitingInput: Bool,
+        notifyWhenCompleted: Bool = false
     ) -> AgentStatusTransitionOutcome {
         guard agentKind != .shell else { return .noChange }
 
@@ -319,11 +343,14 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
             markUnreadWhenUnfocused: markUnread,
             isUnfocused: !isTabSelected || !isAppActive,
             notifyWhenWaitingInput: notifyWhenWaitingInput,
+            notifyWhenCompleted: notifyWhenCompleted,
             isAppActive: isAppActive
         )
         return AgentStatusTransitionOutcome(
             changed: result.changed,
             shouldRequestUserAttention: result.shouldRequestUserAttention,
+            notificationTrigger: result.notificationTrigger,
+            shouldClearDeliveredNotification: result.shouldClearDeliveredNotification,
             shouldStopZeroHookTurnTracking: true,
             shouldStartZeroHookTurnObserver: false
         )
@@ -337,7 +364,8 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         hasTrackedAgent: Bool,
         isTabSelected: Bool,
         isAppActive: Bool,
-        notifyWhenWaitingInput: Bool
+        notifyWhenWaitingInput: Bool,
+        notifyWhenCompleted: Bool = false
     ) -> AgentStatusTransitionOutcome {
         let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, oscTitle != trimmed else { return .noChange }
@@ -363,6 +391,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
             isTabSelected: isTabSelected,
             isAppActive: isAppActive,
             notifyWhenWaitingInput: notifyWhenWaitingInput,
+            notifyWhenCompleted: notifyWhenCompleted,
             priorChanged: changed
         )
     }
@@ -373,7 +402,8 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         for detectedAgent: AgentKind,
         isTabSelected: Bool,
         isAppActive: Bool,
-        notifyWhenWaitingInput: Bool
+        notifyWhenWaitingInput: Bool,
+        notifyWhenCompleted: Bool = false
     ) -> AgentStatusTransitionOutcome {
         guard agentTitle == nil,
               let latestOsc = oscTitle,
@@ -395,6 +425,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
             isTabSelected: isTabSelected,
             isAppActive: isAppActive,
             notifyWhenWaitingInput: notifyWhenWaitingInput,
+            notifyWhenCompleted: notifyWhenCompleted,
             priorChanged: changed
         )
     }
@@ -404,6 +435,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         isTabSelected: Bool,
         isAppActive: Bool,
         notifyWhenWaitingInput: Bool,
+        notifyWhenCompleted: Bool,
         priorChanged: Bool
     ) -> AgentStatusTransitionOutcome {
         let signal = AgentStatusTelemetry.classifyTitle(title, previouslyHadSpinner: titleHadActiveSpinner)
@@ -428,12 +460,15 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
             markUnreadWhenUnfocused: markUnread,
             isUnfocused: !isTabSelected || !isAppActive,
             notifyWhenWaitingInput: notifyWhenWaitingInput,
+            notifyWhenCompleted: notifyWhenCompleted,
             isAppActive: isAppActive
         )
 
         return AgentStatusTransitionOutcome(
             changed: priorChanged || result.changed,
             shouldRequestUserAttention: result.shouldRequestUserAttention,
+            notificationTrigger: result.notificationTrigger,
+            shouldClearDeliveredNotification: result.shouldClearDeliveredNotification,
             shouldStopZeroHookTurnTracking: result.shouldStopZeroHookTurnTracking,
             shouldStartZeroHookTurnObserver: nextStatus == .running && !signal.hasActiveSpinner
         )
@@ -447,20 +482,38 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         hasTrackedAgent: Bool,
         isTabSelected: Bool,
         isAppActive: Bool,
-        notifyWhenWaitingInput: Bool
+        notifyWhenWaitingInput: Bool,
+        notifyWhenCompleted: Bool = false
     ) -> AgentStatusTransitionOutcome {
         let isUnfocused = !isTabSelected || !isAppActive
+        let inferred = AgentStatusTelemetry.classifyNotification(title: title, body: body)
 
         if !hasHookOwnership && (agentKind != .shell || hasTrackedAgent) {
-            let inferred = AgentStatusTelemetry.classifyNotification(title: title, body: body)
-            return transitionStatus(
+            let result = transitionStatus(
                 to: inferred,
                 notification: summary,
                 clearNotificationIfNil: false,
                 markUnreadWhenUnfocused: true,
                 isUnfocused: isUnfocused,
                 notifyWhenWaitingInput: notifyWhenWaitingInput,
+                notifyWhenCompleted: notifyWhenCompleted,
                 isAppActive: isAppActive
+            )
+            let trigger: AgentNotificationTrigger?
+            if result.notificationTrigger != nil {
+                trigger = .desktopNotification(title: title, body: body)
+            } else if isUnfocused && inferred == .idle && notifyWhenCompleted {
+                trigger = .desktopNotification(title: title, body: body)
+            } else {
+                trigger = nil
+            }
+            return AgentStatusTransitionOutcome(
+                changed: result.changed,
+                shouldRequestUserAttention: result.shouldRequestUserAttention,
+                notificationTrigger: trigger,
+                shouldClearDeliveredNotification: result.shouldClearDeliveredNotification,
+                shouldStopZeroHookTurnTracking: result.shouldStopZeroHookTurnTracking,
+                shouldStartZeroHookTurnObserver: result.shouldStartZeroHookTurnObserver
             )
         }
 
@@ -473,7 +526,22 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
             hasUnreadNotification = true
             changed = true
         }
-        return AgentStatusTransitionOutcome(changed: changed)
+
+        var trigger: AgentNotificationTrigger?
+        var shouldRequestAttention = false
+        if isUnfocused {
+            if inferred == .waitingInput && notifyWhenWaitingInput {
+                trigger = .desktopNotification(title: title, body: body)
+                shouldRequestAttention = !isAppActive
+            } else if inferred == .idle && notifyWhenCompleted {
+                trigger = .desktopNotification(title: title, body: body)
+            }
+        }
+        return AgentStatusTransitionOutcome(
+            changed: changed,
+            shouldRequestUserAttention: shouldRequestAttention,
+            notificationTrigger: trigger
+        )
     }
 
     /// Fuses lower-priority telemetry (JSONL log status, visible screen tail, bell fallback,
@@ -484,7 +552,8 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         markUnreadWhenUnfocused: Bool,
         isTabSelected: Bool,
         isAppActive: Bool,
-        notifyWhenWaitingInput: Bool
+        notifyWhenWaitingInput: Bool,
+        notifyWhenCompleted: Bool = false
     ) -> AgentStatusTransitionOutcome {
         guard !hasProgressOrHookOwnership else { return .noChange }
         if authority < .screenOrLog {
@@ -497,6 +566,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
             markUnreadWhenUnfocused: markUnreadWhenUnfocused,
             isUnfocused: !isTabSelected || !isAppActive,
             notifyWhenWaitingInput: notifyWhenWaitingInput,
+            notifyWhenCompleted: notifyWhenCompleted,
             isAppActive: isAppActive
         )
     }
@@ -510,15 +580,19 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         markUnreadWhenUnfocused: Bool,
         isUnfocused: Bool,
         notifyWhenWaitingInput: Bool,
+        notifyWhenCompleted: Bool,
         isAppActive: Bool
     ) -> AgentStatusTransitionOutcome {
         var changed = false
         var shouldRequestAttention = false
+        var notificationTrigger: AgentNotificationTrigger?
+        var shouldClearDelivered = false
         var shouldStopTracking = false
         let nonEmptyNote = (notification?.isEmpty == false) ? notification : nil
 
         switch nextStatus {
         case .running:
+            shouldClearDelivered = true
             if status != .running {
                 status = .running
                 changed = true
@@ -553,12 +627,14 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
                 hasUnreadNotification = true
                 changed = true
             }
-            if !wasWaiting && notifyWhenWaitingInput && !isAppActive {
-                shouldRequestAttention = true
+            if !wasWaiting && notifyWhenWaitingInput && isUnfocused {
+                notificationTrigger = .waitingInput(message: resolvedNote)
+                shouldRequestAttention = !isAppActive
             }
 
         case .idle:
             shouldStopTracking = true
+            let wasRunning = (status == .running)
             let wasWaiting = (status == .waitingInput)
             if status != .idle {
                 status = .idle
@@ -575,7 +651,15 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
                     changed = true
                 }
             }
-            if markUnreadWhenUnfocused && isUnfocused && !hasUnreadNotification {
+
+            let shouldNotifyCompletion = wasRunning && agentKind != .shell && notifyWhenCompleted && isUnfocused
+            if shouldNotifyCompletion {
+                notificationTrigger = .completed(message: nonEmptyNote)
+                if !hasUnreadNotification {
+                    hasUnreadNotification = true
+                    changed = true
+                }
+            } else if markUnreadWhenUnfocused && isUnfocused && !hasUnreadNotification {
                 hasUnreadNotification = true
                 changed = true
             } else if !isUnfocused && hasUnreadNotification {
@@ -587,6 +671,8 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         return AgentStatusTransitionOutcome(
             changed: changed,
             shouldRequestUserAttention: shouldRequestAttention,
+            notificationTrigger: notificationTrigger,
+            shouldClearDeliveredNotification: shouldClearDelivered,
             shouldStopZeroHookTurnTracking: shouldStopTracking,
             shouldStartZeroHookTurnObserver: false
         )

@@ -26,13 +26,23 @@ final class AgentsSectionBinder {
     weak var sessionTrackingCard: NSView?
     weak var socketOfflineBanner: NSView?
     weak var defaultAgentSubtitleLabel: NSTextField?
+    weak var notificationBannerSubtitleLabel: NSTextField?
+    weak var notificationBannerStatusPill: SettingsStatusPillView?
+    weak var notificationBannerActionButton: CapsuleButton?
     var agentRows: [AgentKind: AgentRowRefs] = [:]
     var directoryRows: [AgentKind: DirectoryRowRefs] = [:]
 
-    func refreshInPlace(settings values: MewtySettingsValues) {
+    func refreshInPlace(
+        settings values: MewtySettingsValues,
+        notificationAuthState: NotificationAuthorizationState? = nil
+    ) {
         let isSocketOnline = (HookSocketServer.activeListeningPath() != nil)
         socketOfflineBanner?.isHidden = isSocketOnline
         syncBannerSpacing(isSocketOnline: isSocketOnline)
+
+        if let notificationAuthState {
+            refreshNotificationPermissionInPlace(authState: notificationAuthState)
+        }
 
         let integrations = AgentIntegrationDescriptor.inspectAll(settings: values)
         if let defaultAgentSubtitleLabel {
@@ -74,6 +84,66 @@ final class AgentsSectionBinder {
                 envVarName: refs.envVarName,
                 defaultPathDisplay: refs.defaultPathDisplay,
                 isClaude: kind == .claude
+            )
+        }
+    }
+
+    func refreshNotificationPermissionInPlace(authState: NotificationAuthorizationState) {
+        let presentation = Self.notificationPermissionPresentation(for: authState)
+        notificationBannerSubtitleLabel?.stringValue = presentation.subtitle
+        notificationBannerStatusPill?.update(text: presentation.badgeText, tone: presentation.pillTone)
+        if let button = notificationBannerActionButton {
+            if let buttonTitle = presentation.actionTitle {
+                button.setTitle(buttonTitle)
+                button.setStyle(presentation.actionStyle)
+                button.isHidden = false
+            } else {
+                button.isHidden = true
+            }
+        }
+    }
+
+    static func notificationPermissionPresentation(
+        for authState: NotificationAuthorizationState
+    ) -> (
+        subtitle: String,
+        badgeText: String,
+        pillTone: SettingsStatusPillTone,
+        actionTitle: String?,
+        actionStyle: CapsuleButton.Style
+    ) {
+        switch authState {
+        case .authorized, .provisional:
+            return (
+                "Click a macOS notification banner to jump straight to the matching tab",
+                "Allowed",
+                .positive,
+                "Send Test",
+                .secondary
+            )
+        case .notDetermined:
+            return (
+                "Allow Mewty to display macOS notification banners when tabs need attention",
+                "Not Enabled",
+                .neutral,
+                "Enable",
+                .accent
+            )
+        case .denied:
+            return (
+                "Disabled in macOS System Settings — Dock bounce and sound fallback remain active",
+                "Disabled",
+                .warning,
+                "System Settings",
+                .secondary
+            )
+        case .unavailable:
+            return (
+                "Run from Mewty.app to enable macOS banners (Dock bounce and sound still work)",
+                "App Bundle Required",
+                .neutral,
+                nil,
+                .secondary
             )
         }
     }
@@ -244,7 +314,7 @@ extension SettingsWindowController {
             expandedAgentIntegrations = initialExpanded
         }
 
-        // 1. Workflow (Launch & Background Behavior)
+        // 1. Workflow (Launch & Power)
         formBuilder.addSubsectionHeading("Workflow", to: detailStack)
 
         let selectedAgent = v.resolvedDefaultAgent
@@ -269,15 +339,8 @@ extension SettingsWindowController {
                     rows: [defaultAgentRow]
                 ),
                 (
-                    header: "Background & Alerts",
+                    header: "Power",
                     rows: [
-                        formBuilder.makeToggleRow(
-                            title: "Notify When Intervention Needed",
-                            subtitle: "Play alert sound and bounce Dock icon when a background agent requires input or approval",
-                            isOn: v.notifyWhenWaitingInput
-                        ) { [weak self] on in
-                            self?.updateSettings { $0.notifyWhenWaitingInput = on }
-                        },
                         formBuilder.makeToggleRow(
                             title: "Prevent Sleep While Working",
                             subtitle: "Keep Mac awake automatically while any coding agent tab is working",
@@ -291,6 +354,118 @@ extension SettingsWindowController {
                 ),
             ]
         )
+
+        // 2. Notifications (Triggers & Delivery)
+        formBuilder.addSubsectionHeading("Notifications", to: detailStack, topGap: true)
+
+        let authState = notificationCenter.authorizationState
+        let notifPresentation = AgentsSectionBinder.notificationPermissionPresentation(for: authState)
+        let notifPill = SettingsStatusPillView(
+            text: notifPresentation.badgeText,
+            tone: notifPresentation.pillTone,
+            palette: palette
+        )
+        let notifActionButton = CapsuleButton(
+            title: notifPresentation.actionTitle ?? "Enable",
+            palette: palette,
+            style: notifPresentation.actionStyle
+        )
+        notifActionButton.isHidden = (notifPresentation.actionTitle == nil)
+        notifActionButton.onClick = { [weak self] in
+            guard let self else { return }
+            switch self.notificationCenter.authorizationState {
+            case .authorized, .provisional:
+                let playSound = self.settings.values.notificationSoundEnabled
+                Task { @MainActor [weak self] in
+                    _ = await self?.notificationCenter.sendTestNotification(playSound: playSound)
+                }
+            case .notDetermined:
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let next = await self.notificationCenter.requestAuthorization()
+                    self.agentsSectionBinder?.refreshNotificationPermissionInPlace(authState: next)
+                }
+            case .denied:
+                self.notificationCenter.openSystemNotificationSettings()
+            case .unavailable:
+                break
+            }
+        }
+
+        let notifControls = NSStackView(views: [notifPill, notifActionButton])
+        notifControls.orientation = .horizontal
+        notifControls.alignment = .centerY
+        notifControls.spacing = UISpacing.sm
+        notifControls.translatesAutoresizingMaskIntoConstraints = false
+
+        let (macOSBannerRow, macOSBannerSubtitle) = formBuilder.makeControlRowWithSubtitleRef(
+            title: "macOS Banners",
+            subtitle: notifPresentation.subtitle,
+            control: notifControls
+        )
+        binder.notificationBannerSubtitleLabel = macOSBannerSubtitle
+        binder.notificationBannerStatusPill = notifPill
+        binder.notificationBannerActionButton = notifActionButton
+
+        formBuilder.addCard(
+            to: detailStack,
+            groups: [
+                (
+                    header: "Triggers",
+                    rows: [
+                        formBuilder.makeToggleRow(
+                            title: "Notify When Intervention Needed",
+                            subtitle: "Alert when an unfocused agent requires input, approval, or reports an error",
+                            isOn: v.notifyWhenWaitingInput
+                        ) { [weak self] on in
+                            guard let self else { return }
+                            self.updateSettings { $0.notifyWhenWaitingInput = on }
+                            if on {
+                                self.notificationCenter.bootstrapIfNeeded(notificationsEnabled: true)
+                            }
+                        },
+                        formBuilder.makeToggleRow(
+                            title: "Notify When Task Completes",
+                            subtitle: "Notify when an unfocused coding agent finishes its current turn",
+                            isOn: v.notifyWhenCompleted
+                        ) { [weak self] on in
+                            guard let self else { return }
+                            self.updateSettings { $0.notifyWhenCompleted = on }
+                            if on {
+                                self.notificationCenter.bootstrapIfNeeded(notificationsEnabled: true)
+                            }
+                        },
+                    ]
+                ),
+                (
+                    header: "Delivery",
+                    rows: [
+                        formBuilder.makeToggleRow(
+                            title: "Play Sound",
+                            subtitle: "Play a subtle alert sound with agent notifications",
+                            isOn: v.notificationSoundEnabled
+                        ) { [weak self] on in
+                            self?.updateSettings { $0.notificationSoundEnabled = on }
+                        },
+                        formBuilder.makeToggleRow(
+                            title: "Show Dock Badge",
+                            subtitle: "Display the count of tabs needing attention on the Mewty Dock icon",
+                            isOn: v.showDockBadge
+                        ) { [weak self] on in
+                            self?.updateSettings { $0.showDockBadge = on }
+                        },
+                        macOSBannerRow,
+                    ]
+                ),
+            ]
+        )
+
+        // Refresh macOS authorization status asynchronously without blocking section build.
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let refreshed = await self.notificationCenter.refreshAuthorizationState()
+            self.agentsSectionBinder?.refreshNotificationPermissionInPlace(authState: refreshed)
+        }
 
         // 2. Session Tracking (Unified Transcript Discovery & Hook Socket Health)
         formBuilder.addSubsectionHeading("Session Tracking", to: detailStack, topGap: true)

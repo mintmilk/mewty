@@ -25,6 +25,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     public let tabStore: TabStore
     public let themeManager: ThemeManager
     public let settings: MewtySettings
+    private let notificationCenter: AgentNotificationCenter
 
     /// Invoked in `windowWillClose` so the application delegate can clear stale window references.
     public var onWindowDidClose: (() -> Void)?
@@ -65,12 +66,14 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         tabStore: TabStore = TabStore(),
         runtime: GhosttyRuntime = .shared,
         themeManager: ThemeManager = .shared,
-        settings: MewtySettings = .shared
+        settings: MewtySettings = .shared,
+        notificationCenter: AgentNotificationCenter = .shared
     ) {
         self.tabStore = tabStore
         self.runtime = runtime
         self.themeManager = themeManager
         self.settings = settings
+        self.notificationCenter = notificationCenter
 
         let initialTheme = themeManager.activeTheme
         let initialSettings = settings.values
@@ -246,6 +249,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
 
         runtime.applySettings(values)
         tabStore.syncSleepPrevention()
+        syncDockBadge()
 
         var needsLayout = false
 
@@ -590,6 +594,36 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
                 forceProcessRefresh: scope == .structural || scope == .activeSelection
             )
         }
+
+        syncDockBadge()
+    }
+
+    private func syncDockBadge() {
+        notificationCenter.syncDockBadge(
+            attentionCount: tabStore.attentionCount,
+            enabled: settings.values.showDockBadge
+        )
+    }
+
+    /// Surfaces the window and navigates directly to a tab (and optional subagent) from a
+    /// clicked macOS notification banner.
+    public func navigateToNotificationTarget(tabID: UUID, subagentID: String? = nil) {
+        if let window {
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
+            if !window.isVisible {
+                showWindow(nil)
+            }
+            window.makeKeyAndOrderFront(nil)
+        }
+        if let subagentID, !subagentID.isEmpty {
+            _ = tabStore.jumpToSubagent(tabID: tabID, subagentID: subagentID)
+        } else {
+            tabStore.selectTab(id: tabID)
+        }
+        notificationCenter.clearNotifications(forTabID: tabID)
+        stageView.focusActiveTerminal()
     }
 
     private func refreshDetailsPanel(activeSnapshot: TabSnapshot?, forceProcessRefresh: Bool) {
@@ -719,10 +753,18 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     }
 
     public func sessionRequestsUserAttention(_: TerminalSession, beep: Bool) {
-        if beep {
+        if beep && settings.values.notificationSoundEnabled {
             NSSound.beep()
         }
         NSApp?.requestUserAttention(.informationalRequest)
+    }
+
+    public func session(_: TerminalSession, didEmitNotification payload: AgentNotificationPayload) {
+        notificationCenter.deliver(payload)
+    }
+
+    public func sessionDidClearNotifications(_ session: TerminalSession) {
+        notificationCenter.clearNotifications(forTabID: session.id)
     }
 
     private func makeClipboardPreviewAccessoryView(contents: String) -> NSView {
@@ -759,6 +801,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             settingsWindowController = SettingsWindowController(
                 settings: settings,
                 themeManager: themeManager,
+                notificationCenter: notificationCenter,
                 currentTabSnapshotsProvider: { [weak self] in
                     self?.tabStore.snapshots ?? []
                 },
@@ -922,6 +965,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
 
         runtime.applySettings(values)
         tabStore.syncSleepPrevention()
+        syncDockBadge()
         if !isSidebarCollapsed {
             railWidthConstraint?.constant = CGFloat(values.sidebarWidth)
         }
@@ -1431,6 +1475,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         tabStore.onLastTabClosed = nil
         tabStore.sessionPresenter = nil
         tabStore.terminateAll()
+        notificationCenter.clearDockBadge()
         let closeHandler = onWindowDidClose
         onWindowDidClose = nil
         closeHandler?()

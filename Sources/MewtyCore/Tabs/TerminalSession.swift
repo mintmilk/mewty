@@ -98,6 +98,7 @@ public final class TerminalSession: NSObject, TabSessionProviding {
     private var lastEndedSessionID: String?
     private var lastEndedTranscriptPath: String?
     private var retiredTranscriptPaths: Set<String> = []
+    private var notifiedWaitingSubagentIDs: Set<String> = []
     private var pendingEarlyProgress: (state: TerminalProgressState, at: ContinuousClock.Instant)?
     private var isTerminating = false
 
@@ -261,6 +262,7 @@ public final class TerminalSession: NSObject, TabSessionProviding {
                   !self.isTerminating,
                   !self.suppressSubagentChangeNotification
             else { return }
+            self.notifyForNewlyWaitingSubagents()
             self.onChange?(self)
         }
         subagentTracker.onPromptsDiscovered = { [weak self] entries in
@@ -320,6 +322,8 @@ public final class TerminalSession: NSObject, TabSessionProviding {
     private func cleanupResources() {
         isTerminating = true
         hasExited = true
+        notifiedWaitingSubagentIDs.removeAll()
+        presenter?.sessionDidClearNotifications(self)
         cancelPendingInspections()
         directoryMetadataGeneration &+= 1
         directoryMetadataTask?.cancel()
@@ -370,6 +374,7 @@ public final class TerminalSession: NSObject, TabSessionProviding {
     }
 
     public func markNotificationsRead(notify: Bool) {
+        presenter?.sessionDidClearNotifications(self)
         guard stateMachine.markNotificationsRead() else { return }
         if notify {
             onChange?(self)
@@ -580,7 +585,8 @@ public final class TerminalSession: NSObject, TabSessionProviding {
             event,
             isTabSelected: isTabSelected,
             isAppActive: isApplicationActive,
-            notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput
+            notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput,
+            notifyWhenCompleted: settings.values.notifyWhenCompleted
         )
         if outcome.changed {
             changed = true
@@ -588,9 +594,7 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         if outcome.shouldStopZeroHookTurnTracking {
             stopZeroHookTurnMonitor()
         }
-        if outcome.shouldRequestUserAttention {
-            presenter?.sessionRequestsUserAttention(self, beep: true)
-        }
+        dispatchNotificationSideEffects(for: outcome)
 
         switch event.event {
         case .sessionEnd:
@@ -939,13 +943,12 @@ public final class TerminalSession: NSObject, TabSessionProviding {
                         state: early.state,
                         isTabSelected: isTabSelected,
                         isAppActive: isApplicationActive,
-                        notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput
+                        notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput,
+                        notifyWhenCompleted: settings.values.notifyWhenCompleted
                     )
                     if progressOutcome.changed { changed = true }
                     if progressOutcome.shouldStopZeroHookTurnTracking { stopZeroHookTurnMonitor() }
-                    if progressOutcome.shouldRequestUserAttention {
-                        presenter?.sessionRequestsUserAttention(self, beep: true)
-                    }
+                    dispatchNotificationSideEffects(for: progressOutcome)
                 }
             }
 
@@ -953,16 +956,15 @@ public final class TerminalSession: NSObject, TabSessionProviding {
                 for: detectedAgent,
                 isTabSelected: isTabSelected,
                 isAppActive: isApplicationActive,
-                notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput
+                notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput,
+                notifyWhenCompleted: settings.values.notifyWhenCompleted
             )
             if titleOutcome.changed { changed = true }
             if titleOutcome.shouldStopZeroHookTurnTracking { stopZeroHookTurnMonitor() }
             if titleOutcome.shouldStartZeroHookTurnObserver {
                 startZeroHookTurnMonitor(initialDelayMs: 900, requireIdleHysteresis: true)
             }
-            if titleOutcome.shouldRequestUserAttention {
-                presenter?.sessionRequestsUserAttention(self, beep: true)
-            }
+            dispatchNotificationSideEffects(for: titleOutcome)
 
             if let newPID {
                 trackedAgentPID = newPID
@@ -1381,7 +1383,8 @@ public final class TerminalSession: NSObject, TabSessionProviding {
             markUnreadWhenUnfocused: markUnreadWhenUnfocused,
             isTabSelected: isTabSelected,
             isAppActive: isApplicationActive,
-            notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput
+            notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput,
+            notifyWhenCompleted: settings.values.notifyWhenCompleted
         )
         handleTransitionOutcome(outcome, notifyChange: notifyChange)
         return outcome.changed
@@ -1397,11 +1400,63 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         if outcome.shouldStartZeroHookTurnObserver {
             startZeroHookTurnMonitor(initialDelayMs: 900, requireIdleHysteresis: true)
         }
-        if outcome.shouldRequestUserAttention {
-            presenter?.sessionRequestsUserAttention(self, beep: true)
-        }
+        dispatchNotificationSideEffects(for: outcome)
         if outcome.changed && notifyChange {
             onChange?(self)
+        }
+    }
+
+    private func dispatchNotificationSideEffects(for outcome: AgentStatusTransitionOutcome) {
+        if outcome.shouldClearDeliveredNotification {
+            presenter?.sessionDidClearNotifications(self)
+        }
+        if let trigger = outcome.notificationTrigger {
+            emitNotification(trigger: trigger, bounceDock: outcome.shouldRequestUserAttention)
+        } else if outcome.shouldRequestUserAttention {
+            emitNotification(
+                trigger: .waitingInput(message: latestNotification ?? "Waiting for input"),
+                bounceDock: true
+            )
+        }
+    }
+
+    private func emitNotification(
+        trigger: AgentNotificationTrigger,
+        bounceDock: Bool,
+        subagentID: String? = nil
+    ) {
+        let payload = AgentNotificationPayload(
+            tabID: id,
+            subagentID: subagentID,
+            tabTitle: displayTitle,
+            agentKind: agentKind,
+            trigger: trigger,
+            isAppActive: isApplicationActive,
+            playSound: settings.values.notificationSoundEnabled,
+            bounceDock: bounceDock
+        )
+        presenter?.session(self, didEmitNotification: payload)
+    }
+
+    private func notifyForNewlyWaitingSubagents() {
+        let currentlyWaiting = subagentTracker.nodes.filter(\.isWaitingInput)
+        let activeWaitingIDs = Set(currentlyWaiting.map(\.id))
+        notifiedWaitingSubagentIDs.formIntersection(activeWaitingIDs)
+
+        let isUnfocused = !isTabSelected || !isApplicationActive
+        guard settings.values.notifyWhenWaitingInput, isUnfocused else { return }
+
+        for node in currentlyWaiting where notifiedWaitingSubagentIDs.insert(node.id).inserted {
+            let detail = node.displayDetail ?? "Waiting for input"
+            emitNotification(
+                trigger: .subagentWaitingInput(
+                    subagentID: node.id,
+                    subagentName: node.name,
+                    message: detail
+                ),
+                bounceDock: !isApplicationActive,
+                subagentID: node.id
+            )
         }
     }
 
@@ -1641,7 +1696,8 @@ extension TerminalSession: TerminalSurfaceProgressReportDelegate {
             state: state,
             isTabSelected: isTabSelected,
             isAppActive: isApplicationActive,
-            notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput
+            notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput,
+            notifyWhenCompleted: settings.values.notifyWhenCompleted
         )
         handleTransitionOutcome(outcome, notifyChange: true)
     }
@@ -1689,7 +1745,8 @@ extension TerminalSession: TerminalSurfaceTitleDelegate {
             hasTrackedAgent: trackedAgentPID != nil,
             isTabSelected: isTabSelected,
             isAppActive: isApplicationActive,
-            notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput
+            notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput,
+            notifyWhenCompleted: settings.values.notifyWhenCompleted
         )
         handleTransitionOutcome(outcome, notifyChange: true)
     }
@@ -1767,7 +1824,7 @@ extension TerminalSession: TerminalSurfaceBellDelegate {
         // Only alert/bounce Dock for background attention when notifications are enabled
         // (never bounce Dock on an already-focused terminal tab).
         if !requestedAttention, !isApplicationActive, settings.values.notifyWhenWaitingInput {
-            presenter?.sessionRequestsUserAttention(self, beep: true)
+            emitNotification(trigger: .bell, bounceDock: true)
         }
     }
 }
@@ -1792,7 +1849,8 @@ extension TerminalSession: TerminalSurfaceDesktopNotificationDelegate {
             hasTrackedAgent: trackedAgentPID != nil,
             isTabSelected: isTabSelected,
             isAppActive: isApplicationActive,
-            notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput
+            notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput,
+            notifyWhenCompleted: settings.values.notifyWhenCompleted
         )
         handleTransitionOutcome(outcome, notifyChange: true)
     }

@@ -15,6 +15,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     let settings: MewtySettings
     let completionDB: CompletionDatabase
     let recipeStore: RecipeStore
+    let notificationCenter: AgentNotificationCenter
     let actionCoordinator: SettingsActionCoordinator
     let formBuilder: SettingsFormBuilder
 
@@ -76,6 +77,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         themeManager: ThemeManager = .shared,
         recipeStore: RecipeStore = .shared,
         completionDB: CompletionDatabase = .shared,
+        notificationCenter: AgentNotificationCenter = .shared,
         currentTabSnapshotsProvider: @escaping () -> [TabSnapshot] = { [] },
         activeWorkingDirectoryProvider: @escaping () -> String = {
             FileManager.default.homeDirectoryForCurrentUser.path
@@ -90,6 +92,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         self.themeManager = themeManager
         self.recipeStore = recipeStore
         self.completionDB = completionDB
+        self.notificationCenter = notificationCenter
         self.currentTabSnapshotsProvider = currentTabSnapshotsProvider
         self.activeWorkingDirectoryProvider = activeWorkingDirectoryProvider
         self.activeProjectNameProvider = activeProjectNameProvider
@@ -198,7 +201,17 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             rebuildCurrentSectionPreservingScroll()
             needsRefreshOnPresent = false
         } else if wasHidden, selectedSection == .agents {
-            agentsSectionBinder?.refreshInPlace(settings: settings.values)
+            agentsSectionBinder?.refreshInPlace(
+                settings: settings.values,
+                notificationAuthState: notificationCenter.authorizationState
+            )
+        }
+        if selectedSection == .agents {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let state = await self.notificationCenter.refreshAuthorizationState()
+                self.agentsSectionBinder?.refreshNotificationPermissionInPlace(authState: state)
+            }
         }
 
         let currentTheme = themeManager.activeTheme
@@ -391,6 +404,24 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             name: .mewtyCompletionDatabaseDidUpdate,
             object: completionDB
         )
+        nc.addObserver(
+            self,
+            selector: #selector(handleNotificationAuthorizationChanged),
+            name: .mewtyNotificationAuthorizationDidChange,
+            object: notificationCenter
+        )
+    }
+
+    @objc private func handleNotificationAuthorizationChanged() {
+        guard window?.isVisible == true else {
+            needsRefreshOnPresent = true
+            return
+        }
+        if selectedSection == .agents {
+            agentsSectionBinder?.refreshNotificationPermissionInPlace(
+                authState: notificationCenter.authorizationState
+            )
+        }
     }
 
     @objc private func handleThemeChanged() {

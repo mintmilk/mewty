@@ -887,13 +887,21 @@ struct RefactoringRegressionTests {
             return res
         }
 
-        // Agents page: 3-tier functional hierarchy (Workflow, Session Tracking, Agent Integrations)
+        // Agents page: 4-tier functional hierarchy (Workflow, Notifications, Session Tracking, Agent Integrations)
         // with per-agent expandable accordion rows and no raw env-var titles or duplicate metric card.
         controller.selectSection(.agents)
         let agentsLabels = collectLabels(try #require(controller.window?.contentView))
         #expect(agentsLabels.contains("Workflow"))
         #expect(agentsLabels.contains("Launch"))
-        #expect(agentsLabels.contains("Background & Alerts"))
+        #expect(agentsLabels.contains("Power"))
+        #expect(agentsLabels.contains("Notifications"))
+        #expect(agentsLabels.contains("Triggers"))
+        #expect(agentsLabels.contains("Delivery"))
+        #expect(agentsLabels.contains("Notify When Intervention Needed"))
+        #expect(agentsLabels.contains("Notify When Task Completes"))
+        #expect(agentsLabels.contains("Play Sound"))
+        #expect(agentsLabels.contains("Show Dock Badge"))
+        #expect(agentsLabels.contains("macOS Banners"))
         #expect(agentsLabels.contains("Session Tracking"))
         #expect(agentsLabels.contains("Track Session Transcripts"))
         #expect(agentsLabels.contains("Agent Integrations"))
@@ -1045,7 +1053,7 @@ struct RefactoringRegressionTests {
 
         let inputs = findViews(of: TextInputView.self, in: contentView)
         let claudeInput = try #require(inputs.first { $0.textField.accessibilityLabel() == "Claude Config Directory" })
-        let hookButton = try #require(findViews(of: CapsuleButton.self, in: contentView).first)
+        let hookButton = try #require(firstBinder.agentRows[.claude]?.hookButton)
 
         // Focus Claude Config Directory and edit WITHOUT pressing Return.
         win.makeFirstResponder(claudeInput.textField)

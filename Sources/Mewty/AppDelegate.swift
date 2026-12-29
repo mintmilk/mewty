@@ -29,9 +29,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
 
         startHookServer()
+        configureNotifications()
 
         openPrimaryWindow()
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func configureNotifications() {
+        AgentNotificationCenter.shared.configure(
+            activeTabIDProvider: { [weak self] in
+                self?.mainWindowController?.tabStore.activeTabID
+            },
+            onSelectTarget: { [weak self] tabID, subagentID in
+                guard let self else { return }
+                let controller = self.ensurePrimaryWindowVisible()
+                NSApp.activate(ignoringOtherApps: true)
+                controller.navigateToNotificationTarget(tabID: tabID, subagentID: subagentID)
+            }
+        )
+        let values = settings.values
+        AgentNotificationCenter.shared.bootstrapIfNeeded(
+            notificationsEnabled: values.notifyWhenWaitingInput || values.notifyWhenCompleted
+        )
     }
 
     private func startHookServer() {
@@ -238,5 +257,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         fallbackSettingsWindowController = nil
         mainWindowController?.tabStore.terminateAll()
         mainWindowController = nil
+        AgentNotificationCenter.shared.clearDockBadge()
     }
 }

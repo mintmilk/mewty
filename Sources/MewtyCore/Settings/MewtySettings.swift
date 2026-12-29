@@ -66,7 +66,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .editor:
             ["editor", "preferred", "vscode", "cursor", "zed", "windsurf", "xcode", "click", "file", "finder", "highlight", "prompt", "jump", "info", "seconds"]
         case .agents:
-            ["agents", "workflow", "launch", "default", "claude", "codex", "pi", "agy", "hooks", "realtime", "integration", "integrations", "sleep", "awake", "background", "alerts", "notification", "notify", "intervention", "sound", "dock", "bell", "tracking", "session", "transcript", "transcripts", "subagent", "kqueue", "discover", "config", "home", "directory", "sessions", "claude_config_dir", "codex_home", "cli", "ready", "basic", "missing"]
+            ["agents", "workflow", "launch", "default", "claude", "codex", "pi", "agy", "hooks", "realtime", "integration", "integrations", "sleep", "awake", "background", "alerts", "notification", "notifications", "notify", "banner", "banners", "badge", "completed", "complete", "finished", "intervention", "sound", "dock", "bell", "tracking", "session", "transcript", "transcripts", "subagent", "kqueue", "discover", "config", "home", "directory", "sessions", "claude_config_dir", "codex_home", "cli", "ready", "basic", "missing"]
         case .view:
             ["view", "sidebar", "rail", "chrome", "details", "width", "tabs", "shortcut", "numbers", "title", "status", "indicator", "dot", "glow", "minimal", "accent", "bar", "launch"]
         case .appearance:
@@ -266,6 +266,9 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
     public var defaultAgent: String = AgentKind.claude.rawValue
     public var preventSleepWhileProcessing: Bool = true
     public var notifyWhenWaitingInput: Bool = true
+    public var notifyWhenCompleted: Bool = true
+    public var notificationSoundEnabled: Bool = true
+    public var showDockBadge: Bool = true
     public var autoDiscoverTranscriptPrompts: Bool = true
     public var claudeConfigDir: String = ""
     public var codexHomeDir: String = ""
@@ -428,6 +431,9 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
         case defaultAgent
         case preventSleepWhileProcessing
         case notifyWhenWaitingInput
+        case notifyWhenCompleted
+        case notificationSoundEnabled
+        case showDockBadge
         case autoDiscoverTranscriptPrompts
         case claudeConfigDir
         case codexHomeDir
@@ -504,6 +510,9 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
         defaultAgent = Self.decodeField(String.self, from: container, forKey: .defaultAgent, default: defaults.defaultAgent)
         preventSleepWhileProcessing = Self.decodeField(Bool.self, from: container, forKey: .preventSleepWhileProcessing, default: defaults.preventSleepWhileProcessing)
         notifyWhenWaitingInput = Self.decodeField(Bool.self, from: container, forKey: .notifyWhenWaitingInput, default: defaults.notifyWhenWaitingInput)
+        notifyWhenCompleted = Self.decodeField(Bool.self, from: container, forKey: .notifyWhenCompleted, default: defaults.notifyWhenCompleted)
+        notificationSoundEnabled = Self.decodeField(Bool.self, from: container, forKey: .notificationSoundEnabled, default: defaults.notificationSoundEnabled)
+        showDockBadge = Self.decodeField(Bool.self, from: container, forKey: .showDockBadge, default: defaults.showDockBadge)
         autoDiscoverTranscriptPrompts = Self.decodeField(Bool.self, from: container, forKey: .autoDiscoverTranscriptPrompts, default: defaults.autoDiscoverTranscriptPrompts)
         claudeConfigDir = Self.decodeField(String.self, from: container, forKey: .claudeConfigDir, default: defaults.claudeConfigDir)
         codexHomeDir = Self.decodeField(String.self, from: container, forKey: .codexHomeDir, default: defaults.codexHomeDir)
@@ -577,6 +586,9 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
         try container.encode(defaultAgent, forKey: .defaultAgent)
         try container.encode(preventSleepWhileProcessing, forKey: .preventSleepWhileProcessing)
         try container.encode(notifyWhenWaitingInput, forKey: .notifyWhenWaitingInput)
+        try container.encode(notifyWhenCompleted, forKey: .notifyWhenCompleted)
+        try container.encode(notificationSoundEnabled, forKey: .notificationSoundEnabled)
+        try container.encode(showDockBadge, forKey: .showDockBadge)
         try container.encode(autoDiscoverTranscriptPrompts, forKey: .autoDiscoverTranscriptPrompts)
         try container.encode(claudeConfigDir, forKey: .claudeConfigDir)
         try container.encode(codexHomeDir, forKey: .codexHomeDir)
