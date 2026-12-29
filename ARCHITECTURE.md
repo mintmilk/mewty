@@ -80,19 +80,21 @@ mewty/
 │       │                               # Adapters/{AgentLog,Claude,Pi,Agy}LogAdapter,
 │       │                               # Adapters/ClaudeProcessRecords
 │       ├── Support/                    # PathUtils, DateParsing, KeyCode, POSIXFileReader,
-│       │                               # SQLiteReadOnly, StringSanitizers
-│       ├── Tabs/                       # TabModels, TabStore, TerminalSession, TerminalSessionPresenter,
+│       │                               # RecentSet, SQLiteReadOnly, StringSanitizers
+│       ├── Tabs/                       # TabModels, TabStore, TerminalSession, TerminalSession+Surface,
+│       │                               # TerminalSessionPresenter, TabLocation, TabAlerts,
 │       │                               # AgentRun, AgentSessionStateMachine, InspectionPolicy, RetrySchedule,
 │       │                               # ScreenTurnMonitor, ScreenIdleConfirmation, PromptHistoryController,
 │       │                               # TerminalLaunchConfiguration, TerminalScreenTextHelper
 │       ├── Theme/                      # MewtyTheme, MewtyTheme+Platform, ThemeParser,
 │       │                               # ThemeManager, TOMLScanner
-│       └── UI/                         # MainWindowController, WindowColumnsView, TabRailView, TabRailContent,
+│       └── UI/                         # MainWindowController, WindowColumnsView, CloseConfirmation,
+│                                       # ClipboardConfirmation, LocalKeyMonitor, TabRailView, TabRailContent,
 │                                       # TabGroupHeaderView, TabGroupMenu, TabRowView,
 │                                       # SubagentRowView, TerminalStageView, DetailsPanelView, QuickSwitcherPanel,
 │                                       # ChromeDisplayPreferences, Details/, DesignSystem/, Settings/, Themes/
 └── Tests/
-    └── MewtyTests/                     # 24 个 Swift Testing 测试套件；共用替身在 TestSupport.swift
+    └── MewtyTests/                     # 35 个 Swift Testing 测试套件，按被测对象分文件；共用替身在 TestSupport.swift
 ```
 
 ---
@@ -170,7 +172,7 @@ flowchart LR
   - 桌面通知（OSC 9 / 777）是 Agent 的明确表态，不参与上述排序，始终生效。
   - Agent 进程退出由 `kqueue NOTE_EXIT` 触发归位。
 - **Subagent 状态 (`SubagentState`)**：运行中、等待输入、完成、失败（未读 / 已读）是同一个枚举的取值；日志记录用 `SubagentChange` 描述发生了什么，只有“开始”和“等待输入”能重开已结束的节点，迟到的进度记录不能。
-- **一次 Agent 运行 (`AgentRun`)**：`TerminalSession` 把 PID、启动时间、会话 ID、日志路径、日志查找节奏与已发通知集中放在一个值里；Agent 退出或被另一个进程替换时整体换新，上一个 Agent 的状态不会带到下一个。跨运行的状态（如已停用的日志路径、终端标题）仍由 `TerminalSession` 与状态机持有。
+- **一次 Agent 运行 (`AgentRun`)**：`TerminalSession` 把 PID、启动时间、会话 ID、日志路径与日志查找节奏集中放在一个值里；Agent 退出或被另一个进程替换时整体换新，上一个 Agent 的状态不会带到下一个。跨运行的状态（如已停用的日志路径、终端标题）仍由 `TerminalSession` 与状态机持有。
 - **Agent 之间的差异**：名称、安装路径、配置目录、环境变量与标题前缀集中在 `AgentDescriptor`；日志格式、日志存放方式与提示词提取由各自的 `LogAdapter` 负责，共用的查找与文本处理在 `TranscriptFileSearch` 和 `PromptRecord`。
 - **配置目录**：找日志时以正在运行的 Agent 进程自己的环境变量（`CLAUDE_CONFIG_DIR` / `HOME`，经 `KERN_PROCARGS2` 只读获取）为准，因此只写在 `.zshrc` 里的设置也有效；读不到时才依次使用 Mewty 设置、Mewty 自己的环境变量和默认目录。
 - **前台探测 (`ForegroundProbe`)**：一次后台只读检查，得到前台进程、工作目录、项目信息与日志路径；`InspectionPolicy` 列出各种事件之后何时去看，`RetrySchedule` 负责重试，`TerminalSession` 只负责应用结果。回合开始时若还没找到日志，30 秒内再找几次，因为命令行自带提示词的 Agent（如 `agy -i`）开工后才创建日志。
