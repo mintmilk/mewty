@@ -109,6 +109,22 @@ struct AgentStatusSimulationTests {
         """
         #expect(AgentStatusTelemetry.classifyScreenTail(idleScreen, agentKind: .claude) == .idle)
 
+        // The symbol of Claude's effort hint is also a spinner frame.
+        func claudeScreen(_ lineAbovePrompt: String) -> String {
+            """
+            Claude Code v2.1.358
+            \(lineAbovePrompt)
+            ─────────────────────────────────────────────
+            ❯ Try "refactor <filepath>"
+            ─────────────────────────────────────────────
+              ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents
+            """
+        }
+        let effortHint = "                    ◐ medium · /effort"
+        #expect(AgentStatusTelemetry.classifyScreenTail(claudeScreen(effortHint), agentKind: .claude) == .idle)
+        #expect(AgentStatusTelemetry.classifyScreenTail(claudeScreen("◐ Reading files"), agentKind: .claude) == .running)
+        #expect(AgentStatusTelemetry.classifyScreenTail(claudeScreen("✻ Crafting…\n" + effortHint), agentKind: .claude) == .running)
+
         let agyIdleScreen = """
         Updated TabRowView.swift and TerminalSession.swift.
         › 

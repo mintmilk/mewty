@@ -38,6 +38,10 @@ public enum AgentStatusTelemetry {
         Set("✢✶✻✽✳".unicodeScalars)
     }()
 
+    /// Claude Code's effort hint (`◐ medium · /effort`), shown while it waits for the first prompt.
+    /// The other levels have symbols of their own, but this one is also a spinner frame.
+    private static let effortHintLead = "◐ medium"
+
     /// Box-drawing vertical bars and spaces trimmed when inspecting leading spinner glyphs.
     private static let boxBorderTrimSet = CharacterSet(charactersIn: "│┃ \t")
 
@@ -400,6 +404,9 @@ public enum AgentStatusTelemetry {
 
         for line in bottomZone {
             let trimmed = line.trimmingCharacters(in: boxBorderTrimSet)
+            if trimmed.hasPrefix(effortHintLead) {
+                continue
+            }
             if let first = trimmed.unicodeScalars.first, spinnerScalars.contains(first) {
                 return true
             }
