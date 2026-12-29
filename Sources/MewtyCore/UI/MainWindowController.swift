@@ -30,12 +30,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     public var onWindowDidClose: (() -> Void)?
 
     private let runtime: GhosttyRuntime
-    private let rootView = NSView()
     public let railView: TabRailView
-    private let leftDividerView = NSView()
     public let stageView: TerminalStageView
-    private let rightDividerView = NSView()
     public let detailsPanelView: DetailsPanelView
+    private let columnsView: WindowColumnsView
     private var settingsWindowController: SettingsWindowController?
     private var quickSwitcherPanel: QuickSwitcherPanel?
 
@@ -48,16 +46,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
 
     private var lastAppliedTheme: MewtyTheme
     private var lastAppliedSettings: MewtySettingsValues
-    private var lastAppliedDisplayPreferences: ChromeDisplayPreferences
     private var detailsNeedsThemeSync = false
     private var isReloadingConfiguration = false
 
-    private var railWidthConstraint: NSLayoutConstraint?
-    private var leftDividerWidthConstraint: NSLayoutConstraint?
-    private var rightDividerWidthConstraint: NSLayoutConstraint?
-    private var detailsWidthConstraint: NSLayoutConstraint?
-    private var isSidebarCollapsed = false
-    private var isDetailsPanelVisible = false
+    private var isSidebarCollapsed: Bool
+    private var isDetailsPanelVisible: Bool
 
     public init(
         tabStore: TabStore = TabStore(),
@@ -77,7 +70,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         let initialDisplayPrefs = ChromeDisplayPreferences(from: initialSettings)
         self.lastAppliedTheme = initialTheme
         self.lastAppliedSettings = initialSettings
-        self.lastAppliedDisplayPreferences = initialDisplayPrefs
 
         self.railView = TabRailView(theme: initialTheme, displayPreferences: initialDisplayPrefs)
         self.stageView = TerminalStageView(theme: initialTheme, displayPreferences: initialDisplayPrefs)
@@ -86,6 +78,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             settings: settings,
             displayPreferences: initialDisplayPrefs
         )
+        self.columnsView = WindowColumnsView(sidebar: railView, stage: stageView, details: detailsPanelView)
+        self.isSidebarCollapsed = !initialSettings.showSidebarOnLaunch
+        self.isDetailsPanelVisible = initialSettings.showDetailsPanelOnLaunch
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1120, height: 720),
@@ -103,11 +98,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         window.delegate = self
         tabStore.sessionPresenter = self
 
-        setupContentHierarchy(in: window)
+        window.contentView = columnsView
         syncWindowChromeMetrics()
         bindStore()
-        applyInitialPanelVisibility()
-        applyTheme(initialTheme, syncGhostty: false, performLayout: true)
+        updatePanels()
+        applyTheme(initialTheme, syncGhostty: false)
 
         NotificationCenter.default.addObserver(
             self,
@@ -225,136 +220,40 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         guard notification.mewtyActiveThemeDidChange || nextTheme != lastAppliedTheme else {
             return
         }
-        applyTheme(nextTheme, syncGhostty: true, performLayout: true)
+        applyTheme(nextTheme, syncGhostty: true)
     }
 
     @objc private func handleSettingsDidChange(_: Notification) {
-        guard !isReloadingConfiguration else { return }
-        let values = settings.values
-        let previous = lastAppliedSettings
-        guard values != previous else { return }
-        lastAppliedSettings = values
-
-        if values.matchesExcludingThemePreferences(previous) {
+        guard !isReloadingConfiguration, settings.values != lastAppliedSettings else { return }
+        if settings.values.matchesExcludingThemePreferences(lastAppliedSettings) {
+            lastAppliedSettings = settings.values
             return
         }
+        runtime.applySettings(settings.values)
+        applySettings()
+    }
 
-        runtime.applySettings(values)
+    /// Brings the window in line with the settings, apart from the theme and the terminals themselves.
+    private func applySettings() {
+        let values = settings.values
+        let previous = lastAppliedSettings
+        lastAppliedSettings = values
+
         syncDockBadge()
-
-        var needsLayout = false
-
-        if !isSidebarCollapsed, values.sidebarWidth != previous.sidebarWidth {
-            railWidthConstraint?.constant = CGFloat(values.sidebarWidth)
-            needsLayout = true
-        }
-        if isDetailsPanelVisible, values.detailsPanelWidth != previous.detailsPanelWidth {
-            detailsWidthConstraint?.constant = CGFloat(values.detailsPanelWidth)
-            needsLayout = true
-        }
-
-        let nextDisplayPrefs = ChromeDisplayPreferences(from: values)
-        let displayPrefsChanged = nextDisplayPrefs != lastAppliedDisplayPreferences
-        lastAppliedDisplayPreferences = nextDisplayPrefs
-
-        if displayPrefsChanged {
-            railView.applyDisplayPreferences(nextDisplayPrefs)
-            stageView.applyDisplayPreferences(nextDisplayPrefs)
-            detailsPanelView.applyDisplayPreferences(nextDisplayPrefs)
-            quickSwitcherPanel?.applyDisplayPreferences(nextDisplayPrefs)
-        }
+        let displayPreferences = ChromeDisplayPreferences(from: values)
+        railView.applyDisplayPreferences(displayPreferences)
+        stageView.applyDisplayPreferences(displayPreferences)
+        detailsPanelView.applyDisplayPreferences(displayPreferences)
+        quickSwitcherPanel?.applyDisplayPreferences(displayPreferences)
 
         if values.allowProgramsToSetTitle != previous.allowProgramsToSetTitle {
             renderState(scope: .tabMetadata)
-        } else if isDetailsPanelVisible && displayPrefsChanged {
-            refreshDetailsPanel(
-                activeSnapshot: tabStore.activeSnapshot,
-                forceProcessRefresh: false
-            )
+        } else if displayPreferences != ChromeDisplayPreferences(from: previous) {
+            refreshDetailsPanel(activeSnapshot: tabStore.activeSnapshot, forceProcessRefresh: false)
         }
-
-        if needsLayout {
-            window?.contentView?.layoutSubtreeIfNeeded()
-            tabStore.activeTerminalSession?.terminalView.fitToSize()
+        if updateColumns() {
+            layOutTerminal()
         }
-    }
-
-    private func setupContentHierarchy(in window: NSWindow) {
-        rootView.wantsLayer = true
-
-        railView.translatesAutoresizingMaskIntoConstraints = false
-
-        leftDividerView.wantsLayer = true
-        leftDividerView.translatesAutoresizingMaskIntoConstraints = false
-
-        stageView.translatesAutoresizingMaskIntoConstraints = false
-
-        rightDividerView.wantsLayer = true
-        rightDividerView.isHidden = true
-        rightDividerView.translatesAutoresizingMaskIntoConstraints = false
-
-        detailsPanelView.isHidden = true
-        detailsPanelView.translatesAutoresizingMaskIntoConstraints = false
-
-        rootView.addSubview(railView)
-        rootView.addSubview(leftDividerView)
-        rootView.addSubview(stageView)
-        rootView.addSubview(rightDividerView)
-        rootView.addSubview(detailsPanelView)
-
-        let railWidth = railView.widthAnchor.constraint(equalToConstant: CGFloat(settings.values.sidebarWidth))
-        let leftDivWidth = leftDividerView.widthAnchor.constraint(equalToConstant: 1)
-        let rightDivWidth = rightDividerView.widthAnchor.constraint(equalToConstant: 0)
-        let detailsWidth = detailsPanelView.widthAnchor.constraint(equalToConstant: 0)
-
-        railWidthConstraint = railWidth
-        leftDividerWidthConstraint = leftDivWidth
-        rightDividerWidthConstraint = rightDivWidth
-        detailsWidthConstraint = detailsWidth
-
-        NSLayoutConstraint.activate([
-            railView.topAnchor.constraint(equalTo: rootView.topAnchor),
-            railView.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
-            railView.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
-            railWidth,
-
-            leftDividerView.topAnchor.constraint(equalTo: rootView.topAnchor),
-            leftDividerView.leadingAnchor.constraint(equalTo: railView.trailingAnchor),
-            leftDividerView.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
-            leftDivWidth,
-
-            stageView.topAnchor.constraint(equalTo: rootView.topAnchor),
-            stageView.leadingAnchor.constraint(equalTo: leftDividerView.trailingAnchor),
-            stageView.trailingAnchor.constraint(equalTo: rightDividerView.leadingAnchor),
-            stageView.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
-
-            rightDividerView.topAnchor.constraint(equalTo: rootView.topAnchor),
-            rightDividerView.trailingAnchor.constraint(equalTo: detailsPanelView.leadingAnchor),
-            rightDividerView.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
-            rightDivWidth,
-
-            detailsPanelView.topAnchor.constraint(equalTo: rootView.topAnchor),
-            detailsPanelView.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
-            detailsPanelView.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
-            detailsWidth,
-        ])
-
-        window.contentView = rootView
-    }
-
-    private func applyInitialPanelVisibility() {
-        let v = settings.values
-        if !v.showSidebarOnLaunch {
-            isSidebarCollapsed = true
-            railView.isHidden = true
-            railWidthConstraint?.constant = 0
-        }
-        if v.showDetailsPanelOnLaunch {
-            isDetailsPanelVisible = true
-            detailsWidthConstraint?.constant = CGFloat(v.detailsPanelWidth)
-        }
-        detailsPanelView.setPanelVisible(isDetailsPanelVisible)
-        stageView.setSidebarStates(leftCollapsed: isSidebarCollapsed, detailsVisible: isDetailsPanelVisible)
     }
 
     private func bindStore() {
@@ -445,13 +344,34 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         }
     }
 
+    // MARK: - Side Panels
+
+    /// Shows or hides the side panels as `isSidebarCollapsed` and `isDetailsPanelVisible` say.
+    private func updatePanels() {
+        railView.isHidden = isSidebarCollapsed
+        detailsPanelView.setPanelVisible(isDetailsPanelVisible)
+        stageView.setSidebarStates(leftCollapsed: isSidebarCollapsed, detailsVisible: isDetailsPanelVisible)
+        updateColumns()
+    }
+
+    /// Returns whether a panel became wider or narrower.
+    @discardableResult
+    private func updateColumns() -> Bool {
+        columnsView.show(
+            sidebar: isSidebarCollapsed ? nil : CGFloat(settings.values.sidebarWidth),
+            details: isDetailsPanelVisible ? CGFloat(settings.values.detailsPanelWidth) : nil,
+            theme: lastAppliedTheme
+        )
+    }
+
+    private func layOutTerminal() {
+        window?.contentView?.layoutSubtreeIfNeeded()
+        tabStore.activeTerminalSession?.terminalView.fitToSize()
+    }
+
     // MARK: - Live Theme Application
 
     public func applyTheme(_ theme: MewtyTheme, syncGhostty: Bool = true) {
-        applyTheme(theme, syncGhostty: syncGhostty, performLayout: true)
-    }
-
-    private func applyTheme(_ theme: MewtyTheme, syncGhostty: Bool, performLayout: Bool) {
         lastAppliedTheme = theme
         if syncGhostty {
             runtime.applyTheme(theme)
@@ -463,10 +383,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
                 window.isOpaque = true
                 window.backgroundColor = theme.windowBackground.nsColor
             }
-            rootView.layer?.backgroundColor = theme.windowBackground.cgColor
         }
-
-        updateDividerVisibility(for: theme)
+        updateColumns()
 
         railView.applyTheme(theme)
         stageView.applyTheme(theme)
@@ -478,28 +396,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         }
         quickSwitcherPanel?.applyTheme(theme)
 
-        if performLayout {
-            window?.contentView?.layoutSubtreeIfNeeded()
-            tabStore.activeTerminalSession?.terminalView.fitToSize()
-        }
-    }
-
-    private func updateDividerVisibility(for theme: MewtyTheme) {
-        CATransaction.withoutActions {
-            let showLeftDivider = !isSidebarCollapsed && theme.sidebarDividerColor != nil
-            leftDividerView.isHidden = !showLeftDivider
-            leftDividerWidthConstraint?.constant = showLeftDivider ? 1 : 0
-            if let color = theme.sidebarDividerColor {
-                leftDividerView.layer?.backgroundColor = color.cgColor
-            }
-
-            let showRightDivider = isDetailsPanelVisible && theme.detailsDividerColor != nil
-            rightDividerView.isHidden = !showRightDivider
-            rightDividerWidthConstraint?.constant = showRightDivider ? 1 : 0
-            if let color = theme.detailsDividerColor {
-                rightDividerView.layer?.backgroundColor = color.cgColor
-            }
-        }
+        layOutTerminal()
     }
 
     // MARK: - Scoped State Rendering & Async Process Tree Refresh
@@ -798,7 +695,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     private func makeQuickSwitcherPanel() -> QuickSwitcherPanel {
         let palette = QuickSwitcherPanel(
             theme: themeManager.activeTheme,
-            displayPreferences: lastAppliedDisplayPreferences
+            displayPreferences: ChromeDisplayPreferences(from: lastAppliedSettings)
         )
         palette.onSelectAction = { [weak self] action in
             self?.executeQuickSwitcherAction(action)
@@ -920,26 +817,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         settings.reloadFromDisk()
         themeManager.reloadThemes()
 
-        let values = settings.values
-        let activeTheme = themeManager.activeTheme
-        let nextDisplayPrefs = ChromeDisplayPreferences(from: values)
-        lastAppliedSettings = values
-        lastAppliedDisplayPreferences = nextDisplayPrefs
-
-        _ = runtime.reloadUserConfiguration(settings: values, theme: activeTheme)
+        _ = runtime.reloadUserConfiguration(settings: settings.values, theme: themeManager.activeTheme)
         tabStore.syncSleepPrevention()
-        syncDockBadge()
-        if !isSidebarCollapsed {
-            railWidthConstraint?.constant = CGFloat(values.sidebarWidth)
-        }
-        if isDetailsPanelVisible {
-            detailsWidthConstraint?.constant = CGFloat(values.detailsPanelWidth)
-        }
-        railView.applyDisplayPreferences(nextDisplayPrefs)
-        stageView.applyDisplayPreferences(nextDisplayPrefs)
-        detailsPanelView.applyDisplayPreferences(nextDisplayPrefs)
-        quickSwitcherPanel?.applyDisplayPreferences(nextDisplayPrefs)
-        applyTheme(activeTheme, syncGhostty: false, performLayout: true)
+        applySettings()
+        applyTheme(themeManager.activeTheme, syncGhostty: false)
         renderState(scope: .tabMetadata)
     }
 
@@ -1136,10 +1017,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         if isSidebarCollapsed {
             window?.commitActiveTextEditor()
         }
-        railView.isHidden = isSidebarCollapsed
-        railWidthConstraint?.constant = isSidebarCollapsed ? 0 : CGFloat(settings.values.sidebarWidth)
-        stageView.setSidebarStates(leftCollapsed: isSidebarCollapsed, detailsVisible: isDetailsPanelVisible)
-        updateDividerVisibility(for: themeManager.activeTheme)
+        updatePanels()
         window?.contentView?.layoutSubtreeIfNeeded()
         if !isSidebarCollapsed {
             railView.syncHoverStateFromCursor()
@@ -1177,10 +1055,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             detailsNeedsThemeSync = false
         }
 
-        detailsPanelView.setPanelVisible(visible)
-        detailsWidthConstraint?.constant = visible ? CGFloat(settings.values.detailsPanelWidth) : 0
-        stageView.setSidebarStates(leftCollapsed: isSidebarCollapsed, detailsVisible: visible)
-        updateDividerVisibility(for: themeManager.activeTheme)
+        updatePanels()
 
         if visible {
             refreshDetailsPanel(
