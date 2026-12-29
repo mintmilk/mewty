@@ -186,4 +186,23 @@ struct ThemeTests {
         #expect(restored.followSystemAppearance == false)
         #expect(restored.activeTheme.name == "Studio Dark")
     }
+
+    @Test("A palette color that cannot be read falls back on its own without moving the others")
+    func unreadablePaletteColor() throws {
+        func palette(_ second: String) throws -> [String] {
+            let theme = try #require(ThemeParser.parse("""
+            [terminal]
+            background = "#101010"
+            palette = ["#000001", "\(second)", "#000003"]
+            """))
+            return theme.terminal.palette.map(\.hexRGB)
+        }
+        let valid = try palette("#000002")
+        let invalid = try palette("#zz0000")
+        #expect(valid.count == 16)
+        #expect(valid.prefix(3) == ["#000001", "#000002", "#000003"])
+        #expect(invalid[1] == ThemeDefaults.darkANSIPalette[1].hexRGB)
+        #expect(invalid.enumerated().filter { $0.offset != 1 }.map(\.element)
+            == valid.enumerated().filter { $0.offset != 1 }.map(\.element))
+    }
 }

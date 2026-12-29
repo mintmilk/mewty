@@ -212,7 +212,7 @@ public enum ThemeParser {
         meta: [String: TOMLValue]
     ) -> TerminalResolution {
         let rawPalette = (terminal["palette"]?.stringArrayValue ?? [])
-            .compactMap { MewtyColor(parsing: $0) }
+            .map { MewtyColor(parsing: $0) }
 
         let explicitTermBg = terminal["background"]?.stringValue
             .flatMap { MewtyColor(parsing: $0) }
@@ -535,16 +535,15 @@ public enum ThemeParser {
         return CGFloat(parsed)
     }
 
+    /// Fills in colors that are missing or cannot be read, keeping the others in their places.
     private static func normalizedPalette(
-        _ parsed: [MewtyColor],
+        _ parsed: [MewtyColor?],
         isDark: Bool
     ) -> [MewtyColor] {
         let defaults = isDark ? ThemeDefaults.darkANSIPalette : ThemeDefaults.lightANSIPalette
-        var result = Array(parsed.prefix(16))
-        while result.count < 16 {
-            result.append(defaults[result.count])
+        return defaults.enumerated().map { index, fallback in
+            (index < parsed.count ? parsed[index] : nil) ?? fallback
         }
-        return result
     }
 
     static func slugify(_ text: String) -> String {
