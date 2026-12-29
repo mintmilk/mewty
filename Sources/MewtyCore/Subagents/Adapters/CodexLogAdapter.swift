@@ -63,37 +63,67 @@ public struct CodexLogAdapter: AgentLogAdapter {
     }
 
     public func discoverLatestTranscript(context: TranscriptDiscoveryContext) -> URL? {
-        let baseDir: URL
-        let trimmed = context.codexHomeDir?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !trimmed.isEmpty {
-            let expanded = PathUtils.expandTilde(trimmed, homeDirectory: context.homeDirectory)
-            baseDir = URL(fileURLWithPath: expanded, isDirectory: true)
-        } else {
-            baseDir = context.homeDirectory.appendingPathComponent(".codex", isDirectory: true)
-        }
-
+        let baseDir = Self.resolveCodexHome(context: context)
         let sessionsRoot = baseDir.appendingPathComponent("sessions", isDirectory: true)
         let canonicalTarget = AdapterJSON.canonicalPath(context.workingDirectory)
         let normalizedTarget = AdapterJSON.normalizePath(context.workingDirectory)
         let excludedCanonical = Set(
             context.excludedTranscriptPaths.map { PathUtils.canonicalPath($0) }.filter { !$0.isEmpty }
         )
+        let targetSessionID = context.sessionID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasSessionID = (targetSessionID?.isEmpty == false)
+
+        // Tier 0: Exact resumed session ID lookup across all YYYY/MM/DD date folders (descending).
+        if hasSessionID, let sid = targetSessionID {
+            let allDayDirs = Self.recentSessionDayDirectories(under: sessionsRoot, maxDirectories: 90)
+            for dayDir in allDayDirs {
+                guard let files = try? FileManager.default.contentsOfDirectory(
+                    at: dayDir,
+                    includingPropertiesForKeys: [.isRegularFileKey],
+                    options: [.skipsHiddenFiles]
+                ) else { continue }
+
+                for file in files where file.pathExtension == "jsonl" {
+                    let stem = file.deletingPathExtension().lastPathComponent
+                    guard stem.hasSuffix(sid) || stem.contains(sid) else { continue }
+                    if !excludedCanonical.isEmpty,
+                       excludedCanonical.contains(PathUtils.canonicalPath(file.path))
+                    {
+                        continue
+                    }
+                    if Self.sessionMetaMatches(
+                        url: file,
+                        canonicalCwd: canonicalTarget,
+                        normalizedCwd: normalizedTarget,
+                        requiredSessionID: sid
+                    ) {
+                        return file
+                    }
+                }
+            }
+        }
+
         let minModDate = context.minimumModificationDate
         let minCreationDate = context.minimumCreationDate
+        let dayDirs: [URL]
+        if context.isResuming || (minModDate == nil && minCreationDate == nil) {
+            dayDirs = Self.recentSessionDayDirectories(under: sessionsRoot, maxDirectories: 14)
+        } else {
+            let calendar = Calendar(identifier: .gregorian)
+            let now = Date()
+            dayDirs = (0 ... 2).compactMap { dayOffset -> URL? in
+                guard let day = calendar.date(byAdding: .day, value: -dayOffset, to: now) else { return nil }
+                let comps = calendar.dateComponents([.year, .month, .day], from: day)
+                guard let y = comps.year, let m = comps.month, let d = comps.day else { return nil }
+                return sessionsRoot.appendingPathComponent(
+                    String(format: "%04d/%02d/%02d", y, m, d),
+                    isDirectory: true
+                )
+            }
+        }
 
-        let calendar = Calendar(identifier: .gregorian)
-        let now = Date()
         var candidates: [(url: URL, date: Date)] = []
-
-        // Inspect today and the previous 2 days of `YYYY/MM/DD` directories (fast, bounded).
-        for dayOffset in 0 ... 2 {
-            guard let day = calendar.date(byAdding: .day, value: -dayOffset, to: now) else { continue }
-            let comps = calendar.dateComponents([.year, .month, .day], from: day)
-            guard let y = comps.year, let m = comps.month, let d = comps.day else { continue }
-            let dayDir = sessionsRoot.appendingPathComponent(
-                String(format: "%04d/%02d/%02d", y, m, d),
-                isDirectory: true
-            )
+        for dayDir in dayDirs {
             guard let files = try? FileManager.default.contentsOfDirectory(
                 at: dayDir,
                 includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey, .isRegularFileKey],
@@ -121,11 +151,14 @@ public struct CodexLogAdapter: AgentLogAdapter {
             }
         }
 
-        for candidate in candidates.sorted(by: { $0.date > $1.date }).prefix(30) {
+        // Inspect enough candidates so bursts of child subagent/guardian rollouts never crowd out
+        // the main CLI rollout before `sessionMetaMatches` filters subagents.
+        for candidate in candidates.sorted(by: { $0.date > $1.date }).prefix(120) {
             if Self.sessionMetaMatches(
                 url: candidate.url,
                 canonicalCwd: canonicalTarget,
-                normalizedCwd: normalizedTarget
+                normalizedCwd: normalizedTarget,
+                requiredSessionID: nil
             ) {
                 return candidate.url
             }
@@ -133,7 +166,55 @@ public struct CodexLogAdapter: AgentLogAdapter {
         return nil
     }
 
+    private static func resolveCodexHome(context: TranscriptDiscoveryContext) -> URL {
+        let trimmed = context.codexHomeDir?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmed.isEmpty {
+            let expanded = PathUtils.expandTilde(trimmed, homeDirectory: context.homeDirectory)
+            return URL(fileURLWithPath: expanded, isDirectory: true)
+        }
+        let defaultHome = FileManager.default.homeDirectoryForCurrentUser
+        if PathUtils.canonicalPath(context.homeDirectory.path) == PathUtils.canonicalPath(defaultHome.path),
+           let envCodexHome = ProcessInfo.processInfo.environment["CODEX_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envCodexHome.isEmpty
+        {
+            let expanded = PathUtils.expandTilde(envCodexHome, homeDirectory: context.homeDirectory)
+            return URL(fileURLWithPath: expanded, isDirectory: true)
+        }
+        return context.homeDirectory.appendingPathComponent(".codex", isDirectory: true)
+    }
+
+    /// Walks `sessions/YYYY/MM/DD` directories newest-first up to `maxDirectories` without touching file contents.
+    private static func recentSessionDayDirectories(under sessionsRoot: URL, maxDirectories: Int) -> [URL] {
+        let fm = FileManager.default
+        guard let years = try? fm.contentsOfDirectory(at: sessionsRoot, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+            return []
+        }
+        var result: [URL] = []
+        for yearDir in years.sorted(by: { $0.lastPathComponent > $1.lastPathComponent }) {
+            guard yearDir.lastPathComponent.count == 4, Int(yearDir.lastPathComponent) != nil else { continue }
+            guard let months = try? fm.contentsOfDirectory(at: yearDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+                continue
+            }
+            for monthDir in months.sorted(by: { $0.lastPathComponent > $1.lastPathComponent }) {
+                guard monthDir.lastPathComponent.count == 2, Int(monthDir.lastPathComponent) != nil else { continue }
+                guard let days = try? fm.contentsOfDirectory(at: monthDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+                    continue
+                }
+                for dayDir in days.sorted(by: { $0.lastPathComponent > $1.lastPathComponent }) {
+                    guard dayDir.lastPathComponent.count == 2, Int(dayDir.lastPathComponent) != nil else { continue }
+                    result.append(dayDir)
+                    if result.count >= maxDirectories {
+                        return result
+                    }
+                }
+            }
+        }
+        return result
+    }
+
     /// Resolves `<codexHome>` and the Codex thread/session ID for a rollout transcript path.
+    /// Extracts the UUID directly from the rollout filename first (zero disk I/O), falling back
+    /// to parsing the first line of `session_meta` only for non-standard filenames.
     public static func threadContext(
         fromMainTranscriptPath mainPath: String
     ) -> (codexHome: URL, threadID: String)? {
@@ -144,7 +225,7 @@ public struct CodexLogAdapter: AgentLogAdapter {
         guard !codexHomePath.isEmpty else { return nil }
         let codexHome = URL(fileURLWithPath: codexHomePath, isDirectory: true)
 
-        if let id = extractThreadIDFromSessionMeta(atPath: mainPath) ?? extractThreadIDFromFilename(mainPath) {
+        if let id = extractThreadIDFromFilename(mainPath) ?? extractThreadIDFromSessionMeta(atPath: mainPath) {
             return (codexHome, id)
         }
         return nil
@@ -277,11 +358,14 @@ public struct CodexLogAdapter: AgentLogAdapter {
     }
 
     /// Streams the first JSONL line up to `0x0A` (capped at 256KB) before UTF-8 decoding so
-    /// large `session_meta` headers (> 8KB) are never truncated mid-JSON, and matches canonical CWD.
+    /// large `session_meta` headers (> 8KB) are never truncated mid-JSON, rejects subagent
+    /// rollouts (both legacy string `"subagent"` and nested `{"subagent": ...}` objects),
+    /// and matches canonical CWD (plus optional exact `requiredSessionID`).
     private static func sessionMetaMatches(
         url: URL,
         canonicalCwd: String,
-        normalizedCwd: String
+        normalizedCwd: String,
+        requiredSessionID: String?
     ) -> Bool {
         guard let firstLineData = POSIXFileReader.readFirstLine(
             atPath: url.path,
@@ -293,22 +377,45 @@ public struct CodexLogAdapter: AgentLogAdapter {
         let firstLine = String(decoding: firstLineData, as: UTF8.self)
         guard let obj = AdapterJSON.parseObject(firstLine),
               AdapterJSON.string(obj["type"]) == "session_meta",
-              let payload = obj["payload"] as? [String: Any],
-              let metaCwd = AdapterJSON.string(payload["cwd"])
+              let payload = obj["payload"] as? [String: Any]
         else { return false }
 
         // Never bind a child subagent rollout as a main tab session transcript.
-        if AdapterJSON.firstString(in: payload, keys: ["parent_thread_id", "parentThreadId"]) != nil
-            || AdapterJSON.bool(payload["is_subagent"]) == true
-            || AdapterJSON.string(payload["source"])?.lowercased() == "subagent"
-        {
+        if isSubagentSessionMeta(payload) {
             return false
         }
 
+        if let requiredSessionID, !requiredSessionID.isEmpty {
+            if let metaID = AdapterJSON.string(payload["id"]), metaID == requiredSessionID {
+                return true
+            }
+            return false
+        }
+
+        guard let metaCwd = AdapterJSON.string(payload["cwd"]) else { return false }
         let metaCanonical = AdapterJSON.canonicalPath(metaCwd)
         let metaNormalized = AdapterJSON.normalizePath(metaCwd)
         return (!canonicalCwd.isEmpty && metaCanonical == canonicalCwd)
             || (!normalizedCwd.isEmpty && metaNormalized == normalizedCwd)
+    }
+
+    private static func isSubagentSessionMeta(_ payload: [String: Any]) -> Bool {
+        if AdapterJSON.firstString(in: payload, keys: ["parent_thread_id", "parentThreadId"]) != nil
+            || AdapterJSON.bool(payload["is_subagent"]) == true
+        {
+            return true
+        }
+        if let sourceStr = AdapterJSON.string(payload["source"])?.lowercased(),
+           sourceStr == "subagent"
+        {
+            return true
+        }
+        if let sourceDict = payload["source"] as? [String: Any],
+           sourceDict["subagent"] != nil
+        {
+            return true
+        }
+        return false
     }
 }
 

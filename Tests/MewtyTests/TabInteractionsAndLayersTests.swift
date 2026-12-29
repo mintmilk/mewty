@@ -60,7 +60,6 @@ private final class LayerTestSession: TabSessionProviding {
         onChange?(self)
     }
 
-    func applyHookEvent(_: HookEvent) {}
     func markNotificationsRead() { hasUnreadNotification = false }
     func jumpToPrompt(id _: String) -> Bool { false }
     func currentProcessTree() -> [ProcessDescriptor] { [] }

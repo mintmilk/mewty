@@ -55,6 +55,15 @@ public final class HelpBadgeButton: HoverTrackingView, NSPopoverDelegate, Palett
         }
     }
 
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            popover?.close()
+            popover = nil
+            popoverTextLabel = nil
+        }
+    }
+
     public override func performAction() {
         togglePopover()
     }

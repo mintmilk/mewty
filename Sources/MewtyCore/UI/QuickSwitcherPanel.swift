@@ -561,9 +561,12 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
 
     public func control(
         _: NSControl,
-        textView _: NSTextView,
+        textView: NSTextView,
         doCommandBy commandSelector: Selector
     ) -> Bool {
+        if textView.hasMarkedText() {
+            return false
+        }
         switch commandSelector {
         case #selector(NSResponder.moveDown(_:)), #selector(NSResponder.insertTab(_:)):
             moveSelection(by: 1)
@@ -640,6 +643,15 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
         }
 
         if filteredItems.count < rowPool.count {
+            let maxRetained = max(filteredItems.count, 24)
+            if rowPool.count > maxRetained {
+                let excess = rowPool[maxRetained...]
+                for row in excess {
+                    resultsStack.removeArrangedSubview(row)
+                    row.removeFromSuperview()
+                }
+                rowPool.removeSubrange(maxRetained...)
+            }
             for idx in filteredItems.count ..< rowPool.count {
                 if !rowPool[idx].isHidden {
                     rowPool[idx].isHidden = true

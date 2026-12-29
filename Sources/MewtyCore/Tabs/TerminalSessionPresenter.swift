@@ -8,17 +8,13 @@ import GhosttyTerminal
 public protocol TerminalSessionPresenter: AnyObject {
     func session(_ session: TerminalSession, requestClipboardConfirmation request: TerminalClipboardConfirmationRequest)
     func session(_ session: TerminalSession, openExternalURL url: URL)
-    func sessionRequestsUserAttention(_ session: TerminalSession, beep: Bool)
     func session(_ session: TerminalSession, didEmitNotification payload: AgentNotificationPayload)
     func sessionDidClearNotifications(_ session: TerminalSession)
+    func session(_ session: TerminalSession, didClearSubagentNotification subagentID: String)
 }
 
 public extension TerminalSessionPresenter {
-    func session(_ session: TerminalSession, didEmitNotification payload: AgentNotificationPayload) {
-        if payload.bounceDock {
-            sessionRequestsUserAttention(session, beep: payload.playSound)
-        }
-    }
-
+    func session(_: TerminalSession, didEmitNotification _: AgentNotificationPayload) {}
     func sessionDidClearNotifications(_: TerminalSession) {}
+    func session(_: TerminalSession, didClearSubagentNotification _: String) {}
 }

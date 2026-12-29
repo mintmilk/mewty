@@ -536,9 +536,12 @@ public final class DetailsInfoTabView: NSView {
 
     private var currentSnapshot: TabSnapshot?
     private var lastDirectoryResult: DirectoryListingResult?
+    private var lastDirectoryListedAt: Date?
     private var inFlightDirectoryPath: String?
     private var directoryLoadGeneration: UInt64 = 0
     private nonisolated(unsafe) var directoryLoadTask: Task<Void, Never>?
+    private static let directoryRefreshThrottleSeconds: TimeInterval = 5.0
+    private static let maxRetainedPooledRows = 24
 
     public init(
         theme: MewtyTheme = ThemeManager.shared.activeTheme,
@@ -736,12 +739,14 @@ public final class DetailsInfoTabView: NSView {
     public func cancelPendingWork() {
         directoryLoadGeneration &+= 1
         inFlightDirectoryPath = nil
+        lastDirectoryListedAt = nil
         directoryLoadTask?.cancel()
         directoryLoadTask = nil
     }
 
     public func invalidateDirectoryCache(for directory: String? = nil) {
         lastDirectoryResult = nil
+        lastDirectoryListedAt = nil
         let service = directoryService
         Task {
             if let directory {
@@ -925,6 +930,14 @@ public final class DetailsInfoTabView: NSView {
         }
 
         if items.count < subagentRowPool.count {
+            let maxRetained = max(items.count, Self.maxRetainedPooledRows)
+            if subagentRowPool.count > maxRetained {
+                for row in subagentRowPool[maxRetained...] {
+                    subagentsStack.removeArrangedSubview(row)
+                    row.removeFromSuperview()
+                }
+                subagentRowPool.removeSubrange(maxRetained...)
+            }
             for idx in items.count ..< subagentRowPool.count {
                 if !subagentRowPool[idx].isHidden {
                     subagentRowPool[idx].isHidden = true
@@ -983,8 +996,19 @@ public final class DetailsInfoTabView: NSView {
         let normalizedTarget = PathUtils.normalize(PathUtils.expandTilde(directory))
         if let last = lastDirectoryResult, last.directoryPath != normalizedTarget {
             lastDirectoryResult = nil
+            lastDirectoryListedAt = nil
             filesSection.isHidden = true
             visibleFileCount = 0
+        }
+
+        // Skip redundant `fstatat` directory listings on rapid metadata ticks when the same
+        // directory was already listed recently; re-opening the panel or switching CWD resets this.
+        if let last = lastDirectoryResult,
+           last.directoryPath == normalizedTarget,
+           let listedAt = lastDirectoryListedAt,
+           Date().timeIntervalSince(listedAt) < Self.directoryRefreshThrottleSeconds
+        {
+            return
         }
 
         // Coalesce rapid updates for the exact same directory while a listing is already in flight.
@@ -1009,6 +1033,7 @@ public final class DetailsInfoTabView: NSView {
             else { return }
             self.inFlightDirectoryPath = nil
             self.directoryLoadTask = nil
+            self.lastDirectoryListedAt = Date()
             self.applyDirectoryListing(result)
         }
     }
@@ -1048,6 +1073,14 @@ public final class DetailsInfoTabView: NSView {
         }
 
         if result.entries.count < fileRowPool.count {
+            let maxRetained = max(result.entries.count, Self.maxRetainedPooledRows)
+            if fileRowPool.count > maxRetained {
+                for row in fileRowPool[maxRetained...] {
+                    filesStack.removeArrangedSubview(row)
+                    row.removeFromSuperview()
+                }
+                fileRowPool.removeSubrange(maxRetained...)
+            }
             for idx in result.entries.count ..< fileRowPool.count {
                 if !fileRowPool[idx].isHidden {
                     fileRowPool[idx].isHidden = true

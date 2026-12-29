@@ -85,7 +85,6 @@ struct Phase4CommandPaletteAndShortcutsTests {
                 self.displayTitle = "tab-\(index)"
             }
 
-            func applyHookEvent(_: HookEvent) {}
             func markNotificationsRead() { hasUnreadNotification = false }
             func jumpToPrompt(id _: String) -> Bool { false }
             func currentProcessTree() -> [ProcessDescriptor] { [] }
@@ -226,7 +225,6 @@ struct Phase4CommandPaletteAndShortcutsTests {
                 self.displayTitle = profile.agentKind == .shell ? "Mewty" : "Mewty · \(profile.agentKind.displayName)"
             }
 
-            func applyHookEvent(_: HookEvent) {}
             func markNotificationsRead() { hasUnreadNotification = false }
             func jumpToPrompt(id _: String) -> Bool { false }
             func currentProcessTree() -> [ProcessDescriptor] { [] }

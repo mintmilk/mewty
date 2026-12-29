@@ -2,12 +2,6 @@ import AppKit
 import Foundation
 import QuartzCore
 
-@MainActor
-private final class ClickThroughOverlayHostView: NSView {
-    override var isOpaque: Bool { false }
-    override func hitTest(_: NSPoint) -> NSView? { nil }
-}
-
 /// Slim invisible click-through hover sensor along the right edge of the terminal viewport
 /// so moving the cursor to the right edge also reveals the aligned right-sidebar toggle button.
 @MainActor
@@ -357,41 +351,24 @@ public final class StageHeaderView: WindowDragHeaderView {
         }
     }
 
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            removeHoverTrackingArea(&trackingArea)
+            if isHeaderHovered {
+                isHeaderHovered = false
+                updateButtonVisibility(animated: false)
+            }
+        }
+    }
+
     public override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let trackingArea { removeTrackingArea(trackingArea) }
-
-        let inside = isCursorCurrentlyInside()
+        let inside = reinstallHoverTrackingArea(existing: &trackingArea)
         if isHeaderHovered != inside {
             isHeaderHovered = inside
             updateButtonVisibility(animated: false)
         }
-
-        var options: NSTrackingArea.Options = [
-            .mouseEnteredAndExited,
-            .activeAlways,
-            .inVisibleRect,
-        ]
-        if inside {
-            options.insert(.assumeInside)
-        }
-
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: options,
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingArea = area
-    }
-
-    private func isCursorCurrentlyInside() -> Bool {
-        guard let window, !isHiddenOrHasHiddenAncestor, bounds.width > 0, bounds.height > 0 else {
-            return false
-        }
-        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
-        return bounds.contains(point)
     }
 
     public override func mouseEntered(with _: NSEvent) {
@@ -414,8 +391,6 @@ public final class StageHeaderView: WindowDragHeaderView {
 /// Hosts:
 /// - Top `StageHeaderView` (aligned to Apple's traffic lights, displaying the active
 ///   tab/agent title and left/right sidebar toggle buttons)
-/// - Dedicated non-Metal `overlayHostView` strictly above `terminalHostView` so grey inline
-///   autocomplete ghost text composites cleanly on top of Ghostty's `CAMetalLayer`.
 /// - Theme `[container]` card styling (e.g. `Floating Card` rounded shadowed viewport) and
 ///   transparent glass / background-opacity terminal surfaces.
 @MainActor
@@ -429,7 +404,6 @@ public final class TerminalStageView: NSView {
     private let cardShadowHost = NSView()
     private let cardClipHost = NSView()
     private let terminalHostView = NSView()
-    private let overlayHostView = ClickThroughOverlayHostView()
     private let rightEdgeHoverSensor = RightEdgeHoverSensorView()
 
     private var cardTopConstraint: NSLayoutConstraint?
@@ -491,12 +465,6 @@ public final class TerminalStageView: NSView {
         terminalHostView.setAccessibilityIdentifier("terminalStage.terminalHostView")
         cardClipHost.addSubview(terminalHostView)
 
-        overlayHostView.wantsLayer = true
-        overlayHostView.layer?.backgroundColor = NSColor.clear.cgColor
-        overlayHostView.translatesAutoresizingMaskIntoConstraints = false
-        overlayHostView.setAccessibilityIdentifier("terminalStage.overlayHostView")
-        cardClipHost.addSubview(overlayHostView)
-
         rightEdgeHoverSensor.translatesAutoresizingMaskIntoConstraints = false
         rightEdgeHoverSensor.onHoverChanged = { [weak self] hovered in
             self?.headerView.setRightEdgeHovered(hovered)
@@ -531,11 +499,6 @@ public final class TerminalStageView: NSView {
             terminalHostView.leadingAnchor.constraint(equalTo: cardClipHost.leadingAnchor),
             terminalHostView.trailingAnchor.constraint(equalTo: cardClipHost.trailingAnchor),
             terminalHostView.bottomAnchor.constraint(equalTo: cardClipHost.bottomAnchor),
-
-            overlayHostView.topAnchor.constraint(equalTo: cardClipHost.topAnchor),
-            overlayHostView.leadingAnchor.constraint(equalTo: cardClipHost.leadingAnchor),
-            overlayHostView.trailingAnchor.constraint(equalTo: cardClipHost.trailingAnchor),
-            overlayHostView.bottomAnchor.constraint(equalTo: cardClipHost.bottomAnchor),
 
             rightEdgeHoverSensor.topAnchor.constraint(equalTo: headerView.bottomAnchor),
             rightEdgeHoverSensor.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -650,7 +613,7 @@ public final class TerminalStageView: NSView {
             && validIDs.allSatisfy { mountedViews[$0] != nil }
 
         // Fast path: when mounted session set and active tab are unchanged, skip all
-        // layout, autocomplete clearing, surface resize, and focus stealing.
+        // layout, surface resize, and focus stealing.
         if activeTabID == activeID && mountedSetMatches {
             return
         }
@@ -660,8 +623,6 @@ public final class TerminalStageView: NSView {
         let activeSelectionChanged = (previousActiveID != activeID) || (activeID != nil && !activeWasAlreadyMounted)
 
         for (id, view) in mountedViews where !validIDs.contains(id) {
-            view.inlineSuggestionOverlay.hide()
-            view.inlineSuggestionOverlay.removeFromSuperview()
             view.setSurfaceVisible(false)
             view.removeFromSuperview()
             mountedViews.removeValue(forKey: id)
@@ -680,13 +641,6 @@ public final class TerminalStageView: NSView {
                 terminalView.bottomAnchor.constraint(equalTo: terminalHostView.bottomAnchor),
             ])
 
-            // Mount inline ghost suggestion overlay strictly above Metal in the sibling host.
-            let overlay = terminalView.inlineSuggestionOverlay
-            if overlay.superview !== overlayHostView {
-                overlay.removeFromSuperview()
-                overlayHostView.addSubview(overlay)
-            }
-
             mountedViews[session.id] = terminalView
         }
 
@@ -700,12 +654,8 @@ public final class TerminalStageView: NSView {
             if window?.firstResponder === view {
                 window?.makeFirstResponder(nil)
             }
-            view.inlineSuggestionOverlay.hide()
             view.setSurfaceVisible(false)
             view.isHidden = true
-        }
-        for session in sessions where session.id != activeID {
-            session.clearAutocompleteUI()
         }
 
         if let activeID, let activeView = mountedViews[activeID] {
@@ -728,7 +678,6 @@ public final class TerminalStageView: NSView {
         isWindowOccluded = occluded
         guard let activeTabID, let activeView = mountedViews[activeTabID] else { return }
         if occluded {
-            activeView.inlineSuggestionOverlay.hide()
             activeView.setSurfaceVisible(false)
         } else {
             activeView.setSurfaceVisible(true)

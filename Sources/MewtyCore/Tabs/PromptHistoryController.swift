@@ -1,9 +1,9 @@
 import Foundation
 import GhosttyTerminal
 
-/// Owns per-tab prompt history, authoritative Hook/Transcript deduplication,
-/// live screen submission hints, prompt scrollback quick-jump with Ghostty search highlight,
-/// and L1 subagent scrollback jump + highlight auto-dismissal.
+/// Owns per-tab prompt history, transcript deduplication, live screen submission hints,
+/// prompt scrollback quick-jump with Ghostty search highlight, and L1 subagent scrollback
+/// jump + highlight auto-dismissal.
 @MainActor
 public final class PromptHistoryController {
     private struct LiveSubmissionHint {
@@ -46,9 +46,9 @@ public final class PromptHistoryController {
     // MARK: - Live Screen Submission Hints (Internal Only — Never Pollutes `entries`)
 
     /// Extracts the active user input line from the tail of the visible screen immediately
-    /// before Enter is dispatched, delegating to `ShellScreenLineExtractor`.
+    /// before Enter is dispatched, delegating to `TerminalScreenTextHelper`.
     public static func extractInputPrompt(fromScreenTail screenTail: String, agentKind: AgentKind) -> String? {
-        ShellScreenLineExtractor.extractSubmittedPromptLine(
+        TerminalScreenTextHelper.extractSubmittedPromptLine(
             fromScreenTail: screenTail,
             isShellPrompt: agentKind == .shell
         )
@@ -56,7 +56,7 @@ public final class PromptHistoryController {
 
     /// Records the visible agent input line right before Return solely as an internal
     /// `pendingSubmittedPromptText` (for exit-command & zero-hook turn detection) plus an
-    /// optional row anchor hint that attaches once the authoritative Hook/Transcript prompt arrives.
+    /// optional row anchor hint that attaches once the authoritative transcript prompt arrives.
     /// Does NOT insert unconfirmed `.terminalInput` text into `entries`.
     @discardableResult
     public func recordPendingSubmission(
@@ -113,8 +113,7 @@ public final class PromptHistoryController {
     /// Merges incoming prompt entries while:
     /// 1. Deduplicating against FULL history by exact `id` (safe for bulk transcript backfills).
     /// 2. Allowing cross-source upgrades within 20s across recent entries:
-    ///    - `.terminalInput` -> `.hook` or `.transcript` (exact or truncated-prefix match)
-    ///    - `.hook` <-> `.transcript` (bidirectional exact preview match so Hook/kqueue races never duplicate)
+    ///    - `.terminalInput` -> `.transcript` (exact or truncated-prefix match)
     /// 3. Attaching any matching live submission `anchorRow` hint onto authoritative entries.
     @discardableResult
     public func merge(_ incoming: [PromptHistoryEntry]) -> Bool {
@@ -154,44 +153,29 @@ public final class PromptHistoryController {
             }
 
             // 2. Cross-source deduplication (recent tail window):
-            //    - `.terminalInput` -> `.hook` or `.transcript` (exact or truncated-prefix match within 20s)
-            //    - `.hook` <-> `.transcript` (exact preview match within 20s; `.transcript` stays canonical)
-            //    Never merges two `.terminalInput`, two `.hook`, or two `.transcript` entries.
+            //    - `.terminalInput` -> `.transcript` (exact or truncated-prefix match within 20s)
+            //    Never merges two `.terminalInput` or two `.transcript` entries.
             let recentRangeStart = max(0, entries.count - 6)
-            if entry.source != .terminalInput,
+            if entry.source == .transcript,
                let matchIdx = entries[recentRangeStart...].firstIndex(where: { existing in
-                   guard existing.source != entry.source else { return false }
+                   guard existing.source == .terminalInput else { return false }
                    let delta = abs(existing.timestamp.timeIntervalSince(entry.timestamp))
                    guard delta < Self.crossSourceMergeWindowSeconds else { return false }
-
-                   if existing.source == .terminalInput {
-                       return existing.preview == entry.preview
-                           || entry.preview.hasPrefix(existing.preview)
-                           || entry.text.hasPrefix(existing.text)
-                   }
-                   if (existing.source == .hook && entry.source == .transcript)
-                       || (existing.source == .transcript && entry.source == .hook)
-                   {
-                       return existing.preview == entry.preview
-                   }
-                   return false
+                   return existing.preview == entry.preview
+                       || entry.preview.hasPrefix(existing.preview)
+                       || entry.text.hasPrefix(existing.text)
                })
             {
                 let existing = entries[matchIdx]
                 let mergedAnchor = existing.anchorRow ?? entry.anchorRow
-                // Keep `.transcript` as canonical when Hook arrives after Transcript.
-                let preferIncoming = (entry.source == .transcript) || (existing.source == .terminalInput)
-                let preferredID = preferIncoming ? entry.id : existing.id
-                let preferredSource = preferIncoming ? entry.source : existing.source
-                let preferredTimestamp = preferIncoming ? entry.timestamp : existing.timestamp
                 let useIncomingText = entry.text.count >= existing.text.count
 
                 let upgraded = PromptHistoryEntry(
-                    id: preferredID,
+                    id: entry.id,
                     text: useIncomingText ? entry.text : existing.text,
                     preview: useIncomingText ? entry.preview : existing.preview,
-                    timestamp: preferredTimestamp,
-                    source: preferredSource,
+                    timestamp: entry.timestamp,
+                    source: .transcript,
                     anchorRow: mergedAnchor,
                     agentKind: entry.agentKind != .shell ? entry.agentKind : existing.agentKind
                 )

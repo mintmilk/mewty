@@ -9,99 +9,6 @@ import Testing
 struct RefactoringRegressionTests {
     // MARK: - 1. Cross-Session Subagent Isolation
 
-    @Test("TabStore rejects external non-Mewty process Hooks from CWD fallback and prevents cross-session bleed")
-    @MainActor
-    func hookRoutingRejectsExternalPIDAndCrossSessionConflict() {
-        final class RoutingStubSession: TabSessionProviding {
-            let id = UUID()
-            var workingDirectory: String
-            var resolvedWorkingDirectory: String
-            var projectName = "Mewty"
-            var gitBranch: String?
-            var agentKind: AgentKind = .claude
-            var status: AgentStatus = .idle
-            var displayTitle = "Mewty · claude"
-            var ttyName: String?
-            var foregroundPID: pid_t?
-            var trackedAgentPID: pid_t?
-            var sessionID: String?
-            var transcriptPath: String?
-            var promptHistory: [PromptHistoryEntry] = []
-            var latestNotification: String?
-            var hasUnreadNotification = false
-            var isTabSelected = false
-            var subagents: [SubagentNode] = []
-            var isSubagentTreeExpanded = true
-            var hasExited = false
-            var onChange: ((any TabSessionProviding) -> Void)?
-            var onExited: ((any TabSessionProviding) -> Void)?
-            var receivedEvents: [HookEvent] = []
-
-            init(cwd: String, sessionID: String? = nil) {
-                self.workingDirectory = cwd
-                self.resolvedWorkingDirectory = cwd
-                self.sessionID = sessionID
-            }
-
-            func applyHookEvent(_ event: HookEvent) {
-                receivedEvents.append(event)
-                if let sid = event.sessionID { sessionID = sid }
-                if let path = event.transcriptPath { transcriptPath = path }
-            }
-
-            func markNotificationsRead() { hasUnreadNotification = false }
-            func jumpToPrompt(id _: String) -> Bool { false }
-            func currentProcessTree() -> [ProcessDescriptor] { [] }
-            func terminate() { hasExited = true }
-        }
-
-        let repoPath = "/tmp/mewty-isolation-repo"
-        let tabA = RoutingStubSession(cwd: repoPath, sessionID: "sess-A")
-        let tabB = RoutingStubSession(cwd: repoPath, sessionID: "sess-B")
-        var created = [tabA, tabB]
-        let store = TabStore(hostProcessID: 999_999) { _ in
-            created.removeFirst()
-        }
-        _ = store.createTab(profile: .agent(.claude, workingDirectory: repoPath))
-        _ = store.createTab(profile: .agent(.claude, workingDirectory: repoPath))
-
-        // 1. External terminal process (PID 1 / unrelated PID not descended from hostProcessID 999_999)
-        //    with matching CWD MUST be dropped and NOT leak into either tab!
-        store.handleHookEvent(HookEvent(
-            agent: .claude,
-            event: .subagentStart,
-            sessionID: "external-sess",
-            cwd: repoPath,
-            pid: getpid(), // real live process, NOT a descendant of fake hostProcessID 999_999
-            subagent: HookSubagentPayload(id: "ext-sub", name: "External", state: .running)
-        ))
-        #expect(tabA.receivedEvents.isEmpty)
-        #expect(tabB.receivedEvents.isEmpty)
-
-        // 2. Hook carrying sessionID "sess-A" (without tabID) routes specifically to tabA, never tabB.
-        store.handleHookEvent(HookEvent(
-            agent: .claude,
-            event: .subagentStart,
-            sessionID: "sess-A",
-            cwd: repoPath,
-            subagent: HookSubagentPayload(id: "sub-a1", name: "Explore", state: .running)
-        ))
-        #expect(tabA.receivedEvents.count == 1)
-        #expect(tabB.receivedEvents.isEmpty)
-
-        // 3. Hook carrying unknown sessionID "sess-C" (without tabID/pid) must NOT hijack tabA or tabB
-        //    because both tabs are already bound to different sessionIDs!
-        store.handleHookEvent(HookEvent(
-            agent: .claude,
-            event: .subagentStart,
-            sessionID: "sess-C",
-            cwd: repoPath,
-            subagent: HookSubagentPayload(id: "sub-c1", name: "Other", state: .running)
-        ))
-        #expect(tabA.receivedEvents.count == 1)
-        #expect(tabB.receivedEvents.isEmpty)
-    }
-
     @Test("SubagentTracker clears previous session subagents when switching to a different transcript")
     @MainActor
     func subagentTrackerClearsNodesOnTranscriptSwitch() async throws {
@@ -220,7 +127,6 @@ struct RefactoringRegressionTests {
             var onExited: ((any TabSessionProviding) -> Void)?
             var jumpedSubagentIDs: [String] = []
 
-            func applyHookEvent(_: HookEvent) {}
             func markNotificationsRead() { hasUnreadNotification = false }
             func jumpToPrompt(id _: String) -> Bool { false }
             func jumpToSubagent(id: String) -> Bool {
@@ -258,115 +164,21 @@ struct RefactoringRegressionTests {
         #expect(store.selectedSubagentID == nil)
     }
 
-    // MARK: - 3. Autocomplete, PathResolver & SecretFilter Hardening
+    // MARK: - 3. TerminalScreenTextHelper Hardening
 
-    @Test("CompletionDatabase.scanShellAliases preserves aliases containing 'g' or '-'")
-    func aliasScannerPreservesGAndHyphens() throws {
-        let tempHome = FileManager.default.temporaryDirectory
-            .appendingPathComponent("mewty-alias-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tempHome, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tempHome) }
-
-        let zshrc = """
-        alias g='git'
-        alias gs='git status'
-        alias grep='grep --color=auto'
-        alias rg='rg --smart-case'
-        alias -g L='| less'
-        alias my-tool='echo hi'
-        """
-        try zshrc.write(to: tempHome.appendingPathComponent(".zshrc"), atomically: true, encoding: .utf8)
-
-        let aliases = Set(CompletionDatabase.scanShellAliases(homeDirectory: tempHome))
-        #expect(aliases.contains("g"))
-        #expect(aliases.contains("gs"))
-        #expect(aliases.contains("grep"))
-        #expect(aliases.contains("rg"))
-        #expect(aliases.contains("L"))
-        #expect(aliases.contains("my-tool"))
-        #expect(!aliases.contains("s"))
-        #expect(!aliases.contains("rep"))
-    }
-
-    @Test("PathResolver escapes shell metacharacters, classifies symlink directories, and matches prefix typos")
-    func pathResolverHardening() throws {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("mewty-path-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        let targetDir = tempDir.appendingPathComponent("DocumentsFolder", isDirectory: true)
-        try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
-        let symlinkDir = tempDir.appendingPathComponent("current-link")
-        try FileManager.default.createSymbolicLink(at: symlinkDir, withDestinationURL: targetDir)
-        let trickyFile = tempDir.appendingPathComponent("report (1);$(id).txt")
-        try "x".write(to: trickyFile, atomically: true, encoding: .utf8)
-
-        PathResolver.invalidateCaches()
-
-        // 1. Prefix typo on longer directory name: "dcouments" matches "DocumentsFolder/"
-        let typoMatches = PathResolver.resolve(
-            token: "dcouments",
-            workingDirectory: tempDir.path,
-            allowFuzzyAndPhonetic: true
+    @Test("TerminalScreenTextHelper handles emoji display width and multi-symbol prompts accurately")
+    func terminalScreenTextHelperEmojiAndPromptMarker() {
+        #expect(TerminalScreenTextHelper.displayColumnWidth(of: "🚀 ~/mewty ❯ git") == 16)
+        #expect(TerminalScreenTextHelper.displayColumnWidth(of: "中文🚀") == 6)
+        #expect(
+            TerminalScreenTextHelper.extractSubmittedPromptLine(
+                fromScreenTail: "~/proj → main ❯ git status",
+                isShellPrompt: true
+            ) == "git status"
         )
-        #expect(typoMatches.contains { $0.displayName == "DocumentsFolder/" && $0.isDirectory })
-
-        // 2. Symlink pointing to a directory is classified as directory with trailing `/`
-        let linkMatches = PathResolver.resolve(
-            token: "current",
-            workingDirectory: tempDir.path,
-            allowFuzzyAndPhonetic: false
-        )
-        let linkMatch = try #require(linkMatches.first { $0.displayName == "current-link/" })
-        #expect(linkMatch.isDirectory == true)
-        #expect(linkMatch.insertText == "current-link/")
-
-        // 3. Shell metacharacters are properly escaped
-        let escaped = PathResolver.escapeForShell("report (1);$(id).txt")
-        #expect(escaped.contains("\\("))
-        #expect(escaped.contains("\\;"))
-        #expect(escaped.contains("\\$"))
     }
 
-    @Test("SecretFilter blocks multi-URL/RHS/auth-flag secrets without false positives on benign commands")
-    func secretFilterPrecisionAndRecall() {
-        // Must block (previously missed)
-        #expect(SecretFilter.containsSecret("curl https://example.com && git clone https://alice:s3cr3t@github.com/org/repo.git"))
-        #expect(SecretFilter.containsSecret("curl -u admin:supersecret https://api.example.com"))
-        #expect(SecretFilter.containsSecret("mysql -u root -pmypassword123"))
-        #expect(SecretFilter.containsSecret("curl -H 'X-API-Key: abcdef1234567890' https://api.example.com"))
-        #expect(SecretFilter.containsSecret("export MY_CUSTOM=sk-proj-1234567890abcdef1234"))
-        #expect(SecretFilter.containsSecret("curl -d '{\"key\":\"sk-proj-1234567890abcdef\"}' https://api.example.com"))
-        #expect(SecretFilter.containsSecret("echo '-----BEGIN EC PRIVATE KEY-----'"))
-
-        // Must allow (previously false-positive)
-        #expect(!SecretFilter.containsSecret("PWD=/tmp ls"))
-        #expect(!SecretFilter.containsSecret("OLDPWD=/Users/dev echo ok"))
-        #expect(!SecretFilter.containsSecret("MAX_TOKENS=4096 claude -p hi"))
-        #expect(!SecretFilter.containsSecret("kubectl get pods --region asia-pacific-region"))
-        #expect(!SecretFilter.containsSecret("npm_config_registry=https://registry.npmjs.org npm install"))
-        #expect(!SecretFilter.containsSecret("git commit -m \"add bearer support\""))
-    }
-
-    @Test("ShellScreenLineExtractor handles emoji display width and multi-symbol prompts accurately")
-    func shellScreenLineExtractorFixesEmojiAndPromptMarker() {
-        // Emoji prompt should NOT cause phantom trailing space injection when cursor sits right after `git`
-        let emojiScreen = "🚀 ~/mewty ❯ git"
-        let exactCols = ShellScreenLineExtractor.displayColumnWidth(of: emojiScreen)
-        let extracted = ShellScreenLineExtractor.extractShellInputLine(
-            fromScreenText: emojiScreen,
-            cursorColumn: exactCols
-        )
-        #expect(extracted == "git")
-
-        // Prompt with decorative arrow before `❯` must split at `❯`, NOT `→`
-        let arrowScreen = "~/proj → main ❯ git status"
-        let extractedArrow = ShellScreenLineExtractor.extractShellInputLine(fromScreenText: arrowScreen)
-        #expect(extractedArrow == "git status")
-    }
-
-    // MARK: - 4. Theme, Settings & ClaudeHookInstaller Hardening
+    // MARK: - 4. Theme & Settings Hardening
 
     @Test("MewtyColor uses true WCAG sRGB luminance and rejects invalid hex/rgba strings")
     func themeColorAndTOMLHardening() throws {
@@ -439,52 +251,7 @@ struct RefactoringRegressionTests {
         #expect(customized.contains("window-padding-x = 14"))
     }
 
-    @Test("ClaudeHookInstaller refuses to overwrite malformed settings.json and preserves sibling hooks")
-    func claudeHookInstallerProtectsCorruptJSONAndSiblingHooks() throws {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("mewty-corrupt-claude-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        let corruptURL = tempDir.appendingPathComponent("corrupt.json")
-        let brokenText = "{ \"hooks\": [ broken json "
-        try brokenText.write(to: corruptURL, atomically: true, encoding: .utf8)
-
-        let result = ClaudeHookInstaller.installDetailed(hookBinaryPath: "/usr/local/bin/mewty-hook", settingsURL: corruptURL)
-        if case .success = result {
-            Issue.record("Expected installDetailed to fail on malformed JSON")
-        }
-        // Original file must remain 100% intact!
-        #expect(try String(contentsOf: corruptURL, encoding: .utf8) == brokenText)
-
-        // Preserves sibling user hook inside the same group on uninstall
-        let sharedURL = tempDir.appendingPathComponent("shared.json")
-        let sharedJSON = """
-        {
-          "hooks": {
-            "Stop": [
-              {
-                "hooks": [
-                  { "type": "command", "command": "/usr/local/bin/user-custom-hook" },
-                  { "type": "command", "command": "/Applications/Mewty.app/Contents/Helpers/mewty-hook --agent claude" }
-                ]
-              }
-            ]
-          }
-        }
-        """
-        try sharedJSON.write(to: sharedURL, atomically: true, encoding: .utf8)
-        #expect(ClaudeHookInstaller.uninstall(settingsURL: sharedURL) == true)
-        let afterData = try Data(contentsOf: sharedURL)
-        let afterRoot = try #require(try JSONSerialization.jsonObject(with: afterData) as? [String: Any])
-        let afterHooks = try #require(afterRoot["hooks"] as? [String: Any])
-        let stopGroups = try #require(afterHooks["Stop"] as? [[String: Any]])
-        let remainingEntries = try #require(stopGroups.first?["hooks"] as? [[String: Any]])
-        #expect(remainingEntries.count == 1)
-        #expect(remainingEntries.first?["command"] as? String == "/usr/local/bin/user-custom-hook")
-    }
-
-    // MARK: - 5. Subagent Tree, Telemetry, Classifier, HookEvent & Focus Hygiene
+    // MARK: - 5. Subagent Tree, Telemetry, Classifier & Focus Hygiene
 
     @Test("SubagentNode.flattenedTreeItems survives duplicate IDs and recovers 2-node parent cycles")
     func flattenedTreeItemsDuplicateAndCycleSafety() {
@@ -524,9 +291,12 @@ struct RefactoringRegressionTests {
         let envInShell = ProcessDescriptor(pid: 11, ppid: 1, executablePath: "/bin/sh", processName: "sh", arguments: ["sh", "-c", "env -u FOO claude"])
         #expect(AgentClassifier.classify(process: envInShell) == .claude)
 
-        // JSON Bool in `pid` field must NOT decode as pid 1
-        let boolPIDEvent = HookEvent.decode(from: #"{"event":"running","pid":true}"#)
-        #expect(boolPIDEvent?.pid == nil)
+        // Chained shell wrapper `sh -c "cd /repo && claude --resume abc"` classifies accurately.
+        let chainedShell = ProcessDescriptor(pid: 12, ppid: 1, executablePath: "/bin/sh", processName: "sh", arguments: ["sh", "-c", "cd /repo && claude --resume abc"])
+        #expect(AgentClassifier.classify(process: chainedShell) == .claude)
+        #expect(AgentClassifier.resumedSessionID(arguments: chainedShell.arguments, agentKind: .claude) == "abc")
+        // Whitespace in resume query is rejected as a session ID.
+        #expect(AgentClassifier.resumedSessionID(arguments: ["claude", "--resume", "fix login bug"], agentKind: .claude) == nil)
     }
 
     @Test("LogTailWatcher detects delayed file creation without polling timers")
@@ -796,20 +566,25 @@ struct RefactoringRegressionTests {
         try "#!/bin/sh\nexit 0\n".write(to: fakeCodex, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCodex.path)
 
-        let located = HookBinaryLocator.locateCLI(
+        let located = CLIBinaryLocator.locateCLI(
             named: "codex",
             environment: ["PATH": fakeBin.path],
             homeDirectory: tempDir
         )
         #expect(located == fakeCodex.path)
 
+        // Directory named `pi` on PATH must NOT be mistaken for an executable binary.
+        let fakePiDir = fakeBin.appendingPathComponent("pi", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakePiDir, withIntermediateDirectories: true)
+        #expect(CLIBinaryLocator.locateCLI(named: "pi", environment: ["PATH": fakeBin.path], homeDirectory: tempDir) == nil)
+
         var vals = MewtySettingsValues()
         vals.claudeConfigDir = tempDir.appendingPathComponent("custom-claude").path
         vals.codexHomeDir = tempDir.appendingPathComponent("custom-codex").path
         let snapshots = AgentIntegrationDescriptor.inspectAll(
             settings: vals,
+            environment: [:],
             homeDirectory: tempDir,
-            hookBinaryPath: "/usr/local/bin/mewty-hook",
             cliLocator: { $0 == "codex" ? fakeCodex.path : nil }
         )
         #expect(snapshots.map(\.agentKind) == [.claude, .codex, .pi, .agy])
@@ -825,60 +600,27 @@ struct RefactoringRegressionTests {
         #expect(piSnap.statusBadgeText == "CLI Missing")
         #expect(claudeSnap.configDirectoryPath == PathUtils.normalize(vals.claudeConfigDir))
 
-        // Verify clean semantic statuses across transcript toggle, helper presence, and Claude hooks.
+        // Verify clean read-only semantic statuses across transcript toggle (never mutates external agents).
         var pausedVals = vals
         pausedVals.autoDiscoverTranscriptPrompts = false
         let pausedSnapshots = AgentIntegrationDescriptor.inspectAll(
             settings: pausedVals,
+            environment: [:],
             homeDirectory: tempDir,
-            hookBinaryPath: "/usr/local/bin/mewty-hook",
             cliLocator: { $0 == "codex" ? fakeCodex.path : nil }
         )
         #expect(pausedSnapshots.first(where: { $0.agentKind == .codex })?.integrationStatus == .basic)
         #expect(pausedSnapshots.first(where: { $0.agentKind == .codex })?.statusBadgeText == "Basic")
-        // Missing CLI must still report CLI Missing even when transcripts are paused.
         #expect(pausedSnapshots.first(where: { $0.agentKind == .pi })?.integrationStatus == .cliMissing)
 
-        let fakeClaude = fakeBin.appendingPathComponent("claude")
-        try "#!/bin/sh\nexit 0\n".write(to: fakeClaude, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeClaude.path)
-
-        let missingHelperSnapshots = AgentIntegrationDescriptor.inspectAll(
-            settings: vals,
-            homeDirectory: tempDir,
-            hookBinaryPath: nil,
-            cliLocator: { $0 == "claude" ? fakeClaude.path : nil }
-        )
-        #expect(missingHelperSnapshots.first(where: { $0.agentKind == .claude })?.integrationStatus == .helperMissing)
-        #expect(missingHelperSnapshots.first(where: { $0.agentKind == .claude })?.statusBadgeText == "Helper Missing")
-
-        let fakeHookBin = fakeBin.appendingPathComponent("mewty-hook")
-        try "#!/bin/sh\nexit 0\n".write(to: fakeHookBin, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeHookBin.path)
-        let claudeSettingsURL = ClaudeHookInstaller.settingsURL(claudeConfigDir: vals.claudeConfigDir)
-        #expect(ClaudeHookInstaller.install(hookBinaryPath: fakeHookBin.path, settingsURL: claudeSettingsURL) == true)
-
-        let hookedSnapshots = AgentIntegrationDescriptor.inspectAll(
-            settings: vals,
-            homeDirectory: tempDir,
-            hookBinaryPath: fakeHookBin.path,
-            cliLocator: { $0 == "claude" ? fakeClaude.path : nil }
-        )
-        #expect(hookedSnapshots.first(where: { $0.agentKind == .claude })?.integrationStatus == .hooksActive)
-        #expect(hookedSnapshots.first(where: { $0.agentKind == .claude })?.statusBadgeText == "Hooks Active")
-
-        let hookedPausedSnapshots = AgentIntegrationDescriptor.inspectAll(
-            settings: pausedVals,
-            homeDirectory: tempDir,
-            hookBinaryPath: fakeHookBin.path,
-            cliLocator: { $0 == "claude" ? fakeClaude.path : nil }
-        )
-        #expect(hookedPausedSnapshots.first(where: { $0.agentKind == .claude })?.integrationStatus == .hooksOnly)
-        #expect(hookedPausedSnapshots.first(where: { $0.agentKind == .claude })?.statusBadgeText == "Hooks Only")
+        let suiteName = "dev.mewty.refactor.settings.\(UUID().uuidString)"
+        let isolatedDefaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
 
         let settingsFile = tempDir.appendingPathComponent("settings.json")
         let settingsStore = MewtySettings(configFileURL: settingsFile)
-        let controller = SettingsWindowController(tabStore: nil, settings: settingsStore)
+        let controller = SettingsWindowController(tabStore: nil, settings: settingsStore, userDefaults: isolatedDefaults)
+        defer { controller.close() }
 
         func collectLabels(_ view: NSView) -> [String] {
             var res: [String] = []
@@ -887,8 +629,8 @@ struct RefactoringRegressionTests {
             return res
         }
 
-        // Agents page: 4-tier functional hierarchy (Workflow, Notifications, Session Tracking, Agent Integrations)
-        // with per-agent expandable accordion rows and no raw env-var titles or duplicate metric card.
+        // Agents page: 4-tier read-only hierarchy (Workflow, Notifications, Session Tracking, Agent Integrations)
+        // with per-agent expandable accordion rows and zero hook installation controls.
         controller.selectSection(.agents)
         let agentsLabels = collectLabels(try #require(controller.window?.contentView))
         #expect(agentsLabels.contains("Workflow"))
@@ -911,13 +653,14 @@ struct RefactoringRegressionTests {
         #expect(agentsLabels.contains("Agy"))
         #expect(agentsLabels.contains("Config Directory"))
         #expect(agentsLabels.contains("Home Directory"))
+        #expect(!agentsLabels.contains("Install Hooks"))
         #expect(!agentsLabels.contains("CLAUDE_CONFIG_DIR"))
         #expect(!agentsLabels.contains("CODEX_HOME"))
         #expect(!agentsLabels.contains("Local Event Socket"))
 
-        // Default expansion: Claude Code starts expanded while Codex/Pi/Agy start collapsed.
+        // Default expansion: all agent rows start collapsed cleanly (no hook installation push).
         let binder = try #require(controller.agentsSectionBinder)
-        #expect(binder.agentRows[.claude]?.expandableRow?.isExpanded == true)
+        #expect(binder.agentRows[.claude]?.expandableRow?.isExpanded == false)
         #expect(binder.agentRows[.codex]?.expandableRow?.isExpanded == false)
         #expect(binder.agentRows[.pi]?.expandableRow?.isExpanded == false)
         #expect(binder.agentRows[.agy]?.expandableRow?.isExpanded == false)
@@ -935,9 +678,10 @@ struct RefactoringRegressionTests {
         controller.selectSection(.agents)
         #expect(controller.agentsSectionBinder?.agentRows[.agy]?.expandableRow?.isExpanded == true)
 
-        // General page: no longer duplicates "Open With App" (owned by Editor -> Preferred Editor).
+        // General page: merges Startup & Closing + Input & Clipboard cleanly.
         controller.selectSection(.general)
         let generalLabels = collectLabels(try #require(controller.window?.contentView))
+        #expect(generalLabels.contains("Copy on Select"))
         #expect(!generalLabels.contains("Open With App"))
 
         // Starter recipe helper creates a canonical 2-tab Agent + Shell workspace.
@@ -1030,9 +774,14 @@ struct RefactoringRegressionTests {
         let customClaudeDir = tempDir.appendingPathComponent("claude-custom", isDirectory: true)
         try FileManager.default.createDirectory(at: customClaudeDir, withIntermediateDirectories: true)
 
+        let suiteName = "dev.mewty.settings.ux.\(UUID().uuidString)"
+        let isolatedDefaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+
         let settingsFile = tempDir.appendingPathComponent("settings.json")
         let settingsStore = MewtySettings(configFileURL: settingsFile)
-        let controller = SettingsWindowController(tabStore: nil, settings: settingsStore)
+        let controller = SettingsWindowController(tabStore: nil, settings: settingsStore, userDefaults: isolatedDefaults)
+        defer { controller.close() }
         controller.selectSection(.agents)
         let win = try #require(controller.window)
         let contentView = try #require(win.contentView)
@@ -1043,7 +792,11 @@ struct RefactoringRegressionTests {
         controller.selectSection(.agents)
         #expect(controller.agentsSectionBinder === firstBinder)
 
-        // 2. Editing Claude Config Directory updates the Claude row IN PLACE without detaching the Install Hooks button!
+        // Expand Claude accordion to access its Config Directory input.
+        firstBinder.agentRows[.claude]?.expandableRow?.toggleExpanded()
+        win.layoutIfNeeded()
+
+        // 2. Editing Claude Config Directory updates the Claude row IN PLACE without tearing down the binder!
         func findViews<T: NSView>(of type: T.Type, in root: NSView) -> [T] {
             var out: [T] = []
             if let match = root as? T { out.append(match) }
@@ -1053,35 +806,16 @@ struct RefactoringRegressionTests {
 
         let inputs = findViews(of: TextInputView.self, in: contentView)
         let claudeInput = try #require(inputs.first { $0.textField.accessibilityLabel() == "Claude Config Directory" })
-        let hookButton = try #require(firstBinder.agentRows[.claude]?.hookButton)
 
-        // Focus Claude Config Directory and edit WITHOUT pressing Return.
         win.makeFirstResponder(claudeInput.textField)
         if let editor = win.firstResponder as? NSTextView {
             editor.string = customClaudeDir.path
         } else {
             claudeInput.textField.stringValue = customClaudeDir.path
         }
-
-        // Pressing mouseDown on Install Hooks must commit Claude Config Directory IN PLACE
-        // while keeping `hookButton` attached to the window AND keeping Claude expanded!
-        let buttonPoint = hookButton.convert(NSPoint(x: 10, y: 10), to: nil)
-        let downEvent = try #require(NSEvent.mouseEvent(
-            with: .leftMouseDown,
-            location: buttonPoint,
-            modifierFlags: [],
-            timestamp: 0,
-            windowNumber: win.windowNumber,
-            context: nil,
-            eventNumber: 1,
-            clickCount: 1,
-            pressure: 1
-        ))
-        hookButton.mouseDown(with: downEvent)
+        win.commitActiveTextEditor()
 
         #expect(settingsStore.values.claudeConfigDir == customClaudeDir.path)
-        #expect(hookButton.superview != nil)
-        #expect(hookButton.window === win)
         #expect(controller.agentsSectionBinder === firstBinder)
         #expect(firstBinder.agentRows[.claude]?.expandableRow?.isExpanded == true)
 

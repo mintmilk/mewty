@@ -44,6 +44,7 @@ private final class MockNotificationBackend: AgentNotificationBackend {
 
     func requestAuthorization() async -> NotificationAuthorizationState {
         requestAuthorizationCount += 1
+        await Task.yield()
         authState = authStateAfterRequest
         return isAvailable ? authState : .unavailable
     }
@@ -122,9 +123,24 @@ struct AgentNotificationTests {
             playSound: true,
             bounceDock: true
         ))
+        #expect(subagent.identifier == "dev.mewty.tab.\(tabID.uuidString).subagent.sub-42")
         #expect(subagent.subtitle == "Claude Code · Explore needs attention")
         #expect(subagent.body == "Needs confirmation")
         #expect(subagent.subagentID == "sub-42")
+
+        let subagentErr = AgentNotificationCenter.render(AgentNotificationPayload(
+            tabID: tabID,
+            subagentID: "sub-err",
+            tabTitle: "mewty",
+            agentKind: .claude,
+            trigger: .subagentError(subagentID: "sub-err", subagentName: "Runner", message: "Build failed"),
+            isAppActive: false,
+            playSound: true,
+            bounceDock: true
+        ))
+        #expect(subagentErr.identifier == "dev.mewty.tab.\(tabID.uuidString).subagent.sub-err")
+        #expect(subagentErr.subtitle == "Claude Code · Runner failed")
+        #expect(subagentErr.body == "Build failed")
 
         let osc = AgentNotificationCenter.render(AgentNotificationPayload(
             tabID: tabID,
@@ -156,7 +172,10 @@ struct AgentNotificationTests {
             playSound: true,
             bounceDock: true
         ))
-        try await Task.sleep(for: .milliseconds(50))
+        for _ in 0 ..< 150 {
+            if authorizedBackend.postedNotifications.count >= 1 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
         #expect(authorizedBackend.postedNotifications.count == 1)
         #expect(authorizedBackend.postedNotifications.first?.playSound == true)
         #expect(authorizedBackend.dockAttentionCount == 1)
@@ -172,7 +191,10 @@ struct AgentNotificationTests {
             playSound: true,
             bounceDock: false
         ))
-        try await Task.sleep(for: .milliseconds(50))
+        for _ in 0 ..< 150 {
+            if authorizedBackend.postedNotifications.count >= 2 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
         #expect(authorizedBackend.postedNotifications.count == 2)
         #expect(authorizedBackend.dockAttentionCount == 1)
         #expect(authorizedBackend.fallbackBeepCount == 0)
@@ -206,7 +228,10 @@ struct AgentNotificationTests {
             playSound: true,
             bounceDock: true
         ))
-        try await Task.sleep(for: .milliseconds(50))
+        for _ in 0 ..< 150 {
+            if deniedBackend.fallbackBeepCount >= 1 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
         #expect(deniedBackend.postedNotifications.isEmpty)
         #expect(deniedBackend.dockAttentionCount == 1)
         #expect(deniedBackend.fallbackBeepCount == 1)
@@ -220,18 +245,24 @@ struct AgentNotificationTests {
             playSound: false,
             bounceDock: true
         ))
-        try await Task.sleep(for: .milliseconds(50))
+        for _ in 0 ..< 150 {
+            if deniedBackend.dockAttentionCount >= 2 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(deniedCenter.authorizationState == .denied)
         #expect(deniedBackend.fallbackBeepCount == 1)
         #expect(deniedBackend.dockAttentionCount == 2)
     }
 
-    @Test("AgentSessionStateMachine emits completion & intervention triggers only when unfocused and clears on resume")
+    @Test("AgentSessionStateMachine emits completion & intervention triggers only when unfocused, suppresses badge when completion alerts off, and avoids OSC duplication")
     func stateMachineNotificationTriggers() {
         var sm = AgentSessionStateMachine(agentKind: .claude, status: .idle)
 
         // Focused active tab never emits notifications.
-        let focusedRunning = sm.applyHookEvent(
-            HookEvent(agent: .claude, event: .running),
+        let focusedRunning = sm.applyTelemetryStatus(
+            .running,
+            notification: nil,
+            markUnreadWhenUnfocused: false,
             isTabSelected: true,
             isAppActive: true,
             notifyWhenWaitingInput: true,
@@ -240,8 +271,10 @@ struct AgentNotificationTests {
         #expect(focusedRunning.shouldClearDeliveredNotification == true)
         #expect(focusedRunning.notificationTrigger == nil)
 
-        let focusedWaiting = sm.applyHookEvent(
-            HookEvent(agent: .claude, event: .waitingInput, notificationMessage: "Approve?"),
+        let focusedWaiting = sm.applyTelemetryStatus(
+            .waitingInput,
+            notification: "Approve?",
+            markUnreadWhenUnfocused: true,
             isTabSelected: true,
             isAppActive: true,
             notifyWhenWaitingInput: true,
@@ -251,15 +284,19 @@ struct AgentNotificationTests {
         #expect(focusedWaiting.shouldRequestUserAttention == false)
 
         // Background tab (app active, tab inactive) emits waitingInput without Dock bounce.
-        _ = sm.applyHookEvent(
-            HookEvent(agent: .claude, event: .running),
+        _ = sm.applyTelemetryStatus(
+            .running,
+            notification: nil,
+            markUnreadWhenUnfocused: false,
             isTabSelected: false,
             isAppActive: true,
             notifyWhenWaitingInput: true,
             notifyWhenCompleted: true
         )
-        let bgTabWaiting = sm.applyHookEvent(
-            HookEvent(agent: .claude, event: .waitingInput, notificationMessage: "Allow write?"),
+        let bgTabWaiting = sm.applyTelemetryStatus(
+            .waitingInput,
+            notification: "Allow write?",
+            markUnreadWhenUnfocused: true,
             isTabSelected: false,
             isAppActive: true,
             notifyWhenWaitingInput: true,
@@ -269,15 +306,19 @@ struct AgentNotificationTests {
         #expect(bgTabWaiting.shouldRequestUserAttention == false)
 
         // Running -> Idle while unfocused with `notifyWhenCompleted == true` emits `.completed`.
-        _ = sm.applyHookEvent(
-            HookEvent(agent: .claude, event: .running),
+        _ = sm.applyTelemetryStatus(
+            .running,
+            notification: nil,
+            markUnreadWhenUnfocused: false,
             isTabSelected: false,
             isAppActive: false,
             notifyWhenWaitingInput: true,
             notifyWhenCompleted: true
         )
-        let bgCompleted = sm.applyHookEvent(
-            HookEvent(agent: .claude, event: .idle),
+        let bgCompleted = sm.applyTelemetryStatus(
+            .idle,
+            notification: nil,
+            markUnreadWhenUnfocused: true,
             isTabSelected: false,
             isAppActive: false,
             notifyWhenWaitingInput: true,
@@ -287,9 +328,11 @@ struct AgentNotificationTests {
         #expect(bgCompleted.shouldRequestUserAttention == false)
         #expect(sm.hasUnreadNotification == true)
 
-        // Idle -> Idle (e.g. SessionStart) does NOT emit `.completed`.
-        let idleAgain = sm.applyHookEvent(
-            HookEvent(agent: .claude, event: .idle),
+        // Idle -> Idle does NOT emit `.completed`, and a duplicate OSC 9 "Done" while already idle does NOT re-emit!
+        let idleAgain = sm.applyTelemetryStatus(
+            .idle,
+            notification: nil,
+            markUnreadWhenUnfocused: true,
             isTabSelected: false,
             isAppActive: false,
             notifyWhenWaitingInput: true,
@@ -297,35 +340,121 @@ struct AgentNotificationTests {
         )
         #expect(idleAgain.notificationTrigger == nil)
 
-        // Running -> Idle with `notifyWhenCompleted == false` suppresses `.completed`.
-        _ = sm.applyHookEvent(
-            HookEvent(agent: .claude, event: .running),
+        let dupOSC = sm.applyDesktopNotification(
+            title: "Claude",
+            body: "Task completed",
+            summary: "Claude — Task completed",
+            hasTrackedAgent: true,
+            isTabSelected: false,
+            isAppActive: false,
+            notifyWhenWaitingInput: true,
+            notifyWhenCompleted: true
+        )
+        #expect(dupOSC.notificationTrigger == nil)
+
+        // Running -> Idle with `notifyWhenCompleted == false` suppresses BOTH `.completed` AND unread badge!
+        _ = sm.applyTelemetryStatus(
+            .running,
+            notification: nil,
+            markUnreadWhenUnfocused: false,
             isTabSelected: false,
             isAppActive: false,
             notifyWhenWaitingInput: true,
             notifyWhenCompleted: false
         )
-        let mutedCompleted = sm.applyHookEvent(
-            HookEvent(agent: .claude, event: .idle),
+        let mutedCompleted = sm.applyTelemetryStatus(
+            .idle,
+            notification: nil,
+            markUnreadWhenUnfocused: true,
             isTabSelected: false,
             isAppActive: false,
             notifyWhenWaitingInput: true,
             notifyWhenCompleted: false
         )
         #expect(mutedCompleted.notificationTrigger == nil)
-
-        // SessionEnd clears delivered notifications.
-        let ended = sm.applyHookEvent(
-            HookEvent(agent: .claude, event: .sessionEnd),
-            isTabSelected: false,
-            isAppActive: false,
-            notifyWhenWaitingInput: true,
-            notifyWhenCompleted: true
-        )
-        #expect(ended.shouldClearDeliveredNotification == true)
+        #expect(sm.hasUnreadNotification == false)
     }
 
-    @Test("MainWindowController syncs Dock badge, routes notification clicks to target tab, and clears delivered banners")
+    @Test("AgentNotificationCenter cancels stale in-flight deliveries, coalesces authorization, and plays fallback sound for unfocused background tabs")
+    @MainActor
+    func notificationCancellationCoalescingAndSoundParity() async throws {
+        let tabID = UUID()
+
+        // 1. Clearing tab notifications cancels an in-flight delivery before it can post a stale banner.
+        let backend = MockNotificationBackend(isAvailable: true, authState: .authorized)
+        let center = AgentNotificationCenter(backend: backend)
+        center.deliver(AgentNotificationPayload(
+            tabID: tabID,
+            tabTitle: "mewty",
+            agentKind: .claude,
+            trigger: .completed(message: nil),
+            isAppActive: false,
+            isTabSelected: false,
+            playSound: true,
+            bounceDock: false
+        ))
+        center.clearNotifications(forTabID: tabID)
+        for _ in 0 ..< 5 {
+            await Task.yield()
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(center.authorizationState != .unavailable)
+        #expect(backend.postedNotifications.isEmpty)
+
+        // 2. Concurrent deliveries in `.notDetermined` coalesce into ONE authorization prompt
+        //    and BOTH await its outcome so neither banner is dropped.
+        let notDetBackend = MockNotificationBackend(isAvailable: true, authState: .notDetermined, authStateAfterRequest: .authorized)
+        let notDetCenter = AgentNotificationCenter(backend: notDetBackend)
+        notDetCenter.deliver(AgentNotificationPayload(
+            tabID: UUID(),
+            tabTitle: "t1",
+            agentKind: .claude,
+            trigger: .completed(message: nil),
+            isAppActive: false,
+            isTabSelected: false,
+            playSound: false,
+            bounceDock: false
+        ))
+        notDetCenter.deliver(AgentNotificationPayload(
+            tabID: UUID(),
+            tabTitle: "t2",
+            agentKind: .codex,
+            trigger: .completed(message: nil),
+            isAppActive: false,
+            isTabSelected: false,
+            playSound: false,
+            bounceDock: false
+        ))
+        for _ in 0 ..< 150 {
+            if notDetBackend.postedNotifications.count >= 2 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(notDetCenter.authorizationState == .authorized)
+        #expect(notDetBackend.requestAuthorizationCount == 1)
+        #expect(notDetBackend.postedNotifications.count == 2)
+
+        // 3. Denied fallback plays sound for unfocused background tab even when app is active (matching banner parity).
+        let deniedBackend = MockNotificationBackend(isAvailable: true, authState: .denied)
+        let deniedCenter = AgentNotificationCenter(backend: deniedBackend)
+        deniedCenter.deliver(AgentNotificationPayload(
+            tabID: tabID,
+            tabTitle: "bg-tab",
+            agentKind: .codex,
+            trigger: .completed(message: nil),
+            isAppActive: true,
+            isTabSelected: false,
+            playSound: true,
+            bounceDock: false
+        ))
+        for _ in 0 ..< 150 {
+            if deniedBackend.fallbackBeepCount >= 1 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(deniedCenter.authorizationState == .denied)
+        #expect(deniedBackend.fallbackBeepCount == 1)
+    }
+
+    @Test("MainWindowController syncs Dock badge, alerts on subagent errors, expands collapsed trees on click, and clears delivered banners")
     @MainActor
     func mainWindowNotificationNavigationAndDockBadge() async throws {
         let tempDir = FileManager.default.temporaryDirectory
@@ -353,12 +482,15 @@ struct AgentNotificationTests {
         )
         defer { controller.window?.close() }
 
-        // Background tabA finishes a running turn -> posts completion banner + sets Dock badge "1".
-        tabA.applyHookEvent(HookEvent(agent: .claude, event: .running))
-        tabA.applyHookEvent(HookEvent(agent: .claude, event: .idle))
+        // Background tabA finishes a running turn via pure read-only OSC 9;4 telemetry -> posts completion banner + sets Dock badge "1".
+        tabA.terminalDidReportProgress(state: .indeterminate, percent: nil)
+        tabA.terminalDidReportProgress(state: .remove, percent: nil)
+        // A trailing terminal bell right after completion must NOT overwrite the completion banner with `.bell`.
+        tabA.terminalDidRingBell()
         try await Task.sleep(for: .milliseconds(50))
 
         #expect(backend.postedNotifications.contains { $0.tabID == tabA.id && $0.subtitle == "Claude Code · Task finished" })
+        #expect(!backend.postedNotifications.contains { $0.tabID == tabA.id && $0.body == "Terminal requested your attention." })
         #expect(notificationCenter.lastDockBadgeLabel == "1")
 
         // Disabling `showDockBadge` clears badge immediately in place.
@@ -367,24 +499,36 @@ struct AgentNotificationTests {
         settings.update { $0.showDockBadge = true }
         #expect(notificationCenter.lastDockBadgeLabel == "1")
 
-        // Subagent entering waitingInput on unfocused tabA emits subagent notification.
+        // Subagent entering waitingInput & another reporting error on collapsed unfocused tabA both emit distinct subagent banners.
+        tabA.setSubagentTreeExpanded(false, notify: false)
         tabA.subagentTracker.applyLogEvents([
             .subagentUpsert(.waitingInput(
                 id: "sub-9",
                 name: "Researcher",
                 activity: "Approve command"
             )),
+            .subagentUpsert(.finished(
+                id: "sub-err",
+                name: "Builder",
+                task: "Compile failed",
+                isError: true
+            )),
         ], origin: .liveLog)
         try await Task.sleep(for: .milliseconds(50))
         #expect(backend.postedNotifications.contains {
             $0.tabID == tabA.id && $0.subagentID == "sub-9" && $0.subtitle == "Claude Code · Researcher needs attention"
         })
+        #expect(backend.postedNotifications.contains {
+            $0.tabID == tabA.id && $0.subagentID == "sub-err" && $0.subtitle == "Claude Code · Builder failed"
+        })
 
-        // Clicking notification navigates directly to tabA and clears its banners & unread badge.
+        // Clicking subagent notification expands collapsed tree, navigates to tabA, and clears main + subagent banners.
         controller.navigateToNotificationTarget(tabID: tabA.id, subagentID: "sub-9")
         #expect(store.activeTabID == tabA.id)
+        #expect(tabA.isSubagentTreeExpanded == true)
         #expect(tabA.hasUnreadNotification == false)
         #expect(backend.removedIdentifierBatches.contains { $0.contains("dev.mewty.tab.\(tabA.id.uuidString)") })
+        #expect(backend.removedIdentifierBatches.contains { $0.contains("dev.mewty.tab.\(tabA.id.uuidString).subagent.sub-9") })
     }
 
     @Test("MewtySettings persists new notification fields and Settings Agents reflects authorization states cleanly")

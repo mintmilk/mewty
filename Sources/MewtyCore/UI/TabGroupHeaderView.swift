@@ -422,19 +422,12 @@ final class TabGroupHeaderView: HoverTrackingView, NSTextFieldDelegate {
     }
 
     func control(_: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        // Allow active CJK/IME composition to confirm or cancel marked text before handling keys.
-        if textView.hasMarkedText() {
-            return false
-        }
-        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
-            finishInlineRename(commit: true, restoreTerminalFocus: true)
-            return true
-        }
-        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
-            finishInlineRename(commit: false, restoreTerminalFocus: true)
-            return true
-        }
-        return false
+        InlineRenameCommandHandler.handle(
+            textView: textView,
+            commandSelector: commandSelector,
+            onCommit: { finishInlineRename(commit: true, restoreTerminalFocus: true) },
+            onCancel: { finishInlineRename(commit: false, restoreTerminalFocus: true) }
+        )
     }
 
     func controlTextDidEndEditing(_: Notification) {
@@ -481,20 +474,14 @@ final class TabGroupHeaderView: HoverTrackingView, NSTextFieldDelegate {
         menu.addItem(renameItem)
 
         let colorItem = NSMenuItem(title: "Layer Color", action: nil, keyEquivalent: "")
-        let colorMenu = NSMenu(title: "Layer Color")
-        for color in TabTagColor.allCases {
-            let item = NSMenuItem(
-                title: color.displayName,
-                action: #selector(handleSetColorMenu(_:)),
-                keyEquivalent: ""
-            )
-            item.target = self
-            item.representedObject = color.rawValue
-            item.image = TabTagSwatchRenderer.verticalBarImage(color: color.color(isDark: theme.isDark))
-            item.state = (group.color == color) ? .on : .off
-            colorMenu.addItem(item)
-        }
-        colorItem.submenu = colorMenu
+        colorItem.submenu = TabTagMenuBuilder.makeColorSubmenu(
+            title: "Layer Color",
+            selectedColor: group.color,
+            isDark: theme.isDark,
+            target: self,
+            action: #selector(handleSetColorMenu(_:)),
+            representedObject: { $0.rawValue }
+        )
         menu.addItem(colorItem)
 
         let newTabItem = NSMenuItem(

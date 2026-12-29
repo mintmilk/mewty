@@ -1,6 +1,15 @@
 # Mewty — Architecture & Implementation Plan
 
-运行 `scripts/bundle-app.sh` 构建应用，使用 `open build/Mewty.app` 启动。应用标识为 `dev.mewty.terminal`。设置、补全记录、配方和主题保存在 `~/.config/mewty/`。
+运行 `scripts/bundle-app.sh` 构建应用，使用 `open build/Mewty.app` 启动。应用标识为 `dev.mewty.terminal`。设置、配方和主题保存在 `~/.config/mewty/`。
+
+构建后可将应用自带的 `mew` 链接到 PATH 中的目录。在项目根目录执行一次即可。
+
+```sh
+mkdir -p "$HOME/.local/bin"
+ln -s "$PWD/build/Mewty.app/Contents/Resources/mew" "$HOME/.local/bin/mew"
+```
+
+`mew .` 或 `mew` 打开当前目录，`mew "项目路径"` 打开指定目录。已有窗口时，新建并选中一个标签页。移动应用后需要更新链接。
 
 > macOS 原生极简多 Agent 终端（Otty 风格）：纯 Swift + AppKit + `libghostty`，零前端框架、零 Zig 本地编译链、零高频轮询。
 

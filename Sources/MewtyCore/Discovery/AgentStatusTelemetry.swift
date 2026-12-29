@@ -75,13 +75,15 @@ public enum AgentStatusTelemetry {
 
     /// Unambiguous permission / approval / interactive input notification phrases.
     private static let strongWaitingNotificationPhrases: [String] = [
-        "permission", "approve", "approval", "allow", "confirm", "confirmation",
+        "permission", "approve", "approval", "confirmation",
         "waiting for", "needs input", "need your input", "input required",
-        "elicitation", "action required", "paused", "blocked",
+        "elicitation", "action required", "allow once", "allow always",
+        "confirm to", "requires confirmation",
     ]
 
     /// Explicit completion / idle notification phrases (evaluated BEFORE broad words like
-    /// `"prompt"`, `"select"`, or `"error"` so e.g. `"Completed fixing prompt error"` -> `.idle`).
+    /// `"prompt"`, `"select"`, `"paused"`, `"blocked"`, or `"error"` so e.g.
+    /// `"Completed fixing prompt error"` or `"Task unblocked and finished"` -> `.idle`).
     private static let idleNotificationPhrases: [String] = [
         "turn complete", "turn ended", "task complete", "task finished",
         "completed", "complete", "finished", "done", "ready", "idle",
@@ -89,6 +91,7 @@ public enum AgentStatusTelemetry {
 
     private static let broadWaitingNotificationPhrases: [String] = [
         "waiting", "question", "choose", "select", "prompt", "error", "failed",
+        "paused", "blocked", "confirm", "allow",
     ]
 
     private static let strongWaitingScreenPhrases: [String] = [
@@ -444,14 +447,20 @@ public enum AgentStatusTelemetry {
             return true
         }
 
-        // Visible prompt chevron in the very bottom 4 meaningful lines (`❯`, `›`, `> `).
-        for line in bottomZone.suffix(4) {
+        // Visible prompt chevron in the very bottom 3 meaningful lines (`❯`, `›`, or bare `>`).
+        // Require `> ` strictly on the very bottom 2 lines so Markdown blockquotes in assistant prose
+        // above the footer do not trigger premature idle transitions.
+        let tailLines = Array(bottomZone.suffix(3))
+        for (offset, line) in tailLines.enumerated() {
             let stripped = line.trimmingCharacters(in: StringSanitizers.boxDrawingAndWhitespace)
             if stripped == "❯" || stripped == "›" || stripped == ">"
                 || stripped.hasPrefix("❯ ")
                 || stripped.hasPrefix("› ")
-                || stripped.hasPrefix("> ")
             {
+                return true
+            }
+            let isBottomTwo = (tailLines.count - offset) <= 2
+            if isBottomTwo && stripped.hasPrefix("> ") && !stripped.hasPrefix("> >") {
                 return true
             }
         }

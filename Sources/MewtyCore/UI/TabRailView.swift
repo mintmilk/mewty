@@ -904,7 +904,7 @@ public final class TabRailView: NSView {
     // MARK: - Hover Tracking
 
     public func syncHoverStateFromCursor() {
-        let inside = isCursorCurrentlyInside()
+        let inside = isCursorInsideHoverBounds(useVisibleRectIntersection: true)
         if isRailHovered != inside {
             isRailHovered = inside
             updateHoverToolbarVisibility(animated: false)
@@ -943,47 +943,27 @@ public final class TabRailView: NSView {
         }
     }
 
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            removeHoverTrackingArea(&trackingArea)
+            if isRailHovered {
+                isRailHovered = false
+                updateHoverToolbarVisibility(animated: false)
+            }
+        }
+    }
+
     public override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let trackingArea {
-            removeTrackingArea(trackingArea)
-        }
-
-        let inside = isCursorCurrentlyInside()
+        let inside = reinstallHoverTrackingArea(
+            existing: &trackingArea,
+            useVisibleRectIntersection: true
+        )
         if isRailHovered != inside {
             isRailHovered = inside
             updateHoverToolbarVisibility(animated: false)
         }
-
-        var options: NSTrackingArea.Options = [
-            .mouseEnteredAndExited,
-            .activeAlways,
-            .inVisibleRect,
-        ]
-        if inside {
-            options.insert(.assumeInside)
-        }
-
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: options,
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingArea = area
-    }
-
-    private func isCursorCurrentlyInside() -> Bool {
-        guard let window, !isHiddenOrHasHiddenAncestor, bounds.width > 0, bounds.height > 0 else {
-            return false
-        }
-        let activeRect = bounds.intersection(visibleRect)
-        guard !activeRect.isNull, !activeRect.isEmpty else { return false }
-        let windowPoint = HoverTrackingView.cursorOverrideForTesting(in: window)?.pointInWindow
-            ?? window.mouseLocationOutsideOfEventStream
-        let point = convert(windowPoint, from: nil)
-        return activeRect.contains(point)
     }
 
     public override func mouseEntered(with _: NSEvent) {

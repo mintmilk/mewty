@@ -3,7 +3,7 @@ import Foundation
 import QuartzCore
 
 /// Precision stepped slider with tabular monospaced readout pill, in-place
-/// `SurfacePalette` support, drag scrubbing, and VoiceOver `.slider` increment/decrement support.
+/// `SurfacePalette` support, drag scrubbing, keyboard arrow stepping, and VoiceOver `.slider` support.
 @MainActor
 public final class SteppedSliderControl: NSView, PaletteUpdatable {
     private let values: [Double]
@@ -27,12 +27,14 @@ public final class SteppedSliderControl: NSView, PaletteUpdatable {
         private var isDragging = false
 
         init(stepCount: Int, currentIndex: Int, palette: SurfacePalette) {
-            self.stepCount = max(2, stepCount)
-            self.currentIndex = currentIndex
+            self.stepCount = max(1, stepCount)
+            self.currentIndex = min(max(0, currentIndex), max(0, stepCount - 1))
             self.palette = palette
             super.init(frame: .zero)
             translatesAutoresizingMaskIntoConstraints = false
         }
+
+        override var acceptsFirstResponder: Bool { true }
 
         private func fractionForCurrentIndex() -> CGFloat {
             guard stepCount > 1 else { return 0 }
@@ -41,6 +43,17 @@ public final class SteppedSliderControl: NSView, PaletteUpdatable {
 
         override func updateAppearance() {
             needsDisplay = true
+        }
+
+        override func performAction() {
+            // Slider value changes happen live during mouseDown/mouseDragged.
+        }
+
+        override func didEndPressTracking() {
+            if isDragging {
+                isDragging = false
+                needsDisplay = true
+            }
         }
 
         override func draw(_ dirtyRect: NSRect) {
@@ -94,6 +107,7 @@ public final class SteppedSliderControl: NSView, PaletteUpdatable {
         }
 
         private func updateFromEvent(_ event: NSEvent) {
+            guard stepCount > 1 else { return }
             let point = convert(event.locationInWindow, from: nil)
             let inset: CGFloat = 8
             let trackWidth = max(1, bounds.width - inset * 2)
@@ -107,18 +121,33 @@ public final class SteppedSliderControl: NSView, PaletteUpdatable {
 
         override func mouseDown(with event: NSEvent) {
             window?.commitActiveTextEditor()
+            window?.makeFirstResponder(self)
             isDragging = true
+            super.mouseDown(with: event)
             updateFromEvent(event)
             needsDisplay = true
         }
 
         override func mouseDragged(with event: NSEvent) {
+            guard isDragging else { return }
             updateFromEvent(event)
         }
 
-        override func mouseUp(with _: NSEvent) {
+        override func mouseUp(with event: NSEvent) {
             isDragging = false
+            super.mouseUp(with: event)
             needsDisplay = true
+        }
+
+        override func keyDown(with event: NSEvent) {
+            switch event.keyCode {
+            case KeyCode.leftArrow, KeyCode.downArrow:
+                _ = accessibilityPerformDecrement()
+            case KeyCode.rightArrow, KeyCode.upArrow:
+                _ = accessibilityPerformIncrement()
+            default:
+                super.keyDown(with: event)
+            }
         }
 
         override func accessibilityRole() -> NSAccessibility.Role? {

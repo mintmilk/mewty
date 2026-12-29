@@ -97,14 +97,6 @@ final class ThemeSwatchCardView: HoverTrackingView, PaletteUpdatable {
         ])
     }
 
-    func setSelected(isActive: Bool, showCheckmark: Bool = false, badgeText: String? = nil) {
-        self.isActiveCard = isActive
-        self.showCheckmark = showCheckmark
-        self.badgeText = badgeText
-        updateAccessibilityMetadata()
-        performAppearanceUpdate()
-    }
-
     func updateSelection(isActiveCard: Bool, showCheckmark: Bool, badgeText: String?, palette: SurfacePalette) {
         self.isActiveCard = isActiveCard
         self.showCheckmark = showCheckmark

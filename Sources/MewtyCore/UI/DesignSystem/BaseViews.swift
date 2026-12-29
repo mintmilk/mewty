@@ -74,6 +74,7 @@ open class HoverTrackingView: NSView {
         }
     }
 
+    #if DEBUG
     private struct TestCursorOverride {
         let pointInWindow: NSPoint
         let isKeyWindow: Bool
@@ -83,7 +84,7 @@ open class HoverTrackingView: NSView {
 
     /// Test-only window-coordinate cursor override enabling deterministic verification of
     /// cursor-based hover transitions, scroll clipping, and `.assumeInside` tracking areas
-    /// without warping the real hardware cursor. Never populated in production.
+    /// without warping the real hardware cursor. Compiled out in Release builds.
     static func setCursorOverrideForTesting(
         pointInWindow: NSPoint,
         isKeyWindow: Bool = true,
@@ -103,6 +104,11 @@ open class HoverTrackingView: NSView {
         guard let override = testCursorOverrides[ObjectIdentifier(window)] else { return nil }
         return (override.pointInWindow, override.isKeyWindow)
     }
+    #else
+    static func cursorOverrideForTesting(in _: NSWindow) -> (pointInWindow: NSPoint, isKeyWindow: Bool)? {
+        nil
+    }
+    #endif
 
     /// When `false`, this view tracks hover only and forwards mouse press/accessibility
     /// to child controls (ideal for hover-highlighted container rows).
@@ -125,7 +131,9 @@ open class HoverTrackingView: NSView {
     private var trackingPress: PressKind?
     private var trackingArea: NSTrackingArea?
     private weak var pressObservedWindow: NSWindow?
+    private var isObservingWindowResignKey = false
     private var isObservingAppDeactivation = false
+    private var needsAppearanceSyncAfterWindowDetach = false
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -268,8 +276,11 @@ open class HoverTrackingView: NSView {
         if let window, pressObservedWindow !== window {
             if let previous = pressObservedWindow {
                 nc.removeObserver(self, name: NSWindow.didResignKeyNotification, object: previous)
+            } else if isObservingWindowResignKey {
+                nc.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
             }
             pressObservedWindow = window
+            isObservingWindowResignKey = true
             nc.addObserver(
                 self,
                 selector: #selector(handlePressInterruptionNotification(_:)),
@@ -293,6 +304,10 @@ open class HoverTrackingView: NSView {
         if let observed = pressObservedWindow {
             nc.removeObserver(self, name: NSWindow.didResignKeyNotification, object: observed)
             pressObservedWindow = nil
+            isObservingWindowResignKey = false
+        } else if isObservingWindowResignKey {
+            nc.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
+            isObservingWindowResignKey = false
         }
         if isObservingAppDeactivation {
             nc.removeObserver(self, name: NSApplication.didResignActiveNotification, object: nil)
@@ -418,9 +433,29 @@ open class HoverTrackingView: NSView {
     open override func viewWillMove(toWindow newWindow: NSWindow?) {
         if newWindow == nil {
             removeInstalledTrackingArea()
-            resetInteractionState()
+            let wasTracking = trackingPress != nil
+            trackingPress = nil
+            detachPressInterruptionObservers()
+            if isHovered || isPressed {
+                isHovered = false
+                isPressed = false
+                needsAppearanceSyncAfterWindowDetach = true
+            }
+            if wasTracking {
+                didEndPressTracking()
+            }
         }
         super.viewWillMove(toWindow: newWindow)
+    }
+
+    open override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil, needsAppearanceSyncAfterWindowDetach {
+            needsAppearanceSyncAfterWindowDetach = false
+            performAppearanceUpdate()
+        } else if window != nil {
+            needsAppearanceSyncAfterWindowDetach = false
+        }
     }
 
     open override func viewDidHide() {
@@ -724,6 +759,7 @@ public final class StatusDotView: NSView {
     private var configuredGlowOpacity: Float = 0
     private var wasDetachedFromWindow = false
     private weak var observedWindow: NSWindow?
+    private var observedWindowID: ObjectIdentifier?
 
     public init(diameter: CGFloat = 6) {
         self.diameter = diameter
@@ -750,9 +786,8 @@ public final class StatusDotView: NSView {
 
     public override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
-        if let prev = observedWindow, prev !== newWindow {
-            removeWindowObservers(from: prev)
-            observedWindow = nil
+        if newWindow == nil || observedWindowID != newWindow.map(ObjectIdentifier.init) {
+            removeWindowObservers()
         }
         if newWindow == nil && window != nil {
             wasDetachedFromWindow = true
@@ -764,7 +799,9 @@ public final class StatusDotView: NSView {
         super.viewDidMoveToWindow()
         if let window {
             wasDetachedFromWindow = false
-            attachWindowObservers(to: window)
+            if isBreathing {
+                attachWindowObservers(to: window)
+            }
         }
         syncBreathingAnimation(forceRestart: false)
     }
@@ -799,7 +836,10 @@ public final class StatusDotView: NSView {
     }
 
     private func attachWindowObservers(to window: NSWindow) {
-        guard observedWindow !== window else { return }
+        let windowID = ObjectIdentifier(window)
+        guard observedWindowID != windowID else { return }
+        removeWindowObservers()
+        observedWindowID = windowID
         observedWindow = window
         let nc = NotificationCenter.default
         nc.addObserver(self, selector: #selector(handleWindowVisibilityChanged), name: NSWindow.didChangeOcclusionStateNotification, object: window)
@@ -809,13 +849,20 @@ public final class StatusDotView: NSView {
         nc.addObserver(self, selector: #selector(handleWindowWillClose), name: NSWindow.willCloseNotification, object: window)
     }
 
-    private func removeWindowObservers(from window: NSWindow) {
+    private func removeWindowObservers() {
+        guard observedWindowID != nil || observedWindow != nil else { return }
         let nc = NotificationCenter.default
-        nc.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: window)
-        nc.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: window)
-        nc.removeObserver(self, name: NSWindow.didMiniaturizeNotification, object: window)
-        nc.removeObserver(self, name: NSWindow.didDeminiaturizeNotification, object: window)
-        nc.removeObserver(self, name: NSWindow.willCloseNotification, object: window)
+        if let prev = observedWindow {
+            nc.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: prev)
+            nc.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: prev)
+            nc.removeObserver(self, name: NSWindow.didMiniaturizeNotification, object: prev)
+            nc.removeObserver(self, name: NSWindow.didDeminiaturizeNotification, object: prev)
+            nc.removeObserver(self, name: NSWindow.willCloseNotification, object: prev)
+        } else {
+            nc.removeObserver(self)
+        }
+        observedWindow = nil
+        observedWindowID = nil
     }
 
     @objc private func handleWindowVisibilityChanged() {
@@ -848,6 +895,14 @@ public final class StatusDotView: NSView {
                 layer?.shadowOpacity = 0
                 layer?.shadowRadius = 0
             }
+        }
+
+        if breathing {
+            if let window, !wasDetachedFromWindow {
+                attachWindowObservers(to: window)
+            }
+        } else {
+            removeWindowObservers()
         }
 
         if breathing || breathingChanged {
@@ -1110,6 +1165,25 @@ public final class CapsuleSearchField: NSView, NSTextFieldDelegate, PaletteUpdat
 
     public func focus() {
         window?.makeFirstResponder(textField)
+        setFocusedState(true)
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(textField)
+        setFocusedState(true)
+        super.mouseDown(with: event)
+    }
+
+    private func setFocusedState(_ focused: Bool) {
+        guard isFocused != focused else { return }
+        isFocused = focused
+        CATransaction.withoutActions {
+            layer?.borderWidth = focused ? 1.25 : 0
+            if focused {
+                layer?.borderColor = focusBorderColor.cgColor
+            }
+        }
+        onFocusChange?(focused)
     }
 
     public func applyPalette(_ palette: SurfacePalette) {
@@ -1165,20 +1239,11 @@ public final class CapsuleSearchField: NSView, NSTextFieldDelegate, PaletteUpdat
     // MARK: - NSTextFieldDelegate
 
     public func controlTextDidBeginEditing(_: Notification) {
-        isFocused = true
-        CATransaction.withoutActions {
-            layer?.borderWidth = 1.25
-            layer?.borderColor = focusBorderColor.cgColor
-        }
-        onFocusChange?(true)
+        setFocusedState(true)
     }
 
     public func controlTextDidEndEditing(_: Notification) {
-        isFocused = false
-        CATransaction.withoutActions {
-            layer?.borderWidth = 0
-        }
-        onFocusChange?(false)
+        setFocusedState(false)
     }
 
     public func controlTextDidChange(_: Notification) {
@@ -1187,7 +1252,10 @@ public final class CapsuleSearchField: NSView, NSTextFieldDelegate, PaletteUpdat
         onTextChange?(value)
     }
 
-    public func control(_: NSControl, textView _: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+    public func control(_: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if textView.hasMarkedText() {
+            return false
+        }
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
             onSubmit?(textField.stringValue)
             return true

@@ -368,6 +368,14 @@ public final class DetailsPromptsTabView: NSView {
         }
 
         if filtered.count < rowPool.count {
+            let maxRetained = max(filtered.count, 32)
+            if rowPool.count > maxRetained {
+                for row in rowPool[maxRetained...] {
+                    promptsStack.removeArrangedSubview(row)
+                    row.removeFromSuperview()
+                }
+                rowPool.removeSubrange(maxRetained...)
+            }
             for idx in filtered.count ..< rowPool.count {
                 if !rowPool[idx].isHidden {
                     rowPool[idx].isHidden = true

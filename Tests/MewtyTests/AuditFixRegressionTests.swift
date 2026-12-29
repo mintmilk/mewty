@@ -36,7 +36,6 @@ struct AuditFixRegressionTests {
             var onChange: ((any TabSessionProviding) -> Void)?
             var onExited: ((any TabSessionProviding) -> Void)?
 
-            func applyHookEvent(_: HookEvent) {}
             func markNotificationsRead() {}
             func jumpToPrompt(id _: String) -> Bool { false }
             func currentProcessTree() -> [ProcessDescriptor] { [] }
@@ -50,125 +49,32 @@ struct AuditFixRegressionTests {
         #expect(session.foregroundPid == nil)
     }
 
-    // MARK: - Item 2: TerminalSession Hook, /clear, Partial Switch & autoDiscoverTranscriptPrompts
+    // MARK: - Item 2: TerminalSession Read-Only Transcript Toggle
 
-    @Test("TerminalSession upgrades shell-bound transcript watcher, resets on /clear, clears both IDs on partial switch, and honors autoDiscoverTranscriptPrompts")
+    @Test("TerminalSession honors autoDiscoverTranscriptPrompts toggling live without modifying external agents")
     @MainActor
-    func terminalSessionHookLifecycleHardening() async throws {
+    func terminalSessionTranscriptDiscoveryToggle() throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("mewty-session-audit-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let settingsURL = tempDir.appendingPathComponent("settings.json")
-        let settings = MewtySettings(configFileURL: settingsURL)
-
+        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
         let log1 = tempDir.appendingPathComponent("sess-1.jsonl")
-        let log2 = tempDir.appendingPathComponent("sess-2.jsonl")
         try "{}\n".write(to: log1, atomically: true, encoding: .utf8)
-        try "{}\n".write(to: log2, atomically: true, encoding: .utf8)
 
         let session = TerminalSession(
-            profile: TabLaunchProfile(agentKind: .shell, command: "/bin/cat"),
+            profile: TabLaunchProfile(agentKind: .claude, command: "/bin/cat"),
             settings: settings
         )
         defer { session.terminate() }
 
-        // 2a. Hook arrives with transcriptPath BEFORE agentKind is known (still `.shell`),
-        //     then `.claude` arrives -> watcher must upgrade from `.shell` to `.claude`!
-        session.applyHookEvent(HookEvent(
-            agent: nil,
-            event: .running,
-            sessionID: "sess-1",
-            transcriptPath: log1.path
-        ))
-        #expect(session.subagentTracker.watchedAgentKind == .shell)
+        session.subagentTracker.watchMainTranscript(path: log1.path, agentKind: .claude, extractPrompts: true)
         #expect(session.subagentTracker.watchedMainTranscriptPath == PathUtils.canonicalPath(log1.path))
 
-        session.applyHookEvent(HookEvent(
-            agent: .claude,
-            event: .running,
-            sessionID: "sess-1",
-            transcriptPath: log1.path,
-            prompt: "Initial prompt"
-        ))
-        #expect(session.agentKind == .claude)
-        #expect(session.subagentTracker.watchedAgentKind == .claude)
-        #expect(session.promptHistory.count == 1)
-
-        // Add an agent title and a subagent in session 1
-        session.terminalDidChangeTitle("Fix auth flow")
-        #expect(session.agentTitle == "Fix auth flow")
-        session.applyHookEvent(HookEvent(
-            agent: .claude,
-            event: .subagentStart,
-            sessionID: "sess-1",
-            subagent: HookSubagentPayload(id: "sub-1", name: "Explore", state: .running)
-        ))
-        #expect(session.subagents.count == 1)
-
-        // 2b. Simulate `/clear`: SessionEnd -> SessionStart with new sessionID & transcriptPath
-        //     must reset promptHistory, finished subagents, and agentTitle!
-        session.applyHookEvent(HookEvent(agent: .claude, event: .sessionEnd, sessionID: "sess-1"))
-        #expect(session.sessionID == nil)
-        #expect(session.transcriptPath == nil)
-
-        session.applyHookEvent(HookEvent(
-            agent: .claude,
-            event: .idle,
-            sessionID: "sess-2",
-            transcriptPath: log2.path
-        ))
-        #expect(session.sessionID == "sess-2")
-        #expect(session.transcriptPath == PathUtils.canonicalPath(log2.path))
-        #expect(session.promptHistory.isEmpty)
-        #expect(session.subagents.isEmpty)
-        #expect(session.agentTitle == nil)
-
-        // 2c. Partial-field session switch: switching ONLY sessionID must clear stale transcriptPath!
-        session.applyHookEvent(HookEvent(
-            agent: .claude,
-            event: .running,
-            sessionID: "sess-3",
-            transcriptPath: nil
-        ))
-        #expect(session.sessionID == "sess-3")
-        #expect(session.transcriptPath == nil)
-
-        // Conversely, switching ONLY transcriptPath must clear stale sessionID!
-        session.applyHookEvent(HookEvent(
-            agent: .claude,
-            event: .running,
-            sessionID: "sess-3",
-            transcriptPath: log1.path
-        ))
-        session.applyHookEvent(HookEvent(
-            agent: .claude,
-            event: .running,
-            sessionID: nil,
-            transcriptPath: log2.path
-        ))
-        #expect(session.sessionID == nil)
-        #expect(session.transcriptPath == PathUtils.canonicalPath(log2.path))
-
-        // 2d. Disabling `autoDiscoverTranscriptPrompts` pauses transcript watching on Hook path
-        //     and stops existing watchers on sync; re-enabling re-attaches live!
         settings.update { $0.autoDiscoverTranscriptPrompts = false }
         session.syncTranscriptDiscoverySetting()
         #expect(session.subagentTracker.watchedMainTranscriptPath == nil)
-
-        session.applyHookEvent(HookEvent(
-            agent: .claude,
-            event: .running,
-            sessionID: "sess-4",
-            transcriptPath: log1.path
-        ))
-        #expect(session.transcriptPath == PathUtils.canonicalPath(log1.path))
-        #expect(session.subagentTracker.watchedMainTranscriptPath == nil)
-
-        settings.update { $0.autoDiscoverTranscriptPrompts = true }
-        session.syncTranscriptDiscoverySetting()
-        #expect(session.subagentTracker.watchedMainTranscriptPath == PathUtils.canonicalPath(log1.path))
     }
 
     // MARK: - Item 3 & Item 10: Recipes Reentrancy & Theme Swatch Zero-Rebuild
@@ -202,7 +108,8 @@ struct AuditFixRegressionTests {
         let controller = SettingsWindowController(
             settings: settings,
             themeManager: themeManager,
-            recipeStore: recipeStore
+            recipeStore: recipeStore,
+            userDefaults: defaults
         )
         controller.window?.orderBack(nil)
         defer { controller.close() }
@@ -218,7 +125,7 @@ struct AuditFixRegressionTests {
         let data = try encoder.encode(externalRecipe)
         try data.write(to: recipesDir.appendingPathComponent("custom-file.json"))
 
-        controller.selectSection(.recipes)
+        controller.selectSection(.workspace)
 
         func countLabels(matching text: String, in view: NSView) -> Int {
             var count = 0
@@ -274,37 +181,6 @@ struct AuditFixRegressionTests {
         let orphan = try #require(tracker.nodes.first { $0.id == "orphan99" })
         #expect(orphan.isFinished == true)
         #expect(orphan.status == .idle)
-    }
-
-    // MARK: - Item 5: HookSocketServer Multi-Instance Protection & Stale Cleanup
-
-    @Test("HookSocketServer refuses to hijack a live listener socket and preserves unrelated sockets on stop")
-    @MainActor
-    func hookSocketServerMultiInstanceProtection() throws {
-        let shortID = String(UUID().uuidString.prefix(8))
-        let socketPath = "/tmp/mewty-multi-\(shortID).sock"
-
-        let first = HookSocketServer(socketPath: socketPath)
-        try first.start()
-        defer { first.stop() }
-
-        // A second server binding the same live path must fail with socketAlreadyInUse
-        // and MUST NOT unlink the first server's socket.
-        let second = HookSocketServer(socketPath: socketPath)
-        var gotAlreadyInUse = false
-        do {
-            try second.start()
-        } catch HookSocketError.socketAlreadyInUse {
-            gotAlreadyInUse = true
-        }
-        #expect(gotAlreadyInUse == true)
-        #expect(second.isRunning == false)
-        #expect(Darwin.access(socketPath, F_OK) == 0)
-
-        // Verify socket file still has 0600 permissions.
-        var st = stat()
-        #expect(Darwin.lstat(socketPath, &st) == 0)
-        #expect((st.st_mode & 0o777) == 0o600)
     }
 
     // MARK: - Item 6: ThemeManager Sync, Slot Notification, Disable Follow & Default Dark Theme
@@ -434,50 +310,6 @@ struct AuditFixRegressionTests {
         #expect(GhosttyConfigLoader.extractFontFamily(from: fontCfg + "\nfont-family =\n") == nil)
     }
 
-    // MARK: - Item 11a & Item 12: PathResolver cacheOnly & CompletionDatabase Memory / Executable Bit
-
-    @Test("PathResolver cacheOnly skips uncached disk scans, and CompletionDatabase ignores non-executable shebang files and tails large histories")
-    func pathResolverCacheOnlyAndCompletionDBHardening() async throws {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("mewty-comp-audit-\(UUID().uuidString)", isDirectory: true)
-        let fakeBin = tempDir.appendingPathComponent("bin", isDirectory: true)
-        let fakeHome = tempDir.appendingPathComponent("home", isDirectory: true)
-        try FileManager.default.createDirectory(at: fakeBin, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        // PathResolver cacheOnly
-        PathResolver.invalidateCaches()
-        let cold = PathResolver.resolve(token: "b", workingDirectory: tempDir.path, cacheOnly: true)
-        #expect(cold.isEmpty)
-        let warm = PathResolver.resolve(token: "b", workingDirectory: tempDir.path, cacheOnly: false)
-        #expect(warm.contains { $0.displayName == "bin/" })
-        let cachedHit = PathResolver.resolve(token: "b", workingDirectory: tempDir.path, cacheOnly: true)
-        #expect(cachedHit.contains { $0.displayName == "bin/" })
-
-        // Non-executable shebang file must NOT be indexed; +x file MUST be indexed
-        let nonExec = fakeBin.appendingPathComponent("nonexec-script")
-        try "#!/bin/sh\necho hi\n".write(to: nonExec, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: nonExec.path)
-
-        let realExec = fakeBin.appendingPathComponent("real-exec-tool")
-        try "#!/bin/sh\necho ok\n".write(to: realExec, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: realExec.path)
-
-        let scanned = CompletionDatabase.scanCommands(pathEnv: fakeBin.path, homeDirectory: fakeHome)
-        #expect(scanned.contains("real-exec-tool"))
-        #expect(!scanned.contains("nonexec-script"))
-
-        // Bounded POSIX tail read on a > 700KB history file
-        let histURL = fakeHome.appendingPathComponent(".zsh_history")
-        var bigHistory = String(repeating: ": 1700000001:0;echo old-filler-command-line-padding\n", count: 14_000)
-        bigHistory += ": 1700009999:0;swift test --filter AuditFix\n"
-        try bigHistory.write(to: histURL, atomically: true, encoding: .utf8)
-
-        let learned = CompletionDatabase.scanShellHistory(homeDirectory: fakeHome, skipSecrets: true)
-        #expect(learned.contains { $0.command == "swift test --filter AuditFix" })
-    }
-
     // MARK: - Item 13 & Item 14: StatusDotView Hidden Ancestor & TabRowView 1-8 + 9=Last
 
     @Test("StatusDotView pauses breathing when an ancestor is hidden, and TabRowView puts badge 9 strictly on the last tab")
@@ -511,11 +343,11 @@ struct AuditFixRegressionTests {
         #expect(TabRowView.shortcutBadge(oneBasedIndex: 5, totalCount: 5, showNumbers: true, isInboxMode: false) == "5")
     }
 
-    // MARK: - Item 15 & Item 18: Dead Shell Wrapper Rescue & Subagent Sleep Prevention
+    // MARK: - Item 18: Subagent Sleep Prevention & Batched Recipe Launch
 
-    @Test("TabStore rescues dead sh wrapper PIDs via ancestorPIDs, still rejects external terminals, and prevents sleep for active subagents")
+    @Test("TabStore prevents sleep for active subagents and batches multi-tab recipe structural updates")
     @MainActor
-    func tabStoreDeadWrapperAndSleepPrevention() {
+    func tabStoreSubagentSleepPrevention() {
         final class StubTab: TabSessionProviding {
             let id = UUID()
             var workingDirectory = "/tmp/repo"
@@ -539,9 +371,7 @@ struct AuditFixRegressionTests {
             var hasExited = false
             var onChange: ((any TabSessionProviding) -> Void)?
             var onExited: ((any TabSessionProviding) -> Void)?
-            var received: [HookEvent] = []
 
-            func applyHookEvent(_ event: HookEvent) { received.append(event) }
             func markNotificationsRead() {}
             func jumpToPrompt(id _: String) -> Bool { false }
             func currentProcessTree() -> [ProcessDescriptor] { [] }
@@ -552,31 +382,11 @@ struct AuditFixRegressionTests {
             configFileURL: FileManager.default.temporaryDirectory
                 .appendingPathComponent("mewty-sleep-\(UUID().uuidString)/settings.json")
         )
-        let fakeHostPID: pid_t = 888_000
         let tab = StubTab()
-        let store = TabStore(settings: tempSettings, hostProcessID: fakeHostPID) { _ in tab }
+        let store = TabStore(settings: tempSettings) { _ in tab }
         _ = store.createTab()
 
-        // 1. Dead short-lived `sh` PID (999_998) whose captured live ancestry includes trackedAgentPID & hostPID -> routed!
-        let rescued = HookEvent.decode(from: """
-        {"event":"running","agent":"claude","cwd":"/tmp/repo","pid":999998,"ancestor_pids":[999998,777001,888000]}
-        """)
-        #expect(rescued?.ancestorPIDs == [999_998, 777_001, 888_000])
-        #expect(store.handleHookEvent(rescued!) == tab.id)
-        #expect(tab.received.count == 1)
-
-        // 2. Dead short-lived `sh` PID from an external terminal (no hostPID) -> STILL rejected!
-        let external = HookEvent(
-            agent: .claude,
-            event: .running,
-            cwd: "/tmp/repo",
-            pid: 999_997,
-            ancestorPIDs: [999_997, 123_456, 1]
-        )
-        #expect(store.handleHookEvent(external) == nil)
-        #expect(tab.received.count == 1)
-
-        // 3. Sleep prevention stays active when main agent is idle but a background subagent is running!
+        // 1. Sleep prevention stays active when main agent is idle but a background subagent is running!
         tab.status = .idle
         tab.subagents = [SubagentNode(id: "s1", name: "Worker", status: .running, isFinished: false)]
         store.syncSleepPrevention()
@@ -586,7 +396,7 @@ struct AuditFixRegressionTests {
         store.syncSleepPrevention()
         #expect(store.isPreventingSleepForTesting == false)
 
-        // 4. Batched launchRecipe emits only ONE structural change notification for multi-tab recipes.
+        // 2. Batched launchRecipe emits only ONE structural change notification for multi-tab recipes.
         var structuralCount = 0
         store.onScopedChange = { scope in
             if scope == .structural { structuralCount += 1 }
@@ -624,21 +434,14 @@ struct AuditFixRegressionTests {
         #expect(AgentClassifier.isResumingSession(arguments: ["node", "/opt/codex.js", "-c", "model=o3"], agentKind: .codex) == false)
     }
 
-    @Test("Notification & Agy message classifiers enforce word boundaries and negation guards; Claude auth_success is ignored")
-    func telemetryAndHookEventFalsePositiveGuards() {
+    @Test("Notification & Agy message classifiers enforce word boundaries and negation guards")
+    func telemetryFalsePositiveGuards() {
         // Word boundaries & negation guards in AgentStatusTelemetry
         #expect(AgentStatusTelemetry.classifyNotification(title: "Claude", body: "Task unblocked and completed") == .idle)
         #expect(AgentStatusTelemetry.classifyNotification(title: "Claude", body: "No approval needed, task done") == .idle)
         #expect(AgentStatusTelemetry.classifyNotification(title: "Claude", body: "Shallow copy finished") == .idle)
+        #expect(AgentStatusTelemetry.classifyNotification(title: "Claude", body: "Completed and confirmed all checks") == .idle)
         #expect(AgentStatusTelemetry.classifyNotification(title: "Claude", body: "Permission required to run Bash") == .waitingInput)
-
-        // Claude Notification hook types
-        let authSuccess = HookEvent.decode(from: #"{"hook_event_name":"Notification","notification_type":"auth_success","message":"Signed in"}"#)
-        #expect(authSuccess == nil)
-        let elicitation = HookEvent.decode(from: #"{"hook_event_name":"Notification","notification_type":"elicitation_dialog","message":"Choose option"}"#)
-        #expect(elicitation?.event == .waitingInput)
-        let doneNotif = HookEvent.decode(from: #"{"hook_event_name":"Notification","message":"Task completed"}"#)
-        #expect(doneNotif?.event == .idle)
 
         // Agy subagent message word boundaries & negation guards
         let adapter = AgyLogAdapter()
@@ -653,11 +456,11 @@ struct AuditFixRegressionTests {
         #expect(upsert?.isFinished != true)
     }
 
-    // MARK: - Item 17b/c & Item 19: Settings reloadFromDisk, Hook Quoting, Subagent CJK Needles, Codex >8KB, RecipeStore
+    // MARK: - Item 17b/c & Item 19: Settings reloadFromDisk, Launch Config, Subagent CJK Needles, Codex >8KB, RecipeStore
 
-    @Test("MewtySettings.reloadFromDisk tracks external Ghostty edits and ClaudeHookInstaller validates executable paths & quotes metacharacters")
+    @Test("MewtySettings.reloadFromDisk tracks external Ghostty edits and TerminalLaunchConfiguration keeps zero intrusive env vars")
     @MainActor
-    func settingsReloadAndHookInstallerHardening() throws {
+    func settingsReloadAndLaunchConfigHardening() throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("mewty-reload-audit-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -674,21 +477,36 @@ struct AuditFixRegressionTests {
         #expect(store.values.customizedGhosttyKeys.contains(MewtySettingsValues.GhosttyOverrideKey.fontSize))
         #expect(store.values.makeGhosttyOverrides(respectingUserConfig: true).rendered.contains("font-size = 18"))
 
-        // ClaudeHookInstaller executable verification & metacharacter quoting
-        let claudeSettingsURL = tempDir.appendingPathComponent("claude-settings.json")
-        let specialDir = tempDir.appendingPathComponent("App $1 \"Test\"", isDirectory: true)
-        try FileManager.default.createDirectory(at: specialDir, withIntermediateDirectories: true)
-        let realHook = specialDir.appendingPathComponent("mewty-hook")
-        try "#!/bin/sh\nexit 0\n".write(to: realHook, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: realHook.path)
+        // Surface environment never injects MEWTY_* hook variables and respects Ghostty term config by default.
+        let env = TerminalLaunchConfiguration.surfaceEnvironment(
+            settings: MewtySettingsValues(),
+            respectingUserGhosttyConfig: true,
+            environment: ["LANG": "ja_JP.UTF-8"]
+        )
+        #expect(env["MEWTY_TAB_ID"] == nil)
+        #expect(env["MEWTY_SOCKET"] == nil)
+        #expect(env["MEWTY_HOOK_BIN"] == nil)
+        #expect(env["TERM"] == nil)
+        #expect(env["LANG"] == nil)
 
-        #expect(ClaudeHookInstaller.install(hookBinaryPath: realHook.path, settingsURL: claudeSettingsURL) == true)
-        #expect(ClaudeHookInstaller.isInstalled(settingsURL: claudeSettingsURL, verifyExecutable: true) == true)
-        #expect(ClaudeHookInstaller.installedHookBinaryToken(settingsURL: claudeSettingsURL) == realHook.path)
+        // Non-POSIX shell flags (nu / tcsh) avoid invalid `-lic`.
+        let fakeBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeBin, withIntermediateDirectories: true)
+        let fakeNu = fakeBin.appendingPathComponent("nu")
+        let fakeTcsh = fakeBin.appendingPathComponent("tcsh")
+        for sh in [fakeNu, fakeTcsh] {
+            try "#!/bin/sh\n".write(to: sh, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: sh.path)
+        }
+        var nuSettings = MewtySettingsValues()
+        nuSettings.customShellPath = fakeNu.path
+        let nuCmd = TerminalLaunchConfiguration.resolvedLaunchCommand(profile: .agent(.claude), settings: nuSettings)
+        #expect(nuCmd?.contains(" -l -c ") == true)
 
-        // Removing the binary causes `verifyExecutable: true` to report false!
-        try FileManager.default.removeItem(at: realHook)
-        #expect(ClaudeHookInstaller.isInstalled(settingsURL: claudeSettingsURL, verifyExecutable: true) == false)
+        var tcshSettings = MewtySettingsValues()
+        tcshSettings.customShellPath = fakeTcsh.path
+        let tcshCmd = TerminalLaunchConfiguration.resolvedLaunchCommand(profile: .agent(.claude), settings: tcshSettings)
+        #expect(tcshCmd?.contains(" -lc ") == true)
     }
 
     @Test("Subagent searchNeedles respect CJK display column widths, Codex handles >8KB session_meta, and RecipeStore prevents path traversal & zombie resurrection")
@@ -704,7 +522,7 @@ struct AuditFixRegressionTests {
         let needles = PromptHistoryController.searchNeedles(for: cjkNode)
         #expect(needles.count >= 4)
         let primary = try #require(needles.first)
-        #expect(ShellScreenLineExtractor.displayColumnWidth(of: primary) <= 48)
+        #expect(TerminalScreenTextHelper.displayColumnWidth(of: primary) <= 48)
         #expect(needles.contains("架构审查员"))
         #expect(needles.contains("sub-cjk-1"))
 
@@ -768,15 +586,12 @@ struct AuditFixRegressionTests {
     @MainActor
     func terminalSessionBellAndEarlyProgressGuards() {
         final class RecordingPresenter: TerminalSessionPresenter {
-            var attentionCalls = 0
-            var beepCalls = 0
+            var emittedPayloads: [AgentNotificationPayload] = []
 
             func session(_: TerminalSession, requestClipboardConfirmation _: TerminalClipboardConfirmationRequest) {}
             func session(_: TerminalSession, openExternalURL _: URL) {}
-
-            func sessionRequestsUserAttention(_: TerminalSession, beep: Bool) {
-                attentionCalls += 1
-                if beep { beepCalls += 1 }
+            func session(_: TerminalSession, didEmitNotification payload: AgentNotificationPayload) {
+                emittedPayloads.append(payload)
             }
         }
 
@@ -800,16 +615,15 @@ struct AuditFixRegressionTests {
         #expect(session.agentKind == .shell)
         #expect(session.status == .idle)
 
-        // Bell with `notifyWhenWaitingInput == false` must NOT trigger Dock bounce
-        session.applyHookEvent(HookEvent(agent: .claude, event: .running))
+        // Bell with `notifyWhenWaitingInput == false` must NOT emit alerts
         session.terminalDidRingBell()
-        #expect(presenter.attentionCalls == 0)
+        #expect(presenter.emittedPayloads.isEmpty)
 
         // Bell after `terminate()` must be ignored even when `notifyWhenWaitingInput == true`
         settings.update { $0.notifyWhenWaitingInput = true }
         session.terminate()
         session.terminalDidRingBell()
-        #expect(presenter.attentionCalls == 0)
+        #expect(presenter.emittedPayloads.isEmpty)
     }
 
     @Test("MainWindowController preserves pre-populated TabStore without spawning an extra tab, and QuickSwitcherPanel clamps within screen bounds")
@@ -872,100 +686,102 @@ struct AuditFixRegressionTests {
 
     // MARK: - Review Round 2 Hardening Tests
 
-    @Test("TerminalSession preserves /clear reset across intermediate events and blocks late/stale ended-session re-binding")
-    @MainActor
-    func terminalSessionClearIntermediateAndLateEventIsolation() throws {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("mewty-clear-r2-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
+    @Test("CodexLogAdapter filters nested subagent source dicts, survives >30 subagent rollouts, and resolves --resume sessionID across Claude, Codex, and Pi")
+    func resumeSessionIDDiscoveryAndCodexNestedSubagentFilter() throws {
+        let tempHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mewty-resume-all-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempHome, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempHome) }
 
-        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
-        let log1 = tempDir.appendingPathComponent("s1.jsonl")
-        let log2 = tempDir.appendingPathComponent("s2.jsonl")
-        try "{}\n".write(to: log1, atomically: true, encoding: .utf8)
-        try "{}\n".write(to: log2, atomically: true, encoding: .utf8)
+        let workspace = "/Users/dev/ResumeRepo"
 
-        let session = TerminalSession(
-            profile: TabLaunchProfile(agentKind: .shell, command: "/bin/cat"),
-            settings: settings
+        // 1. Codex: nested `source: {"subagent": {"other": "guardian"}}` files (>30 newer than main) must be skipped,
+        //    AND resuming an older session by exact sessionID in an old date folder must succeed!
+        let codexHome = tempHome.appendingPathComponent(".codex", isDirectory: true)
+        let todayComps = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day], from: Date())
+        let todayDir = codexHome.appendingPathComponent(
+            String(format: "sessions/%04d/%02d/%02d", todayComps.year!, todayComps.month!, todayComps.day!),
+            isDirectory: true
         )
-        defer { session.terminate() }
+        try FileManager.default.createDirectory(at: todayDir, withIntermediateDirectories: true)
 
-        session.applyHookEvent(HookEvent(
-            agent: .claude,
-            event: .running,
-            sessionID: "s1",
-            transcriptPath: log1.path,
-            prompt: "Old session prompt"
-        ))
-        session.terminalDidChangeTitle("Old task title")
-        session.applyHookEvent(HookEvent(
-            agent: .claude,
-            event: .subagentStart,
-            sessionID: "s1",
-            subagent: HookSubagentPayload(id: "sub-old", name: "OldWorker", state: .running)
-        ))
-        #expect(session.promptHistory.count == 1)
-        #expect(session.agentTitle == "Old task title")
-        #expect(session.subagents.count == 1)
+        let mainRollout = todayDir.appendingPathComponent("rollout-2026-12-29T01-00-00-11111111-1111-1111-1111-111111111111.jsonl")
+        try #"{"type":"session_meta","payload":{"id":"11111111-1111-1111-1111-111111111111","cwd":"/Users/dev/ResumeRepo","source":"cli"}}"#
+            .appending("\n").write(to: mainRollout, atomically: true, encoding: .utf8)
+        let olderDate = Date().addingTimeInterval(-60)
+        try FileManager.default.setAttributes([.modificationDate: olderDate], ofItemAtPath: mainRollout.path)
 
-        // 1. `/clear` fires SessionEnd
-        session.applyHookEvent(HookEvent(agent: .claude, event: .sessionEnd, sessionID: "s1", transcriptPath: log1.path))
-        #expect(session.sessionID == nil)
-        #expect(session.transcriptPath == nil)
-
-        // 2. Late trailing event from ended `s1` MUST NOT re-bind `s1` or restart watcher on `log1`!
-        session.applyHookEvent(HookEvent(agent: .claude, event: .idle, sessionID: "s1", transcriptPath: log1.path))
-        #expect(session.sessionID == nil)
-        #expect(session.transcriptPath == nil)
-        #expect(session.subagentTracker.watchedMainTranscriptPath == nil)
-
-        // 3. Intermediate event with nil sessionID/transcriptPath/prompt (e.g. waitingInput)
-        //    MUST NOT disarm `awaitingNewSessionAfterEnd` before `s2` starts!
-        session.applyHookEvent(HookEvent(agent: .claude, event: .waitingInput))
-
-        // 4. New `s2` SessionStart MUST STILL reset prompts, agentTitle, and old subagents!
-        session.applyHookEvent(HookEvent(agent: .claude, event: .idle, sessionID: "s2", transcriptPath: log2.path))
-        #expect(session.sessionID == "s2")
-        #expect(session.transcriptPath == PathUtils.canonicalPath(log2.path))
-        #expect(session.promptHistory.isEmpty)
-        #expect(session.agentTitle == nil)
-        #expect(session.subagents.isEmpty)
-    }
-
-    @Test("HookSocketServer handles long custom paths cleanly with 0600 permissions and atomic RENAME_EXCL publishing")
-    @MainActor
-    func hookSocketServerLongPathAndAtomicPublish() throws {
-        // 84-byte custom socket path (would have missed staged bind with old 22-byte prefix,
-        // now stays inside 104-byte sun_path with compact 10-byte staging dir).
-        let longDir = "/tmp/mewty-long-dir-\(UUID().uuidString.prefix(12))"
-        try FileManager.default.createDirectory(atPath: longDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(atPath: longDir) }
-        let longPath = "\(longDir)/hook-socket-01234567890123456789012345.sock"
-        #expect(longPath.utf8.count >= 75 && longPath.utf8.count < 90)
-
-        let first = HookSocketServer(socketPath: longPath)
-        try first.start()
-        defer { first.stop() }
-
-        var st = stat()
-        #expect(Darwin.lstat(longPath, &st) == 0)
-        #expect((st.st_mode & 0o777) == 0o600)
-
-        // Second server on same path must fail without clobbering the live socket's inode.
-        let origIno = st.st_ino
-        let second = HookSocketServer(socketPath: longPath)
-        var gotConflict = false
-        do {
-            try second.start()
-        } catch HookSocketError.socketAlreadyInUse {
-            gotConflict = true
+        // Write 35 newer guardian subagent rollouts with nested `source` dict (no `parent_thread_id`).
+        for i in 0 ..< 35 {
+            let subFile = todayDir.appendingPathComponent("rollout-2026-12-29T02-00-\(String(format: "%02d", i))-guardian-\(i).jsonl")
+            try #"{"type":"session_meta","payload":{"id":"guardian-\#(i)","cwd":"/Users/dev/ResumeRepo","source":{"subagent":{"other":"guardian"}}}}"#
+                .appending("\n").write(to: subFile, atomically: true, encoding: .utf8)
         }
-        #expect(gotConflict == true)
-        var stAfter = stat()
-        #expect(Darwin.lstat(longPath, &stAfter) == 0)
-        #expect(stAfter.st_ino == origIno)
+
+        let codexAdapter = CodexLogAdapter()
+        let foundMain = codexAdapter.discoverLatestTranscript(
+            context: TranscriptDiscoveryContext(workingDirectory: workspace, homeDirectory: tempHome)
+        )
+        #expect(foundMain.map { PathUtils.canonicalPath($0.path) } == PathUtils.canonicalPath(mainRollout.path))
+
+        // Older resumed Codex session in a date folder > 3 days ago matched by exact sessionID!
+        let oldDayDir = codexHome.appendingPathComponent("sessions/2025/01/15", isDirectory: true)
+        try FileManager.default.createDirectory(at: oldDayDir, withIntermediateDirectories: true)
+        let oldResumeID = "22222222-2222-2222-2222-222222222222"
+        let oldCodexRollout = oldDayDir.appendingPathComponent("rollout-2025-01-15T10-00-00-\(oldResumeID).jsonl")
+        try #"{"type":"session_meta","payload":{"id":"\#(oldResumeID)","cwd":"/Users/dev/ResumeRepo","source":"cli"}}"#
+            .appending("\n").write(to: oldCodexRollout, atomically: true, encoding: .utf8)
+
+        let foundResumedCodex = codexAdapter.discoverLatestTranscript(
+            context: TranscriptDiscoveryContext(
+                workingDirectory: workspace,
+                sessionID: oldResumeID,
+                homeDirectory: tempHome,
+                isResuming: true
+            )
+        )
+        #expect(foundResumedCodex.map { PathUtils.canonicalPath($0.path) } == PathUtils.canonicalPath(oldCodexRollout.path))
+
+        // 2. Claude: exact sessionID lookup ignores 7-day cutoff when resuming!
+        let claudeProjDir = tempHome.appendingPathComponent(
+            ".claude/projects/\(PromptTranscriptReader.encodeClaudeProjectDir(workspace))",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: claudeProjDir, withIntermediateDirectories: true)
+        let oldClaudeFile = claudeProjDir.appendingPathComponent("sess-old-99.jsonl")
+        try "{}\n".write(to: oldClaudeFile, atomically: true, encoding: .utf8)
+        let thirtyDaysAgo = Date().addingTimeInterval(-60 * 60 * 24 * 30)
+        try FileManager.default.setAttributes([.modificationDate: thirtyDaysAgo], ofItemAtPath: oldClaudeFile.path)
+
+        let foundClaude = ClaudeLogAdapter().discoverLatestTranscript(
+            context: TranscriptDiscoveryContext(
+                workingDirectory: workspace,
+                sessionID: "sess-old-99",
+                homeDirectory: tempHome,
+                isResuming: true
+            )
+        )
+        #expect(foundClaude.map { PathUtils.canonicalPath($0.path) } == PathUtils.canonicalPath(oldClaudeFile.path))
+
+        // 3. Pi: exact sessionID lookup ignores 7-day cutoff when resuming!
+        let piProjDir = tempHome.appendingPathComponent(
+            ".pi/agent/sessions/\(PromptTranscriptReader.encodePiProjectDir(workspace))",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: piProjDir, withIntermediateDirectories: true)
+        let oldPiFile = piProjDir.appendingPathComponent("2025-01-01_pi-old-42.jsonl")
+        try "{}\n".write(to: oldPiFile, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: thirtyDaysAgo], ofItemAtPath: oldPiFile.path)
+
+        let foundPi = PiLogAdapter().discoverLatestTranscript(
+            context: TranscriptDiscoveryContext(
+                workingDirectory: workspace,
+                sessionID: "pi-old-42",
+                homeDirectory: tempHome,
+                isResuming: true
+            )
+        )
+        #expect(foundPi.map { PathUtils.canonicalPath($0.path) } == PathUtils.canonicalPath(oldPiFile.path))
     }
 
     @Test("Minimal hand-edited theme JSON syncs without resetting, ThemeSwatchGridView reconciles newly added themes on reload, and GhosttyConfigLoader picks primary font")
@@ -1004,7 +820,7 @@ struct AuditFixRegressionTests {
         #expect(manager.activeTheme.name == "Paper")
 
         // 2. Adding a custom theme file on disk + reloadThemes() updates ThemeSwatchGridView cards in place!
-        let controller = SettingsWindowController(settings: settings, themeManager: manager)
+        let controller = SettingsWindowController(settings: settings, themeManager: manager, userDefaults: defaults)
         controller.window?.orderBack(nil)
         defer { controller.close() }
         controller.selectSection(.appearance)
@@ -1047,63 +863,54 @@ struct AuditFixRegressionTests {
         #expect(GhosttyConfigLoader.extractFontFamily(from: resetThenMulti) == "Berkeley Mono")
     }
 
-    @Test("ClaudeHookInstaller checks all hook entries deterministically, StringSanitizers handles contractions/multi-space negations, and POSIXFileReader strips split CRLF")
-    func installerDeterminismNegationsAndSplitCRLF() throws {
+    @Test("StringSanitizers handles contractions/multi-space negations, POSIXFileReader strips split CRLF, and IME marked text is protected in inputs")
+    @MainActor
+    func negationGuardsSplitCRLFAndIMEProtection() throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("mewty-r2-misc-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        // 1. Mixed valid + stale mewty-hook entries across different Claude events must deterministically report false!
-        let validHook = tempDir.appendingPathComponent("mewty-hook")
-        try "#!/bin/sh\nexit 0\n".write(to: validHook, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: validHook.path)
-        let missingHook = tempDir.appendingPathComponent("deleted-dir/mewty-hook")
-
-        let mixedSettingsURL = tempDir.appendingPathComponent("mixed-claude.json")
-        let mixedJSON: [String: Any] = [
-            "hooks": [
-                "SessionStart": [["hooks": [["type": "command", "command": "\"\(validHook.path)\" --agent claude"]]]],
-                "Stop": [["hooks": [["type": "command", "command": "\"\(missingHook.path)\" --agent claude"]]]],
-            ],
-        ]
-        try JSONSerialization.data(withJSONObject: mixedJSON).write(to: mixedSettingsURL)
-        for _ in 0 ..< 10 {
-            #expect(ClaudeHookInstaller.isInstalled(settingsURL: mixedSettingsURL, verifyExecutable: true) == false)
-        }
-
-        // 2. StringSanitizers contraction & multi-space negation guards
+        // 1. StringSanitizers contraction & multi-space negation guards
         #expect(StringSanitizers.containsPhrase("completed", inLowercased: "not yet completed", rejectNegated: true) == false)
         #expect(StringSanitizers.containsPhrase("approval", inLowercased: "no   approval needed", rejectNegated: true) == false)
         #expect(StringSanitizers.containsPhrase("allow", inLowercased: "don't allow this", rejectNegated: true) == false)
         #expect(StringSanitizers.containsPhrase("approval", inLowercased: "requires approval now", rejectNegated: true) == true)
 
-        // 3. POSIXFileReader.readFirstLine strips CRLF when `\r` sits at the last byte of chunk 1 and `\n` starts chunk 2
+        // 2. POSIXFileReader.readFirstLine strips CRLF when `\r` sits at the last byte of chunk 1 and `\n` starts chunk 2
         let crlfFile = tempDir.appendingPathComponent("split-crlf.jsonl")
         let body = String(repeating: "a", count: 1023)
         try (body + "\r\nsecond-line\n").write(to: crlfFile, atomically: true, encoding: .utf8)
         let firstLine = try #require(POSIXFileReader.readFirstLine(atPath: crlfFile.path, maxBytes: 4096, chunkSize: 1024))
         #expect(String(decoding: firstLine, as: UTF8.self) == body)
+
+        // 3. TextInputView & CapsuleSearchField honor IME marked text (Return must NOT prematurely commit/submit).
+        let palette = SurfacePalette(theme: ThemeManager.fallbackOneDark)
+        let input = TextInputView(value: "init", placeholder: "p", palette: palette) { _ in }
+        let search = CapsuleSearchField(placeholder: "Search")
+        var searchSubmitted = false
+        search.onSubmit = { _ in searchSubmitted = true }
+
+        let markedTextView = NSTextView(frame: NSRect(x: 0, y: 0, width: 100, height: 24))
+        markedTextView.setMarkedText("nihao", selectedRange: NSRange(location: 5, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        #expect(markedTextView.hasMarkedText() == true)
+        #expect(input.control(input.textField, textView: markedTextView, doCommandBy: #selector(NSResponder.insertNewline(_:))) == false)
+        #expect(search.control(search.textField, textView: markedTextView, doCommandBy: #selector(NSResponder.insertNewline(_:))) == false)
+        #expect(searchSubmitted == false)
+
+        // 4. SteppedSliderControl handles single-element arrays cleanly without index desync.
+        let singleSlider = SteppedSliderControl(values: [14], selectedValue: 14, formatValue: { "\(Int($0))" }, palette: palette) { _ in }
+        #expect(singleSlider.selectedIndex == 0)
     }
 
-    @Test("ShellAutocompleteEngine.resolvePathOnTabAsync resolves cold CJK directories off-MainActor, and MainWindowController.reloadConfiguration applies external sidebar width edits")
+    @Test("MainWindowController.reloadConfiguration applies external sidebar width edits and releases SettingsWindowController on close")
     @MainActor
-    func coldTabPathAsyncAndReloadConfigurationWidth() async throws {
+    func reloadConfigurationWidthAndSettingsRelease() throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("mewty-r2-tabpath-\(UUID().uuidString)", isDirectory: true)
-        let cjkDir = tempDir.appendingPathComponent("测试文档", isDirectory: true)
-        try FileManager.default.createDirectory(at: cjkDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        // 1. Cold PathResolver cache returns empty with `cacheOnly: true`, but `resolvePathOnTabAsync` resolves CJK pinyin!
-        PathResolver.invalidateCaches()
-        let db = CompletionDatabase(fileURL: tempDir.appendingPathComponent("comp.json"))
-        let engine = ShellAutocompleteEngine(database: db)
-        #expect(engine.resolvePathOnTab(inputLine: "cd ceshi", workingDirectory: tempDir.path, cacheOnly: true).isEmpty)
-        let resolved = await engine.resolvePathOnTabAsync(inputLine: "cd ceshi", workingDirectory: tempDir.path)
-        #expect(resolved.contains { $0.title == "测试文档/" })
-
-        // 2. External `sidebarWidth` edit in settings.json takes effect on `MainWindowController.reloadConfiguration`
         let settingsURL = tempDir.appendingPathComponent("settings.json")
         let settings = MewtySettings(configFileURL: settingsURL)
         let store = TabStore(settings: settings) { profile in

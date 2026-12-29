@@ -88,7 +88,7 @@ struct PromptHistoryTests {
         #expect(TerminalSession.extractInputPrompt(fromScreenTail: confirmScreen, agentKind: .claude) == nil)
     }
 
-    @Test("TranscriptPromptWatcher incrementally tails appended JSONL prompts via kqueue EVFILT_VNODE")
+    @Test("SubagentTracker incrementally tails appended JSONL prompts via kqueue EVFILT_VNODE")
     @MainActor
     func kqueueTranscriptWatcherStreamsAppendedPrompts() async throws {
         let tempURL = FileManager.default.temporaryDirectory
@@ -97,12 +97,13 @@ struct PromptHistoryTests {
         try initialLine.write(to: tempURL, atomically: true, encoding: .utf8)
         defer { try? FileManager.default.removeItem(at: tempURL) }
 
-        let watcher = TranscriptPromptWatcher()
+        let tracker = SubagentTracker(autoCollapseDelaySeconds: 0)
         var received: [PromptHistoryEntry] = []
-        watcher.watch(path: tempURL.path, agentKind: .claude) { entries in
+        tracker.onPromptsDiscovered = { entries in
             received.append(contentsOf: entries)
         }
-        defer { watcher.stop() }
+        tracker.watchMainTranscript(path: tempURL.path, agentKind: .claude, extractPrompts: true)
+        defer { tracker.stop() }
 
         for _ in 0 ..< 50 {
             if received.count >= 1 { break }
@@ -150,7 +151,7 @@ struct PromptHistoryTests {
         #expect(prompts[1].text == "重构 prompt 跳转和高亮逻辑")
     }
 
-    @Test("PromptHistoryEntry generates CJK-width-aware fallback search needles and deduplicates Hook/Transcript bidirectionally")
+    @Test("PromptHistoryEntry generates CJK-width-aware fallback search needles and deduplicates live hints against transcript entries")
     @MainActor
     func searchNeedlesAndAuthoritativePromptMerging() {
         let longCJK = PromptHistoryEntry(
@@ -161,9 +162,9 @@ struct PromptHistoryTests {
         )
         let needles = longCJK.searchNeedles
         #expect(needles.count == 3)
-        #expect(ShellScreenLineExtractor.displayColumnWidth(of: needles[0]) <= 48)
-        #expect(ShellScreenLineExtractor.displayColumnWidth(of: needles[1]) <= 26)
-        #expect(ShellScreenLineExtractor.displayColumnWidth(of: needles[2]) <= 14)
+        #expect(TerminalScreenTextHelper.displayColumnWidth(of: needles[0]) <= 48)
+        #expect(TerminalScreenTextHelper.displayColumnWidth(of: needles[1]) <= 26)
+        #expect(TerminalScreenTextHelper.displayColumnWidth(of: needles[2]) <= 14)
 
         let controller = PromptHistoryController()
         // Recording a pending submission NEVER pollutes visible prompt history (eliminates half-typed / IME drafts).
@@ -175,8 +176,7 @@ struct PromptHistoryTests {
         #expect(pending == "目前的prompt的显示")
         #expect(controller.entries.isEmpty)
 
-        // When authoritative transcript arrives first and Hook arrives second, merge deduplicates cleanly
-        // while keeping `.transcript` canonical and attaching the live anchorRow hint.
+        // When authoritative transcript arrives, live anchorRow hint attaches cleanly and duplicate IDs merge in place.
         let now = Date()
         let transcriptEntry = PromptHistoryEntry(
             id: "tr-1",
@@ -186,19 +186,19 @@ struct PromptHistoryTests {
             anchorRow: nil,
             agentKind: .claude
         )
-        let hookEntry = PromptHistoryEntry(
-            id: "hk-1",
-            text: "目前的prompt的显示机制是什么",
-            timestamp: now.addingTimeInterval(0.1),
-            source: .hook,
-            anchorRow: 125,
-            agentKind: .claude
-        )
         #expect(controller.merge([transcriptEntry]) == true)
         #expect(controller.entries.count == 1)
         #expect(controller.entries[0].anchorRow == 120)
 
-        _ = controller.merge([hookEntry])
+        let terminalDup = PromptHistoryEntry(
+            id: "tr-1",
+            text: "目前的prompt的显示机制是什么",
+            timestamp: now.addingTimeInterval(0.1),
+            source: .transcript,
+            anchorRow: 125,
+            agentKind: .claude
+        )
+        _ = controller.merge([terminalDup])
         #expect(controller.entries.count == 1)
         #expect(controller.entries[0].id == "tr-1")
         #expect(controller.entries[0].source == .transcript)
@@ -267,11 +267,11 @@ struct PromptHistoryTests {
         // Shell session must NOT record shell commands into promptHistory.
         #expect(session.promptHistory.isEmpty)
 
-        // Transition into an agent via Hook and add 4 authoritative prompts (including live anchorRow != nil).
+        // Add 4 authoritative transcript prompts (including stale anchorRow != nil).
         let pAlpha = PromptHistoryEntry(
             id: "p-alpha",
             text: "PROMPT_ALPHA_START: 逐项检查目前的所有实现",
-            source: .hook,
+            source: .transcript,
             anchorRow: 999, // intentionally stale/bottom anchorRow to prove search+highlight runs instead of blind scrollToRow!
             agentKind: .claude
         )
@@ -357,11 +357,6 @@ struct PromptHistoryTests {
             }
         }
         #expect(repeat2NearBottom == true, "Expected repeat2 near filler-line-C-01, got viewport:\n\(lastRepeat2Viewport.prefix(300))")
-
-        // 4. Switching to a different agent session via Hook must clear previous session prompts.
-        session.applyHookEvent(HookEvent(tabID: session.id, agent: .claude, event: .running, sessionID: "sess-1"))
-        session.applyHookEvent(HookEvent(tabID: session.id, agent: .claude, event: .running, sessionID: "sess-2", prompt: "新会话的第一条 prompt"))
-        #expect(session.promptHistory.map(\.text) == ["新会话的第一条 prompt"])
     }
 
     @Test("MewtyTerminalView suppresses Return submission callbacks while IME marked text is active")

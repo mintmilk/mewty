@@ -161,23 +161,22 @@ struct AgentStatusSimulationTests {
         #expect(agySession.status == .idle)
     }
 
-    @Test("Simulated Hook events clear stale unread notification when resuming running state")
+    @Test("OSC 9;4 running state clears stale unread notification from previous attention alert")
     @MainActor
-    func hookRunningClearsStaleUnreadNotification() {
+    func runningClearsStaleUnreadNotification() {
         let session = TerminalSession(profile: TabLaunchProfile(agentKind: .claude, command: "/bin/cat"))
         defer { session.terminate() }
 
-        session.applyHookEvent(HookEvent(agent: .claude, event: .waitingInput, notificationMessage: "Approve edit?"))
+        session.terminalDidRequestDesktopNotification(title: "Claude", body: "Approve edit?")
         #expect(session.status == .waitingInput)
         #expect(session.hasUnreadNotification == true)
-        #expect(session.latestNotification == "Approve edit?")
 
-        session.applyHookEvent(HookEvent(agent: .claude, event: .running))
+        session.terminalDidReportProgress(state: .indeterminate, percent: nil)
         #expect(session.status == .running)
         #expect(session.hasUnreadNotification == false)
         #expect(session.latestNotification == nil)
 
-        session.applyHookEvent(HookEvent(agent: .claude, event: .idle))
+        session.terminalDidReportProgress(state: .remove, percent: nil)
         #expect(session.status == .idle)
     }
 
@@ -209,11 +208,17 @@ struct AgentStatusSimulationTests {
         #expect(AgentStatusTelemetry.sanitizedAgentTitle("✳ Claude Code", agentKind: .claude) == nil)
         #expect(AgentStatusTelemetry.sanitizedAgentTitle("agy", agentKind: .agy) == nil)
 
-        let originalAllowTitles = MewtySettings.shared.values.allowProgramsToSetTitle
-        defer { MewtySettings.shared.update { $0.allowProgramsToSetTitle = originalAllowTitles } }
-        MewtySettings.shared.update { $0.allowProgramsToSetTitle = false }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mewty-title-test-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let isolatedSettings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        isolatedSettings.update { $0.allowProgramsToSetTitle = false }
 
-        let session = TerminalSession(profile: TabLaunchProfile(agentKind: .claude, command: "/bin/cat"))
+        let session = TerminalSession(
+            profile: TabLaunchProfile(agentKind: .claude, command: "/bin/cat"),
+            settings: isolatedSettings
+        )
         defer { session.terminate() }
 
         let stage = TerminalStageView(frame: NSRect(x: 0, y: 0, width: 720, height: 480))
@@ -273,7 +278,6 @@ struct AgentStatusSimulationTests {
             var hasExited = false
             var onChange: ((any TabSessionProviding) -> Void)?
             var onExited: ((any TabSessionProviding) -> Void)?
-            func applyHookEvent(_: HookEvent) {}
             func markNotificationsRead() {}
             func jumpToPrompt(id _: String) -> Bool { false }
             func currentProcessTree() -> [ProcessDescriptor] { [] }
@@ -328,31 +332,6 @@ struct AgentStatusSimulationTests {
         let stageRightBtn = controller.stageView.headerView.rightSidebarButtonForTesting
         let stageRightRect = stageRightBtn.convert(stageRightBtn.bounds, to: contentView)
         #expect(abs(stageRightRect.midY - closeRect.midY) < 0.5)
-    }
-
-    @Test("ClaudeHookInstaller honors custom CLAUDE_CONFIG_DIR and quotes paths with spaces (temp dir only)")
-    func claudeHookInstallerCustomDirAndQuoting() throws {
-        let tempRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("mewty-hook-installer-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempRoot) }
-
-        let resolvedURL = ClaudeHookInstaller.settingsURL(claudeConfigDir: tempRoot.path)
-        #expect(resolvedURL.path == tempRoot.appendingPathComponent("settings.json").path)
-
-        let spacedBin = "/Applications/My Mewty App/Contents/Helpers/mewty-hook"
-        #expect(ClaudeHookInstaller.install(hookBinaryPath: spacedBin, settingsURL: resolvedURL) == true)
-        #expect(ClaudeHookInstaller.isInstalled(settingsURL: resolvedURL) == true)
-
-        let data = try Data(contentsOf: resolvedURL)
-        let root = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
-        let hooks = try #require(root["hooks"] as? [String: Any])
-        let stopGroups = try #require(hooks["Stop"] as? [[String: Any]])
-        let stopHooks = try #require(stopGroups.first?["hooks"] as? [[String: Any]])
-        let command = try #require(stopHooks.first?["command"] as? String)
-        #expect(command == "\"/Applications/My Mewty App/Contents/Helpers/mewty-hook\" --agent claude")
-
-        #expect(ClaudeHookInstaller.uninstall(settingsURL: resolvedURL) == true)
-        #expect(ClaudeHookInstaller.isInstalled(settingsURL: resolvedURL) == false)
     }
 
     @Test("TabRowView renders Glow Dot, Minimal Dot, and Accent Bar across active and background agent states")
@@ -527,62 +506,41 @@ struct AgentStatusSimulationTests {
         #expect(row.subtitleTextField.isHidden == true)
     }
 
-    @Test("Background agent turn completions mark unread across Hook, OSC 9;4, OSC title, and JSONL log pathways without false positives on SessionStart")
+    @Test("Background agent turn completions mark unread across OSC 9;4, OSC title, and JSONL log pathways when notifyWhenCompleted is enabled")
     @MainActor
     func backgroundAgentCompletionsMarkUnreadAcrossAllPathways() {
-        // 1. Hook pathway: SessionStart (.idle while already .idle) does NOT mark unread;
-        //    running -> idle while unfocused marks unread; running -> idle while focused does NOT mark unread.
-        var hookSM = AgentSessionStateMachine(agentKind: .claude, status: .idle)
-        _ = hookSM.applyHookEvent(
-            HookEvent(agent: .claude, event: .idle),
-            isTabSelected: false,
-            isAppActive: true,
-            notifyWhenWaitingInput: false
-        )
-        #expect(hookSM.hasUnreadNotification == false)
-
-        _ = hookSM.applyHookEvent(
-            HookEvent(agent: .claude, event: .running),
-            isTabSelected: false,
-            isAppActive: true,
-            notifyWhenWaitingInput: false
-        )
-        #expect(hookSM.status == .running)
-        #expect(hookSM.hasUnreadNotification == false)
-
-        _ = hookSM.applyHookEvent(
-            HookEvent(agent: .claude, event: .idle),
-            isTabSelected: false,
-            isAppActive: true,
-            notifyWhenWaitingInput: false
-        )
-        #expect(hookSM.status == .idle)
-        #expect(hookSM.hasUnreadNotification == true)
-
-        // Focused tab finishing a turn stays read.
+        // 1. Focused tab finishing a turn stays read.
         var focusedSM = AgentSessionStateMachine(agentKind: .agy, status: .idle)
-        _ = focusedSM.applyHookEvent(
-            HookEvent(agent: .agy, event: .running),
+        _ = focusedSM.applyTelemetryStatus(
+            .running,
+            notification: nil,
+            markUnreadWhenUnfocused: false,
             isTabSelected: true,
             isAppActive: true,
-            notifyWhenWaitingInput: false
+            notifyWhenWaitingInput: false,
+            notifyWhenCompleted: true
         )
-        _ = focusedSM.applyHookEvent(
-            HookEvent(agent: .agy, event: .idle),
+        _ = focusedSM.applyTelemetryStatus(
+            .idle,
+            notification: nil,
+            markUnreadWhenUnfocused: true,
             isTabSelected: true,
             isAppActive: true,
-            notifyWhenWaitingInput: false
+            notifyWhenWaitingInput: false,
+            notifyWhenCompleted: true
         )
         #expect(focusedSM.status == .idle)
         #expect(focusedSM.hasUnreadNotification == false)
 
-        // 2. OSC 9;4 pathway: indeterminate -> remove while unfocused marks unread; repeated remove while idle does not.
+        // 2. OSC 9;4 pathway: indeterminate -> remove while unfocused marks unread when notifyWhenCompleted is true;
+        //    repeated remove while idle does not, and notifyWhenCompleted == false keeps unread false.
         var progressSM = AgentSessionStateMachine(agentKind: .pi, status: .idle)
         _ = progressSM.applyProgressReport(
             state: .remove,
             isTabSelected: false,
             isAppActive: true,
-            notifyWhenWaitingInput: false
+            notifyWhenWaitingInput: false,
+            notifyWhenCompleted: true
         )
         #expect(progressSM.hasUnreadNotification == false)
 
@@ -590,13 +548,15 @@ struct AgentStatusSimulationTests {
             state: .indeterminate,
             isTabSelected: false,
             isAppActive: true,
-            notifyWhenWaitingInput: false
+            notifyWhenWaitingInput: false,
+            notifyWhenCompleted: true
         )
         _ = progressSM.applyProgressReport(
             state: .remove,
             isTabSelected: false,
             isAppActive: true,
-            notifyWhenWaitingInput: false
+            notifyWhenWaitingInput: false,
+            notifyWhenCompleted: true
         )
         #expect(progressSM.status == .idle)
         #expect(progressSM.hasUnreadNotification == true)
@@ -609,7 +569,8 @@ struct AgentStatusSimulationTests {
             hasTrackedAgent: true,
             isTabSelected: false,
             isAppActive: true,
-            notifyWhenWaitingInput: false
+            notifyWhenWaitingInput: false,
+            notifyWhenCompleted: true
         )
         #expect(titleSM.hasUnreadNotification == false)
 
@@ -619,7 +580,8 @@ struct AgentStatusSimulationTests {
             hasTrackedAgent: true,
             isTabSelected: false,
             isAppActive: true,
-            notifyWhenWaitingInput: false
+            notifyWhenWaitingInput: false,
+            notifyWhenCompleted: true
         )
         #expect(titleSM.status == .running)
         #expect(titleSM.agentTitle == "Refactor inbox")
@@ -630,13 +592,22 @@ struct AgentStatusSimulationTests {
             hasTrackedAgent: true,
             isTabSelected: false,
             isAppActive: true,
-            notifyWhenWaitingInput: false
+            notifyWhenWaitingInput: false,
+            notifyWhenCompleted: true
         )
         #expect(titleSM.status == .idle)
         #expect(titleSM.hasUnreadNotification == true)
 
         // 4. JSONL log pathway on live TerminalSession (e.g. Agy PLANNER_RESPONSE DONE):
-        let agySession = TerminalSession(profile: TabLaunchProfile(agentKind: .agy, command: "/bin/cat"))
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mewty-agy-unread-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let isolatedSettings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        let agySession = TerminalSession(
+            profile: TabLaunchProfile(agentKind: .agy, command: "/bin/cat"),
+            settings: isolatedSettings
+        )
         defer { agySession.terminate() }
         agySession.isTabSelected = false
         agySession.subagentTracker.applyLogEvents([.sessionStatus(.running)], origin: .liveLog)

@@ -1,55 +1,22 @@
 import AppKit
 import Foundation
 
-/// Encapsulates Settings side effects (Claude hook installation, folder reveal,
-/// non-blocking sheet confirmations, completion database maintenance) so section
-/// builders remain purely declarative.
+/// Encapsulates Settings side effects (folder reveal, non-blocking sheet confirmations)
+/// so section builders remain purely declarative.
 @MainActor
 final class SettingsActionCoordinator {
     private let settings: MewtySettings
     private let themeManager: ThemeManager
     private let recipeStore: RecipeStore
-    private let completionDB: CompletionDatabase
 
     init(
         settings: MewtySettings,
         themeManager: ThemeManager,
-        recipeStore: RecipeStore,
-        completionDB: CompletionDatabase
+        recipeStore: RecipeStore
     ) {
         self.settings = settings
         self.themeManager = themeManager
         self.recipeStore = recipeStore
-        self.completionDB = completionDB
-    }
-
-    func toggleClaudeHooks(in window: NSWindow?, onComplete: @escaping () -> Void) {
-        let targetURL = ClaudeHookInstaller.settingsURL(claudeConfigDir: settings.values.claudeConfigDir)
-        let isInstalled = ClaudeHookInstaller.isInstalled(settingsURL: targetURL, verifyExecutable: true)
-
-        if isInstalled {
-            switch ClaudeHookInstaller.uninstallDetailed(settingsURL: targetURL) {
-            case .success:
-                onComplete()
-            case let .failure(error):
-                presentErrorSheet(
-                    title: "Could Not Uninstall Claude Hooks",
-                    message: error.localizedDescription,
-                    in: window
-                )
-            }
-        } else {
-            switch ClaudeHookInstaller.installDetailed(settingsURL: targetURL) {
-            case .success:
-                onComplete()
-            case let .failure(error):
-                presentErrorSheet(
-                    title: "Could Not Install Claude Hooks",
-                    message: error.localizedDescription,
-                    in: window
-                )
-            }
-        }
     }
 
     func pickDirectory(
@@ -95,21 +62,6 @@ final class SettingsActionCoordinator {
     func revealSettingsFile() {
         settings.ensureConfigFileExists()
         NSWorkspace.shared.activateFileViewerSelecting([settings.configFileURL])
-    }
-
-    func updateCompletionDatabase() {
-        let skipSecrets = settings.values.skipSecretsEnabled
-        let includeHistory = settings.values.onDeviceLearningEnabled
-        Task { @MainActor [completionDB] in
-            await completionDB.updateNow(
-                skipSecrets: skipSecrets,
-                includeHistory: includeHistory
-            )
-        }
-    }
-
-    func clearLearnedCompletions() {
-        completionDB.clearLearnedHistory()
     }
 
     func promptSaveRecipe(

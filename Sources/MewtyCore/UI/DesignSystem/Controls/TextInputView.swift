@@ -2,14 +2,30 @@ import AppKit
 import Foundation
 import QuartzCore
 
-/// Recessed single-line text input with focus ring, Return-to-commit / Escape-to-revert
-/// handling, dirty-checked commits, click-to-focus padding, and in-place `SurfacePalette` updates.
+/// `NSTextField` subclass that notifies its host container immediately upon becoming
+/// first responder (on mouse click or Tab focus), rather than waiting until the first keystroke.
+@MainActor
+private final class FocusNotifyingTextField: NSTextField {
+    var onBecomeFirstResponder: (() -> Void)?
+
+    override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        if ok {
+            onBecomeFirstResponder?()
+        }
+        return ok
+    }
+}
+
+/// Recessed single-line text input with immediate click-to-focus ring, IME-safe Return-to-commit /
+/// Escape-to-revert handling, horizontal scrolling, dirty-checked commits, and in-place `SurfacePalette` updates.
 @MainActor
 public final class TextInputView: NSView, NSTextFieldDelegate, PaletteUpdatable {
-    public let textField = NSTextField()
+    public let textField: NSTextField
 
     private var palette: SurfacePalette
     private let placeholderText: String
+    private let monospaced: Bool
     private let onCommit: (String) -> Void
     private var lastCommittedValue: String
     private var isFocused = false
@@ -33,8 +49,11 @@ public final class TextInputView: NSView, NSTextFieldDelegate, PaletteUpdatable 
     ) {
         self.palette = palette
         self.placeholderText = placeholder
+        self.monospaced = monospaced
         self.onCommit = onCommit
         self.lastCommittedValue = value
+        let field = FocusNotifyingTextField()
+        self.textField = field
         super.init(frame: .zero)
 
         wantsLayer = true
@@ -42,22 +61,28 @@ public final class TextInputView: NSView, NSTextFieldDelegate, PaletteUpdatable 
         layer?.borderWidth = 0.75
         translatesAutoresizingMaskIntoConstraints = false
 
-        textField.stringValue = value
-        textField.isBordered = false
-        textField.drawsBackground = false
-        textField.focusRingType = .none
-        textField.font = monospaced ? UITypography.monoRow : UITypography.controlLabel(weight: .regular)
-        textField.delegate = self
-        textField.setAccessibilityLabel(accessibilityLabel ?? placeholder)
-        textField.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(textField)
+        field.stringValue = value
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.usesSingleLineMode = true
+        field.lineBreakMode = .byClipping
+        field.cell?.isScrollable = true
+        field.font = monospaced ? UITypography.monoRow : UITypography.controlLabel(weight: .regular)
+        field.delegate = self
+        field.setAccessibilityLabel(accessibilityLabel ?? placeholder)
+        field.translatesAutoresizingMaskIntoConstraints = false
+        field.onBecomeFirstResponder = { [weak self] in
+            self?.setFocusedAppearance(true)
+        }
+        addSubview(field)
 
         NSLayoutConstraint.activate([
             widthAnchor.constraint(equalToConstant: width),
             heightAnchor.constraint(equalToConstant: 30),
-            textField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: UISpacing.md),
-            textField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -UISpacing.md),
-            textField.centerYAnchor.constraint(equalTo: centerYAnchor),
+            field.leadingAnchor.constraint(equalTo: leadingAnchor, constant: UISpacing.md),
+            field.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -UISpacing.md),
+            field.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
 
         applyPalette(palette)
@@ -84,6 +109,7 @@ public final class TextInputView: NSView, NSTextFieldDelegate, PaletteUpdatable 
 
     public func applyPalette(_ palette: SurfacePalette) {
         self.palette = palette
+        let placeholderFont = monospaced ? UITypography.monoRow : UITypography.rowSubtitle
         CATransaction.withoutActions {
             layer?.backgroundColor = palette.inputFill.cgColor
             layer?.borderWidth = isFocused ? 1.25 : 0.75
@@ -92,36 +118,40 @@ public final class TextInputView: NSView, NSTextFieldDelegate, PaletteUpdatable 
             textField.placeholderAttributedString = NSAttributedString(
                 string: placeholderText,
                 attributes: [
-                    .font: UITypography.rowSubtitle,
+                    .font: placeholderFont,
                     .foregroundColor: palette.tertiaryText.nsColor,
                 ]
             )
         }
     }
 
-    // MARK: - NSTextFieldDelegate
-
-    public func controlTextDidBeginEditing(_: Notification) {
-        isFocused = true
+    private func setFocusedAppearance(_ focused: Bool) {
+        guard isFocused != focused else { return }
+        isFocused = focused
         CATransaction.withoutActions {
-            layer?.borderWidth = 1.25
-            layer?.borderColor = palette.sidebarSearchFocusBorder.cgColor
+            layer?.borderWidth = focused ? 1.25 : 0.75
+            layer?.borderColor = (focused ? palette.sidebarSearchFocusBorder : palette.inputBorder).cgColor
         }
     }
 
+    // MARK: - NSTextFieldDelegate
+
+    public func controlTextDidBeginEditing(_: Notification) {
+        setFocusedAppearance(true)
+    }
+
     public func controlTextDidEndEditing(_: Notification) {
-        isFocused = false
-        CATransaction.withoutActions {
-            layer?.borderWidth = 0.75
-            layer?.borderColor = palette.inputBorder.cgColor
-        }
+        setFocusedAppearance(false)
         let current = textField.stringValue
         guard current != lastCommittedValue else { return }
         lastCommittedValue = current
         onCommit(current)
     }
 
-    public func control(_: NSControl, textView _: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+    public func control(_: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if textView.hasMarkedText() {
+            return false
+        }
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
             window?.makeFirstResponder(nil)
             return true

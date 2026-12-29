@@ -94,7 +94,9 @@ public struct PiLogAdapter: AgentLogAdapter {
         PromptTranscriptReader.discoverLatestTranscript(
             agentKind: .pi,
             workingDirectory: context.workingDirectory,
+            sessionID: context.sessionID,
             homeDirectory: context.homeDirectory,
+            ignoreMaxAge: context.isResuming || (context.sessionID?.isEmpty == false),
             excludedTranscriptPaths: context.excludedTranscriptPaths,
             minimumModificationDate: context.minimumModificationDate,
             minimumCreationDate: context.minimumCreationDate

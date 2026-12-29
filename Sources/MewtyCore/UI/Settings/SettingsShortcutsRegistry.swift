@@ -145,31 +145,6 @@ public enum SettingsShortcutsRegistry {
                     ),
                 ]
             ),
-            ShortcutGroup(
-                title: "Shell Autocomplete",
-                entries: [
-                    ShortcutEntry(
-                        title: "Accept Suggestion",
-                        subtitle: "Insert faded inline ghost text or selected candidate",
-                        shortcut: settings.acceptSuggestionKey.displayTitle
-                    ),
-                    ShortcutEntry(
-                        title: "Accept Next Word",
-                        subtitle: "Accept only the next word chunk of the inline preview",
-                        shortcut: "⌥→"
-                    ),
-                    ShortcutEntry(
-                        title: "Candidate Panel",
-                        subtitle: "Open ranked command and path suggestions",
-                        shortcut: settings.candidatePanelTrigger.displayTitle
-                    ),
-                    ShortcutEntry(
-                        title: "Resolve Path (Pinyin / Typo)",
-                        subtitle: "Resolve non-literal path when enabled",
-                        shortcut: "Tab"
-                    ),
-                ]
-            ),
         ]
     }
 }

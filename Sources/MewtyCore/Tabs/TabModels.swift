@@ -48,7 +48,6 @@ public enum AgentStatus: String, Equatable, Sendable {
 }
 
 public enum PromptSource: String, Equatable, Sendable {
-    case hook
     case transcript
     case terminalInput
 }
@@ -150,7 +149,7 @@ public struct PromptHistoryEntry: Identifiable, Equatable, Sendable {
         var idx = text.startIndex
         while idx < text.endIndex {
             let ch = text[idx]
-            let width = max(0, ShellScreenLineExtractor.displayColumnWidth(of: String(ch)))
+            let width = max(0, TerminalScreenTextHelper.displayColumnWidth(of: String(ch)))
             if usedColumns + width > maxColumns, endIndex > text.startIndex {
                 truncated = true
                 break
@@ -169,7 +168,7 @@ public struct PromptHistoryEntry: Identifiable, Equatable, Sendable {
            let lastSpace = result.lastIndex(of: " ")
         {
             let trimmedWord = String(result[..<lastSpace]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if ShellScreenLineExtractor.displayColumnWidth(of: trimmedWord) >= max(8, maxColumns / 2) {
+            if TerminalScreenTextHelper.displayColumnWidth(of: trimmedWord) >= max(8, maxColumns / 2) {
                 result = trimmedWord
             }
         }
@@ -628,7 +627,6 @@ public protocol TabSessionProviding: AnyObject, Identifiable where ID == UUID {
     var onChange: ((any TabSessionProviding) -> Void)? { get set }
     var onExited: ((any TabSessionProviding) -> Void)? { get set }
 
-    func applyHookEvent(_ event: HookEvent)
     func markNotificationsRead()
     func markNotificationsRead(notify: Bool)
     func setCustomTitle(_ title: String?)

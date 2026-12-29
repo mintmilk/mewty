@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 
@@ -52,7 +53,7 @@ private final class SleepAssertionGuard: @unchecked Sendable {
 }
 
 /// Single source of truth for open terminal/agent tabs, active selection, subagent click
-/// navigation, power assertion hygiene, and cross-session-isolated Hook event routing.
+/// navigation, and power assertion hygiene.
 @MainActor
 public final class TabStore {
     public typealias SessionFactory = @MainActor (TabLaunchProfile) -> any TabSessionProviding
@@ -90,8 +91,6 @@ public final class TabStore {
     private let settings: MewtySettings
     private let themeManager: ThemeManager
     private let runtimeOverride: GhosttyRuntime?
-    private let socketPath: String?
-    private let hostProcessID: pid_t
     private let sleepAssertion = SleepAssertionGuard()
     private nonisolated(unsafe) var settingsObserver: (any NSObjectProtocol)?
 
@@ -104,17 +103,13 @@ public final class TabStore {
         settings: MewtySettings = .shared,
         themeManager: ThemeManager = .shared,
         runtime: GhosttyRuntime? = nil,
-        socketPath: String? = nil,
         sessionPresenter: (any TerminalSessionPresenter)? = nil,
-        hostProcessID: pid_t = getpid(),
         sessionFactory: SessionFactory? = nil
     ) {
         self.settings = settings
         self.themeManager = themeManager
         self.runtimeOverride = runtime
-        self.socketPath = socketPath
         self.sessionPresenter = sessionPresenter
-        self.hostProcessID = hostProcessID
         self.customSessionFactory = sessionFactory
 
         self.settingsObserver = NotificationCenter.default.addObserver(
@@ -133,23 +128,6 @@ public final class TabStore {
                 }
             }
         }
-    }
-
-    public convenience init(
-        socketPath: String?,
-        settings: MewtySettings,
-        themeManager: ThemeManager = .shared,
-        runtime: GhosttyRuntime? = nil,
-        sessionPresenter: (any TerminalSessionPresenter)? = nil
-    ) {
-        self.init(
-            settings: settings,
-            themeManager: themeManager,
-            runtime: runtime,
-            socketPath: socketPath,
-            sessionPresenter: sessionPresenter,
-            sessionFactory: nil
-        )
     }
 
     deinit {
@@ -171,6 +149,43 @@ public final class TabStore {
 
     public var terminalSessions: [TerminalSession] {
         sessions.compactMap { $0 as? TerminalSession }
+    }
+
+    /// Lightweight single-tab snapshot for callers that only inspect the active tab.
+    public var activeSnapshot: TabSnapshot? {
+        guard let session = activeSession else { return nil }
+        let customTitle = customTitleByTab[session.id] ?? session.customTitle
+        let resolvedDisplayTitle = customTitle ?? session.displayTitle
+        let group = groupIDByTab[session.id].flatMap { gid in
+            groups.first(where: { $0.id == gid })
+        }
+        return TabSnapshot(
+            id: session.id,
+            displayTitle: resolvedDisplayTitle,
+            customTitle: customTitle,
+            agentTitle: session.agentTitle,
+            projectName: session.projectName,
+            workingDirectory: session.workingDirectory,
+            gitBranch: session.gitBranch,
+            agentKind: session.agentKind,
+            status: session.status,
+            ttyName: session.ttyName,
+            foregroundPID: session.foregroundPID,
+            trackedAgentPID: session.trackedAgentPID,
+            sessionID: session.sessionID,
+            transcriptPath: session.transcriptPath,
+            promptHistory: session.promptHistory,
+            latestNotification: session.latestNotification,
+            hasUnreadNotification: session.hasUnreadNotification,
+            subagents: session.subagents,
+            isSubagentTreeExpanded: session.isSubagentTreeExpanded,
+            selectedSubagentID: selectedSubagentByTab[session.id],
+            tag: tagByTab[session.id],
+            groupID: group?.id,
+            groupName: group?.name,
+            groupColor: group?.color,
+            isActive: true
+        )
     }
 
     public var snapshots: [TabSnapshot] {
@@ -227,12 +242,21 @@ public final class TabStore {
         return fallback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : fallback
     }
 
-    /// Number of tabs currently needing user attention (waiting for input, unread alert, or waiting subagent).
+    /// Number of tabs currently needing user attention (waiting for input, unread alert, or waiting/errored subagent).
     public var attentionCount: Int {
+        attentionCount(excludingActiveTab: false)
+    }
+
+    /// Number of tabs needing attention, optionally excluding the actively viewed tab when
+    /// the application is frontmost so the Dock badge does not linger while staring at that tab.
+    public func attentionCount(excludingActiveTab: Bool) -> Int {
         sessions.reduce(into: 0) { count, session in
+            if excludingActiveTab && session.id == activeTabID {
+                return
+            }
             if session.status == .waitingInput
                 || session.hasUnreadNotification
-                || session.subagents.contains(where: \.isWaitingInput)
+                || session.subagents.contains(where: { $0.isWaitingInput || $0.isError })
             {
                 count += 1
             }
@@ -313,7 +337,6 @@ public final class TabStore {
             session = TerminalSession(
                 profile: resolved,
                 runtime: runtimeOverride ?? .shared,
-                socketPath: socketPath,
                 settings: settings,
                 themeManager: themeManager,
                 presenter: sessionPresenter,
@@ -519,20 +542,6 @@ public final class TabStore {
         return false
     }
 
-    /// Routes a decoded Hook event to its owning tab with strict cross-session isolation:
-    /// 1. Exact `tab_id` match (never falls back if provided and missing).
-    /// 2. Exact `session_id` or canonical `transcript_path` match.
-    /// 3. Single-walk PID / ancestry match (rejects external terminal PIDs not under Mewty).
-    /// 4. Canonical CWD match guarded against conflicting bound `session_id` / `transcript_path`.
-    @discardableResult
-    public func handleHookEvent(_ event: HookEvent) -> UUID? {
-        guard let target = resolveTargetSession(for: event) else {
-            return nil
-        }
-        target.applyHookEvent(event)
-        return target.id
-    }
-
     public func closeActiveTab() {
         guard let activeTabID else { return }
         closeTab(id: activeTabID)
@@ -582,7 +591,9 @@ public final class TabStore {
                 let nextActive = sessions[nextIndex]
                 activeTabID = nextActive.id
                 _ = expandGroupContaining(tabID: nextActive.id)
-                nextActive.markNotificationsRead(notify: false)
+                if NSApp?.isActive ?? true {
+                    nextActive.markNotificationsRead(notify: false)
+                }
             }
         }
 
@@ -791,126 +802,7 @@ public final class TabStore {
         emitChange(.structural)
     }
 
-    // MARK: - Private Routing Helpers
-
-    private func resolveTargetSession(for event: HookEvent) -> (any TabSessionProviding)? {
-        // Priority 1: Exact tab_id match — never fall back to another tab when tab_id was specified.
-        if let tabID = event.tabID {
-            return sessions.first { $0.id == tabID }
-        }
-
-        // Priority 2: Exact session_id or canonical transcript_path match across open tabs.
-        let eventSessionID = event.sessionID?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedEventSessionID = (eventSessionID?.isEmpty == false) ? eventSessionID : nil
-
-        let canonicalEventTranscript: String? = event.transcriptPath.flatMap { raw in
-            let canonical = PathUtils.canonicalPath(raw)
-            return canonical.isEmpty ? nil : canonical
-        }
-
-        if let normalizedEventSessionID,
-           let sessionMatch = sessions.first(where: { $0.sessionID == normalizedEventSessionID })
-        {
-            return sessionMatch
-        }
-
-        if let canonicalEventTranscript,
-           let transcriptMatch = sessions.first(where: { session in
-               guard let existing = session.transcriptPath, !existing.isEmpty else { return false }
-               return PathUtils.canonicalPath(existing) == canonicalEventTranscript
-           })
-        {
-            return transcriptMatch
-        }
-
-        // Priority 3: Single-walk PID / process-ancestry match + external-terminal rejection guard.
-        if let pid = event.pid, pid > 1 {
-            if let direct = sessions.first(where: { $0.trackedAgentPID == pid || $0.foregroundPID == pid }) {
-                return direct
-            }
-            var ancestors = ProcessInspector.ancestorPIDs(of: pid)
-            // When `mewty-hook` ran inside a short-lived wrapper shell (`/bin/sh -c`) that already
-            // exited, turned zombie, or was reparented to PID 1 before socket delivery, `proc_pidinfo`
-            // cannot walk its live parents (`ancestors.count <= 1`); fall back to the live ancestry
-            // captured by `mewty-hook` before exit (external terminals still never contain `hostProcessID`).
-            if !ancestors.contains(hostProcessID), ancestors.count <= 1, !event.ancestorPIDs.isEmpty {
-                ancestors.formUnion(event.ancestorPIDs)
-            }
-            if let ancestorMatch = sessions.first(where: { session in
-                if let tracked = session.trackedAgentPID, ancestors.contains(tracked) {
-                    return true
-                }
-                if let fg = session.foregroundPID, ancestors.contains(fg) {
-                    return true
-                }
-                return false
-            }) {
-                return ancestorMatch
-            }
-
-            // CRITICAL ISOLATION GUARD: if the hook carried a PID that matched no tab AND does
-            // not descend from this Mewty process, it came from an external terminal (iTerm,
-            // Terminal.app, VS Code, etc.) — reject immediately so it cannot leak via CWD!
-            let hostPID = hostProcessID
-            if !ancestors.contains(hostPID) {
-                return nil
-            }
-        }
-
-        // Priority 4: Canonical CWD fallback guarded against conflicting bound session/transcript.
-        if let rawCwd = event.cwd, !rawCwd.isEmpty {
-            let canonicalCwd = PathUtils.canonicalPath(rawCwd)
-            guard !canonicalCwd.isEmpty else { return nil }
-
-            let compatibleSessions = sessions.filter { session in
-                if let normalizedEventSessionID,
-                   let tabSID = session.sessionID, !tabSID.isEmpty,
-                   tabSID != normalizedEventSessionID
-                {
-                    return false
-                }
-                if let canonicalEventTranscript,
-                   let tabTranscript = session.transcriptPath, !tabTranscript.isEmpty
-                {
-                    let canonicalTabTranscript = PathUtils.canonicalPath(tabTranscript)
-                    if !canonicalTabTranscript.isEmpty && canonicalTabTranscript != canonicalEventTranscript {
-                        return false
-                    }
-                }
-                return true
-            }
-            guard !compatibleSessions.isEmpty else { return nil }
-
-            // Match cached `workingDirectory` first to avoid O(N) `proc_pidinfo` on MainActor.
-            var cwdMatches = compatibleSessions.filter {
-                PathUtils.canonicalPath($0.workingDirectory) == canonicalCwd
-            }
-            if cwdMatches.isEmpty {
-                cwdMatches = compatibleSessions.filter {
-                    PathUtils.canonicalPath($0.resolvedWorkingDirectory) == canonicalCwd
-                }
-            }
-
-            if !cwdMatches.isEmpty {
-                if let eventAgent = event.agent,
-                   let agentAndActive = cwdMatches.first(where: { $0.agentKind == eventAgent && $0.id == activeTabID })
-                {
-                    return agentAndActive
-                }
-                if let eventAgent = event.agent,
-                   let agentMatch = cwdMatches.first(where: { $0.agentKind == eventAgent })
-                {
-                    return agentMatch
-                }
-                if let activeMatch = cwdMatches.first(where: { $0.id == activeTabID }) {
-                    return activeMatch
-                }
-                return cwdMatches.first
-            }
-        }
-
-        return nil
-    }
+    // MARK: - Private Session & Group Helpers
 
     private func removeSession(id: UUID, terminateSession: Bool) {
         guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
@@ -936,7 +828,9 @@ public final class TabStore {
                 let nextActive = sessions[nextIndex]
                 activeTabID = nextActive.id
                 _ = expandGroupContaining(tabID: nextActive.id)
-                nextActive.markNotificationsRead(notify: false)
+                if NSApp?.isActive ?? true {
+                    nextActive.markNotificationsRead(notify: false)
+                }
             }
         }
         syncSelectionFlags()

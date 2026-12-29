@@ -9,7 +9,6 @@ let package = Package(
     products: [
         .library(name: "MewtyCore", targets: ["MewtyCore"]),
         .executable(name: "Mewty", targets: ["Mewty"]),
-        .executable(name: "mewty-hook", targets: ["MewtyHook"]),
     ],
     dependencies: [
         .package(path: "Vendor/libghostty-spm"),
@@ -29,10 +28,6 @@ let package = Package(
                 "MewtyCore",
             ],
             path: "Sources/Mewty"
-        ),
-        .executableTarget(
-            name: "MewtyHook",
-            path: "Sources/MewtyHook"
         ),
         .testTarget(
             name: "MewtyTests",

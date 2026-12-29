@@ -200,11 +200,11 @@ struct SubagentTrackerAndUITests {
         #expect(piDone?.isError == false)
     }
 
-    // MARK: - 2. SubagentTracker Integration Tests (Hooks + kqueue JSONL + Auto-Collapse + FD Hygiene)
+    // MARK: - 2. SubagentTracker Integration Tests (kqueue JSONL + Auto-Collapse + FD Hygiene)
 
-    @Test("SubagentTracker fuses Hook + main JSONL + dynamic subagent directory without duplicates, auto-collapses on completion, and closes all fds")
+    @Test("SubagentTracker fuses main JSONL + dynamic subagent directory without duplicates, auto-collapses on completion, and closes all fds")
     @MainActor
-    func trackerFusesHooksAndKqueueLogsWithoutDuplicates() async throws {
+    func trackerFusesKqueueLogsWithoutDuplicates() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("mewty-tracker-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -268,19 +268,11 @@ struct SubagentTrackerAndUITests {
         #expect(tracker.nodes[0].activity == "Grep TabRailView")
         #expect(tracker.watchedChildPaths.contains(childURL.resolvingSymlinksInPath().path))
 
-        // 3. Hook `SubagentStart` for same `a99` must also NOT create a duplicate!
-        tracker.applyHookEvent(HookEvent(
-            agent: .claude,
-            event: .subagentStart,
-            subagent: HookSubagentPayload(id: "a99", name: "Explore", state: .running, transcriptPath: childURL.path)
-        ))
-        #expect(tracker.nodes.count == 1)
-
-        // 4. Child JSONL emits AskUserQuestion -> subagent highlights as `.waitingInput`
+        // 3. Child JSONL emits AskUserQuestion -> subagent highlights as `.waitingInput`
         let childFH = try FileHandle(forWritingTo: childURL)
         try childFH.seekToEnd()
         childFH.write(Data((#"{"type":"assistant","agentId":"a99","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"c2","name":"AskUserQuestion","input":{}}]}}"# + "\n").utf8))
-        try childFH.close()
+        try childFH.synchronize()
 
         for _ in 0 ..< 60 {
             if tracker.nodes.first?.status == .waitingInput { break }
@@ -289,24 +281,25 @@ struct SubagentTrackerAndUITests {
         #expect(tracker.nodes[0].status == .waitingInput)
         #expect(tracker.hasWaitingSubagent == true)
 
-        // 5. Hook `SubagentStop` marks `a99` done -> detaches child watcher AND auto-collapses!
-        tracker.applyHookEvent(HookEvent(
-            agent: .claude,
-            event: .subagentStop,
-            subagent: HookSubagentPayload(id: "a99", name: "Explore", state: .done)
-        ))
+        // 4. Child JSONL emits end_turn -> marks `a99` done, detaches child watcher AND auto-collapses!
+        childFH.write(Data((#"{"type":"assistant","agentId":"a99","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"All mapped."}]}}"# + "\n").utf8))
+        try childFH.close()
         try fh.close()
 
+        for _ in 0 ..< 60 {
+            if tracker.nodes.first?.isFinished == true { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
         #expect(tracker.nodes[0].status == .idle)
         #expect(tracker.nodes[0].isFinished == true)
         #expect(tracker.watchedChildPaths.isEmpty)
         #expect(tracker.isExpanded == false) // auto-collapsed!
 
-        // 6. User manually expands (`⌘⇧E`) -> stays pinned open!
+        // 5. User manually expands (`⌘⇧E`) -> stays pinned open!
         tracker.toggleExpanded()
         #expect(tracker.isExpanded == true)
 
-        // 7. Stop tracker -> ZERO leaked fds!
+        // 6. Stop tracker -> ZERO leaked fds!
         tracker.stop()
         #expect(openFDPaths(prefix: tempDir.path).isEmpty)
     }
@@ -340,7 +333,6 @@ struct SubagentTrackerAndUITests {
             var onChange: ((any TabSessionProviding) -> Void)?
             var onExited: ((any TabSessionProviding) -> Void)?
 
-            func applyHookEvent(_: HookEvent) {}
             func markNotificationsRead() { hasUnreadNotification = false }
             func jumpToPrompt(id _: String) -> Bool { false }
             func currentProcessTree() -> [ProcessDescriptor] { [] }
@@ -414,12 +406,7 @@ struct SubagentTrackerAndUITests {
         try "{}\n".write(to: mainLog, atomically: true, encoding: .utf8)
 
         let session = TerminalSession(profile: TabLaunchProfile(agentKind: .claude, command: "/bin/cat"))
-        session.applyHookEvent(HookEvent(
-            agent: .claude,
-            event: .running,
-            sessionID: "sess-term",
-            transcriptPath: mainLog.path
-        ))
+        session.subagentTracker.watchMainTranscript(path: mainLog.path, agentKind: .claude, extractPrompts: true)
 
         for _ in 0 ..< 50 {
             if !openFDPaths(prefix: tempDir.path).isEmpty { break }
@@ -427,8 +414,12 @@ struct SubagentTrackerAndUITests {
         }
         #expect(!openFDPaths(prefix: tempDir.path).isEmpty)
 
-        // Terminating tab immediately releases all kqueue file & directory descriptors.
+        // Terminating tab releases all kqueue file & directory descriptors asynchronously without blocking MainActor.
         session.terminate()
+        for _ in 0 ..< 50 {
+            if openFDPaths(prefix: tempDir.path).isEmpty { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
         #expect(openFDPaths(prefix: tempDir.path).isEmpty)
     }
 

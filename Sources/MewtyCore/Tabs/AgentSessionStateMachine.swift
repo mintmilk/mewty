@@ -7,7 +7,6 @@ public enum SignalAuthority: Int, Comparable, Equatable, Sendable {
     case screenOrLog = 1
     case titleSpinner = 2
     case progressOSC94 = 3
-    case hook = 4
 
     public static func < (lhs: SignalAuthority, rhs: SignalAuthority) -> Bool {
         lhs.rawValue < rhs.rawValue
@@ -53,9 +52,9 @@ public struct AgentStatusTransitionOutcome: Equatable, Sendable {
 
 /// Pure, syscall-free state-fusion reducer for one terminal/agent tab.
 ///
-/// Unifies Hook events (`HookEvent`), OSC 9;4 progress reports, OSC 0/2 window titles,
-/// OSC 9/777 desktop notifications, log-inferred statuses, and visible screen-tail fallbacks
-/// under a single status transition reducer and explicit `SignalAuthority`.
+/// Unifies OSC 9;4 progress reports, OSC 0/2 window titles, OSC 9/777 desktop notifications,
+/// log-inferred statuses, and visible screen-tail fallbacks under a single status transition
+/// reducer and explicit `SignalAuthority` without modifying external agents.
 public struct AgentSessionStateMachine: Equatable, Sendable {
     public private(set) var agentKind: AgentKind
     public private(set) var status: AgentStatus
@@ -79,11 +78,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         self.hasUnreadNotification = false
     }
 
-    public var hasHookOwnership: Bool {
-        authority == .hook
-    }
-
-    public var hasProgressOrHookOwnership: Bool {
+    public var hasProgressOwnership: Bool {
         authority >= .progressOSC94
     }
 
@@ -178,138 +173,6 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
 
     // MARK: - Signal Handlers
 
-    /// Fuses a Hook event (`HookEvent`) with highest authority (`.hook`).
-    public mutating func applyHookEvent(
-        _ event: HookEvent,
-        isTabSelected: Bool,
-        isAppActive: Bool,
-        notifyWhenWaitingInput: Bool,
-        notifyWhenCompleted: Bool = false
-    ) -> AgentStatusTransitionOutcome {
-        var changed = false
-        var shouldRequestAttention = false
-        var notificationTrigger: AgentNotificationTrigger?
-        var shouldClearDelivered = false
-        var shouldStopTracking = false
-        let isUnfocused = !isTabSelected || !isAppActive
-
-        if let incomingAgent = event.agent, incomingAgent != .shell, agentKind != incomingAgent {
-            agentKind = incomingAgent
-            changed = true
-        }
-
-        let incomingNote = event.notificationMessage ?? event.notificationTitle
-        let cleanedNote = incomingNote?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let nonEmptyNote = (cleanedNote?.isEmpty == false) ? cleanedNote : nil
-
-        switch event.event {
-        case .running:
-            authority = .hook
-            shouldStopTracking = true
-            let result = transitionStatus(
-                to: .running,
-                notification: nonEmptyNote,
-                clearNotificationIfNil: true,
-                markUnreadWhenUnfocused: false,
-                isUnfocused: isUnfocused,
-                notifyWhenWaitingInput: notifyWhenWaitingInput,
-                notifyWhenCompleted: notifyWhenCompleted,
-                isAppActive: isAppActive
-            )
-            changed = changed || result.changed
-            shouldClearDelivered = result.shouldClearDeliveredNotification
-
-        case .waitingInput:
-            authority = .hook
-            shouldStopTracking = true
-            let result = transitionStatus(
-                to: .waitingInput,
-                notification: nonEmptyNote,
-                clearNotificationIfNil: false,
-                markUnreadWhenUnfocused: true,
-                isUnfocused: isUnfocused,
-                notifyWhenWaitingInput: notifyWhenWaitingInput,
-                notifyWhenCompleted: notifyWhenCompleted,
-                isAppActive: isAppActive
-            )
-            changed = changed || result.changed
-            shouldRequestAttention = result.shouldRequestUserAttention
-            notificationTrigger = result.notificationTrigger
-
-        case .idle:
-            authority = .hook
-            shouldStopTracking = true
-            let shouldMarkUnread = (status == .running) || (nonEmptyNote != nil)
-            let result = transitionStatus(
-                to: .idle,
-                notification: nonEmptyNote,
-                clearNotificationIfNil: false,
-                markUnreadWhenUnfocused: shouldMarkUnread,
-                isUnfocused: isUnfocused,
-                notifyWhenWaitingInput: notifyWhenWaitingInput,
-                notifyWhenCompleted: notifyWhenCompleted,
-                isAppActive: isAppActive
-            )
-            changed = changed || result.changed
-            notificationTrigger = result.notificationTrigger
-
-        case .sessionEnd:
-            authority = .none
-            titleHadActiveSpinner = false
-            shouldStopTracking = true
-            shouldClearDelivered = true
-            if hasUnreadNotification {
-                hasUnreadNotification = false
-                changed = true
-            }
-            if latestNotification != nil {
-                latestNotification = nil
-                changed = true
-            }
-            if status != .idle {
-                status = .idle
-                changed = true
-            }
-
-        case .subagentStart:
-            authority = .hook
-            shouldStopTracking = true
-            if status == .idle {
-                let result = transitionStatus(
-                    to: .running,
-                    notification: nonEmptyNote,
-                    clearNotificationIfNil: true,
-                    markUnreadWhenUnfocused: false,
-                    isUnfocused: isUnfocused,
-                    notifyWhenWaitingInput: notifyWhenWaitingInput,
-                    notifyWhenCompleted: notifyWhenCompleted,
-                    isAppActive: isAppActive
-                )
-                changed = changed || result.changed
-                shouldClearDelivered = result.shouldClearDeliveredNotification
-            } else if let nonEmptyNote, latestNotification != nonEmptyNote {
-                latestNotification = nonEmptyNote
-                changed = true
-            }
-
-        case .subagentStop:
-            authority = .hook
-            if let nonEmptyNote, latestNotification != nonEmptyNote {
-                latestNotification = nonEmptyNote
-                changed = true
-            }
-        }
-
-        return AgentStatusTransitionOutcome(
-            changed: changed,
-            shouldRequestUserAttention: shouldRequestAttention,
-            notificationTrigger: notificationTrigger,
-            shouldClearDeliveredNotification: shouldClearDelivered,
-            shouldStopZeroHookTurnTracking: shouldStopTracking,
-            shouldStartZeroHookTurnObserver: false
-        )
-    }
-
     /// Fuses an OSC 9;4 progress report. Strictly ignored when `agentKind == .shell`
     /// so plain shell commands (`brew`, `cargo`) never pollute shell status or block
     /// zero-hook detection for a coding agent launched later in the same tab.
@@ -324,13 +187,6 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
 
         if authority < .progressOSC94 {
             authority = .progressOSC94
-        }
-
-        guard authority < .hook else {
-            return AgentStatusTransitionOutcome(
-                changed: false,
-                shouldStopZeroHookTurnTracking: true
-            )
         }
 
         let nextStatus = AgentStatusTelemetry.status(forProgressState: state)
@@ -382,7 +238,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
             }
         }
 
-        guard !hasProgressOrHookOwnership && (agentKind != .shell || hasTrackedAgent) else {
+        guard !hasProgressOwnership && (agentKind != .shell || hasTrackedAgent) else {
             return AgentStatusTransitionOutcome(changed: changed)
         }
 
@@ -416,7 +272,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
             changed = true
         }
 
-        guard !hasProgressOrHookOwnership else {
+        guard !hasProgressOwnership else {
             return AgentStatusTransitionOutcome(changed: changed)
         }
 
@@ -488,7 +344,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         let isUnfocused = !isTabSelected || !isAppActive
         let inferred = AgentStatusTelemetry.classifyNotification(title: title, body: body)
 
-        if !hasHookOwnership && (agentKind != .shell || hasTrackedAgent) {
+        if agentKind != .shell || hasTrackedAgent {
             let result = transitionStatus(
                 to: inferred,
                 notification: summary,
@@ -499,14 +355,11 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
                 notifyWhenCompleted: notifyWhenCompleted,
                 isAppActive: isAppActive
             )
-            let trigger: AgentNotificationTrigger?
-            if result.notificationTrigger != nil {
-                trigger = .desktopNotification(title: title, body: body)
-            } else if isUnfocused && inferred == .idle && notifyWhenCompleted {
-                trigger = .desktopNotification(title: title, body: body)
-            } else {
-                trigger = nil
-            }
+            // Only emit a desktop notification banner when the transition actually warrants one
+            // (prevents duplicate alerts when already idle or already waitingInput).
+            let trigger: AgentNotificationTrigger? = (result.notificationTrigger != nil)
+                ? .desktopNotification(title: title, body: body)
+                : nil
             return AgentStatusTransitionOutcome(
                 changed: result.changed,
                 shouldRequestUserAttention: result.shouldRequestUserAttention,
@@ -517,13 +370,11 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
             )
         }
 
+        // Plain shell OSC 9 / 777 notification: respect user notification toggles before
+        // lighting unread badges or emitting alerts.
         var changed = false
         if latestNotification != summary {
             latestNotification = summary
-            changed = true
-        }
-        if isUnfocused && !hasUnreadNotification {
-            hasUnreadNotification = true
             changed = true
         }
 
@@ -536,6 +387,10 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
             } else if inferred == .idle && notifyWhenCompleted {
                 trigger = .desktopNotification(title: title, body: body)
             }
+            if trigger != nil && !hasUnreadNotification {
+                hasUnreadNotification = true
+                changed = true
+            }
         }
         return AgentStatusTransitionOutcome(
             changed: changed,
@@ -545,7 +400,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
     }
 
     /// Fuses lower-priority telemetry (JSONL log status, visible screen tail, bell fallback,
-    /// or user prompt submission) when neither Hooks nor OSC 9;4 own the session.
+    /// or user prompt submission) when OSC 9;4 does not own the session.
     public mutating func applyTelemetryStatus(
         _ nextStatus: AgentStatus,
         notification: String?,
@@ -555,7 +410,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         notifyWhenWaitingInput: Bool,
         notifyWhenCompleted: Bool = false
     ) -> AgentStatusTransitionOutcome {
-        guard !hasProgressOrHookOwnership else { return .noChange }
+        guard !hasProgressOwnership else { return .noChange }
         if authority < .screenOrLog {
             authority = .screenOrLog
         }
@@ -659,9 +514,6 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
                     hasUnreadNotification = true
                     changed = true
                 }
-            } else if markUnreadWhenUnfocused && isUnfocused && !hasUnreadNotification {
-                hasUnreadNotification = true
-                changed = true
             } else if !isUnfocused && hasUnreadNotification {
                 hasUnreadNotification = false
                 changed = true

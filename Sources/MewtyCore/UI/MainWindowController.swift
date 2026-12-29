@@ -213,7 +213,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
 
     @objc private func handleApplicationDidResignActive(_: Notification) {
         quickSwitcherPanel?.dismiss(restoreParentFocus: false)
-        tabStore.activeTerminalSession?.clearAutocompleteUI()
+        syncDockBadge()
     }
 
     /// Reads exact live traffic-light geometry from the OS titlebar and applies it identically
@@ -285,7 +285,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
                    || values.clickFileBehavior != previous.clickFileBehavior)
         {
             refreshDetailsPanel(
-                activeSnapshot: tabStore.snapshots.first(where: \.isActive),
+                activeSnapshot: tabStore.activeSnapshot,
                 forceProcessRefresh: false
             )
         }
@@ -473,7 +473,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         detailsPanelView.onSelectTabChanged = { [weak self] _ in
             guard let self, self.isDetailsPanelVisible else { return }
             self.refreshDetailsPanel(
-                activeSnapshot: self.tabStore.snapshots.first(where: \.isActive),
+                activeSnapshot: self.tabStore.activeSnapshot,
                 forceProcessRefresh: true
             )
         }
@@ -599,14 +599,15 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     }
 
     private func syncDockBadge() {
+        let appIsActive = NSApp?.isActive ?? false
         notificationCenter.syncDockBadge(
-            attentionCount: tabStore.attentionCount,
+            attentionCount: tabStore.attentionCount(excludingActiveTab: appIsActive),
             enabled: settings.values.showDockBadge
         )
     }
 
     /// Surfaces the window and navigates directly to a tab (and optional subagent) from a
-    /// clicked macOS notification banner.
+    /// clicked macOS notification banner, expanding collapsed subagent trees automatically.
     public func navigateToNotificationTarget(tabID: UUID, subagentID: String? = nil) {
         if let window {
             if window.isMiniaturized {
@@ -618,11 +619,17 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             window.makeKeyAndOrderFront(nil)
         }
         if let subagentID, !subagentID.isEmpty {
+            if let session = tabStore.sessions.first(where: { $0.id == tabID }),
+               !session.isSubagentTreeExpanded
+            {
+                session.setSubagentTreeExpanded(true, notify: false)
+            }
             _ = tabStore.jumpToSubagent(tabID: tabID, subagentID: subagentID)
         } else {
             tabStore.selectTab(id: tabID)
         }
         notificationCenter.clearNotifications(forTabID: tabID)
+        syncDockBadge()
         stageView.focusActiveTerminal()
     }
 
@@ -697,7 +704,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             else { return }
 
             self.cachedProcessTree = processes
-            let latestSnapshot = self.tabStore.snapshots.first(where: \.isActive)
+            let latestSnapshot = self.tabStore.activeSnapshot
             self.detailsPanelView.update(snapshot: latestSnapshot, processTree: processes)
         }
     }
@@ -714,7 +721,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         _ session: TerminalSession,
         requestClipboardConfirmation request: TerminalClipboardConfirmationRequest
     ) {
-        guard let window else {
+        guard let window, window.attachedSheet == nil else {
             request.respond(allow: false)
             return
         }
@@ -752,19 +759,16 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         NSWorkspace.shared.open(url)
     }
 
-    public func sessionRequestsUserAttention(_: TerminalSession, beep: Bool) {
-        if beep && settings.values.notificationSoundEnabled {
-            NSSound.beep()
-        }
-        NSApp?.requestUserAttention(.informationalRequest)
-    }
-
     public func session(_: TerminalSession, didEmitNotification payload: AgentNotificationPayload) {
         notificationCenter.deliver(payload)
     }
 
     public func sessionDidClearNotifications(_ session: TerminalSession) {
         notificationCenter.clearNotifications(forTabID: session.id)
+    }
+
+    public func session(_ session: TerminalSession, didClearSubagentNotification subagentID: String) {
+        notificationCenter.clearNotification(forTabID: session.id, subagentID: subagentID)
     }
 
     private func makeClipboardPreviewAccessoryView(contents: String) -> NSView {
@@ -798,7 +802,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
 
     public func openSettings(section: SettingsSection? = nil) {
         if settingsWindowController == nil {
-            settingsWindowController = SettingsWindowController(
+            let controller = SettingsWindowController(
                 settings: settings,
                 themeManager: themeManager,
                 notificationCenter: notificationCenter,
@@ -825,6 +829,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
                     self?.tabStore.syncSleepPrevention()
                 }
             )
+            controller.onWindowDidClose = { [weak self, weak controller] in
+                guard let self, self.settingsWindowController === controller else { return }
+                self.settingsWindowController = nil
+            }
+            settingsWindowController = controller
         }
         settingsWindowController?.present(section: section, relativeTo: window)
     }
@@ -843,9 +852,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         window.commitActiveTextEditor()
         let palette = quickSwitcherPanel ?? makeQuickSwitcherPanel()
         quickSwitcherPanel = palette
-        if !palette.isVisible {
-            tabStore.activeTerminalSession?.clearAutocompleteUI()
-        }
         palette.toggle(
             in: window,
             snapshots: tabStore.snapshots,
@@ -949,21 +955,21 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         _ = tabStore.activeTerminalSession?.terminalView.performBindingAction("reset_font_size")
     }
 
-    /// Ghostty-aligned `⌘⇧,` Reload Configuration (hot-reloads Ghostty config, Mewty settings & themes).
+    /// Ghostty-aligned `⌘⇧,` Reload Configuration (hot-reloads Ghostty config, Mewty settings & themes in one pass).
     @objc public func reloadConfiguration(_: Any?) {
         isReloadingConfiguration = true
         defer { isReloadingConfiguration = false }
 
         settings.reloadFromDisk()
         themeManager.reloadThemes()
-        _ = runtime.reloadUserConfiguration()
 
         let values = settings.values
+        let activeTheme = themeManager.activeTheme
         let nextDisplayPrefs = ChromeDisplayPreferences(from: values)
         lastAppliedSettings = values
         lastAppliedDisplayPreferences = nextDisplayPrefs
 
-        runtime.applySettings(values)
+        _ = runtime.reloadUserConfiguration(settings: values, theme: activeTheme)
         tabStore.syncSleepPrevention()
         syncDockBadge()
         if !isSidebarCollapsed {
@@ -974,7 +980,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         }
         railView.applyDisplayPreferences(nextDisplayPrefs)
         stageView.applyDisplayPreferences(nextDisplayPrefs)
-        applyTheme(themeManager.activeTheme, syncGhostty: true, performLayout: true)
+        applyTheme(activeTheme, syncGhostty: false, performLayout: true)
         renderState(scope: .tabMetadata)
     }
 
@@ -1399,7 +1405,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
 
         if visible {
             refreshDetailsPanel(
-                activeSnapshot: tabStore.snapshots.first(where: \.isActive),
+                activeSnapshot: tabStore.activeSnapshot,
                 forceProcessRefresh: true
             )
         }
@@ -1417,6 +1423,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         syncWindowChromeMetrics()
         stageView.setWindowOccluded(false)
         tabStore.activeSession?.markNotificationsRead()
+        syncDockBadge()
     }
 
     public func windowDidChangeOcclusionState(_: Notification) {
@@ -1425,13 +1432,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         stageView.setWindowOccluded(!isVisible)
         if !isVisible {
             quickSwitcherPanel?.dismiss(restoreParentFocus: false)
-            tabStore.activeTerminalSession?.clearAutocompleteUI()
         }
     }
 
     public func windowDidMiniaturize(_: Notification) {
         quickSwitcherPanel?.dismiss(restoreParentFocus: false)
-        tabStore.activeTerminalSession?.clearAutocompleteUI()
         stageView.setWindowOccluded(true)
     }
 
@@ -1464,8 +1469,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     }
 
     public func windowWillClose(_: Notification) {
+        NotificationCenter.default.removeObserver(self)
+        window?.delegate = nil
         teardownWindowKeyboardMonitor()
         cancelProcessTreeFetch()
+        detailsPanelView.cancelPendingWork()
         quickSwitcherPanel?.dismiss(restoreParentFocus: false)
         quickSwitcherPanel = nil
         settingsWindowController?.close()
@@ -1475,6 +1483,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         tabStore.onLastTabClosed = nil
         tabStore.sessionPresenter = nil
         tabStore.terminateAll()
+        stageView.sync(sessions: [], activeID: nil)
         notificationCenter.clearDockBadge()
         let closeHandler = onWindowDidClose
         onWindowDidClose = nil

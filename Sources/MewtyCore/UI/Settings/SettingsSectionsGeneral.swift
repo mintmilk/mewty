@@ -1,11 +1,11 @@
 import AppKit
 import Foundation
 
-// MARK: - General, Shell, Controls & Editor Settings Sections
+// MARK: - General & Terminal Settings Sections
 
 @MainActor
 extension SettingsWindowController {
-    // 1. GENERAL
+    // 1. GENERAL (Startup & Closing + Input & Clipboard)
     func buildGeneralSection() {
         let v = settings.values
         formBuilder.addSubsectionHeading("Application", to: detailStack)
@@ -38,14 +38,34 @@ extension SettingsWindowController {
                         },
                     ]
                 ),
+                (
+                    header: "Input & Clipboard",
+                    rows: [
+                        formBuilder.makeToggleRow(
+                            title: "Copy on Select",
+                            subtitle: "Automatically copy highlighted terminal text to the clipboard",
+                            isOn: v.copyOnSelect
+                        ) { [weak self] on in
+                            self?.updateSettings { $0.copyOnSelect = on }
+                        },
+                        formBuilder.makeToggleRow(
+                            title: "Paste Protection",
+                            subtitle: "Confirm before pasting multi-line or potentially unsafe commands",
+                            isOn: v.pasteProtection
+                        ) { [weak self] on in
+                            self?.updateSettings { $0.pasteProtection = on }
+                        },
+                    ]
+                ),
             ]
         )
     }
 
-    // 2. SHELL
-    func buildShellSection() {
+    // 2. TERMINAL (Session Startup + Terminal Behavior + Prompt Jump)
+    func buildTerminalSection() {
         let v = settings.values
         let scrollbackOptions: [Double] = [5, 10, 25, 50]
+        let highlightDurations = [1.5, 2.2, 3.5]
 
         let (customDirControls, _, _) = makeDirectoryPickerControl(
             value: v.customWorkingDirectory,
@@ -110,7 +130,7 @@ extension SettingsWindowController {
                         formBuilder.makeToggleRow(
                             title: "Shell Integration",
                             subtitle: "Report prompt boundaries (OSC 133) and working directory (OSC 7)",
-                            helpTooltip: "Enables zero-polling CWD updates, prompt jump anchors, and smart autocomplete context.",
+                            helpTooltip: "Enables zero-polling CWD updates and prompt jump anchors.",
                             isOn: v.shellIntegration
                         ) { [weak self] on in
                             self?.updateSettings { $0.shellIntegration = on }
@@ -131,160 +151,13 @@ extension SettingsWindowController {
                         ) { [weak self] val in
                             self?.updateSettings { $0.scrollbackLimitMB = Int(val) }
                         },
-                    ]
-                ),
-            ]
-        )
-    }
-
-    // 3. CONTROLS
-    func buildControlsSection() {
-        let v = settings.values
-        formBuilder.addSubsectionHeading("Autocomplete", to: detailStack)
-
-        let dbUpdateButton = CapsuleButton(
-            title: completionDB.isUpdating ? "Updating…" : "Update Now",
-            palette: palette,
-            style: .secondary
-        )
-        dbUpdateButton.onClick = { [weak self] in
-            self?.actionCoordinator.updateCompletionDatabase()
-        }
-        completionUpdateButton = dbUpdateButton
-
-        let (dbRow, dbSubtitle) = formBuilder.makeControlRowWithSubtitleRef(
-            title: "Completion Database",
-            subtitle: completionDB.statusSummary,
-            control: dbUpdateButton
-        )
-        completionStatusSubtitleLabel = dbSubtitle
-
-        formBuilder.addCard(
-            to: detailStack,
-            groups: [
-                (
-                    header: "Suggestions",
-                    rows: [
-                        formBuilder.makeCapsulePopUpRow(
-                            title: "Accept Suggestion",
-                            subtitle: "Accepts a single match or the selected candidate",
-                            helpTooltip: "Choose which key commits the faded inline preview or the highlighted candidate from the panel.",
-                            options: AcceptSuggestionKey.allCases.map(\.displayTitle),
-                            selectedIndex: AcceptSuggestionKey.allCases.firstIndex(of: v.acceptSuggestionKey) ?? 0
-                        ) { [weak self] idx in
-                            self?.updateSettings { $0.acceptSuggestionKey = AcceptSuggestionKey.allCases[idx] }
-                        },
-                        formBuilder.makeCapsulePopUpRow(
-                            title: "Candidate Panel",
-                            subtitle: "When to show the candidate panel",
-                            options: CandidatePanelTrigger.allCases.map(\.displayTitle),
-                            selectedIndex: CandidatePanelTrigger.allCases.firstIndex(of: v.candidatePanelTrigger) ?? 0
-                        ) { [weak self] idx in
-                            self?.updateSettings { $0.candidatePanelTrigger = CandidatePanelTrigger.allCases[idx] }
-                        },
-                        formBuilder.makeToggleRow(
-                            title: "Inline Suggestion",
-                            subtitle: "A faded preview when one suggestion clearly leads",
-                            isOn: v.inlineSuggestionEnabled
-                        ) { [weak self] on in
-                            self?.updateSettings { $0.inlineSuggestionEnabled = on }
-                        },
-                        formBuilder.makeToggleRow(
-                            title: "Tab to Resolve Paths",
-                            subtitle: "Turns pinyin, romaji, and typos into the real path",
-                            isOn: v.tabToResolvePaths
-                        ) { [weak self] on in
-                            self?.updateSettings { $0.tabToResolvePaths = on }
-                        },
-                    ]
-                ),
-                (
-                    header: "Learning",
-                    rows: [
-                        formBuilder.makeToggleRow(
-                            title: "On-device Learning",
-                            subtitle: "Learns from what you run. Nothing leaves this device.",
-                            helpTooltip: "Records safe commands locally at ~/.config/mewty/completions.json to rank your most-used workflows first.",
-                            isOn: v.onDeviceLearningEnabled
-                        ) { [weak self] on in
-                            self?.updateSettings { $0.onDeviceLearningEnabled = on }
-                        },
-                        formBuilder.makeToggleRow(
-                            title: "Skip Secrets",
-                            subtitle: "Never record a command that looks like a credential",
-                            helpTooltip: "Automatically ignores API keys (sk-, ghp_, AKIA…), Bearer tokens, passwords, JWTs, and URL credentials.",
-                            isOn: v.skipSecretsEnabled
-                        ) { [weak self] on in
-                            self?.updateSettings { $0.skipSecretsEnabled = on }
-                        },
-                        dbRow,
-                    ]
-                ),
-            ]
-        )
-
-        formBuilder.addSubsectionHeading("Input & Clipboard", to: detailStack, topGap: true)
-        formBuilder.addCard(
-            to: detailStack,
-            groups: [
-                (
-                    header: nil,
-                    rows: [
-                        formBuilder.makeToggleRow(
-                            title: "Copy on Select",
-                            subtitle: "Automatically copy highlighted terminal text to the clipboard",
-                            isOn: v.copyOnSelect
-                        ) { [weak self] on in
-                            self?.updateSettings { $0.copyOnSelect = on }
-                        },
-                        formBuilder.makeToggleRow(
-                            title: "Paste Protection",
-                            subtitle: "Confirm before pasting multi-line or potentially unsafe commands",
-                            isOn: v.pasteProtection
-                        ) { [weak self] on in
-                            self?.updateSettings { $0.pasteProtection = on }
-                        },
-                    ]
-                ),
-            ]
-        )
-    }
-
-    // 4. EDITOR
-    func buildEditorSection() {
-        let v = settings.values
-        let durations = [1.5, 2.2, 3.5]
-
-        formBuilder.addSubsectionHeading("Files & Prompt Navigation", to: detailStack)
-        formBuilder.addCard(
-            to: detailStack,
-            groups: [
-                (
-                    header: "Workspace Integration",
-                    rows: [
-                        formBuilder.makeCapsulePopUpRow(
-                            title: "Preferred Editor",
-                            subtitle: "Application launched when opening files or working directories",
-                            options: ExternalEditorApp.allCases.map(\.displayTitle),
-                            selectedIndex: ExternalEditorApp.allCases.firstIndex(of: v.externalEditor) ?? 0
-                        ) { [weak self] idx in
-                            self?.updateSettings { $0.externalEditor = ExternalEditorApp.allCases[idx] }
-                        },
-                        formBuilder.makeSegmentedRow(
-                            title: "Clicking a File in Info Panel",
-                            subtitle: "Action performed on single-click in the right sidebar file list",
-                            options: ["Copy Path", "Editor", "Finder"],
-                            selectedIndex: FileClickBehavior.allCases.firstIndex(of: v.clickFileBehavior) ?? 0
-                        ) { [weak self] idx in
-                            self?.updateSettings { $0.clickFileBehavior = FileClickBehavior.allCases[idx] }
-                        },
                         formBuilder.makeSegmentedRow(
                             title: "Prompt Jump Highlight",
                             subtitle: "Duration matched scrollback text stays highlighted after jumping",
                             options: ["1.5 s", "2.2 s", "3.5 s"],
-                            selectedIndex: durations.firstIndex(where: { abs($0 - v.promptJumpHighlightSeconds) < 0.1 }) ?? 1
+                            selectedIndex: highlightDurations.firstIndex(where: { abs($0 - v.promptJumpHighlightSeconds) < 0.1 }) ?? 1
                         ) { [weak self] idx in
-                            self?.updateSettings { $0.promptJumpHighlightSeconds = durations[idx] }
+                            self?.updateSettings { $0.promptJumpHighlightSeconds = highlightDurations[idx] }
                         },
                     ]
                 ),

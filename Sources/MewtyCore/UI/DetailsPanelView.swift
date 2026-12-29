@@ -287,6 +287,10 @@ public final class DetailsPanelView: NSView {
         }
     }
 
+    public func cancelPendingWork() {
+        infoTabView.cancelPendingWork()
+    }
+
     public func update(snapshot: TabSnapshot?, processTree: [ProcessDescriptor] = []) {
         currentSnapshot = snapshot
         currentProcesses = processTree
@@ -330,46 +334,28 @@ public final class DetailsPanelView: NSView {
 
     // MARK: - Hover Reveal for Hide Details Panel Button
 
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            removeHoverTrackingArea(&trackingArea)
+            if isPanelHovered {
+                isPanelHovered = false
+                hideButton.alphaValue = 0.0
+            }
+        }
+    }
+
     public override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let trackingArea {
-            removeTrackingArea(trackingArea)
-        }
-
-        let inside = isCursorCurrentlyInside()
+        let inside = reinstallHoverTrackingArea(existing: &trackingArea)
         if isPanelHovered != inside {
             isPanelHovered = inside
             hideButton.alphaValue = inside ? 1.0 : 0.0
         }
-
-        var options: NSTrackingArea.Options = [
-            .mouseEnteredAndExited,
-            .activeAlways,
-            .inVisibleRect,
-        ]
-        if inside {
-            options.insert(.assumeInside)
-        }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: options,
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingArea = area
-    }
-
-    private func isCursorCurrentlyInside() -> Bool {
-        guard let window, !isHiddenOrHasHiddenAncestor, bounds.width > 0, bounds.height > 0 else {
-            return false
-        }
-        let local = convert(window.mouseLocationOutsideOfEventStream, from: nil)
-        return bounds.contains(local)
     }
 
     public func syncHoverStateFromCursor() {
-        let inside = isCursorCurrentlyInside()
+        let inside = isCursorInsideHoverBounds()
         isPanelHovered = inside
         hideButton.alphaValue = inside ? 1.0 : 0.0
     }

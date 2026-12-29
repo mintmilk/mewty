@@ -160,8 +160,10 @@ public struct ClaudeLogAdapter: SubagentDirectoryAdapter {
         PromptTranscriptReader.discoverLatestTranscript(
             agentKind: .claude,
             workingDirectory: context.workingDirectory,
+            sessionID: context.sessionID,
             claudeConfigDir: context.claudeConfigDir,
             homeDirectory: context.homeDirectory,
+            ignoreMaxAge: context.isResuming || (context.sessionID?.isEmpty == false),
             excludedTranscriptPaths: context.excludedTranscriptPaths,
             minimumModificationDate: context.minimumModificationDate,
             minimumCreationDate: context.minimumCreationDate

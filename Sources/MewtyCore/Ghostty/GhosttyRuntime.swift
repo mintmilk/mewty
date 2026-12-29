@@ -37,6 +37,8 @@ public final class GhosttyRuntime {
         settings: MewtySettings = .shared,
         themeManager: ThemeManager = .shared
     ) {
+        Self.cleanupManagedConfigsIfSoleInstance()
+
         let initial = GhosttyConfigLoader.buildMergedConfig()
         loadedConfigFiles = initial.loadedUserFiles
         droppedConfigLines = []
@@ -126,17 +128,52 @@ public final class GhosttyRuntime {
         controller.setColorScheme(scheme)
     }
 
+    /// Removes generated Ghostty config files in `TerminalController.managedConfigDirectory`
+    /// when this is the only running instance of the current bundle (safe on startup before
+    /// creating a controller and on application termination).
+    public static func cleanupManagedConfigsIfSoleInstance() {
+        if let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty {
+            let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            if running.count > 1 {
+                return
+            }
+        }
+        let dir = TerminalController.managedConfigDirectory
+        guard FileManager.default.fileExists(atPath: dir.path) else { return }
+        try? FileManager.default.removeItem(at: dir)
+    }
+
     /// Hot-reloads the user's local Ghostty configuration (`⌘⇧,` — Ghostty's `reload_config`),
-    /// re-sanitizing any incompatible lines and re-applying active Mewty overrides & theme.
+    /// coalescing updated Mewty settings and active theme in one pass to avoid redundant reloads.
     @discardableResult
-    public func reloadUserConfiguration() -> Bool {
+    public func reloadUserConfiguration(
+        settings updatedSettings: MewtySettingsValues? = nil,
+        theme updatedTheme: MewtyTheme? = nil
+    ) -> Bool {
+        if let updatedSettings {
+            currentSettings = updatedSettings
+        }
+        if let updatedTheme {
+            currentTheme = updatedTheme
+        }
+
         let ok = loadMergedAndSanitizedConfig(context: "reload")
+
         let overrides = currentSettings.makeGhosttyOverrides(
             respectingUserConfig: !loadedConfigFiles.isEmpty
         )
         if overrides != controller.terminalConfiguration {
             _ = controller.setTerminalConfiguration(overrides)
         }
+
+        let cfg = currentTheme.makeGhosttyConfiguration(
+            opacityOverridePercent: currentSettings.clampedBackgroundOpacityPercent
+        )
+        let nextTheme = TerminalTheme(light: cfg, dark: cfg)
+        if nextTheme != controller.theme {
+            _ = controller.setTheme(nextTheme)
+        }
+        syncColorSchemeWithSystem()
         return ok
     }
 

@@ -3,21 +3,21 @@ import Foundation
 import QuartzCore
 
 /// Native AppKit Settings window (`⌘,`):
-/// - Translucent frosted `.sidebar` vibrancy with full-pill live search & 10 sections.
+/// - Translucent frosted `.sidebar` vibrancy with full-pill live search & 6 lean sections.
 /// - Calm neutral graphite/porcelain elevation hierarchy (`SurfacePalette`).
 /// - Zero-rebuild in-place theme switching and in-place search highlighting.
-/// - Zero background CPU when hidden (defers notification refreshes until `present(section:)`).
+/// - Releases window view hierarchy cleanly on close via `onWindowDidClose`.
 @MainActor
 public final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private static let lastSectionDefaultsKey = "dev.mewty.settings.lastSection"
 
     let themeManager: ThemeManager
     let settings: MewtySettings
-    let completionDB: CompletionDatabase
     let recipeStore: RecipeStore
     let notificationCenter: AgentNotificationCenter
     let actionCoordinator: SettingsActionCoordinator
     let formBuilder: SettingsFormBuilder
+    private let userDefaults: UserDefaults
 
     let currentTabSnapshotsProvider: () -> [TabSnapshot]
     let activeWorkingDirectoryProvider: () -> String
@@ -26,6 +26,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     let onLaunchAgentPair: ((AgentKind, String) -> Void)?
     let onReloadGhosttyConfig: (() -> Void)?
     let onRequestSettingsSync: (() -> Void)?
+    public var onWindowDidClose: (() -> Void)?
 
     public private(set) var selectedSection: SettingsSection
     public private(set) var themeSwatchGrid: ThemeSwatchGridView?
@@ -59,9 +60,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     let detailStack = NSStackView()
 
     weak var typographyPreviewView: TypographyPreviewView?
-    weak var completionStatusSubtitleLabel: NSTextField?
-    weak var completionUpdateButton: CapsuleButton?
-    weak var advancedCompletionSubtitleLabel: NSTextField?
     weak var customStartDirectoryRow: SettingsRowContainerView?
     var agentsSectionBinder: AgentsSectionBinder?
     var expandedAgentIntegrations: Set<AgentKind>?
@@ -76,8 +74,8 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         settings: MewtySettings = .shared,
         themeManager: ThemeManager = .shared,
         recipeStore: RecipeStore = .shared,
-        completionDB: CompletionDatabase = .shared,
         notificationCenter: AgentNotificationCenter = .shared,
+        userDefaults: UserDefaults = .standard,
         currentTabSnapshotsProvider: @escaping () -> [TabSnapshot] = { [] },
         activeWorkingDirectoryProvider: @escaping () -> String = {
             FileManager.default.homeDirectoryForCurrentUser.path
@@ -91,8 +89,8 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         self.settings = settings
         self.themeManager = themeManager
         self.recipeStore = recipeStore
-        self.completionDB = completionDB
         self.notificationCenter = notificationCenter
+        self.userDefaults = userDefaults
         self.currentTabSnapshotsProvider = currentTabSnapshotsProvider
         self.activeWorkingDirectoryProvider = activeWorkingDirectoryProvider
         self.activeProjectNameProvider = activeProjectNameProvider
@@ -108,12 +106,11 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         self.actionCoordinator = SettingsActionCoordinator(
             settings: settings,
             themeManager: themeManager,
-            recipeStore: recipeStore,
-            completionDB: completionDB
+            recipeStore: recipeStore
         )
 
-        if let savedRaw = UserDefaults.standard.string(forKey: Self.lastSectionDefaultsKey),
-           let savedSection = SettingsSection(rawValue: savedRaw)
+        if let savedRaw = userDefaults.string(forKey: Self.lastSectionDefaultsKey),
+           let savedSection = SettingsSection.fromStoredRawValue(savedRaw)
         {
             self.selectedSection = savedSection
         } else {
@@ -150,14 +147,14 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         tabStore: TabStore?,
         themeManager: ThemeManager = .shared,
         settings: MewtySettings = .shared,
-        completionDB: CompletionDatabase = .shared,
-        recipeStore: RecipeStore = .shared
+        recipeStore: RecipeStore = .shared,
+        userDefaults: UserDefaults = .standard
     ) {
         self.init(
             settings: settings,
             themeManager: themeManager,
             recipeStore: recipeStore,
-            completionDB: completionDB,
+            userDefaults: userDefaults,
             currentTabSnapshotsProvider: { [weak tabStore] in
                 tabStore?.snapshots ?? []
             },
@@ -194,19 +191,23 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
 
     public func present(section: SettingsSection? = nil, relativeTo parentWindow: NSWindow? = nil) {
         let wasHidden = (window?.isVisible != true)
+        var didRebuildAgents = false
         if let section {
+            let willRebuild = (selectedSection != section) || detailStack.arrangedSubviews.isEmpty || wasHidden || needsRefreshOnPresent
             selectSection(section, persist: true, forceRebuild: wasHidden || needsRefreshOnPresent)
+            didRebuildAgents = willRebuild && section == .agents
             needsRefreshOnPresent = false
         } else if needsRefreshOnPresent {
             rebuildCurrentSectionPreservingScroll()
+            didRebuildAgents = (selectedSection == .agents)
             needsRefreshOnPresent = false
         } else if wasHidden, selectedSection == .agents {
-            agentsSectionBinder?.refreshInPlace(
+            agentsSectionBinder?.refreshInPlaceAsync(
                 settings: settings.values,
                 notificationAuthState: notificationCenter.authorizationState
             )
         }
-        if selectedSection == .agents {
+        if selectedSection == .agents, !didRebuildAgents {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let state = await self.notificationCenter.refreshAuthorizationState()
@@ -246,7 +247,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
 
         selectedSection = section
         if persist {
-            UserDefaults.standard.set(section.rawValue, forKey: Self.lastSectionDefaultsKey)
+            userDefaults.set(section.rawValue, forKey: Self.lastSectionDefaultsKey)
         }
         for (sec, item) in sidebarItems {
             item.isSelected = (sec == section)
@@ -270,6 +271,12 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
 
     public func windowWillClose(_: Notification) {
         window?.commitActiveTextEditor()
+        agentsSectionBinder?.cancelPendingInspection()
+        NotificationCenter.default.removeObserver(self)
+        window?.delegate = nil
+        let handler = onWindowDidClose
+        onWindowDidClose = nil
+        handler?()
     }
 
     // MARK: - In-Place Theme Propagation (Zero Rebuild)
@@ -342,9 +349,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         themeSwatchGrid?.removeFromSuperview()
         detailStack.removeAllArrangedSubviews()
 
-        completionStatusSubtitleLabel = nil
-        completionUpdateButton = nil
-        advancedCompletionSubtitleLabel = nil
+        agentsSectionBinder?.cancelPendingInspection()
         typographyPreviewView = nil
         customStartDirectoryRow = nil
         agentsSectionBinder = nil
@@ -355,14 +360,10 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         let theme = themeManager.activeTheme
         switch selectedSection {
         case .general: buildGeneralSection()
-        case .shell: buildShellSection()
-        case .controls: buildControlsSection()
-        case .editor: buildEditorSection()
-        case .agents: buildAgentsSection()
-        case .view: buildViewSection()
+        case .terminal: buildTerminalSection()
         case .appearance: buildAppearanceSection(theme: theme)
-        case .recipes: buildRecipesSection()
-        case .keyBindings: buildKeyBindingsSection()
+        case .workspace: buildWorkspaceSection()
+        case .agents: buildAgentsSection()
         case .advanced: buildAdvancedSection()
         }
 
@@ -397,12 +398,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             selector: #selector(handleRecipesChanged),
             name: .mewtyRecipesDidChange,
             object: recipeStore
-        )
-        nc.addObserver(
-            self,
-            selector: #selector(handleCompletionDBUpdated),
-            name: .mewtyCompletionDatabaseDidUpdate,
-            object: completionDB
         )
         nc.addObserver(
             self,
@@ -441,11 +436,9 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
 
         // Clicking a theme swatch or toggling Auto Light/Dark persists theme slot fields
         // into `MewtySettings` via `ThemeManager`; `handleThemeChanged` already updates
-        // colors, badges, and subtitles in place, so skip tearing down the entire section.
+        // colors, badges, and subtitles in place, so avoid redundant swatch-grid refreshes.
         if latest.matchesExcludingThemePreferences(previous) {
-            if window?.isVisible == true {
-                themeSwatchGrid?.applyTheme(themeManager.activeTheme)
-            } else {
+            if window?.isVisible != true {
                 needsThemeSyncOnPresent = true
             }
             return
@@ -464,20 +457,9 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             needsRefreshOnPresent = true
             return
         }
-        if selectedSection == .recipes {
+        if selectedSection == .workspace {
             rebuildCurrentSectionPreservingScroll()
         }
-    }
-
-    @objc private func handleCompletionDBUpdated() {
-        guard window?.isVisible == true else {
-            needsRefreshOnPresent = true
-            return
-        }
-        let summary = completionDB.statusSummary
-        completionStatusSubtitleLabel?.stringValue = summary
-        completionUpdateButton?.setTitle(completionDB.isUpdating ? "Updating…" : "Update Now")
-        advancedCompletionSubtitleLabel?.stringValue = summary
     }
 
     // MARK: - Live Sidebar Search (In-Place Highlighting)

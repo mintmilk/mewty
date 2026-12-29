@@ -248,20 +248,11 @@ public final class RecipeStore {
         }
         var stem = String(cleanedScalars).trimmingCharacters(in: CharacterSet(charactersIn: "._"))
         if stem.isEmpty || stem.count > 128 {
-            stem = "recipe-\(Self.fnv1aHex(id))"
+            stem = "recipe-\(StringSanitizers.fnv1a64Hex([id]))"
         } else if stem != id {
             // Preserve uniqueness when two unsafe IDs normalize to the same stem (e.g. `a/b` vs `a_b`).
-            stem = "\(stem)-\(Self.fnv1aHex(id))"
+            stem = "\(stem)-\(StringSanitizers.fnv1a64Hex([id]))"
         }
         return directoryURL.appendingPathComponent("\(stem).json")
-    }
-
-    private static func fnv1aHex(_ value: String) -> String {
-        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-        for byte in value.utf8 {
-            hash ^= UInt64(byte)
-            hash &*= 0x0000_0100_0000_01b3
-        }
-        return String(format: "%016llx", hash)
     }
 }

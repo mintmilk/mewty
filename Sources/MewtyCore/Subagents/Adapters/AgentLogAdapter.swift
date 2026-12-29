@@ -176,6 +176,8 @@ public struct TranscriptDiscoveryContext: Equatable, Sendable {
     /// this timestamp may be matched — preventing a fresh tab from hijacking an older external
     /// session in the same workspace that happens to be actively writing right now.
     public var minimumCreationDate: Date?
+    /// `true` when attaching to an explicitly resumed session (`--resume`, `/resume`, etc.).
+    public var isResuming: Bool
 
     public init(
         workingDirectory: String,
@@ -185,7 +187,8 @@ public struct TranscriptDiscoveryContext: Equatable, Sendable {
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         excludedTranscriptPaths: Set<String> = [],
         minimumModificationDate: Date? = nil,
-        minimumCreationDate: Date? = nil
+        minimumCreationDate: Date? = nil,
+        isResuming: Bool = false
     ) {
         self.workingDirectory = workingDirectory
         self.sessionID = sessionID
@@ -195,6 +198,7 @@ public struct TranscriptDiscoveryContext: Equatable, Sendable {
         self.excludedTranscriptPaths = excludedTranscriptPaths
         self.minimumModificationDate = minimumModificationDate
         self.minimumCreationDate = minimumCreationDate
+        self.isResuming = isResuming
     }
 }
 

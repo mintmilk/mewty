@@ -1,6 +1,7 @@
 import Darwin
 import Dispatch
 import Foundation
+import os
 import OSLog
 
 /// Queue-reentrancy detection and deadlock-free synchronous dispatch helper for serial I/O queues.
@@ -45,11 +46,15 @@ internal struct VnodeIdentity: Equatable, Sendable {
 internal final class VnodeMonitor: @unchecked Sendable {
     private static let logger = Logger(subsystem: "dev.mewty.terminal", category: "VnodeMonitor")
 
+    private struct State: @unchecked Sendable {
+        var source: (any DispatchSourceFileSystemObject)?
+        var isCancelled = false
+    }
+
     let path: String
     let identity: VnodeIdentity
 
-    private var source: (any DispatchSourceFileSystemObject)?
-    private var isCancelled = false
+    private let state = OSAllocatedUnfairLock(initialState: State())
 
     /// Opens `path` with `O_EVTONLY | O_CLOEXEC`, records its `(st_dev, st_ino)`, and immediately
     /// resumes the `DispatchSourceFileSystemObject` on `queue`.
@@ -100,7 +105,7 @@ internal final class VnodeMonitor: @unchecked Sendable {
             onEvent(vnodeSource.data)
         }
 
-        self.source = vnodeSource
+        state.withLock { $0.source = vnodeSource }
         vnodeSource.resume()
     }
 
@@ -109,18 +114,20 @@ internal final class VnodeMonitor: @unchecked Sendable {
     }
 
     /// Idempotently cancels the underlying `DispatchSourceFileSystemObject`.
-    /// Intended to be invoked on `queue`.
+    /// Thread-safe via `OSAllocatedUnfairLock`.
     func cancelOnQueue() {
         cancelIfNeeded()
     }
 
     private func cancelIfNeeded() {
-        guard !isCancelled else { return }
-        isCancelled = true
-        if let active = source {
-            source = nil
-            active.cancel()
+        let active: (any DispatchSourceFileSystemObject)? = state.withLock { s in
+            guard !s.isCancelled else { return nil }
+            s.isCancelled = true
+            let existing = s.source
+            s.source = nil
+            return existing
         }
+        active?.cancel()
     }
 
     /// Queries the current `(st_dev, st_ino)` for `path` via `fstatat(2)`.

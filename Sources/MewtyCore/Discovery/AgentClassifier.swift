@@ -248,7 +248,8 @@ public enum AgentClassifier {
             guard !trimmed.isEmpty,
                   !trimmed.hasPrefix("-"),
                   !trimmed.contains("/"),
-                  !trimmed.contains("..")
+                  !trimmed.contains(".."),
+                  !trimmed.contains(where: \.isWhitespace)
             else { return nil }
             return trimmed
         }
@@ -644,38 +645,115 @@ public enum AgentClassifier {
         return UnwrappedInvocation(inferredKind: matchScriptArgument(script), agentArguments: rest)
     }
 
-    /// Inspects only the leading simple command of a `sh -c "..."` string (skipping `exec`,
-    /// `command`, and leading `KEY=VAL` env assignments) so `sh -c "grep claude README.md"`
-    /// returns `nil` kind, while `sh -c "env -u FOO claude --resume"` unwraps both kind & args.
+    /// Inspects simple commands inside a `sh -c "..."` string (supporting chained commands like
+    /// `cd /repo && claude --resume abc`, skipping `exec`, `command`, and leading `KEY=VAL` env
+    /// assignments) while ensuring arguments to non-agent commands (`sh -c "grep claude README.md"`)
+    /// never trigger a false match.
     private static func unwrapShellCommandString(_ command: String, depth: Int) -> UnwrappedInvocation? {
         guard depth < maxRecursionDepth else { return nil }
 
-        let tokens = ShellTokenizer.splitFirstSimpleCommand(command)
-        var idx = 0
-        while idx < tokens.count {
-            let token = tokens[idx]
-            if token == "exec" || token == "command" {
-                idx += 1
-                continue
+        let segments = splitShellSimpleCommands(command)
+        var fallbackArgs: [String]?
+
+        for tokens in segments {
+            var idx = 0
+            while idx < tokens.count {
+                let token = tokens[idx]
+                if token == "exec" || token == "command" {
+                    idx += 1
+                    continue
+                }
+                if token.contains("=") && !token.hasPrefix("/") && !token.hasPrefix(".") {
+                    idx += 1
+                    continue
+                }
+                break
             }
-            if token.contains("=") && !token.hasPrefix("/") && !token.hasPrefix(".") {
-                idx += 1
-                continue
+            guard idx < tokens.count else { continue }
+            let first = tokens[idx]
+            let rest = Array(tokens.dropFirst(idx + 1))
+            if fallbackArgs == nil {
+                fallbackArgs = rest
             }
-            break
+            if let match = matchCommandToken(first) {
+                return UnwrappedInvocation(inferredKind: match, agentArguments: rest)
+            }
+            if let base = normalizedBasename(first),
+               let nested = unwrapLauncher(launcher: base, arguments: rest, depth: depth + 1),
+               nested.inferredKind != nil
+            {
+                return nested
+            }
         }
-        guard idx < tokens.count else { return nil }
-        let first = tokens[idx]
-        let rest = Array(tokens.dropFirst(idx + 1))
-        if let match = matchCommandToken(first) {
-            return UnwrappedInvocation(inferredKind: match, agentArguments: rest)
+        return fallbackArgs.map { UnwrappedInvocation(inferredKind: nil, agentArguments: $0) }
+    }
+
+    /// Splits a shell command string into simple command token lists separated by unquoted
+    /// control operators (`;`, `|`, `||`, `&&`, `&`).
+    private static func splitShellSimpleCommands(_ command: String) -> [[String]] {
+        var segments: [[String]] = []
+        var tokens: [String] = []
+        var current = ""
+        var quote: Character?
+        var idx = command.startIndex
+
+        while idx < command.endIndex {
+            let ch = command[idx]
+            let nextIdx = command.index(after: idx)
+
+            if let activeQuote = quote {
+                if activeQuote == "\"", ch == "\\", nextIdx < command.endIndex {
+                    let escaped = command[nextIdx]
+                    if escaped == "\"" || escaped == "\\" || escaped == "$" || escaped == "`" {
+                        current.append(escaped)
+                    } else {
+                        current.append(ch)
+                        current.append(escaped)
+                    }
+                    idx = command.index(after: nextIdx)
+                    continue
+                }
+                if ch == activeQuote {
+                    quote = nil
+                } else {
+                    current.append(ch)
+                }
+            } else if ch == "\\", nextIdx < command.endIndex {
+                current.append(command[nextIdx])
+                idx = command.index(after: nextIdx)
+                continue
+            } else if ch == "'" || ch == "\"" {
+                quote = ch
+            } else if ch.isWhitespace {
+                if !current.isEmpty {
+                    tokens.append(current)
+                    current.removeAll(keepingCapacity: true)
+                }
+            } else if ch == ";" || ch == "|" || ch == "&" {
+                if !current.isEmpty {
+                    tokens.append(current)
+                    current.removeAll(keepingCapacity: true)
+                }
+                if !tokens.isEmpty {
+                    segments.append(tokens)
+                    tokens.removeAll(keepingCapacity: true)
+                }
+                if (ch == "|" || ch == "&"), nextIdx < command.endIndex, command[nextIdx] == ch {
+                    idx = command.index(after: nextIdx)
+                    continue
+                }
+            } else {
+                current.append(ch)
+            }
+            idx = nextIdx
         }
-        if let base = normalizedBasename(first),
-           let nested = unwrapLauncher(launcher: base, arguments: rest, depth: depth + 1)
-        {
-            return nested
+        if !current.isEmpty {
+            tokens.append(current)
         }
-        return UnwrappedInvocation(inferredKind: nil, agentArguments: rest)
+        if !tokens.isEmpty {
+            segments.append(tokens)
+        }
+        return segments
     }
 
     // MARK: - Token & Path Matchers

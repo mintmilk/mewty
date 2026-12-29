@@ -18,6 +18,8 @@ public enum PathUtils {
         _ path: String,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> String {
+        // Absolute paths from Launch Services can end in literal whitespace.
+        if path.hasPrefix("/") { return path }
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("~") else { return trimmed }
         let home = normalize(homeDirectory.path)

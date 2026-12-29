@@ -9,9 +9,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let settings: MewtySettings = .shared
     private let themeManager: ThemeManager = .shared
 
-    private var menuDelegate: TabsMenuDelegate?
-    private var hookServer: HookSocketServer?
-    private var activeSocketPath: String?
+    private var menuDelegate: MainMenuDelegate?
+    private lazy var aboutWindow = AboutWindow()
     private var mainWindowController: MainWindowController?
     private var fallbackSettingsWindowController: SettingsWindowController?
 
@@ -21,17 +20,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menuDelegate = builtMenu.delegate
         NSApp.mainMenu = builtMenu.menu
 
-        // Populate local command & shell history index asynchronously on first launch
-        // so grey inline ghost suggestions work immediately without manual setup.
-        CompletionDatabase.shared.bootstrapIfNeeded(
-            skipSecrets: settings.values.skipSecretsEnabled,
-            includeHistory: settings.values.onDeviceLearningEnabled
-        )
-
-        startHookServer()
         configureNotifications()
 
-        openPrimaryWindow()
+        // Launch Services may already have delivered the initial folder.
+        ensurePrimaryWindowVisible()
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -47,61 +39,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 controller.navigateToNotificationTarget(tabID: tabID, subagentID: subagentID)
             }
         )
-        let values = settings.values
-        AgentNotificationCenter.shared.bootstrapIfNeeded(
-            notificationsEnabled: values.notifyWhenWaitingInput || values.notifyWhenCompleted
-        )
-    }
-
-    private func startHookServer() {
-        let primary = HookSocketServer(socketPath: HookSocketServer.defaultSocketPath())
-        do {
-            try primary.start()
-            hookServer = primary
-            activeSocketPath = primary.socketPath
-            Self.logger.info("Hook socket listening at \(primary.socketPath, privacy: .public)")
-            return
-        } catch HookSocketError.socketAlreadyInUse {
-            Self.logger.notice("Primary hook socket already owned by another Mewty instance; binding per-process fallback socket")
-        } catch {
-            Self.logger.error("Failed to start HookSocketServer: \(error.localizedDescription, privacy: .public)")
-            return
-        }
-
-        let fallback = HookSocketServer(socketPath: HookSocketServer.fallbackSocketPath())
-        do {
-            try fallback.start()
-            hookServer = fallback
-            activeSocketPath = fallback.socketPath
-            Self.logger.info("Hook socket listening at fallback path \(fallback.socketPath, privacy: .public)")
-        } catch {
-            Self.logger.error("Failed to start fallback HookSocketServer: \(error.localizedDescription, privacy: .public)")
+        // Refresh authorization state silently on startup without interrupting first launch
+        // with an immediate macOS permission modal; permission is requested on first real
+        // agent notification or when explicitly enabled in Settings.
+        Task { @MainActor in
+            _ = await AgentNotificationCenter.shared.refreshAuthorizationState()
         }
     }
 
     @discardableResult
-    private func openPrimaryWindow(initialProfiles: [TabLaunchProfile]? = nil) -> MainWindowController {
-        if let previous = mainWindowController {
-            previous.onWindowDidClose = nil
-            hookServer?.onEvent = nil
-            previous.tabStore.terminateAll()
-            if previous.window?.isVisible == true {
-                previous.close()
+    private func ensurePrimaryWindowVisible(opening profiles: [TabLaunchProfile] = []) -> MainWindowController {
+        if let controller = mainWindowController, let window = controller.window {
+            controller.tabStore.launchProfiles(profiles)
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
             }
-            mainWindowController = nil
+            window.makeKeyAndOrderFront(nil)
+            return controller
         }
 
         let tabStore = TabStore(
             settings: settings,
-            themeManager: themeManager,
-            socketPath: activeSocketPath
+            themeManager: themeManager
         )
-        if let initialProfiles, !initialProfiles.isEmpty {
-            tabStore.launchProfiles(initialProfiles)
-        }
-        hookServer?.onEvent = { [weak tabStore] event in
-            tabStore?.handleHookEvent(event)
-        }
+        tabStore.launchProfiles(profiles)
 
         let controller = MainWindowController(
             tabStore: tabStore,
@@ -110,7 +71,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         controller.onWindowDidClose = { [weak self, weak controller] in
             guard let self, let controller, self.mainWindowController === controller else { return }
-            self.hookServer?.onEvent = nil
             self.mainWindowController = nil
         }
         mainWindowController = controller
@@ -129,57 +89,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return (controller, window)
     }
 
-    private func ensurePrimaryWindowVisible() -> MainWindowController {
-        if let controller = mainWindowController, let window = controller.window {
-            if window.isMiniaturized {
-                window.deminiaturize(nil)
-            }
-            if !window.isVisible {
-                controller.showWindow(nil)
-            }
-            window.makeKeyAndOrderFront(nil)
-            return controller
-        }
-        return openPrimaryWindow()
-    }
-
     // MARK: - Responder Chain Actions & Closed-Window Fallbacks
 
-    @objc func newWindow(_: Any?) {
-        if let (controller, window) = activePrimaryWindowController() {
-            if window.isMiniaturized {
-                window.deminiaturize(nil)
-            }
-            window.makeKeyAndOrderFront(nil)
-            controller.newTab(nil)
-            return
-        }
-        _ = openPrimaryWindow()
+    @objc func showAbout(_ sender: Any?) {
+        aboutWindow.makeKeyAndOrderFront(sender)
+    }
+
+    @objc func showKeyboardShortcuts(_: Any?) {
+        presentSettings(section: .advanced)
+    }
+
+    @objc func newWindow(_ sender: Any?) {
+        newTab(sender)
     }
 
     @objc func newTab(_: Any?) {
-        if let (controller, window) = activePrimaryWindowController() {
-            if window.isMiniaturized {
-                window.deminiaturize(nil)
-            }
-            window.makeKeyAndOrderFront(nil)
-            controller.newTab(nil)
-            return
-        }
-        _ = openPrimaryWindow()
+        ensurePrimaryWindowVisible(opening: [.shell()])
     }
 
     @objc func newDefaultAgentTab(_: Any?) {
-        let agent = settings.values.resolvedDefaultAgent
-        if let (controller, window) = activePrimaryWindowController() {
-            if window.isMiniaturized {
-                window.deminiaturize(nil)
-            }
-            window.makeKeyAndOrderFront(nil)
-            controller.newDefaultAgentTab(nil)
-            return
-        }
-        _ = openPrimaryWindow(initialProfiles: [.agent(agent)])
+        ensurePrimaryWindowVisible(opening: [.agent(settings.values.resolvedDefaultAgent)])
+    }
+
+    @objc func newAgentTabFromMenuItem(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let agent = AgentKind(rawValue: raw),
+              agent != .shell
+        else { return }
+        ensurePrimaryWindowVisible(opening: [.agent(agent)])
     }
 
     @objc func reloadConfiguration(_: Any?) {
@@ -189,9 +126,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         settings.reloadFromDisk()
         themeManager.reloadThemes()
-        _ = GhosttyRuntime.shared.reloadUserConfiguration()
-        GhosttyRuntime.shared.applySettings(settings.values)
-        GhosttyRuntime.shared.applyTheme(themeManager.activeTheme)
+        _ = GhosttyRuntime.shared.reloadUserConfiguration(
+            settings: settings.values,
+            theme: themeManager.activeTheme
+        )
     }
 
     @objc func openGeneralSettings(_: Any?) {
@@ -208,33 +146,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         if fallbackSettingsWindowController == nil {
-            fallbackSettingsWindowController = SettingsWindowController(
+            let controller = SettingsWindowController(
                 settings: settings,
                 themeManager: themeManager,
                 onLaunchRecipe: { [weak self] recipe in
                     guard let self else { return }
                     let profiles = recipe.tabs.map { $0.makeLaunchProfile() }
-                    _ = self.openPrimaryWindow(initialProfiles: profiles)
+                    self.ensurePrimaryWindowVisible(opening: profiles)
                 },
                 onLaunchAgentPair: { [weak self] defaultAgent, cwd in
                     guard let self else { return }
                     let starter = MewtyRecipe.agentShellStarter(agent: defaultAgent, workingDirectory: cwd)
-                    _ = self.openPrimaryWindow(initialProfiles: starter.tabs.map { $0.makeLaunchProfile() })
+                    self.ensurePrimaryWindowVisible(opening: starter.tabs.map { $0.makeLaunchProfile() })
                 },
                 onReloadGhosttyConfig: { [weak self] in
                     self?.reloadConfiguration(nil)
                 }
             )
+            controller.onWindowDidClose = { [weak self, weak controller] in
+                guard let self, self.fallbackSettingsWindowController === controller else { return }
+                self.fallbackSettingsWindowController = nil
+            }
+            fallbackSettingsWindowController = controller
         }
         fallbackSettingsWindowController?.present(section: section, relativeTo: nil)
     }
 
     // MARK: - NSApplicationDelegate
 
+    func application(_ application: NSApplication, open urls: [URL]) {
+        let profiles = urls.compactMap { url -> TabLaunchProfile? in
+            guard url.isFileURL, TerminalLaunchConfiguration.isUsableDirectory(url.path) else { return nil }
+            return .shell(workingDirectory: url.path)
+        }
+        guard !profiles.isEmpty else { return }
+        ensurePrimaryWindowVisible(opening: profiles)
+        application.activate()
+    }
+
     func applicationShouldHandleReopen(_: NSApplication, hasVisibleWindows _: Bool) -> Bool {
-        // Reopen or surface the primary terminal window even when Settings is still open
-        // (`hasVisibleWindows == true` while `mainWindowController == nil`).
-        _ = ensurePrimaryWindowVisible()
+        ensurePrimaryWindowVisible()
         return true
     }
 
@@ -250,13 +201,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_: Notification) {
-        hookServer?.onEvent = nil
-        hookServer?.stop()
-        hookServer = nil
         fallbackSettingsWindowController?.close()
         fallbackSettingsWindowController = nil
         mainWindowController?.tabStore.terminateAll()
         mainWindowController = nil
         AgentNotificationCenter.shared.clearDockBadge()
+        GhosttyRuntime.cleanupManagedConfigsIfSoleInstance()
     }
 }

@@ -149,7 +149,7 @@ public enum FrostedBackdropPainter {
 
 /// Calm, native macOS elevation palette derived from the active `MewtyTheme`.
 /// Used across Settings, Theme Swatch cards, and floating overlays (such as
-/// `AutocompleteCandidatePanel`), blending a subtle ~5% ambient tint from the active
+/// `QuickSwitcherPanel`), blending a subtle ~5% ambient tint from the active
 /// terminal background so surfaces always feel cohesive yet crisp.
 public struct SurfacePalette: Equatable, Sendable {
     public let isDark: Bool

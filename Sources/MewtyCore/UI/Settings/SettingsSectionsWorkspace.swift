@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 
-// MARK: - In-Place Binder for Settings -> Agents (Zero View Teardown on Edits/Toggles)
+// MARK: - In-Place Async Binder for Settings -> Agents (Read-Only, Zero MainActor Stat Stalls)
 
 @MainActor
 final class AgentsSectionBinder {
@@ -9,7 +9,6 @@ final class AgentsSectionBinder {
         weak var expandableRow: SettingsExpandableRowView?
         weak var subtitleLabel: NSTextField?
         weak var statusPill: SettingsStatusPillView?
-        weak var hookButton: CapsuleButton?
         weak var metadataList: SettingsMetadataListView?
     }
 
@@ -22,9 +21,6 @@ final class AgentsSectionBinder {
         weak var clearButton: IconButton?
     }
 
-    weak var detailStack: NSStackView?
-    weak var sessionTrackingCard: NSView?
-    weak var socketOfflineBanner: NSView?
     weak var defaultAgentSubtitleLabel: NSTextField?
     weak var notificationBannerSubtitleLabel: NSTextField?
     weak var notificationBannerStatusPill: SettingsStatusPillView?
@@ -32,19 +28,47 @@ final class AgentsSectionBinder {
     var agentRows: [AgentKind: AgentRowRefs] = [:]
     var directoryRows: [AgentKind: DirectoryRowRefs] = [:]
 
-    func refreshInPlace(
+    private var inspectionGeneration: UInt64 = 0
+    private var inspectionTask: Task<Void, Never>?
+
+    deinit {
+        inspectionTask?.cancel()
+    }
+
+    func cancelPendingInspection() {
+        inspectionGeneration &+= 1
+        inspectionTask?.cancel()
+        inspectionTask = nil
+    }
+
+    /// Refreshes all agent CLI & directory readiness indicators asynchronously off `@MainActor`.
+    func refreshInPlaceAsync(
         settings values: MewtySettingsValues,
         notificationAuthState: NotificationAuthorizationState? = nil
     ) {
-        let isSocketOnline = (HookSocketServer.activeListeningPath() != nil)
-        socketOfflineBanner?.isHidden = isSocketOnline
-        syncBannerSpacing(isSocketOnline: isSocketOnline)
-
         if let notificationAuthState {
             refreshNotificationPermissionInPlace(authState: notificationAuthState)
         }
 
-        let integrations = AgentIntegrationDescriptor.inspectAll(settings: values)
+        refreshDirectorySubtitles(values: values)
+
+        inspectionGeneration &+= 1
+        let generation = inspectionGeneration
+        inspectionTask?.cancel()
+        inspectionTask = Task { @MainActor [weak self] in
+            let integrations = await Task.detached(priority: .utility) {
+                AgentIntegrationDescriptor.inspectAll(settings: values)
+            }.value
+            guard !Task.isCancelled,
+                  let self,
+                  self.inspectionGeneration == generation
+            else { return }
+            self.inspectionTask = nil
+            self.applyIntegrations(integrations, values: values)
+        }
+    }
+
+    func applyIntegrations(_ integrations: [AgentIntegrationSnapshot], values: MewtySettingsValues) {
         if let defaultAgentSubtitleLabel {
             let selectedKind = values.resolvedDefaultAgent
             let selectedSnapshot = integrations.first { $0.agentKind == selectedKind }
@@ -56,21 +80,19 @@ final class AgentsSectionBinder {
 
         for item in integrations {
             guard let refs = agentRows[item.agentKind] else { continue }
-            let presentation = Self.presentation(for: item, settingsValues: values)
+            let presentation = Self.presentation(for: item)
             refs.subtitleLabel?.stringValue = presentation.subtitle
             refs.statusPill?.update(text: item.statusBadgeText, tone: presentation.pillTone)
-            if let hookButton = refs.hookButton {
-                hookButton.setTitle(item.hooksInstalled ? "Uninstall" : "Install Hooks")
-                hookButton.setStyle(item.hooksInstalled ? .destructive : .accent)
-            }
             if let metadataList = refs.metadataList {
-                let rows = Self.metadataItems(for: item, settingsValues: values)
+                let rows = Self.metadataItems(for: item)
                 for (index, entry) in rows.enumerated() {
                     metadataList.updateValue(entry.value, at: index)
                 }
             }
         }
+    }
 
+    private func refreshDirectorySubtitles(values: MewtySettingsValues) {
         for (kind, refs) in directoryRows {
             let rawValue: String = switch kind {
             case .claude: values.claudeConfigDir
@@ -82,8 +104,7 @@ final class AgentsSectionBinder {
             refs.subtitleLabel?.stringValue = Self.directorySubtitle(
                 rawValue: rawValue,
                 envVarName: refs.envVarName,
-                defaultPathDisplay: refs.defaultPathDisplay,
-                isClaude: kind == .claude
+                defaultPathDisplay: refs.defaultPathDisplay
             )
         }
     }
@@ -148,20 +169,8 @@ final class AgentsSectionBinder {
         }
     }
 
-    func syncBannerSpacing(isSocketOnline: Bool) {
-        guard let detailStack, let sessionTrackingCard else { return }
-        if isSocketOnline {
-            detailStack.setCustomSpacing(24, after: sessionTrackingCard)
-        } else {
-            detailStack.setCustomSpacing(UISpacing.md, after: sessionTrackingCard)
-            if let socketOfflineBanner {
-                detailStack.setCustomSpacing(24, after: socketOfflineBanner)
-            }
-        }
-    }
-
     static func defaultAgentSubtitle(
-        for agentKind: AgentKind,
+        for _: AgentKind,
         snapshot: AgentIntegrationSnapshot?
     ) -> String {
         if let snapshot, !snapshot.isCLIInstalled {
@@ -171,98 +180,45 @@ final class AgentsSectionBinder {
     }
 
     static func presentation(
-        for item: AgentIntegrationSnapshot,
-        settingsValues: MewtySettingsValues
+        for item: AgentIntegrationSnapshot
     ) -> (subtitle: String, pillTone: SettingsStatusPillTone) {
-        switch item.mechanism {
-        case .lifecycleHooks:
-            let claudeSettingsURL = ClaudeHookInstaller.settingsURL(claudeConfigDir: settingsValues.claudeConfigDir)
-            let displaySettingsPath = PathUtils.abbreviateHome(claudeSettingsURL.path)
-            switch item.integrationStatus {
-            case .hooksActive:
-                return ("Realtime hooks & transcript tracking · \(displaySettingsPath)", .positive)
-            case .hooksOnly:
-                return ("Realtime hooks active · transcript history paused · \(displaySettingsPath)", .positive)
-            case .helperMissing:
-                return ("mewty-hook helper not found (build Mewty.app to enable) · \(item.abbreviatedConfigDirectory)", .warning)
-            case .cliMissing:
-                return ("CLI \"\(item.cliName)\" not detected on PATH · \(item.abbreviatedConfigDirectory)", .neutral)
-            case .ready:
-                return ("Transcript tracking active · install hooks for instant status & approvals", .positive)
-            case .basic:
-                return ("Terminal detection only · install hooks or enable transcript tracking", .neutral)
-            }
-
-        case .zeroHookTelemetry:
-            switch item.integrationStatus {
-            case .cliMissing:
-                return ("CLI \"\(item.cliName)\" not detected on PATH · \(item.abbreviatedConfigDirectory)", .neutral)
-            case .ready:
-                return ("Automatic transcript & status tracking · \(item.abbreviatedConfigDirectory)", .positive)
-            case .basic:
-                return ("Terminal status only (transcripts paused) · \(item.abbreviatedConfigDirectory)", .neutral)
-            case .hooksActive, .hooksOnly, .helperMissing:
-                return ("Automatic transcript & status tracking · \(item.abbreviatedConfigDirectory)", .positive)
-            }
+        switch item.integrationStatus {
+        case .cliMissing:
+            return ("CLI \"\(item.cliName)\" not detected on PATH · \(item.abbreviatedConfigDirectory)", .neutral)
+        case .ready:
+            return ("Automatic read-only transcript & status tracking · \(item.abbreviatedConfigDirectory)", .positive)
+        case .basic:
+            return ("Terminal status only (transcripts paused) · \(item.abbreviatedConfigDirectory)", .neutral)
         }
     }
 
     static func metadataItems(
-        for item: AgentIntegrationSnapshot,
-        settingsValues: MewtySettingsValues
+        for item: AgentIntegrationSnapshot
     ) -> [(key: String, value: String, monospaced: Bool)] {
         let cliDisplay = item.abbreviatedCLIPath ?? "Not detected on PATH"
+        let integrationSummary = item.autoDiscoverEnabled
+            ? "Read-only (kqueue transcripts & terminal status)"
+            : "Basic (terminal status only; transcripts paused)"
 
         switch item.agentKind {
         case .claude:
-            let settingsPath = PathUtils.abbreviateHome(
-                ClaudeHookInstaller.settingsURL(claudeConfigDir: settingsValues.claudeConfigDir).path
-            )
-            let hooksDetail: String
-            if item.hooksInstalled {
-                hooksDetail = "\(settingsPath) · Installed"
-            } else if !item.hookBinaryAvailable {
-                hooksDetail = "\(settingsPath) · Helper missing"
-            } else {
-                hooksDetail = "\(settingsPath) · Not installed"
-            }
             return [
                 (key: "CLI Binary", value: cliDisplay, monospaced: item.isCLIInstalled),
-                (key: "Hooks Config", value: hooksDetail, monospaced: true),
+                (key: "Observation", value: integrationSummary, monospaced: false),
+                (key: "Projects", value: "\(item.abbreviatedConfigDirectory)/projects", monospaced: true),
             ]
-
-        case .codex:
-            let integrationSummary = item.autoDiscoverEnabled
-                ? "Automatic (transcripts & terminal status)"
-                : "Basic (terminal status only; transcripts paused)"
-            let sessionsDir = "\(item.abbreviatedConfigDirectory)/sessions"
+        case .codex, .pi:
             return [
                 (key: "CLI Binary", value: cliDisplay, monospaced: item.isCLIInstalled),
-                (key: "Integration", value: integrationSummary, monospaced: false),
-                (key: "Sessions", value: sessionsDir, monospaced: true),
+                (key: "Observation", value: integrationSummary, monospaced: false),
+                (key: "Sessions", value: "\(item.abbreviatedConfigDirectory)/sessions", monospaced: true),
             ]
-
-        case .pi:
-            let integrationSummary = item.autoDiscoverEnabled
-                ? "Automatic (no hook setup required)"
-                : "Basic (terminal status only; transcripts paused)"
-            let sessionsDir = "\(item.abbreviatedConfigDirectory)/sessions"
-            return [
-                (key: "CLI Binary", value: cliDisplay, monospaced: item.isCLIInstalled),
-                (key: "Integration", value: integrationSummary, monospaced: false),
-                (key: "Sessions", value: sessionsDir, monospaced: true),
-            ]
-
         case .agy:
-            let integrationSummary = item.autoDiscoverEnabled
-                ? "Automatic (no hook setup required)"
-                : "Basic (terminal status only; transcripts paused)"
             return [
                 (key: "CLI Binary", value: cliDisplay, monospaced: item.isCLIInstalled),
-                (key: "Integration", value: integrationSummary, monospaced: false),
+                (key: "Observation", value: integrationSummary, monospaced: false),
                 (key: "Data Directory", value: item.abbreviatedConfigDirectory, monospaced: true),
             ]
-
         case .shell:
             return []
         }
@@ -271,14 +227,10 @@ final class AgentsSectionBinder {
     static func directorySubtitle(
         rawValue: String,
         envVarName: String,
-        defaultPathDisplay: String,
-        isClaude: Bool
+        defaultPathDisplay: String
     ) -> String {
         let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            if isClaude {
-                return "Overrides \(envVarName) for new tabs and hook installation (default: \(defaultPathDisplay))"
-            }
             return "Overrides \(envVarName) for new tabs and transcript discovery (default: \(defaultPathDisplay))"
         }
         let expanded = PathUtils.normalize(PathUtils.expandTilde(trimmed))
@@ -286,28 +238,228 @@ final class AgentsSectionBinder {
         if FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir), isDir.boolValue {
             return "Using \(PathUtils.abbreviateHome(expanded)) (\(envVarName))"
         }
-        if isClaude {
-            return "Path not found on disk — will be created when installing hooks (\(envVarName))"
-        }
         return "Directory not found on disk (\(envVarName))"
     }
 }
 
-// MARK: - Agents, View, Recipes, Key Bindings & Advanced Settings Sections
+// MARK: - Workspace, Agents & Shortcuts/Advanced Settings Sections
 
 @MainActor
 extension SettingsWindowController {
-    // 5. AGENTS
+    // 4. WORKSPACE (Sidebars + Tabs + External Editor + Recipes)
+    func buildWorkspaceSection() {
+        let v = settings.values
+        let sidebarWidths: [Double] = [168, 176, 188, 200, 216, 228, 240]
+        let detailsWidths: [Double] = [200, 220, 240, 260, 280, 300]
+
+        formBuilder.addSubsectionHeading("Workspace Chrome", to: detailStack)
+        formBuilder.addCard(
+            to: detailStack,
+            groups: [
+                (
+                    header: "Sidebars",
+                    rows: [
+                        formBuilder.makeToggleRow(
+                            title: "Show Left Tabs Rail on Launch",
+                            subtitle: "Start new windows with the conversation tabs rail visible (⌘\\)",
+                            isOn: v.showSidebarOnLaunch
+                        ) { [weak self] on in
+                            self?.updateSettings { $0.showSidebarOnLaunch = on }
+                        },
+                        formBuilder.makeToggleRow(
+                            title: "Show Right Details Panel on Launch",
+                            subtitle: "Start new windows with Info & Prompts panel expanded (⌘⇧R)",
+                            isOn: v.showDetailsPanelOnLaunch
+                        ) { [weak self] on in
+                            self?.updateSettings { $0.showDetailsPanelOnLaunch = on }
+                        },
+                        formBuilder.makeSliderRow(
+                            title: "Left Sidebar Width",
+                            subtitle: "Width of the collapsible conversation tabs rail",
+                            values: sidebarWidths,
+                            selectedValue: v.sidebarWidth,
+                            formatValue: { "\(Int($0)) pt" }
+                        ) { [weak self] val in
+                            self?.updateSettings { $0.sidebarWidth = val }
+                        },
+                        formBuilder.makeSliderRow(
+                            title: "Details Panel Width",
+                            subtitle: "Width of the right-hand Info & Prompts inspector",
+                            values: detailsWidths,
+                            selectedValue: v.detailsPanelWidth,
+                            formatValue: { "\(Int($0)) pt" }
+                        ) { [weak self] val in
+                            self?.updateSettings { $0.detailsPanelWidth = val }
+                        },
+                    ]
+                ),
+                (
+                    header: "Tabs",
+                    rows: [
+                        formBuilder.makeToggleRow(
+                            title: "Show Tab Shortcut Numbers",
+                            subtitle: "Display 1–9 index badges on the right side of each tab row",
+                            isOn: v.showTabShortcutNumbers
+                        ) { [weak self] on in
+                            self?.updateSettings { $0.showTabShortcutNumbers = on }
+                        },
+                        formBuilder.makeToggleRow(
+                            title: "Programs Can Set the Title",
+                            subtitle: "Allow shell programs (OSC 2) to override the Git project name in tabs (coding agent titles always sync)",
+                            isOn: v.allowProgramsToSetTitle
+                        ) { [weak self] on in
+                            self?.updateSettings { $0.allowProgramsToSetTitle = on }
+                        },
+                        formBuilder.makeSegmentedRow(
+                            title: "Status Indicator Style",
+                            subtitle: "How running and waiting-for-input agents are highlighted in the tab rail",
+                            options: ["Glow Dot", "Minimal", "Accent Bar"],
+                            selectedIndex: TabStatusIndicatorStyle.allCases.firstIndex(of: v.statusIndicatorStyle) ?? 0
+                        ) { [weak self] idx in
+                            self?.updateSettings { $0.statusIndicatorStyle = TabStatusIndicatorStyle.allCases[idx] }
+                        },
+                    ]
+                ),
+                (
+                    header: "Files & External Editor",
+                    rows: [
+                        formBuilder.makeCapsulePopUpRow(
+                            title: "Preferred Editor",
+                            subtitle: "Application launched when opening files or working directories",
+                            options: ExternalEditorApp.allCases.map(\.displayTitle),
+                            selectedIndex: ExternalEditorApp.allCases.firstIndex(of: v.externalEditor) ?? 0
+                        ) { [weak self] idx in
+                            self?.updateSettings { $0.externalEditor = ExternalEditorApp.allCases[idx] }
+                        },
+                        formBuilder.makeSegmentedRow(
+                            title: "Clicking a File in Info Panel",
+                            subtitle: "Action performed on single-click in the right sidebar file list",
+                            options: ["Copy Path", "Editor", "Finder"],
+                            selectedIndex: FileClickBehavior.allCases.firstIndex(of: v.clickFileBehavior) ?? 0
+                        ) { [weak self] idx in
+                            self?.updateSettings { $0.clickFileBehavior = FileClickBehavior.allCases[idx] }
+                        },
+                    ]
+                ),
+            ]
+        )
+
+        // Recipes / Workspace Snapshots
+        recipeStore.reload(notify: false)
+
+        let saveButton = CapsuleButton(title: "Save Snapshot", palette: palette, style: .accent)
+        saveButton.onClick = { [weak self] in
+            guard let self else { return }
+            let snapshots = self.currentTabSnapshotsProvider()
+            let defaultName = self.activeProjectNameProvider() ?? "Workspace"
+            self.actionCoordinator.promptSaveRecipe(
+                in: self.window,
+                snapshots: snapshots,
+                defaultName: defaultName
+            ) { [weak self] in
+                if self?.window?.isVisible != true {
+                    self?.rebuildCurrentSection()
+                }
+            }
+        }
+
+        let quickAgentPairButton = CapsuleButton(title: "Launch", palette: palette, style: .secondary)
+        quickAgentPairButton.onClick = { [weak self] in
+            guard let self else { return }
+            let cwd = self.activeWorkingDirectoryProvider()
+            let defaultAgent = self.settings.values.resolvedDefaultAgent
+            if let onLaunchAgentPair = self.onLaunchAgentPair {
+                onLaunchAgentPair(defaultAgent, cwd)
+            } else {
+                self.onLaunchRecipe?(MewtyRecipe.agentShellStarter(agent: defaultAgent, workingDirectory: cwd))
+            }
+        }
+
+        var savedRows: [NSView] = []
+        if recipeStore.recipes.isEmpty {
+            savedRows.append(formBuilder.makeEmptyStateRow(
+                message: "No saved recipes yet — capture your current tabs above to relaunch anytime."
+            ))
+        } else {
+            for recipe in recipeStore.recipes {
+                let actionsStack = NSStackView()
+                actionsStack.orientation = .horizontal
+                actionsStack.alignment = .centerY
+                actionsStack.spacing = 8
+                actionsStack.translatesAutoresizingMaskIntoConstraints = false
+
+                let launchBtn = CapsuleButton(title: "Launch", palette: palette, style: .secondary)
+                launchBtn.onClick = { [weak self] in
+                    self?.onLaunchRecipe?(recipe)
+                }
+                let deleteBtn = CapsuleButton(title: "Delete", palette: palette, style: .destructive)
+                deleteBtn.onClick = { [weak self] in
+                    guard let self else { return }
+                    self.recipeStore.deleteRecipe(id: recipe.id)
+                    if self.window?.isVisible != true {
+                        self.rebuildCurrentSection()
+                    }
+                }
+                actionsStack.addArrangedSubview(launchBtn)
+                actionsStack.addArrangedSubview(deleteBtn)
+
+                savedRows.append(
+                    formBuilder.makeControlRow(
+                        title: recipe.name,
+                        subtitle: recipe.summary,
+                        control: actionsStack
+                    )
+                )
+            }
+        }
+
+        let defaultAgentTitle = v.resolvedDefaultAgent.displayName.capitalized
+        formBuilder.addSubsectionHeading("Workspace Snapshots", to: detailStack, topGap: true)
+        formBuilder.addCard(
+            to: detailStack,
+            groups: [
+                (
+                    header: "Quick Actions",
+                    rows: [
+                        formBuilder.makeControlRow(
+                            title: "Save Current Tabs as Recipe",
+                            subtitle: "Capture open tabs, working directories, and active coding agents",
+                            control: saveButton
+                        ),
+                        formBuilder.makeControlRow(
+                            title: "Quick Starter: \(defaultAgentTitle) + Shell",
+                            subtitle: "Opens an agent tab alongside a shell tab in your active working directory",
+                            control: quickAgentPairButton
+                        ),
+                    ]
+                ),
+                (
+                    header: "Saved Recipes",
+                    rows: savedRows
+                ),
+            ]
+        )
+    }
+
+    // 5. AGENTS (Pure Read-Only Observation — Never Modifies Original Agents)
     func buildAgentsSection() {
         let v = settings.values
         let agentKinds = AgentKind.codingAgents
-        let integrations = AgentIntegrationDescriptor.inspectAll(settings: v)
         let binder = AgentsSectionBinder()
-        binder.detailStack = detailStack
         agentsSectionBinder = binder
 
+        // Build lightweight placeholder snapshots immediately on `@MainActor` (zero stat calls),
+        // then populate live CLI detection off-MainActor via `binder.refreshInPlaceAsync`.
+        let placeholderSnapshots = AgentIntegrationDescriptor.inspectAll(
+            settings: v,
+            cliLocator: { _ in nil }
+        )
+
         if expandedAgentIntegrations == nil {
-            var initialExpanded: Set<AgentKind> = [.claude]
+            var initialExpanded: Set<AgentKind> = []
+            if !v.claudeConfigDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                initialExpanded.insert(.claude)
+            }
             if !v.codexHomeDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 initialExpanded.insert(.codex)
             }
@@ -318,16 +470,15 @@ extension SettingsWindowController {
         formBuilder.addSubsectionHeading("Workflow", to: detailStack)
 
         let selectedAgent = v.resolvedDefaultAgent
-        let selectedSnapshot = integrations.first { $0.agentKind == selectedAgent }
         let (defaultAgentRow, defaultAgentSubtitle) = formBuilder.makeSegmentedRowWithSubtitleRef(
             title: "Default Coding Agent",
-            subtitle: AgentsSectionBinder.defaultAgentSubtitle(for: selectedAgent, snapshot: selectedSnapshot),
+            subtitle: AgentsSectionBinder.defaultAgentSubtitle(for: selectedAgent, snapshot: nil),
             options: agentKinds.map { $0.displayName.capitalized },
             selectedIndex: agentKinds.firstIndex(of: selectedAgent) ?? 0
         ) { [weak self] idx in
             guard let self else { return }
             self.updateSettings { $0.defaultAgent = agentKinds[idx].rawValue }
-            self.agentsSectionBinder?.refreshInPlace(settings: self.settings.values)
+            self.agentsSectionBinder?.refreshInPlaceAsync(settings: self.settings.values)
         }
         binder.defaultAgentSubtitleLabel = defaultAgentSubtitle
 
@@ -460,14 +611,7 @@ extension SettingsWindowController {
             ]
         )
 
-        // Refresh macOS authorization status asynchronously without blocking section build.
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let refreshed = await self.notificationCenter.refreshAuthorizationState()
-            self.agentsSectionBinder?.refreshNotificationPermissionInPlace(authState: refreshed)
-        }
-
-        // 2. Session Tracking (Unified Transcript Discovery & Hook Socket Health)
+        // 3. Session Tracking
         formBuilder.addSubsectionHeading("Session Tracking", to: detailStack, topGap: true)
         formBuilder.addCard(
             to: detailStack,
@@ -477,41 +621,24 @@ extension SettingsWindowController {
                     rows: [
                         formBuilder.makeToggleRow(
                             title: "Track Session Transcripts",
-                            subtitle: "Read local agent logs to populate prompt history, subagent trees, and fallback status",
-                            helpTooltip: "Watches local JSONL session transcripts incrementally via kqueue (zero polling) so prompt history and subagent trees work automatically even without hooks.",
+                            subtitle: "Read local agent logs incrementally via kqueue (zero polling, never modifies agent files)",
+                            helpTooltip: "Watches local JSONL transcripts read-only to populate prompt history, subagent trees, and live status.",
                             isOn: v.autoDiscoverTranscriptPrompts
                         ) { [weak self] on in
                             guard let self else { return }
                             self.updateSettings { $0.autoDiscoverTranscriptPrompts = on }
-                            self.agentsSectionBinder?.refreshInPlace(settings: self.settings.values)
+                            self.agentsSectionBinder?.refreshInPlaceAsync(settings: self.settings.values)
                         },
                     ]
                 ),
             ]
         )
-        binder.sessionTrackingCard = detailStack.arrangedSubviews.last
 
-        // Keep an inline offline notice mounted in context when the local IPC socket is offline
-        // (hidden with zero layout footprint when healthy; raw socket diagnostics remain in Advanced).
-        let isSocketOnline = (HookSocketServer.activeListeningPath() != nil)
-        let notice = formBuilder.makeNoticeBanner(
-            title: "Realtime Hook Socket Offline",
-            message: "Claude lifecycle hooks are temporarily unavailable. Restart Mewty to re-bind the local socket; transcript tracking continues automatically.",
-            tone: .warning
-        )
-        notice.isHidden = isSocketOnline
-        binder.socketOfflineBanner = notice
-        detailStack.addArrangedSubview(notice)
-        notice.widthAnchor.constraint(equalTo: detailStack.widthAnchor).isActive = true
-
-        // 3. Agent Integrations (Uniform Per-Agent Expandable Accordion)
+        // 4. Agent Integrations (Uniform Read-Only Accordion)
         formBuilder.addSubsectionHeading("Agent Integrations", to: detailStack, topGap: true)
-        binder.syncBannerSpacing(isSocketOnline: isSocketOnline)
-
-        let integrationRows: [NSView] = integrations.map { item in
+        let integrationRows: [NSView] = placeholderSnapshots.map { item in
             makeExpandableAgentIntegrationRow(for: item, settingsValues: v, binder: binder)
         }
-
         formBuilder.addCard(
             to: detailStack,
             groups: [
@@ -521,6 +648,14 @@ extension SettingsWindowController {
                 ),
             ]
         )
+
+        // Populate live CLI readiness & macOS notification permission off-MainActor.
+        binder.refreshInPlaceAsync(settings: v)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let refreshed = await self.notificationCenter.refreshAuthorizationState()
+            self.agentsSectionBinder?.refreshNotificationPermissionInPlace(authState: refreshed)
+        }
     }
 
     private func makeExpandableAgentIntegrationRow(
@@ -528,45 +663,12 @@ extension SettingsWindowController {
         settingsValues: MewtySettingsValues,
         binder: AgentsSectionBinder
     ) -> SettingsExpandableRowView {
-        let presentation = AgentsSectionBinder.presentation(for: item, settingsValues: settingsValues)
+        let presentation = AgentsSectionBinder.presentation(for: item)
         let statusPill = SettingsStatusPillView(
             text: item.statusBadgeText,
             tone: presentation.pillTone,
             palette: palette
         )
-
-        let trailingControl: NSView
-        var hookButtonRef: CapsuleButton?
-        let helpTooltip: String?
-
-        switch item.mechanism {
-        case .lifecycleHooks:
-            let hookButton = CapsuleButton(
-                title: item.hooksInstalled ? "Uninstall" : "Install Hooks",
-                palette: palette,
-                style: item.hooksInstalled ? .destructive : .accent
-            )
-            hookButton.onClick = { [weak self] in
-                guard let self else { return }
-                self.actionCoordinator.toggleClaudeHooks(in: self.window) { [weak self] in
-                    guard let self else { return }
-                    self.agentsSectionBinder?.refreshInPlace(settings: self.settings.values)
-                }
-            }
-            hookButtonRef = hookButton
-
-            let controls = NSStackView(views: [statusPill, hookButton])
-            controls.orientation = .horizontal
-            controls.alignment = .centerY
-            controls.spacing = UISpacing.sm
-            controls.translatesAutoresizingMaskIntoConstraints = false
-            trailingControl = controls
-            helpTooltip = "Claude Code hooks deliver sub-millisecond working, completed, approval, prompt, and subagent updates over Mewty's local Unix socket."
-
-        case .zeroHookTelemetry:
-            trailingControl = statusPill
-            helpTooltip = nil
-        }
 
         var drawerViews: [NSView] = []
         var drawerSearchableRows: [SettingsRowContainerView] = []
@@ -585,7 +687,7 @@ extension SettingsWindowController {
             ) { [weak self] nextValue in
                 guard let self else { return }
                 self.updateSettings { $0.claudeConfigDir = nextValue }
-                self.agentsSectionBinder?.refreshInPlace(settings: self.settings.values)
+                self.agentsSectionBinder?.refreshInPlaceAsync(settings: self.settings.values)
             }
             drawerViews.append(dirRow)
             drawerSearchableRows.append(dirRow)
@@ -603,7 +705,7 @@ extension SettingsWindowController {
             ) { [weak self] nextValue in
                 guard let self else { return }
                 self.updateSettings { $0.codexHomeDir = nextValue }
-                self.agentsSectionBinder?.refreshInPlace(settings: self.settings.values)
+                self.agentsSectionBinder?.refreshInPlaceAsync(settings: self.settings.values)
             }
             drawerViews.append(dirRow)
             drawerSearchableRows.append(dirRow)
@@ -612,7 +714,7 @@ extension SettingsWindowController {
             break
         }
 
-        let metadataEntries = AgentsSectionBinder.metadataItems(for: item, settingsValues: settingsValues)
+        let metadataEntries = AgentsSectionBinder.metadataItems(for: item)
         let metadataList = SettingsMetadataListView(
             items: metadataEntries,
             leadingInset: SettingsExpandableRowView.contentLeadingInset,
@@ -625,12 +727,12 @@ extension SettingsWindowController {
             .map { "\($0.key) \($0.value)" }
             .joined(separator: " ")
 
-        let isInitiallyExpanded = expandedAgentIntegrations?.contains(item.agentKind) ?? (item.agentKind == .claude)
+        let isInitiallyExpanded = expandedAgentIntegrations?.contains(item.agentKind) ?? false
         let expandableRow = SettingsExpandableRowView(
             title: item.displayTitle,
             subtitle: presentation.subtitle,
-            helpTooltip: helpTooltip,
-            trailingControl: trailingControl,
+            helpTooltip: nil,
+            trailingControl: statusPill,
             drawerViews: drawerViews,
             drawerSearchableRows: drawerSearchableRows,
             extraHeaderSearchText: extraHeaderSearchText,
@@ -654,7 +756,6 @@ extension SettingsWindowController {
             expandableRow: expandableRow,
             subtitleLabel: expandableRow.subtitleLabel,
             statusPill: statusPill,
-            hookButton: hookButtonRef,
             metadataList: metadataList
         )
         return expandableRow
@@ -674,8 +775,7 @@ extension SettingsWindowController {
         let initialSubtitle = AgentsSectionBinder.directorySubtitle(
             rawValue: value,
             envVarName: envVarName,
-            defaultPathDisplay: placeholder,
-            isClaude: agentKind == .claude
+            defaultPathDisplay: placeholder
         )
 
         let (controls, input, clearButton) = makeDirectoryPickerControl(
@@ -706,7 +806,7 @@ extension SettingsWindowController {
     }
 
     /// Reusable recessed directory input + conditional Clear (`×`) + Browse (`folder`) control
-    /// shared across `Agents` custom directories and `Shell → Custom Start Directory`.
+    /// shared across `Agents` custom directories and `Terminal → Custom Start Directory`.
     func makeDirectoryPickerControl(
         value: String,
         placeholder: String,
@@ -772,189 +872,9 @@ extension SettingsWindowController {
         return (controls, input, clearButton)
     }
 
-    // 6. VIEW
-    func buildViewSection() {
-        let v = settings.values
-        let sidebarWidths: [Double] = [168, 176, 188, 200, 216, 228, 240]
-        let detailsWidths: [Double] = [200, 220, 240, 260, 280, 300]
-
-        formBuilder.addSubsectionHeading("Workspace Chrome", to: detailStack)
-        formBuilder.addCard(
-            to: detailStack,
-            groups: [
-                (
-                    header: "Sidebars",
-                    rows: [
-                        formBuilder.makeToggleRow(
-                            title: "Show Left Tabs Rail on Launch",
-                            subtitle: "Start new windows with the conversation tabs rail visible (⌘\\)",
-                            isOn: v.showSidebarOnLaunch
-                        ) { [weak self] on in
-                            self?.updateSettings { $0.showSidebarOnLaunch = on }
-                        },
-                        formBuilder.makeToggleRow(
-                            title: "Show Right Details Panel on Launch",
-                            subtitle: "Start new windows with Info & Prompts panel expanded (⌘⇧R)",
-                            isOn: v.showDetailsPanelOnLaunch
-                        ) { [weak self] on in
-                            self?.updateSettings { $0.showDetailsPanelOnLaunch = on }
-                        },
-                        formBuilder.makeSliderRow(
-                            title: "Left Sidebar Width",
-                            subtitle: "Width of the collapsible conversation tabs rail",
-                            values: sidebarWidths,
-                            selectedValue: v.sidebarWidth,
-                            formatValue: { "\(Int($0)) pt" }
-                        ) { [weak self] val in
-                            self?.updateSettings { $0.sidebarWidth = val }
-                        },
-                        formBuilder.makeSliderRow(
-                            title: "Details Panel Width",
-                            subtitle: "Width of the right-hand Info & Prompts inspector",
-                            values: detailsWidths,
-                            selectedValue: v.detailsPanelWidth,
-                            formatValue: { "\(Int($0)) pt" }
-                        ) { [weak self] val in
-                            self?.updateSettings { $0.detailsPanelWidth = val }
-                        },
-                    ]
-                ),
-                (
-                    header: "Tabs",
-                    rows: [
-                        formBuilder.makeToggleRow(
-                            title: "Show Tab Shortcut Numbers",
-                            subtitle: "Display 1–9 index badges on the right side of each tab row",
-                            isOn: v.showTabShortcutNumbers
-                        ) { [weak self] on in
-                            self?.updateSettings { $0.showTabShortcutNumbers = on }
-                        },
-                        formBuilder.makeToggleRow(
-                            title: "Programs Can Set the Title",
-                            subtitle: "Allow shell programs (OSC 2) to override the Git project name in tabs (coding agent titles always sync)",
-                            isOn: v.allowProgramsToSetTitle
-                        ) { [weak self] on in
-                            self?.updateSettings { $0.allowProgramsToSetTitle = on }
-                        },
-                        formBuilder.makeSegmentedRow(
-                            title: "Status Indicator Style",
-                            subtitle: "How running and waiting-for-input agents are highlighted in the tab rail",
-                            options: ["Glow Dot", "Minimal", "Accent Bar"],
-                            selectedIndex: TabStatusIndicatorStyle.allCases.firstIndex(of: v.statusIndicatorStyle) ?? 0
-                        ) { [weak self] idx in
-                            self?.updateSettings { $0.statusIndicatorStyle = TabStatusIndicatorStyle.allCases[idx] }
-                        },
-                    ]
-                ),
-            ]
-        )
-    }
-
-    // 8. RECIPES
-    func buildRecipesSection() {
-        // Reload silently without posting `.mewtyRecipesDidChange` to avoid reentrant section rebuilds.
-        recipeStore.reload(notify: false)
-
-        let saveButton = CapsuleButton(title: "Save Snapshot", palette: palette, style: .accent)
-        saveButton.onClick = { [weak self] in
-            guard let self else { return }
-            let snapshots = self.currentTabSnapshotsProvider()
-            let defaultName = self.activeProjectNameProvider() ?? "Workspace"
-            self.actionCoordinator.promptSaveRecipe(
-                in: self.window,
-                snapshots: snapshots,
-                defaultName: defaultName
-            ) { [weak self] in
-                // `.mewtyRecipesDidChange` already rebuilds when visible; refresh offscreen only.
-                if self?.window?.isVisible != true {
-                    self?.rebuildCurrentSection()
-                }
-            }
-        }
-
-        let quickAgentPairButton = CapsuleButton(title: "Launch", palette: palette, style: .secondary)
-        quickAgentPairButton.onClick = { [weak self] in
-            guard let self else { return }
-            let cwd = self.activeWorkingDirectoryProvider()
-            let defaultAgent = self.settings.values.resolvedDefaultAgent
-            if let onLaunchAgentPair = self.onLaunchAgentPair {
-                onLaunchAgentPair(defaultAgent, cwd)
-            } else {
-                self.onLaunchRecipe?(MewtyRecipe.agentShellStarter(agent: defaultAgent, workingDirectory: cwd))
-            }
-        }
-
-        formBuilder.addSubsectionHeading("Workspace Snapshots", to: detailStack)
-
-        var savedRows: [NSView] = []
-        if recipeStore.recipes.isEmpty {
-            savedRows.append(formBuilder.makeEmptyStateRow(
-                message: "No saved recipes yet — capture your current tabs above to relaunch anytime."
-            ))
-        } else {
-            for recipe in recipeStore.recipes {
-                let actionsStack = NSStackView()
-                actionsStack.orientation = .horizontal
-                actionsStack.alignment = .centerY
-                actionsStack.spacing = 8
-                actionsStack.translatesAutoresizingMaskIntoConstraints = false
-
-                let launchBtn = CapsuleButton(title: "Launch", palette: palette, style: .secondary)
-                launchBtn.onClick = { [weak self] in
-                    self?.onLaunchRecipe?(recipe)
-                }
-                let deleteBtn = CapsuleButton(title: "Delete", palette: palette, style: .destructive)
-                deleteBtn.onClick = { [weak self] in
-                    guard let self else { return }
-                    self.recipeStore.deleteRecipe(id: recipe.id)
-                    if self.window?.isVisible != true {
-                        self.rebuildCurrentSection()
-                    }
-                }
-                actionsStack.addArrangedSubview(launchBtn)
-                actionsStack.addArrangedSubview(deleteBtn)
-
-                savedRows.append(
-                    formBuilder.makeControlRow(
-                        title: recipe.name,
-                        subtitle: recipe.summary,
-                        control: actionsStack
-                    )
-                )
-            }
-        }
-
-        let defaultAgentTitle = settings.values.resolvedDefaultAgent.displayName.capitalized
-        formBuilder.addCard(
-            to: detailStack,
-            groups: [
-                (
-                    header: "Quick Actions",
-                    rows: [
-                        formBuilder.makeControlRow(
-                            title: "Save Current Tabs as Recipe",
-                            subtitle: "Capture open tabs, working directories, and active coding agents",
-                            control: saveButton
-                        ),
-                        formBuilder.makeControlRow(
-                            title: "Quick Starter: \(defaultAgentTitle) + Shell",
-                            subtitle: "Opens an agent tab alongside a shell tab in your active working directory",
-                            control: quickAgentPairButton
-                        ),
-                    ]
-                ),
-                (
-                    header: "Saved Recipes",
-                    rows: savedRows
-                ),
-            ]
-        )
-    }
-
-    // 9. KEY BINDINGS
-    func buildKeyBindingsSection() {
+    // 6. SHORTCUTS & ADVANCED
+    func buildAdvancedSection() {
         let groups = SettingsShortcutsRegistry.groups(settings: settings.values)
-
         formBuilder.addSubsectionHeading("Shortcuts", to: detailStack)
         formBuilder.addCard(
             to: detailStack,
@@ -971,10 +891,7 @@ extension SettingsWindowController {
                 )
             }
         )
-    }
 
-    // 10. ADVANCED
-    func buildAdvancedSection() {
         let revealConfigBtn = CapsuleButton(title: "Reveal", palette: palette, style: .secondary)
         revealConfigBtn.onClick = { [weak self] in
             self?.actionCoordinator.revealSettingsFile()
@@ -985,34 +902,18 @@ extension SettingsWindowController {
             self?.actionCoordinator.openThemesDirectory()
         }
 
-        let clearHistoryBtn = CapsuleButton(title: "Clear", palette: palette, style: .destructive)
-        clearHistoryBtn.onClick = { [weak self] in
-            self?.actionCoordinator.clearLearnedCompletions()
-        }
-
         let resetBtn = CapsuleButton(title: "Reset Defaults", palette: palette, style: .destructive)
         resetBtn.onClick = { [weak self] in
             guard let self else { return }
             self.actionCoordinator.promptResetSettings(in: self.window) { [weak self] in
-                // `.mewtySettingsDidChange` already rebuilds when visible; refresh offscreen only.
                 if self?.window?.isVisible != true {
                     self?.rebuildCurrentSection()
                 }
             }
         }
 
-        let activeSocketPath = HookSocketServer.activeListeningPath()
-        let socketPath = activeSocketPath ?? HookSocketServer.defaultSocketPath()
-        let socketActive = (activeSocketPath != nil)
         let settingsDisplayPath = PathUtils.abbreviateHome(settings.configFileURL.path)
         let themesDirPath = PathUtils.abbreviateHome(themeManager.primaryUserThemesDirectory().path)
-
-        let (clearCompletionsRow, clearCompletionsSubtitle) = formBuilder.makeControlRowWithSubtitleRef(
-            title: "Clear Learned Completions",
-            subtitle: completionDB.statusSummary,
-            control: clearHistoryBtn
-        )
-        advancedCompletionSubtitleLabel = clearCompletionsSubtitle
 
         var configRows: [NSView] = [
             formBuilder.makeControlRow(
@@ -1024,14 +925,6 @@ extension SettingsWindowController {
                 title: "Themes Directory",
                 subtitle: "\(themesDirPath)/ (\(themeManager.themes.count) loaded · .mewtytheme & .ottytheme)",
                 control: openThemesBtn
-            ),
-            formBuilder.makeControlRow(
-                title: "Local Hook Socket",
-                subtitle: socketPath,
-                control: formBuilder.makeStatusPill(
-                    text: socketActive ? "Listening" : "Offline",
-                    active: socketActive
-                )
             ),
         ]
 
@@ -1047,7 +940,7 @@ extension SettingsWindowController {
             )
         }
 
-        formBuilder.addSubsectionHeading("Files & Diagnostics", to: detailStack)
+        formBuilder.addSubsectionHeading("Files & Diagnostics", to: detailStack, topGap: true)
         formBuilder.addCard(
             to: detailStack,
             groups: [
@@ -1058,7 +951,6 @@ extension SettingsWindowController {
                 (
                     header: "Maintenance",
                     rows: [
-                        clearCompletionsRow,
                         formBuilder.makeControlRow(
                             title: "Reset All Settings",
                             subtitle: "Restore default values across all settings categories",

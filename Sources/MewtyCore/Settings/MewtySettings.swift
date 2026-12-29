@@ -12,14 +12,10 @@ public extension Notification.Name {
 
 public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
     case general
-    case shell
-    case controls
-    case editor
-    case agents
-    case view
+    case terminal
     case appearance
-    case recipes
-    case keyBindings
+    case workspace
+    case agents
     case advanced
 
     public var id: String { rawValue }
@@ -27,30 +23,36 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
     public var title: String {
         switch self {
         case .general: "General"
-        case .shell: "Shell"
-        case .controls: "Controls"
-        case .editor: "Editor"
-        case .agents: "Agents"
-        case .view: "View"
+        case .terminal: "Terminal"
         case .appearance: "Appearance"
-        case .recipes: "Recipes"
-        case .keyBindings: "Key Bindings"
-        case .advanced: "Advanced"
+        case .workspace: "Workspace"
+        case .agents: "Agents"
+        case .advanced: "Shortcuts & Advanced"
         }
     }
 
     public var symbolName: String {
         switch self {
         case .general: "hexagon"
-        case .shell: "terminal"
-        case .controls: "cursorarrow"
-        case .editor: "doc.text"
-        case .agents: "cpu"
-        case .view: "square.grid.2x2"
+        case .terminal: "terminal"
         case .appearance: "paintpalette"
-        case .recipes: "book"
-        case .keyBindings: "keyboard"
+        case .workspace: "square.grid.2x2"
+        case .agents: "cpu"
         case .advanced: "wrench.and.screwdriver"
+        }
+    }
+
+    /// Maps current and legacy raw values (from earlier 10-section layouts) to a valid section.
+    public static func fromStoredRawValue(_ raw: String) -> SettingsSection? {
+        if let direct = SettingsSection(rawValue: raw) {
+            return direct
+        }
+        switch raw {
+        case "controls": return .general
+        case "shell": return .terminal
+        case "editor", "view", "recipes": return .workspace
+        case "keyBindings": return .advanced
+        default: return nil
         }
     }
 
@@ -58,60 +60,22 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
     public var searchKeywords: [String] {
         switch self {
         case .general:
-            ["general", "startup", "quit", "close", "closing", "confirm", "confirmation", "idle", "window", "application"]
-        case .shell:
-            ["shell", "zsh", "bash", "program", "custom", "start", "working directory", "cwd", "inherit", "term", "integration", "osc", "prompt", "option", "alt", "scrollback"]
-        case .controls:
-            ["controls", "autocomplete", "suggestions", "accept", "tab", "candidate", "panel", "escape", "inline", "ghost", "pinyin", "romaji", "typo", "path", "word", "learning", "secrets", "database", "completion", "clipboard", "copy", "select", "paste", "protection", "mouse"]
-        case .editor:
-            ["editor", "preferred", "vscode", "cursor", "zed", "windsurf", "xcode", "click", "file", "finder", "highlight", "prompt", "jump", "info", "seconds"]
-        case .agents:
-            ["agents", "workflow", "launch", "default", "claude", "codex", "pi", "agy", "hooks", "realtime", "integration", "integrations", "sleep", "awake", "background", "alerts", "notification", "notifications", "notify", "banner", "banners", "badge", "completed", "complete", "finished", "intervention", "sound", "dock", "bell", "tracking", "session", "transcript", "transcripts", "subagent", "kqueue", "discover", "config", "home", "directory", "sessions", "claude_config_dir", "codex_home", "cli", "ready", "basic", "missing"]
-        case .view:
-            ["view", "sidebar", "rail", "chrome", "details", "width", "tabs", "shortcut", "numbers", "title", "status", "indicator", "dot", "glow", "minimal", "accent", "bar", "launch"]
+            ["general", "startup", "quit", "close", "closing", "confirm", "confirmation", "idle", "window", "application", "clipboard", "copy", "select", "paste", "protection"]
+        case .terminal:
+            ["terminal", "shell", "zsh", "bash", "program", "custom", "start", "working directory", "cwd", "inherit", "term", "integration", "osc", "prompt", "jump", "highlight", "seconds", "option", "alt", "scrollback"]
         case .appearance:
             ["appearance", "theme", "themes", "color", "swatch", "palette", "light", "dark", "separated", "system", "mode", "font", "typography", "preview", "size", "cursor", "blink", "spacing", "padding", "opacity", "glass", "transparent", "thicken"]
-        case .recipes:
-            ["recipes", "workspace", "snapshot", "workflow", "starter", "quick", "tabs", "launch", "save", "delete"]
-        case .keyBindings:
-            ["key bindings", "shortcuts", "hotkey", "keyboard", "cmd", "tab", "escape", "palette", "switcher", "inbox", "zoom", "clear", "reload", "fullscreen"]
+        case .workspace:
+            ["workspace", "view", "sidebar", "rail", "chrome", "details", "width", "tabs", "shortcut", "numbers", "title", "status", "indicator", "dot", "glow", "minimal", "accent", "bar", "launch", "editor", "preferred", "vscode", "cursor", "zed", "windsurf", "xcode", "click", "file", "finder", "info", "recipes", "snapshot", "starter", "save", "delete"]
+        case .agents:
+            ["agents", "workflow", "launch", "default", "claude", "codex", "pi", "agy", "integration", "integrations", "sleep", "awake", "background", "alerts", "notification", "notifications", "notify", "banner", "banners", "badge", "completed", "complete", "finished", "intervention", "sound", "dock", "bell", "tracking", "session", "transcript", "transcripts", "subagent", "kqueue", "discover", "config", "home", "directory", "sessions", "claude_config_dir", "codex_home", "cli", "ready", "basic", "missing"]
         case .advanced:
-            ["advanced", "config", "ghostty", "reload", "json", "socket", "reset", "clear", "maintenance", "storage", "files", "reveal", "themes", "diagnostics"]
+            ["advanced", "shortcuts", "key bindings", "hotkey", "keyboard", "cmd", "palette", "switcher", "inbox", "zoom", "clear", "fullscreen", "config", "ghostty", "reload", "json", "reset", "maintenance", "storage", "files", "reveal", "themes", "diagnostics"]
         }
     }
 }
 
 // MARK: - Option Enums
-
-public enum AcceptSuggestionKey: String, CaseIterable, Codable, Sendable {
-    case tab
-    case rightArrow
-    case tabOrRightArrow
-
-    public var displayTitle: String {
-        switch self {
-        case .tab: "Tab"
-        case .rightArrow: "Right Arrow"
-        case .tabOrRightArrow: "Tab or Right Arrow"
-        }
-    }
-}
-
-public enum CandidatePanelTrigger: String, CaseIterable, Codable, Sendable {
-    case escapeKey
-    case tabKey
-    case auto
-    case off
-
-    public var displayTitle: String {
-        switch self {
-        case .escapeKey: "Escape Key"
-        case .tabKey: "Tab"
-        case .auto: "Auto"
-        case .off: "Off"
-        }
-    }
-}
 
 public enum WorkingDirectoryInheritance: String, CaseIterable, Codable, Sendable {
     case inheritActiveTab
@@ -227,6 +191,7 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
         public static let scrollbackLimitMB = "scrollbackLimitMB"
         public static let copyOnSelect = "copyOnSelect"
         public static let pasteProtection = "pasteProtection"
+        public static let termValue = "termValue"
     }
 
     // Schema
@@ -247,14 +212,7 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
     public var optionAsAlt: Bool = true
     public var scrollbackLimitMB: Int = 5
 
-    // Controls — Autocomplete
-    public var acceptSuggestionKey: AcceptSuggestionKey = .tab
-    public var candidatePanelTrigger: CandidatePanelTrigger = .escapeKey
-    public var inlineSuggestionEnabled: Bool = true
-    public var tabToResolvePaths: Bool = false
-    public var onDeviceLearningEnabled: Bool = true
-    public var skipSecretsEnabled: Bool = true
-    // Controls — Input & Clipboard
+    // Input & Clipboard
     public var copyOnSelect: Bool = false
     public var pasteProtection: Bool = false
 
@@ -350,6 +308,9 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
         return TerminalConfiguration { builder in
             let trimmedFont = fontFamily.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmedFont.isEmpty {
+                // Reset any inherited Ghostty `font-family` list before appending Mewty's override
+                // so Mewty's chosen family becomes primary rather than a fallback.
+                builder.withCustom("font-family", "")
                 builder.withFontFamily(trimmedFont)
             }
             if shouldEmit(GhosttyOverrideKey.fontSize) {
@@ -401,6 +362,7 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
         if scrollbackLimitMB != previous.scrollbackLimitMB { customizedGhosttyKeys.insert(GhosttyOverrideKey.scrollbackLimitMB) }
         if copyOnSelect != previous.copyOnSelect { customizedGhosttyKeys.insert(GhosttyOverrideKey.copyOnSelect) }
         if pasteProtection != previous.pasteProtection { customizedGhosttyKeys.insert(GhosttyOverrideKey.pasteProtection) }
+        if termValue != previous.termValue { customizedGhosttyKeys.insert(GhosttyOverrideKey.termValue) }
     }
 
     // MARK: - Resilient Codable
@@ -418,12 +380,6 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
         case shellIntegration
         case optionAsAlt
         case scrollbackLimitMB
-        case acceptSuggestionKey
-        case candidatePanelTrigger
-        case inlineSuggestionEnabled
-        case tabToResolvePaths
-        case onDeviceLearningEnabled
-        case skipSecretsEnabled
         case copyOnSelect
         case pasteProtection
         case clickFileBehavior
@@ -495,12 +451,6 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
         optionAsAlt = Self.decodeField(Bool.self, from: container, forKey: .optionAsAlt, default: defaults.optionAsAlt)
         scrollbackLimitMB = Self.decodeField(Int.self, from: container, forKey: .scrollbackLimitMB, default: defaults.scrollbackLimitMB)
 
-        acceptSuggestionKey = Self.decodeField(AcceptSuggestionKey.self, from: container, forKey: .acceptSuggestionKey, default: defaults.acceptSuggestionKey)
-        candidatePanelTrigger = Self.decodeField(CandidatePanelTrigger.self, from: container, forKey: .candidatePanelTrigger, default: defaults.candidatePanelTrigger)
-        inlineSuggestionEnabled = Self.decodeField(Bool.self, from: container, forKey: .inlineSuggestionEnabled, default: defaults.inlineSuggestionEnabled)
-        tabToResolvePaths = Self.decodeField(Bool.self, from: container, forKey: .tabToResolvePaths, default: defaults.tabToResolvePaths)
-        onDeviceLearningEnabled = Self.decodeField(Bool.self, from: container, forKey: .onDeviceLearningEnabled, default: defaults.onDeviceLearningEnabled)
-        skipSecretsEnabled = Self.decodeField(Bool.self, from: container, forKey: .skipSecretsEnabled, default: defaults.skipSecretsEnabled)
         copyOnSelect = Self.decodeField(Bool.self, from: container, forKey: .copyOnSelect, default: defaults.copyOnSelect)
         pasteProtection = Self.decodeField(Bool.self, from: container, forKey: .pasteProtection, default: defaults.pasteProtection)
 
@@ -571,12 +521,6 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
         try container.encode(optionAsAlt, forKey: .optionAsAlt)
         try container.encode(scrollbackLimitMB, forKey: .scrollbackLimitMB)
 
-        try container.encode(acceptSuggestionKey, forKey: .acceptSuggestionKey)
-        try container.encode(candidatePanelTrigger, forKey: .candidatePanelTrigger)
-        try container.encode(inlineSuggestionEnabled, forKey: .inlineSuggestionEnabled)
-        try container.encode(tabToResolvePaths, forKey: .tabToResolvePaths)
-        try container.encode(onDeviceLearningEnabled, forKey: .onDeviceLearningEnabled)
-        try container.encode(skipSecretsEnabled, forKey: .skipSecretsEnabled)
         try container.encode(copyOnSelect, forKey: .copyOnSelect)
         try container.encode(pasteProtection, forKey: .pasteProtection)
 
@@ -666,7 +610,6 @@ public final class MewtySettings {
         if let loaded = Self.load(from: configFileURL) {
             var (migrated, didMigrate) = Self.migrateIfNeeded(loaded)
             let previousCustomized = migrated.customizedGhosttyKeys
-            migrated.recordCustomizedGhosttyKeys(comparedTo: values)
             migrated.recordCustomizedGhosttyKeys(comparedTo: MewtySettingsValues())
             let updatedCustomKeys = migrated.customizedGhosttyKeys != previousCustomized
 
@@ -709,11 +652,23 @@ public final class MewtySettings {
     private func save() {
         let dir = configFileURL.deletingLastPathComponent()
         do {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o700],
+                ofItemAtPath: dir.path
+            )
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(values)
             try data.write(to: configFileURL, options: .atomic)
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o600],
+                ofItemAtPath: configFileURL.path
+            )
         } catch {
             settingsLogger.error(
                 "Failed to save settings to \(self.configFileURL.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
@@ -730,7 +685,22 @@ public final class MewtySettings {
             settingsLogger.error(
                 "Failed to load settings from \(url.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
             )
+            backupCorruptSettingsFileIfNeeded(at: url)
             return nil
         }
+    }
+
+    /// Preserves a corrupt `settings.json` alongside a timestamped `.corrupt` backup before
+    /// any subsequent defaults persistence can overwrite the file.
+    private static func backupCorruptSettingsFileIfNeeded(at url: URL) {
+        let timestamp = Int(Date().timeIntervalSince1970)
+        let backupURL = url.deletingLastPathComponent()
+            .appendingPathComponent("\(url.lastPathComponent).corrupt.\(timestamp)")
+        guard !FileManager.default.fileExists(atPath: backupURL.path) else { return }
+        try? FileManager.default.copyItem(at: url, to: backupURL)
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: 0o600],
+            ofItemAtPath: backupURL.path
+        )
     }
 }

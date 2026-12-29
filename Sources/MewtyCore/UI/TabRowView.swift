@@ -1006,19 +1006,12 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
     }
 
     func control(_: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        // Allow active CJK/IME composition to confirm or cancel marked text before handling keys.
-        if textView.hasMarkedText() {
-            return false
-        }
-        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
-            finishInlineRename(commit: true, restoreTerminalFocus: true)
-            return true
-        }
-        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
-            finishInlineRename(commit: false, restoreTerminalFocus: true)
-            return true
-        }
-        return false
+        InlineRenameCommandHandler.handle(
+            textView: textView,
+            commandSelector: commandSelector,
+            onCommit: { finishInlineRename(commit: true, restoreTerminalFocus: true) },
+            onCancel: { finishInlineRename(commit: false, restoreTerminalFocus: true) }
+        )
     }
 
     func controlTextDidEndEditing(_: Notification) {
@@ -1137,19 +1130,14 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
 
         // 2. Tag (leading vertical color stripe)
         let tagItem = NSMenuItem(title: "Tag", action: nil, keyEquivalent: "")
-        let tagMenu = NSMenu(title: "Tag")
-        for color in TabTagColor.allCases {
-            let item = NSMenuItem(
-                title: color.displayName,
-                action: #selector(handleSetTagMenu(_:)),
-                keyEquivalent: ""
-            )
-            item.target = self
-            item.representedObject = color.rawValue
-            item.image = TabTagSwatchRenderer.verticalBarImage(color: color.color(isDark: theme.isDark))
-            item.state = (snapshot.tag?.color == color) ? .on : .off
-            tagMenu.addItem(item)
-        }
+        let tagMenu = TabTagMenuBuilder.makeColorSubmenu(
+            title: "Tag",
+            selectedColor: snapshot.tag?.color,
+            isDark: theme.isDark,
+            target: self,
+            action: #selector(handleSetTagMenu(_:)),
+            representedObject: { $0.rawValue }
+        )
         tagMenu.addItem(.separator())
         let clearTagItem = NSMenuItem(
             title: "Clear Tag",
@@ -1212,20 +1200,14 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
             groupMenu.addItem(renameGroupItem)
 
             let groupColorItem = NSMenuItem(title: "Group Color", action: nil, keyEquivalent: "")
-            let groupColorMenu = NSMenu(title: "Group Color")
-            for color in TabTagColor.allCases {
-                let item = NSMenuItem(
-                    title: color.displayName,
-                    action: #selector(handleSetGroupColorMenu(_:)),
-                    keyEquivalent: ""
-                )
-                item.target = self
-                item.representedObject = [currentGroupID.uuidString, color.rawValue]
-                item.image = TabTagSwatchRenderer.verticalBarImage(color: color.color(isDark: theme.isDark))
-                item.state = (snapshot.groupColor == color) ? .on : .off
-                groupColorMenu.addItem(item)
-            }
-            groupColorItem.submenu = groupColorMenu
+            groupColorItem.submenu = TabTagMenuBuilder.makeColorSubmenu(
+                title: "Group Color",
+                selectedColor: snapshot.groupColor,
+                isDark: theme.isDark,
+                target: self,
+                action: #selector(handleSetGroupColorMenu(_:)),
+                representedObject: { [currentGroupID.uuidString, $0.rawValue] }
+            )
             groupMenu.addItem(groupColorItem)
 
             let groupDisplayName = snapshot.groupName ?? "Group"

@@ -1,0 +1,20 @@
+#!/bin/zsh -f
+
+if (( $# > 1 )); then
+    print -u2 'Usage: mew [directory]'
+    exit 2
+fi
+dir=${1-.}
+if [[ $dir == --help || $dir == -h ]]; then
+    print 'Usage: mew [directory]'
+    exit 0
+fi
+if [[ ! -d $dir ]]; then
+    print -ru2 -- "mew: not a directory: $dir"
+    exit 1
+fi
+
+# Resolve the PATH symlink to the bundled launcher or the source checkout.
+app=${0:A:h:h:h}
+[[ $app == *.app ]] || app=${0:A:h:h}/build/Mewty.app
+exec /usr/bin/open -a "$app" "${dir:A}"

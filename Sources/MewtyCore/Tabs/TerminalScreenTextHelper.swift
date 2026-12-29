@@ -1,10 +1,9 @@
 import Darwin
 import Foundation
 
-/// Extracts active shell input and submitted prompt lines from terminal screen text,
-/// with Unicode/Emoji/combining-mark display column width calculation and tiered
-/// prompt-boundary detection (Starship, Powerlevel10k, Oh My Zsh, bash/zsh, and AI TUIs).
-public enum ShellScreenLineExtractor {
+/// Pure screen-text utilities for extracting submitted prompt lines before Enter
+/// and computing Unicode/Emoji/CJK terminal display column widths for scrollback search needles.
+public enum TerminalScreenTextHelper {
     /// Tier 1: Dedicated prompt glyphs that rarely occur inside command text.
     private static let dedicatedPromptMarkers: [String] = [
         "❯ ", "➜ ", "λ ", "▶ ",
@@ -25,74 +24,8 @@ public enum ShellScreenLineExtractor {
         "❯ ", "› ", "> ", "» ", "$ ", "% ",
     ]
 
-    /// Extracts the currently typed shell command text from the last non-empty screen line
-    /// right after a recognizable shell prompt boundary, while:
-    /// - prioritizing dedicated prompt glyphs (`❯`, `➜`, `λ`, `▶`) and selecting the rightmost
-    ///   valid prompt boundary so decorated prompts (`~/proj → main ❯ git st`) parse cleanly,
-    /// - stripping right-aligned `RPROMPT` only across substantial unquoted whitespace gaps,
-    /// - restoring a trailing space (e.g. `git `, `cd `) when Ghostty trims trailing blank cells
-    ///   using accurate Emoji/CJK/combining-mark `cursorColumn` display widths, and
-    /// - returning `nil` when `cursorColumn` is before the end of the line (mid-line edit).
-    public static func extractShellInputLine(
-        fromScreenText text: String,
-        cursorColumn: Int? = nil
-    ) -> String? {
-        let normalized = text
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\u{00A0}", with: " ")
-        let lines = normalized
-            .split(separator: "\n", omittingEmptySubsequences: false)
-            .map(String.init)
-
-        guard let lastNonEmpty = lines.last(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) else {
-            return nil
-        }
-        var line = lastNonEmpty.replacingOccurrences(of: "\r", with: "")
-
-        guard let markerRange = findShellPromptMarkerRange(in: line) else {
-            return nil
-        }
-
-        // Strip right-aligned RPROMPT separated by a substantial unquoted whitespace gap (>= 4 spaces).
-        var input = String(line[markerRange.upperBound...])
-        if let gapRange = findUnquotedRPromptGap(in: input, minimumSpaces: 4) {
-            let afterGap = input[gapRange.upperBound...].trimmingCharacters(in: .whitespaces)
-            if !afterGap.isEmpty {
-                input = String(input[..<gapRange.lowerBound])
-                line = String(line[..<markerRange.upperBound]) + input
-            } else {
-                let beforeGap = String(input[..<gapRange.lowerBound])
-                input = beforeGap.isEmpty ? "" : (beforeGap + " ")
-                line = String(line[..<markerRange.upperBound]) + input
-            }
-        }
-        while input.hasSuffix("  ") {
-            input.removeLast()
-        }
-
-        if let cursorColumn {
-            let trimmedLine = trimmingTrailingWhitespace(line)
-            let visibleLineColumns = displayColumnWidth(of: trimmedLine)
-
-            // Cursor moved left into existing text (mid-line editing) -> suppress ghost text
-            if cursorColumn < visibleLineColumns {
-                return nil
-            }
-            // Ghostty trims trailing blank cells from readScreenText; if cursor sits strictly
-            // past the last visible character, the user typed a trailing space (e.g. `git `, `cd `).
-            if cursorColumn > visibleLineColumns && (cursorColumn - visibleLineColumns) <= 4 {
-                if !input.hasSuffix(" ") {
-                    input += " "
-                }
-            }
-        }
-
-        return input.trimmingCharacters(in: .whitespaces).isEmpty ? nil : input
-    }
-
-    /// Shared helper for extracting a submitted user prompt line from screen text (for both
-    /// shell sessions and AI TUI prompts such as Claude `❯`, Codex `›`, and Pi `>`).
-    /// Reusable by `PromptHistoryController` without duplicating prompt-stripping logic.
+    /// Extracts a submitted user prompt line from screen text (for shell sessions and
+    /// AI TUI prompts such as Claude `❯`, Codex `›`, and Pi `>`).
     public static func extractSubmittedPromptLine(
         fromScreenTail screenTail: String,
         isShellPrompt: Bool,
@@ -168,7 +101,6 @@ public enum ShellScreenLineExtractor {
     // MARK: - Prompt Boundary Detection
 
     private static func findShellPromptMarkerRange(in line: String) -> Range<String.Index>? {
-        // Tier 1: Dedicated prompt glyphs (`❯ `, `➜ `, `λ `, `▶ `), rightmost outside quotes.
         if let range = findRightmostMarker(
             in: line,
             markers: dedicatedPromptMarkers,
@@ -177,7 +109,6 @@ public enum ShellScreenLineExtractor {
             return range
         }
 
-        // Tier 2: Secondary Unicode prompt glyphs (`› `, `» `, `→ `), rightmost outside quotes.
         if let range = findRightmostMarker(
             in: line,
             markers: secondaryUnicodeMarkers,
@@ -186,13 +117,10 @@ public enum ShellScreenLineExtractor {
             return range
         }
 
-        // Tier 3: Classic POSIX shell markers (`% `, `$ `, `# `), leftmost valid outside quotes
-        // so command arguments like `echo 50% done` or `echo a # comment` never hijack the prompt.
         if let range = findLeftmostClassicShellMarker(in: line) {
             return range
         }
 
-        // Tier 4: Bare continuation / simple prompt `> ` strictly at line start.
         if line.hasPrefix("> ") {
             return line.startIndex ..< line.index(line.startIndex, offsetBy: 2)
         }
@@ -232,8 +160,6 @@ public enum ShellScreenLineExtractor {
             while let range = line.range(of: marker, range: searchStart ..< line.endIndex) {
                 searchStart = range.upperBound
 
-                // `% ` and `# ` must sit at line start or after whitespace (avoid `100% ` or `foo# `).
-                // `$ ` also permits classic bash PS1 endings such as `user@host:~/dev$ `.
                 if marker == "$ " {
                     if range.lowerBound > line.startIndex {
                         let prev = line[line.index(before: range.lowerBound)]
@@ -264,9 +190,6 @@ public enum ShellScreenLineExtractor {
         return prev.isWhitespace
     }
 
-    /// Checks whether `targetIndex` lies inside an open single- or double-quoted span.
-    /// Single quotes only open at token boundaries so apostrophes in hostnames (`user's-mac`)
-    /// do not corrupt quote parity.
     private static func isInsideQuotes(in line: String, at targetIndex: String.Index) -> Bool {
         var inSingle = false
         var inDouble = false
@@ -295,9 +218,6 @@ public enum ShellScreenLineExtractor {
         return inSingle || inDouble
     }
 
-    /// Finds the first run of at least `minimumSpaces` consecutive ASCII space characters
-    /// outside single/double quotes (used to strip right-aligned `RPROMPT` without truncating
-    /// quoted string literals containing spaces).
     private static func findUnquotedRPromptGap(
         in text: String,
         minimumSpaces: Int
@@ -364,19 +284,6 @@ public enum ShellScreenLineExtractor {
         return nil
     }
 
-    private static func trimmingTrailingWhitespace(_ s: String) -> Substring {
-        var end = s.endIndex
-        while end > s.startIndex {
-            let prev = s.index(before: end)
-            if s[prev].isWhitespace {
-                end = prev
-            } else {
-                break
-            }
-        }
-        return s[..<end]
-    }
-
     private static func isLikelyDecoratorOrStatusBar(_ line: String) -> Bool {
         let stripped = line.trimmingCharacters(in: StringSanitizers.boxDrawingAndWhitespace)
         if stripped.isEmpty { return true }
@@ -393,7 +300,6 @@ public enum ShellScreenLineExtractor {
         let scalars = ch.unicodeScalars
         guard let first = scalars.first else { return 0 }
 
-        // Fast path for single printable ASCII scalar.
         if scalars.count == 1 {
             let v = first.value
             if v >= 0x20 && v < 0x7F {
@@ -402,7 +308,6 @@ public enum ShellScreenLineExtractor {
             return scalarDisplayWidth(first)
         }
 
-        // Multi-scalar extended grapheme cluster checks:
         var hasVS15 = false
         var hasVS16 = false
         var hasZWJ = false
@@ -424,8 +329,6 @@ public enum ShellScreenLineExtractor {
             }
         }
 
-        // Regional Indicator flag pairs (e.g. `🇺🇸`), keycaps (`1️⃣`), ZWJ emoji (`👩‍💻`),
-        // and VS16 emoji-presentation clusters (`☀️`, `⚙️`) occupy 2 terminal cells.
         if regionalIndicatorCount >= 2 || hasKeycap {
             return 2
         }
@@ -439,8 +342,6 @@ public enum ShellScreenLineExtractor {
             return isEastAsianWide(first.value) ? 2 : 1
         }
 
-        // Otherwise sum individual scalar widths (combining marks, skin tones, and variation
-        // selectors contribute 0), capped at 2 for a single grapheme cluster.
         var width = 0
         for scalar in scalars {
             width += scalarDisplayWidth(scalar)
@@ -451,8 +352,6 @@ public enum ShellScreenLineExtractor {
     private static func scalarDisplayWidth(_ scalar: Unicode.Scalar) -> Int {
         let v = scalar.value
 
-        // Zero-width: control characters, combining marks, variation selectors, ZWJ/ZWNJ,
-        // soft hyphen, BOM, skin-tone modifiers, Hangul Jamo medial/trailing vowels.
         if v < 0x20 || (0x7F ... 0x9F).contains(v) || v == 0x00AD {
             return 0
         }
@@ -481,13 +380,10 @@ public enum ShellScreenLineExtractor {
             break
         }
 
-        // Wide (2 cells): default-emoji-presentation characters and East Asian Wide / Fullwidth.
         if scalar.properties.isEmojiPresentation || isWideEmojiBlock(v) || isEastAsianWide(v) {
             return 2
         }
 
-        // Supplemental POSIX `wcwidth` check (safe under both C and UTF-8 locales because
-        // `-1` falls through cleanly to default width 1).
         let w = Darwin.wcwidth(Int32(v))
         if w == 2 { return 2 }
         if w == 0 { return 0 }

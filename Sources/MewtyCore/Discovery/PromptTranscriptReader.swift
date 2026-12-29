@@ -105,20 +105,21 @@ public enum PromptTranscriptReader {
         return results
     }
 
-    /// Best-effort discovery of the latest session transcript `.jsonl` for a given agent and CWD
-    /// when hooks are not installed or `transcript_path` has not been delivered yet.
+    /// Read-only discovery of the matching or latest session transcript `.jsonl` for a given agent and CWD.
     public static func discoverLatestTranscript(
         agentKind: AgentKind,
         workingDirectory: String,
+        sessionID: String? = nil,
         claudeConfigDir: String? = nil,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         maxAgeSeconds: TimeInterval = 60 * 60 * 24 * 7,
+        ignoreMaxAge: Bool = false,
         excludedTranscriptPaths: Set<String> = [],
         minimumModificationDate: Date? = nil,
         minimumCreationDate: Date? = nil
     ) -> URL? {
         let candidateCWDs = uniqueCandidateWorkingDirectories(workingDirectory)
-        let defaultCutoff = Date().addingTimeInterval(-maxAgeSeconds)
+        let defaultCutoff = ignoreMaxAge ? Date.distantPast : Date().addingTimeInterval(-maxAgeSeconds)
         let effectiveCutoff: Date
         if let minimumModificationDate {
             effectiveCutoff = max(defaultCutoff, minimumModificationDate)
@@ -128,6 +129,8 @@ public enum PromptTranscriptReader {
         let excludedCanonical = Set(
             excludedTranscriptPaths.map { PathUtils.canonicalPath($0) }.filter { !$0.isEmpty }
         )
+        let trimmedSessionID = sessionID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let exactSessionID = (trimmedSessionID?.isEmpty == false) ? trimmedSessionID : nil
 
         for cwd in candidateCWDs {
             guard let searchDir = projectTranscriptDirectory(
@@ -137,6 +140,17 @@ public enum PromptTranscriptReader {
                 homeDirectory: homeDirectory
             ) else {
                 continue
+            }
+
+            if let exactSessionID,
+               let exact = transcriptMatchingSessionID(
+                   exactSessionID,
+                   agentKind: agentKind,
+                   in: searchDir,
+                   excludedCanonicalPaths: excludedCanonical
+               )
+            {
+                return exact
             }
 
             if let found = newestTranscript(
@@ -392,6 +406,15 @@ public enum PromptTranscriptReader {
                 return URL(fileURLWithPath: expanded, isDirectory: true)
                     .appendingPathComponent("projects/\(encoded)", isDirectory: true)
             }
+            let defaultHome = FileManager.default.homeDirectoryForCurrentUser
+            if PathUtils.canonicalPath(homeDirectory.path) == PathUtils.canonicalPath(defaultHome.path),
+               let envDir = ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !envDir.isEmpty
+            {
+                let expanded = PathUtils.expandTilde(envDir, homeDirectory: homeDirectory)
+                return URL(fileURLWithPath: expanded, isDirectory: true)
+                    .appendingPathComponent("projects/\(encoded)", isDirectory: true)
+            }
             return homeDirectory.appendingPathComponent(".claude/projects/\(encoded)", isDirectory: true)
         case .pi:
             let encoded = encodePiProjectDir(workingDirectory)
@@ -399,6 +422,52 @@ public enum PromptTranscriptReader {
         case .codex, .agy, .shell:
             return nil
         }
+    }
+
+    private static func transcriptMatchingSessionID(
+        _ sessionID: String,
+        agentKind: AgentKind,
+        in dir: URL,
+        excludedCanonicalPaths: Set<String>
+    ) -> URL? {
+        guard !sessionID.contains("/"), !sessionID.contains("..") else { return nil }
+
+        if agentKind == .claude {
+            let direct = dir.appendingPathComponent("\(sessionID).jsonl")
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: direct.path, isDirectory: &isDir),
+               !isDir.boolValue
+            {
+                let canonical = PathUtils.canonicalPath(direct.path)
+                if excludedCanonicalPaths.isEmpty || !excludedCanonicalPaths.contains(canonical) {
+                    return direct
+                }
+            }
+        }
+
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return nil
+        }
+
+        for url in entries where url.pathExtension == "jsonl" {
+            let name = url.lastPathComponent
+            if name.hasPrefix("agent-") { continue }
+            guard name.contains(sessionID) else { continue }
+            if !excludedCanonicalPaths.isEmpty {
+                let canonical = PathUtils.canonicalPath(url.path)
+                if excludedCanonicalPaths.contains(canonical) { continue }
+            }
+            if let values = try? url.resourceValues(forKeys: [.isRegularFileKey]),
+               values.isRegularFile == true
+            {
+                return url
+            }
+        }
+        return nil
     }
 
     private static func newestTranscript(
@@ -468,98 +537,11 @@ public enum PromptTranscriptReader {
         text: String,
         timestamp: Date?
     ) -> String {
-        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-        let prime: UInt64 = 0x0000_0100_0000_01b3
-
-        func mix(_ value: String) {
-            for byte in value.utf8 {
-                hash ^= UInt64(byte)
-                hash &*= prime
-            }
-            hash ^= 0xFF
-            hash &*= prime
-        }
-
-        mix(agentKind.rawValue)
-        mix(text)
+        var parts = [agentKind.rawValue, text]
         if let timestamp {
             let millis = Int64((timestamp.timeIntervalSince1970 * 1000.0).rounded())
-            mix(String(millis))
+            parts.append(String(millis))
         }
-        return String(format: "prompt-%@-%016llx", agentKind.rawValue, hash)
-    }
-}
-
-/// Zero-polling incremental JSONL prompt watcher backed by `LogTailWatcher` (`kqueue EVFILT_VNODE`).
-/// Thin wrapper maintained for standalone prompt tailing and tests; releases fds cleanly on stop.
-@MainActor
-public final class TranscriptPromptWatcher {
-    public private(set) var watchedPath: String?
-
-    private var tailWatcher: LogTailWatcher?
-    private var onPromptsHandler: (@MainActor ([PromptHistoryEntry]) -> Void)?
-    private var watchGeneration: UInt64 = 0
-
-    public init() {}
-
-    deinit {
-        tailWatcher?.stopAsync()
-    }
-
-    public func watch(
-        path: String,
-        agentKind: AgentKind,
-        onPrompts: @escaping @MainActor ([PromptHistoryEntry]) -> Void
-    ) {
-        let canonical = PathUtils.canonicalPath(path)
-        guard !canonical.isEmpty else {
-            stop()
-            return
-        }
-        if watchedPath == canonical, tailWatcher != nil {
-            onPromptsHandler = onPrompts
-            return
-        }
-
-        stopAsync()
-        watchGeneration &+= 1
-        let expectedGeneration = watchGeneration
-        watchedPath = canonical
-        onPromptsHandler = onPrompts
-
-        let watcher = LogTailWatcher(path: canonical) { [weak self] batch in
-            let entries = batch.lines.compactMap {
-                PromptTranscriptReader.extractPrompt(fromJSONLLine: $0, agentKind: agentKind)
-            }
-            guard !entries.isEmpty else { return }
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self, self.watchGeneration == expectedGeneration else { return }
-                    self.onPromptsHandler?(entries)
-                }
-            }
-        }
-        self.tailWatcher = watcher
-        watcher.start()
-    }
-
-    public func stop() {
-        watchGeneration &+= 1
-        watchedPath = nil
-        onPromptsHandler = nil
-        tailWatcher?.stop()
-        tailWatcher = nil
-    }
-
-    public func stopAsync(completion: (@Sendable () -> Void)? = nil) {
-        watchGeneration &+= 1
-        watchedPath = nil
-        onPromptsHandler = nil
-        if let watcher = tailWatcher {
-            tailWatcher = nil
-            watcher.stopAsync(completion: completion)
-        } else {
-            completion?()
-        }
+        return "prompt-\(agentKind.rawValue)-\(StringSanitizers.fnv1a64Hex(parts))"
     }
 }

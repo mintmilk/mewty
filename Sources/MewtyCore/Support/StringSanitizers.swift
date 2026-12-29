@@ -95,6 +95,25 @@ public enum StringSanitizers {
         return String(decoding: slice, as: UTF8.self)
     }
 
+    /// Computes a deterministic 64-bit FNV-1a hex digest across one or more UTF-8 segments
+    /// separated by `0xFF` domain bytes (single segment when `parts.count == 1`).
+    public static func fnv1a64Hex(_ parts: [String]) -> String {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        let prime: UInt64 = 0x0000_0100_0000_01b3
+        let separate = parts.count > 1
+        for part in parts {
+            for byte in part.utf8 {
+                hash ^= UInt64(byte)
+                hash &*= prime
+            }
+            if separate {
+                hash ^= 0xFF
+                hash &*= prime
+            }
+        }
+        return String(format: "%016llx", hash)
+    }
+
     private static let asciiNegationWords: [String] = [
         "no longer",
         "not yet",
