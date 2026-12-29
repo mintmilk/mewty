@@ -11,7 +11,6 @@ struct AgentRun {
     var wasLaunchedToResume = false
     var transcriptSearch = TranscriptSearch()
     var lastLogStatusAt: ContinuousClock.Instant?
-    var alerts = AlertLedger()
 
     private(set) var sessionID: String?
     private(set) var transcriptPath: String?
