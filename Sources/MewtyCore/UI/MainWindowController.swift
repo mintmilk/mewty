@@ -426,6 +426,20 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             tabStore.renameTab(id: id, title: title)
         case let .copyWorkingDirectory(id):
             copyWorkingDirectory(forTabID: id)
+        case let .createGroup(tabID):
+            tabStore.createGroup(forTabID: tabID)
+        case let .moveTabToGroup(tabID, groupID):
+            tabStore.moveTabToGroup(tabID: tabID, groupID: groupID)
+        case let .removeTabFromGroup(id):
+            tabStore.removeTabFromGroup(tabID: id)
+        case let .toggleGroupCollapsed(id):
+            tabStore.toggleGroupCollapsed(id: id)
+        case let .renameGroup(id, name):
+            tabStore.renameGroup(id: id, name: name)
+        case let .setGroupColor(id, color):
+            tabStore.setGroupColor(id: id, color: color)
+        case let .ungroup(id):
+            tabStore.ungroup(id: id)
         case .hideSidebar:
             toggleSidebar(nil)
         case .finishInlineRename:

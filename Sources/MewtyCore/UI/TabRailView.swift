@@ -15,7 +15,7 @@ private final class LayoutNotifyingStackView: NSStackView {
 /// Minimalist collapsible left conversation rail (`188pt` default width):
 /// - Quiet chrome at rest; hovering reveals `+` (New Tab / Agent menu), `Bell` (Inbox view),
 ///   and `Hide Sidebar` (`⌘\`) pixel-aligned with macOS traffic lights.
-/// - Flat tab rows + collapsible `Main Agent -> Subagent` hierarchy with zero group/tag clutter.
+/// - Flat tab rows with optional colored-subheading tab groups + collapsible `Main Agent -> Subagent` hierarchy.
 /// - Dispatches all user interactions through a single typed `onAction: ((TabRailAction) -> Void)?`.
 @MainActor
 public final class TabRailView: NSView {
@@ -25,6 +25,7 @@ public final class TabRailView: NSView {
     }
 
     private enum RailItemKey: Hashable {
+        case groupHeader(UUID)
         case tab(UUID)
         case subagent(SubagentRowKey)
     }
@@ -57,6 +58,7 @@ public final class TabRailView: NSView {
     private var hoverToolbarCenterYConstraint: NSLayoutConstraint?
     private var idleAttentionDotCenterYConstraint: NSLayoutConstraint?
     private var inboxBannerHeightConstraint: NSLayoutConstraint?
+    private var groupHeaderViewsByID: [UUID: TabGroupHeaderView] = [:]
     private var rowViewsByID: [UUID: TabRowView] = [:]
     private var subagentViewsByKey: [SubagentRowKey: SubagentRowView] = [:]
     private var itemWidthConstraints: [RailItemKey: NSLayoutConstraint] = [:]
@@ -254,6 +256,13 @@ public final class TabRailView: NSView {
 
     public var headerControlsViewForTesting: NSView { hoverToolbar }
 
+    public var visibleGroupIDsForTesting: [UUID] {
+        orderedItems.compactMap { item in
+            if case let .groupHeader(id) = item { return id }
+            return nil
+        }
+    }
+
     public var visibleTabIDsForTesting: [UUID] {
         orderedItems.compactMap { item in
             if case let .tab(id) = item { return id }
@@ -268,13 +277,21 @@ public final class TabRailView: NSView {
         }
     }
 
+    var groupHeaderViewsForTesting: [UUID: TabGroupHeaderView] { groupHeaderViewsByID }
     var rowViewsForTesting: [UUID: TabRowView] { rowViewsByID }
+    var stackViewForTesting: NSStackView { stackView }
     var scrollViewForTesting: NSScrollView { scrollView }
 
     public func beginInlineRename(forTabID id: UUID) {
         guard let row = rowViewsByID[id] else { return }
         row.scrollToVisible(row.bounds)
         row.beginInlineRename()
+    }
+
+    public func beginInlineRename(forGroupID id: UUID) {
+        guard let header = groupHeaderViewsByID[id] else { return }
+        header.scrollToVisible(header.bounds)
+        header.beginInlineRename()
     }
 
     var subagentViewsForTesting: [SubagentRowView] {
@@ -322,6 +339,9 @@ public final class TabRailView: NSView {
         inboxButton.applyTheme(theme)
         hideSidebarButton.applyTheme(theme)
 
+        for header in groupHeaderViewsByID.values {
+            header.applyTheme(theme)
+        }
         for row in rowViewsByID.values {
             row.applyTheme(theme)
         }
@@ -402,16 +422,43 @@ public final class TabRailView: NSView {
             emptyInboxLabel.isHidden = true
         }
 
+        var orderedGroups: [TabGroup] = []
+        var groupMembersByID: [UUID: [TabSnapshot]] = [:]
+        var seenGroupIDs = Set<UUID>()
+        var groupIDByTabID: [UUID: UUID] = [:]
+        for snapshot in latestSnapshots {
+            if let group = snapshot.group {
+                groupIDByTabID[snapshot.id] = group.id
+                if seenGroupIDs.insert(group.id).inserted {
+                    orderedGroups.append(group)
+                }
+                groupMembersByID[group.id, default: []].append(snapshot)
+            }
+        }
+        let groupsByID = Dictionary(uniqueKeysWithValues: orderedGroups.map { ($0.id, $0) })
+
         var nextItems: [RailItemKey] = []
         var subagentItemsByKey: [SubagentRowKey: SubagentTreeItem] = [:]
         var displayableSubagentCountByTab: [UUID: Int] = [:]
         var effectiveSubagentExpandedByTab: [UUID: Bool] = [:]
         var parentTreeExpandedByTab: [UUID: Bool] = [:]
         var selectedSubagentByTab: [UUID: String] = [:]
+        var validGroupIDs = Set<UUID>()
         var validTabIDs = Set<UUID>()
         var validSubagentKeys = Set<SubagentRowKey>()
+        var emittedGroupHeaders = Set<UUID>()
 
         for snapshot in candidateSnapshots {
+            if !isInboxMode, let group = snapshot.group {
+                if emittedGroupHeaders.insert(group.id).inserted {
+                    validGroupIDs.insert(group.id)
+                    nextItems.append(.groupHeader(group.id))
+                }
+                if group.isCollapsed {
+                    continue
+                }
+            }
+
             validTabIDs.insert(snapshot.id)
             nextItems.append(.tab(snapshot.id))
             if let selectedID = snapshot.selectedSubagentID {
@@ -441,6 +488,12 @@ public final class TabRailView: NSView {
             }
         }
 
+        for (gid, header) in groupHeaderViewsByID where !validGroupIDs.contains(gid) {
+            itemWidthConstraints.removeValue(forKey: .groupHeader(gid))?.isActive = false
+            stackView.removeArrangedSubview(header)
+            header.removeFromSuperview()
+            groupHeaderViewsByID.removeValue(forKey: gid)
+        }
         for (id, row) in rowViewsByID where !validTabIDs.contains(id) {
             itemWidthConstraints.removeValue(forKey: .tab(id))?.isActive = false
             stackView.removeArrangedSubview(row)
@@ -462,6 +515,21 @@ public final class TabRailView: NSView {
             for itemKey in nextItems {
                 let view: NSView
                 switch itemKey {
+                case let .groupHeader(gid):
+                    if let existing = groupHeaderViewsByID[gid] {
+                        view = existing
+                    } else {
+                        let created = TabGroupHeaderView(
+                            groupID: gid,
+                            theme: theme,
+                            displayPreferences: displayPreferences,
+                            onRailAction: { [weak self] action in
+                                self?.onAction?(action)
+                            }
+                        )
+                        groupHeaderViewsByID[gid] = created
+                        view = created
+                    }
                 case let .tab(id):
                     if let existing = rowViewsByID[id] {
                         view = existing
@@ -502,32 +570,49 @@ public final class TabRailView: NSView {
                 }
             }
             orderedItems = nextItems
+        }
 
-            for (index, itemKey) in orderedItems.enumerated() {
-                let nextKey = (index + 1 < orderedItems.count) ? orderedItems[index + 1] : nil
-                switch (itemKey, nextKey) {
-                case let (.tab(id), .subagent):
-                    if let view = rowViewsByID[id] { stackView.setCustomSpacing(1, after: view) }
-                case let (.tab(id), _):
-                    if let view = rowViewsByID[id] { stackView.setCustomSpacing(2, after: view) }
-                case let (.subagent(key), .subagent):
-                    if let view = subagentViewsByKey[key] { stackView.setCustomSpacing(0, after: view) }
-                case let (.subagent(key), .tab):
-                    if let view = subagentViewsByKey[key] { stackView.setCustomSpacing(4, after: view) }
-                case let (.subagent(key), nil):
-                    if let view = subagentViewsByKey[key] { stackView.setCustomSpacing(2, after: view) }
-                }
+        var anySpacingChanged = false
+        for (index, itemKey) in orderedItems.enumerated() {
+            let nextKey = (index + 1 < orderedItems.count) ? orderedItems[index + 1] : nil
+            let spacing = Self.customSpacing(
+                after: itemKey,
+                next: nextKey,
+                isInboxMode: isInboxMode,
+                groupIDByTabID: groupIDByTabID
+            )
+            let view: NSView? = switch itemKey {
+            case let .groupHeader(gid): groupHeaderViewsByID[gid]
+            case let .tab(id): rowViewsByID[id]
+            case let .subagent(key): subagentViewsByKey[key]
+            }
+            if let view, stackView.customSpacing(after: view) != spacing {
+                stackView.setCustomSpacing(spacing, after: view)
+                anySpacingChanged = true
             }
         }
 
+        for gid in validGroupIDs {
+            guard let group = groupsByID[gid] else { continue }
+            let members = groupMembersByID[gid] ?? []
+            groupHeaderViewsByID[gid]?.configure(
+                group: group,
+                memberCount: members.count,
+                collapsedStatus: TabGroupHeaderView.collapsedStatus(for: members),
+                hasActiveMember: members.contains(where: \.isActive),
+                displayPreferences: displayPreferences
+            )
+        }
+
         var anyRowHeightChanged = false
-        for snapshot in candidateSnapshots {
+        for snapshot in candidateSnapshots where validTabIDs.contains(snapshot.id) {
             let oneBasedIndex = tabIndexByID[snapshot.id] ?? 1
             if rowViewsByID[snapshot.id]?.configure(
                 snapshot: snapshot,
                 index: oneBasedIndex,
                 totalCount: totalTabCount,
                 isInboxMode: isInboxMode,
+                availableGroups: orderedGroups,
                 displayableSubagentCount: displayableSubagentCountByTab[snapshot.id],
                 effectiveSubagentExpanded: effectiveSubagentExpandedByTab[snapshot.id],
                 displayPreferences: displayPreferences
@@ -546,9 +631,47 @@ public final class TabRailView: NSView {
             )
         }
 
-        if itemsChanged || anyRowHeightChanged {
+        if itemsChanged || anyRowHeightChanged || anySpacingChanged {
             needsRowHoverSyncAfterLayout = true
             stackView.needsLayout = true
+        }
+    }
+
+    private static func customSpacing(
+        after itemKey: RailItemKey,
+        next nextKey: RailItemKey?,
+        isInboxMode: Bool,
+        groupIDByTabID: [UUID: UUID]
+    ) -> CGFloat {
+        switch (itemKey, nextKey) {
+        case let (.groupHeader(gid), .tab(nextTabID)) where !isInboxMode && groupIDByTabID[nextTabID] == gid:
+            return 0
+        case (.groupHeader, .some):
+            return 14
+        case (.groupHeader, nil):
+            return 2
+        case (.tab, .subagent):
+            return 1
+        case (.tab, .groupHeader):
+            return 14
+        case let (.tab(id), .tab(nextID)):
+            if !isInboxMode && groupIDByTabID[id] != groupIDByTabID[nextID] {
+                return 14
+            }
+            return 2
+        case (.tab, nil):
+            return 2
+        case (.subagent, .subagent):
+            return 0
+        case (.subagent, .groupHeader):
+            return 14
+        case let (.subagent(key), .tab(nextID)):
+            if !isInboxMode && groupIDByTabID[key.tabID] != groupIDByTabID[nextID] {
+                return 14
+            }
+            return 4
+        case (.subagent, nil):
+            return 2
         }
     }
 
@@ -638,6 +761,9 @@ public final class TabRailView: NSView {
 
     private func refreshVisibleRowHoverStatesIfKey(rebuildTrackingAreas: Bool) {
         guard !isHiddenOrHasHiddenAncestor, isWindowEffectivelyKey else { return }
+        for header in groupHeaderViewsByID.values {
+            header.refreshHoverStateFromCursor(rebuildTrackingArea: rebuildTrackingAreas)
+        }
         for row in rowViewsByID.values {
             row.refreshHoverStateFromCursor(rebuildTrackingArea: rebuildTrackingAreas)
         }

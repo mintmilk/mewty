@@ -59,8 +59,10 @@ public final class TabStore {
 
     public private(set) var sessions: [any TabSessionProviding] = []
     public private(set) var activeTabID: UUID?
+    public private(set) var groups: [TabGroup] = []
 
     private var selectedSubagent: (tabID: UUID, subagentID: String)?
+    private var groupIDByTab: [UUID: UUID] = [:]
     private var customTitleOverrides: [UUID: String] = [:]
     private var isMutatingSessionMetadata = false
 
@@ -153,17 +155,25 @@ public final class TabStore {
     }
 
     public var snapshots: [TabSnapshot] {
-        sessions.map { session in
-            makeSnapshot(for: session, isActive: session.id == activeTabID)
+        let groupsByID = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
+        return sessions.map { session in
+            makeSnapshot(for: session, isActive: session.id == activeTabID, groupsByID: groupsByID)
         }
     }
 
-    private func makeSnapshot(for session: any TabSessionProviding, isActive: Bool) -> TabSnapshot {
+    private func makeSnapshot(
+        for session: any TabSessionProviding,
+        isActive: Bool,
+        groupsByID: [UUID: TabGroup]? = nil
+    ) -> TabSnapshot {
         let customTitle = customTitleOverrides[session.id] ?? session.customTitle
         let resolvedDisplayTitle = customTitle ?? session.displayTitle
         let activeSubagentID: String? = (isActive && selectedSubagent?.tabID == session.id)
             ? selectedSubagent?.subagentID
             : nil
+        let resolvedGroup: TabGroup? = groupIDByTab[session.id].flatMap { gid in
+            groupsByID?[gid] ?? groups.first(where: { $0.id == gid })
+        }
         return TabSnapshot(
             id: session.id,
             displayTitle: resolvedDisplayTitle,
@@ -186,6 +196,7 @@ public final class TabStore {
             subagents: session.subagents,
             isSubagentTreeExpanded: session.isSubagentTreeExpanded,
             selectedSubagentID: activeSubagentID,
+            group: resolvedGroup,
             isActive: isActive
         )
     }
@@ -251,7 +262,15 @@ public final class TabStore {
     @discardableResult
     public func createTab(profile: TabLaunchProfile = .shell()) -> any TabSessionProviding {
         let inheritedCwd = resolveInheritedWorkingDirectory()
-        return createTabInternal(profile: profile, inheritedWorkingDirectory: inheritedCwd, notify: true)
+        let joiningGroupID: UUID? = (profile.workingDirectory == nil)
+            ? activeTabID.flatMap { groupIDByTab[$0] }
+            : nil
+        return createTabInternal(
+            profile: profile,
+            inheritedWorkingDirectory: inheritedCwd,
+            joiningGroupID: joiningGroupID,
+            notify: true
+        )
     }
 
     private func resolveInheritedWorkingDirectory() -> String? {
@@ -270,6 +289,7 @@ public final class TabStore {
     private func createTabInternal(
         profile: TabLaunchProfile,
         inheritedWorkingDirectory: String?,
+        joiningGroupID: UUID? = nil,
         notify: Bool
     ) -> any TabSessionProviding {
         var resolved = profile
@@ -315,9 +335,18 @@ public final class TabStore {
             self?.removeSessions(ids: [exitedSession.id], terminate: false)
         }
 
-        sessions.append(session)
+        if let gid = joiningGroupID,
+           groups.contains(where: { $0.id == gid }),
+           let lastMemberIndex = sessions.lastIndex(where: { groupIDByTab[$0.id] == gid })
+        {
+            sessions.insert(session, at: lastMemberIndex + 1)
+            groupIDByTab[session.id] = gid
+        } else {
+            sessions.append(session)
+        }
         activeTabID = session.id
         selectedSubagent = nil
+        _ = expandGroupContaining(tabID: session.id)
         if notify {
             syncSelectionFlags()
             syncSleepPrevention()
@@ -392,6 +421,7 @@ public final class TabStore {
         guard let target = sessions.first(where: { $0.id == id }) else { return }
         let wasActive = (activeTabID == id)
         let hadSelectedSubagent = (selectedSubagent != nil)
+        let groupExpanded = expandGroupContaining(tabID: id)
         activeTabID = id
         selectedSubagent = nil
         syncSelectionFlags()
@@ -399,7 +429,9 @@ public final class TabStore {
         let neededAttention = Self.sessionNeedsAttention(target)
         target.markNotificationsRead(notify: false)
         let attentionChanged = neededAttention != Self.sessionNeedsAttention(target)
-        if !wasActive || hadUnread || attentionChanged || hadSelectedSubagent {
+        if groupExpanded {
+            emitChange(.structural)
+        } else if !wasActive || hadUnread || attentionChanged || hadSelectedSubagent {
             emitChange(.activeSelection)
         }
     }
@@ -409,6 +441,8 @@ public final class TabStore {
         guard let target = sessions.first(where: { $0.id == tabID }) else { return false }
         if activeTabID != tabID {
             selectTab(id: tabID)
+        } else if expandGroupContaining(tabID: tabID) {
+            emitChange(.structural)
         }
         return target.jumpToPrompt(id: promptID)
     }
@@ -419,7 +453,7 @@ public final class TabStore {
     @discardableResult
     public func jumpToSubagent(tabID: UUID, subagentID: String, expandTreeIfNeeded: Bool = false) -> Bool {
         guard let target = sessions.first(where: { $0.id == tabID }) else { return false }
-        var expanded = false
+        var expanded = expandGroupContaining(tabID: tabID)
         if expandTreeIfNeeded && !target.isSubagentTreeExpanded {
             target.setSubagentTreeExpanded(true, notify: false)
             expanded = true
@@ -540,6 +574,116 @@ public final class TabStore {
         emitChange(.tabMetadata)
     }
 
+    // MARK: - Tab Groups
+
+    /// Returns the group owning `tabID`, if any.
+    public func group(forTabID tabID: UUID) -> TabGroup? {
+        guard let gid = groupIDByTab[tabID] else { return nil }
+        return groups.first { $0.id == gid }
+    }
+
+    /// Returns member tab IDs belonging to `groupID` in `sessions` order.
+    public func tabIDs(inGroup groupID: UUID) -> [UUID] {
+        sessions.compactMap { groupIDByTab[$0.id] == groupID ? $0.id : nil }
+    }
+
+    /// Creates a new group for `tabID` using its `projectName` (with case-insensitive duplicate
+    /// suffixing like `mewty 2`) and the next unused cool color (`blue` -> `violet` -> `teal` -> `pink`,
+    /// cycling when all four are in use; `gray` is never auto-assigned).
+    /// If `tabID` was already in another group, it is removed from that group first.
+    @discardableResult
+    public func createGroup(forTabID tabID: UUID) -> TabGroup? {
+        guard let session = sessions.first(where: { $0.id == tabID }) else { return nil }
+        if groupIDByTab[tabID] != nil {
+            detachTabFromGroupInternal(tabID: tabID)
+        }
+
+        let name = nextDefaultGroupName(for: session)
+        let color = nextAutoGroupColor()
+        let group = TabGroup(name: name, color: color, isCollapsed: false)
+        groups.append(group)
+        groupIDByTab[tabID] = group.id
+
+        reconcileGroupOrderingAndPrune()
+        emitChange(.structural)
+        return groups.first { $0.id == group.id }
+    }
+
+    /// Moves `tabID` right after the last member of `groupID`.
+    /// Expands `groupID` only if it was collapsed and `tabID` is the currently active tab.
+    public func moveTabToGroup(tabID: UUID, groupID: UUID) {
+        guard let currentIndex = sessions.firstIndex(where: { $0.id == tabID }),
+              groups.contains(where: { $0.id == groupID }),
+              groupIDByTab[tabID] != groupID
+        else { return }
+
+        let session = sessions.remove(at: currentIndex)
+        if let lastMemberIndex = sessions.lastIndex(where: { groupIDByTab[$0.id] == groupID }) {
+            sessions.insert(session, at: lastMemberIndex + 1)
+        } else {
+            sessions.insert(session, at: min(currentIndex, sessions.count))
+        }
+        groupIDByTab[tabID] = groupID
+
+        if tabID == activeTabID {
+            _ = expandGroupContaining(tabID: tabID)
+        }
+
+        reconcileGroupOrderingAndPrune()
+        emitChange(.structural)
+    }
+
+    /// Removes `tabID` from its group and places it immediately after that group's remaining members.
+    public func removeTabFromGroup(tabID: UUID) {
+        guard detachTabFromGroupInternal(tabID: tabID) else { return }
+        emitChange(.structural)
+    }
+
+    /// Dissolves a group without closing or reordering any tabs.
+    public func ungroup(id: UUID) {
+        guard groups.contains(where: { $0.id == id }) else { return }
+        for (tabID, gid) in groupIDByTab where gid == id {
+            groupIDByTab.removeValue(forKey: tabID)
+        }
+        groups.removeAll { $0.id == id }
+        emitChange(.structural)
+    }
+
+    /// Toggles collapsed/expanded state of `id` without altering `activeTabID`.
+    public func toggleGroupCollapsed(id: UUID) {
+        guard let index = groups.firstIndex(where: { $0.id == id }) else { return }
+        groups[index].isCollapsed.toggle()
+        emitChange(.structural)
+    }
+
+    /// Explicitly sets collapsed/expanded state of `id`.
+    public func setGroupCollapsed(id: UUID, collapsed: Bool) {
+        guard let index = groups.firstIndex(where: { $0.id == id }),
+              groups[index].isCollapsed != collapsed
+        else { return }
+        groups[index].isCollapsed = collapsed
+        emitChange(.structural)
+    }
+
+    /// Renames a group; empty or whitespace-only names keep the existing name.
+    public func renameGroup(id: UUID, name: String) {
+        guard let index = groups.firstIndex(where: { $0.id == id }),
+              let resolved = StringSanitizers.sanitizedSingleLineName(name),
+              groups[index].name != resolved
+        else { return }
+        groups[index].name = resolved
+        emitChange(.tabMetadata)
+    }
+
+    /// Changes the color of a group.
+    public func setGroupColor(id: UUID, color: TabGroupColor) {
+        guard let index = groups.firstIndex(where: { $0.id == id }),
+              groups[index].color != color
+        else { return }
+        groups[index].color = color
+        emitChange(.tabMetadata)
+    }
+
     public func toggleSubagentTree(for id: UUID) {
         guard let session = sessions.first(where: { $0.id == id }) else { return }
         session.setSubagentTreeExpanded(!session.isSubagentTreeExpanded, notify: false)
@@ -557,6 +701,8 @@ public final class TabStore {
         sessions.removeAll()
         activeTabID = nil
         selectedSubagent = nil
+        groups.removeAll()
+        groupIDByTab.removeAll()
         customTitleOverrides.removeAll()
         for session in all {
             session.onChange = nil
@@ -601,6 +747,7 @@ public final class TabStore {
             if selectedSubagent?.tabID == removed.id {
                 selectedSubagent = nil
             }
+            groupIDByTab.removeValue(forKey: removed.id)
             customTitleOverrides.removeValue(forKey: removed.id)
             removed.onChange = nil
             removed.onExited = nil
@@ -608,6 +755,8 @@ public final class TabStore {
                 removed.terminate()
             }
         }
+
+        reconcileGroupOrderingAndPrune()
 
         if activeWasRemoved {
             selectedSubagent = nil
@@ -617,6 +766,7 @@ public final class TabStore {
                 let targetIndex = max(0, (activeIndexBeforeRemoval ?? 0) - removedBeforeActive)
                 let nextActive = sessions[min(targetIndex, sessions.count - 1)]
                 activeTabID = nextActive.id
+                _ = expandGroupContaining(tabID: nextActive.id)
                 if NSApp?.isActive ?? false {
                     nextActive.markNotificationsRead(notify: false)
                 }
@@ -629,6 +779,94 @@ public final class TabStore {
         if sessions.isEmpty {
             onLastTabClosed?()
         }
+    }
+
+    @discardableResult
+    private func detachTabFromGroupInternal(tabID: UUID) -> Bool {
+        guard let oldGroupID = groupIDByTab.removeValue(forKey: tabID),
+              let currentIndex = sessions.firstIndex(where: { $0.id == tabID })
+        else { return false }
+
+        if sessions.contains(where: { groupIDByTab[$0.id] == oldGroupID }) {
+            let session = sessions.remove(at: currentIndex)
+            if let lastRemainingIndex = sessions.lastIndex(where: { groupIDByTab[$0.id] == oldGroupID }) {
+                sessions.insert(session, at: lastRemainingIndex + 1)
+            } else {
+                sessions.insert(session, at: min(currentIndex, sessions.count))
+            }
+        }
+        reconcileGroupOrderingAndPrune()
+        return true
+    }
+
+    private func nextDefaultGroupName(for session: any TabSessionProviding) -> String {
+        let base = StringSanitizers.sanitizedSingleLineName(session.projectName)
+            ?? StringSanitizers.sanitizedSingleLineName(session.displayTitle)
+            ?? "Group"
+        let existingLower = Set(groups.map { $0.name.lowercased() })
+        if !existingLower.contains(base.lowercased()) {
+            return base
+        }
+        var suffix = 2
+        var candidate = "\(base) \(suffix)"
+        while existingLower.contains(candidate.lowercased()) {
+            suffix += 1
+            candidate = "\(base) \(suffix)"
+        }
+        return candidate
+    }
+
+    private func nextAutoGroupColor() -> TabGroupColor {
+        let candidates = TabGroupColor.autoAssignable
+        var counts: [TabGroupColor: Int] = [:]
+        for group in groups where candidates.contains(group.color) {
+            counts[group.color, default: 0] += 1
+        }
+        let minCount = candidates.map { counts[$0, default: 0] }.min() ?? 0
+        return candidates.first { counts[$0, default: 0] == minCount } ?? .blue
+    }
+
+    /// Enforces group invariants in one linear pass:
+    /// 1. Same-group tabs remain strictly contiguous in `sessions` preserving relative order.
+    /// 2. Empty groups with zero members are automatically pruned.
+    /// 3. `groups` order mirrors top-to-bottom first-appearance order in `sessions`.
+    private func reconcileGroupOrderingAndPrune() {
+        guard !groups.isEmpty else {
+            groupIDByTab.removeAll()
+            return
+        }
+
+        let groupsByID = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
+        var orderedSessions: [any TabSessionProviding] = []
+        orderedSessions.reserveCapacity(sessions.count)
+        var placedGroupIDs = Set<UUID>()
+        var orderedGroups: [TabGroup] = []
+
+        for session in sessions {
+            if let gid = groupIDByTab[session.id], let group = groupsByID[gid] {
+                guard placedGroupIDs.insert(gid).inserted else { continue }
+                orderedGroups.append(group)
+                for member in sessions where groupIDByTab[member.id] == gid {
+                    orderedSessions.append(member)
+                }
+            } else {
+                groupIDByTab.removeValue(forKey: session.id)
+                orderedSessions.append(session)
+            }
+        }
+
+        sessions = orderedSessions
+        groups = orderedGroups
+    }
+
+    @discardableResult
+    private func expandGroupContaining(tabID: UUID) -> Bool {
+        guard let gid = groupIDByTab[tabID],
+              let idx = groups.firstIndex(where: { $0.id == gid }),
+              groups[idx].isCollapsed
+        else { return false }
+        groups[idx].isCollapsed = false
+        return true
     }
 
     private func syncSelectionFlags() {

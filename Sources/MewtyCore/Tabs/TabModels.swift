@@ -380,6 +380,72 @@ public struct TabLaunchProfile: Equatable, Sendable {
     }
 }
 
+/// Cool-toned palette for lightweight colored-subheading tab groups.
+/// Warm colors and green are reserved for agent status dots (yellow = running, green = done, red = waiting).
+public enum TabGroupColor: String, CaseIterable, Equatable, Hashable, Sendable {
+    case blue
+    case violet
+    case teal
+    case pink
+    case gray
+
+    /// Colors eligible for automatic assignment when creating a group (`gray` is manual-only).
+    public static let autoAssignable: [TabGroupColor] = [.blue, .violet, .teal, .pink]
+
+    public var displayName: String {
+        switch self {
+        case .blue: "Blue"
+        case .violet: "Violet"
+        case .teal: "Teal"
+        case .pink: "Pink"
+        case .gray: "Gray"
+        }
+    }
+
+    public func color(for theme: MewtyTheme) -> MewtyColor {
+        switch self {
+        case .blue:
+            theme.isDark
+                ? MewtyColor(r8: 0x82, g8: 0xB6, b8: 0xEC)
+                : MewtyColor(r8: 0x2E, g8: 0x66, b8: 0x9C)
+        case .violet:
+            theme.isDark
+                ? MewtyColor(r8: 0xB5, g8: 0xA5, b8: 0xE8)
+                : MewtyColor(r8: 0x68, g8: 0x56, b8: 0x98)
+        case .teal:
+            theme.isDark
+                ? MewtyColor(r8: 0x5D, g8: 0xC3, b8: 0xC9)
+                : MewtyColor(r8: 0x00, g8: 0x74, b8: 0x7B)
+        case .pink:
+            theme.isDark
+                ? MewtyColor(r8: 0xD5, g8: 0x9B, b8: 0xCB)
+                : MewtyColor(r8: 0x85, g8: 0x4B, b8: 0x7E)
+        case .gray:
+            theme.secondary
+        }
+    }
+}
+
+/// In-memory colored-subheading tab group owned by `TabStore`.
+public struct TabGroup: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public var name: String
+    public var color: TabGroupColor
+    public var isCollapsed: Bool
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        color: TabGroupColor,
+        isCollapsed: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.color = color
+        self.isCollapsed = isCollapsed
+    }
+}
+
 /// Single definition of "this tab needs the user", shared by the Dock badge, the Inbox indicator,
 /// `⌘⇧U`, and the command palette's `!` filter so they never disagree about which tabs count.
 public enum TabAttention {
@@ -421,6 +487,7 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
     public let subagents: [SubagentNode]
     public let isSubagentTreeExpanded: Bool
     public let selectedSubagentID: String?
+    public let group: TabGroup?
     public let isActive: Bool
 
     /// Whether this tab or any of its subagents is blocked waiting for user input or has an unseen failure.
@@ -479,6 +546,7 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
         subagents: [SubagentNode],
         isSubagentTreeExpanded: Bool,
         selectedSubagentID: String? = nil,
+        group: TabGroup? = nil,
         isActive: Bool
     ) {
         self.id = id
@@ -502,6 +570,7 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
         self.subagents = subagents
         self.isSubagentTreeExpanded = isSubagentTreeExpanded
         self.selectedSubagentID = selectedSubagentID
+        self.group = group
         self.isActive = isActive
     }
 }

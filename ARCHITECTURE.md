@@ -85,11 +85,11 @@ mewty/
 │       │                               # TerminalLaunchConfiguration, TerminalScreenTextHelper
 │       ├── Theme/                      # MewtyTheme, MewtyTheme+Platform, ThemeParser,
 │       │                               # ThemeManager, TOMLScanner
-│       └── UI/                         # MainWindowController, TabRailView, TabRowView, SubagentRowView,
-│                                       # TerminalStageView, DetailsPanelView, QuickSwitcherPanel,
+│       └── UI/                         # MainWindowController, TabRailView, TabGroupHeaderView, TabRowView,
+│                                       # SubagentRowView, TerminalStageView, DetailsPanelView, QuickSwitcherPanel,
 │                                       # ChromeDisplayPreferences, Details/, DesignSystem/, Settings/, Themes/
 └── Tests/
-    └── MewtyTests/                     # 20 个 Swift Testing 测试套件
+    └── MewtyTests/                     # 21 个 Swift Testing 测试套件
 ```
 
 ---
@@ -118,7 +118,7 @@ flowchart LR
     end
 
     subgraph UI["纯 AppKit 极简视图层"]
-        Rail["TabRailView\n(扁平 Tab + 折叠 Subagent 树 + Inbox)"]
+        Rail["TabRailView\n(有色小标题分组 + Tab + 折叠 Subagent 树 + Inbox)"]
         Stage["TerminalStageView\n(仅激活 Tab 渲染)"]
         Details["DetailsPanelView\n(可选 Info & Prompts)"]
         Palette["QuickSwitcherPanel (⌘⇧P)"]

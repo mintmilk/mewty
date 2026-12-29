@@ -20,6 +20,28 @@ enum TabRowFormatter {
         return ""
     }
 
+    /// Centralized group project-name deduplication rule:
+    /// When a tab belongs to a group (outside Inbox mode), has no custom title, and the group's
+    /// name matches `projectName` case-insensitively, omit the redundant project name on Line 1.
+    static func deduplicatedGroupTitle(
+        for snapshot: TabSnapshot,
+        isInboxMode: Bool
+    ) -> String? {
+        guard !isInboxMode,
+              snapshot.customTitle?.isEmpty != false,
+              let groupName = snapshot.group?.name,
+              groupName.caseInsensitiveCompare(snapshot.projectName) == .orderedSame
+        else { return nil }
+
+        if snapshot.agentKind != .shell {
+            return snapshot.agentKind.displayName
+        }
+        if snapshot.displayTitle.caseInsensitiveCompare(snapshot.projectName) == .orderedSame {
+            return AgentKind.shell.displayName
+        }
+        return nil
+    }
+
     static func primaryLineText(for snapshot: TabSnapshot) -> String {
         if let customTitle = snapshot.customTitle, !customTitle.isEmpty {
             return customTitle
@@ -30,7 +52,7 @@ enum TabRowFormatter {
         return snapshot.displayTitle
     }
 
-    static func resolvedAgentSubtitle(for snapshot: TabSnapshot) -> String? {
+    static func resolvedAgentSubtitle(for snapshot: TabSnapshot, isInboxMode: Bool = false) -> String? {
         guard snapshot.agentKind != .shell,
               let raw = snapshot.agentTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty
@@ -49,11 +71,16 @@ enum TabRowFormatter {
         {
             return nil
         }
+        if let deduplicated = deduplicatedGroupTitle(for: snapshot, isInboxMode: isInboxMode),
+           raw.caseInsensitiveCompare(deduplicated) == .orderedSame
+        {
+            return nil
+        }
         return raw
     }
 
     static func inboxSubtitle(for snapshot: TabSnapshot) -> String {
-        let agentSubtitle = resolvedAgentSubtitle(for: snapshot)
+        let agentSubtitle = resolvedAgentSubtitle(for: snapshot, isInboxMode: true)
         if let msg = snapshot.latestNotification, !msg.isEmpty {
             return msg
         }
@@ -85,6 +112,7 @@ enum TabRowFormatter {
     static func attributedLabel(
         for snapshot: TabSnapshot,
         isActive: Bool,
+        isInboxMode: Bool = false,
         theme: MewtyTheme
     ) -> NSAttributedString {
         let primaryFont = UITypography.compactRowTitle(
@@ -101,6 +129,17 @@ enum TabRowFormatter {
 
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byTruncatingTail
+
+        if let deduplicated = deduplicatedGroupTitle(for: snapshot, isInboxMode: isInboxMode) {
+            return NSAttributedString(
+                string: deduplicated,
+                attributes: [
+                    .font: primaryFont,
+                    .foregroundColor: primaryColor,
+                    .paragraphStyle: paragraph,
+                ]
+            )
+        }
 
         if let customTitle = snapshot.customTitle, !customTitle.isEmpty {
             return NSAttributedString(
@@ -447,6 +486,7 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
         let status: AgentStatus
         let latestNotification: String?
         let hasUnreadNotification: Bool
+        let group: TabGroup?
         let isActive: Bool
         let effectiveSubagentExpanded: Bool
         let displayableSubagentCount: Int
@@ -485,6 +525,7 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
     private var titleTrailingToToggleConstraint: NSLayoutConstraint?
 
     private var currentSnapshot: TabSnapshot?
+    private var availableGroups: [TabGroup] = []
     private var lastRenderSignature: RenderSignature?
     private var isInboxMode = false
     private var showsTwoLines = false
@@ -726,10 +767,12 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
         index oneBasedIndex: Int,
         totalCount: Int = 9,
         isInboxMode: Bool = false,
+        availableGroups: [TabGroup] = [],
         displayableSubagentCount: Int? = nil,
         effectiveSubagentExpanded: Bool? = nil,
         displayPreferences: ChromeDisplayPreferences
     ) -> Bool {
+        self.availableGroups = availableGroups
         let displayableSubagents = snapshot.listedSubagents(inInbox: isInboxMode)
         let subagentCount = displayableSubagentCount ?? displayableSubagents.count
         let activeSubagentCount = displayableSubagents.reduce(into: 0) { count, node in
@@ -760,6 +803,7 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
             status: snapshot.status,
             latestNotification: snapshot.latestNotification,
             hasUnreadNotification: snapshot.hasUnreadNotification,
+            group: snapshot.group,
             isActive: snapshot.isActive,
             effectiveSubagentExpanded: resolvedExpanded,
             displayableSubagentCount: subagentCount,
@@ -780,7 +824,7 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
         self.hasDisplayableSubagents = subagentCount > 0
         self.effectiveSubagentExpanded = resolvedExpanded
 
-        let agentSubtitle = TabRowFormatter.resolvedAgentSubtitle(for: snapshot)
+        let agentSubtitle = TabRowFormatter.resolvedAgentSubtitle(for: snapshot, isInboxMode: isInboxMode)
         let nextShowsTwoLines = isInboxMode || (agentSubtitle != nil)
 
         indexField.stringValue = badge
@@ -941,6 +985,7 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
         titleField.attributedStringValue = TabRowFormatter.attributedLabel(
             for: snapshot,
             isActive: isActive,
+            isInboxMode: isInboxMode,
             theme: theme
         )
     }
@@ -1137,6 +1182,43 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
 
         menu.addItem(.separator())
 
+        let groupItem = NSMenuItem(title: "Group", action: nil, keyEquivalent: "")
+        let groupMenu = NSMenu(title: "Group")
+        for group in availableGroups {
+            let item = NSMenuItem(
+                title: group.name,
+                action: #selector(handleJoinGroupMenu(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = group.id
+            item.image = TabGroupColorDotRenderer.menuDotImage(color: group.color.color(for: theme))
+            item.state = (snapshot.group?.id == group.id) ? .on : .off
+            groupMenu.addItem(item)
+        }
+        if !availableGroups.isEmpty {
+            groupMenu.addItem(.separator())
+        }
+        let newGroupItem = NSMenuItem(
+            title: "New Group",
+            action: #selector(handleNewGroupMenu),
+            keyEquivalent: ""
+        )
+        newGroupItem.target = self
+        groupMenu.addItem(newGroupItem)
+
+        if snapshot.group != nil {
+            let removeFromGroupItem = NSMenuItem(
+                title: "Remove from Group",
+                action: #selector(handleRemoveFromGroupMenu),
+                keyEquivalent: ""
+            )
+            removeFromGroupItem.target = self
+            groupMenu.addItem(removeFromGroupItem)
+        }
+        groupItem.submenu = groupMenu
+        menu.addItem(groupItem)
+
         let copyPathItem = NSMenuItem(
             title: "Copy Working Folder Path",
             action: #selector(handleCopyWorkingDirectoryMenu),
@@ -1205,6 +1287,19 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
 
     @objc private func handleCopyWorkingDirectoryMenu() {
         onRailAction(.copyWorkingDirectory(tabID))
+    }
+
+    @objc private func handleJoinGroupMenu(_ sender: NSMenuItem) {
+        guard let groupID = sender.representedObject as? UUID else { return }
+        onRailAction(.moveTabToGroup(tabID: tabID, groupID: groupID))
+    }
+
+    @objc private func handleNewGroupMenu() {
+        onRailAction(.createGroup(tabID: tabID))
+    }
+
+    @objc private func handleRemoveFromGroupMenu() {
+        onRailAction(.removeTabFromGroup(tabID))
     }
 
     @objc private func handleToggleSubagentsMenu() {

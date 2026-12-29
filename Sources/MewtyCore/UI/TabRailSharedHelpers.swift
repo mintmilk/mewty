@@ -1,8 +1,8 @@
 import AppKit
 import Foundation
 
-/// Single typed action channel flowing upward from sidebar rows (`TabRowView`, `SubagentRowView`)
-/// through `TabRailView` to `MainWindowController`, replacing dozens of per-action closures.
+/// Single typed action channel flowing upward from sidebar rows (`TabGroupHeaderView`, `TabRowView`,
+/// `SubagentRowView`) through `TabRailView` to `MainWindowController`, replacing dozens of per-action closures.
 public enum TabRailAction: Equatable, Sendable {
     case selectTab(UUID)
     case selectSubagent(tabID: UUID, subagentID: String)
@@ -11,6 +11,13 @@ public enum TabRailAction: Equatable, Sendable {
     case toggleSubagentTree(UUID)
     case renameTab(id: UUID, title: String?)
     case copyWorkingDirectory(UUID)
+    case createGroup(tabID: UUID)
+    case moveTabToGroup(tabID: UUID, groupID: UUID)
+    case removeTabFromGroup(UUID)
+    case toggleGroupCollapsed(UUID)
+    case renameGroup(id: UUID, name: String)
+    case setGroupColor(id: UUID, color: TabGroupColor)
+    case ungroup(UUID)
     case hideSidebar
     case finishInlineRename
 }

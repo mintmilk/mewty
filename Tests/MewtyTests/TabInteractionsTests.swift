@@ -282,7 +282,7 @@ struct TabInteractionsTests {
         #expect(topTitles.contains("Rename…"))
         #expect(!topTitles.contains("Reset Name")) // not yet custom renamed
         #expect(!topTitles.contains("Tag"))
-        #expect(!topTitles.contains("Group"))
+        #expect(topTitles.contains("Group"))
         #expect(topTitles.contains("Copy Working Folder Path"))
         #expect(topTitles.contains("Collapse Subagents (⌘⇧E)"))
         #expect(topTitles.contains("Close Tab"))
