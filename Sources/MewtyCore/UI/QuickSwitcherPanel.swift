@@ -207,18 +207,11 @@ private final class QuickSwitcherRowView: HoverTrackingView {
 
         switch currentItem?.indicator {
         case let .tab(status):
-            let agentKind = currentItem?.agentKind ?? .shell
-            let (glowOpacity, glowRadius): (Float, CGFloat) = switch status {
-            case _ where indicatorStyle != .glowDot: (0, 0)
-            case .waitingInput: (0.80, 3.2)
-            case .running: (0.65, 2.8)
-            case .idle: agentKind == .shell ? (0, 0) : (0.25, 1.8)
-            }
             dotView.configure(
-                color: theme.statusColor(for: status, agentKind: agentKind),
-                glowOpacity: glowOpacity,
-                glowRadius: glowRadius,
-                breathing: status == .running
+                status: status,
+                theme: theme,
+                indicatorStyle: indicatorStyle,
+                agentKind: currentItem?.agentKind ?? .shell
             )
         case let .subagent(state):
             dotView.configure(subagentState: state, theme: theme, indicatorStyle: indicatorStyle)
@@ -265,7 +258,7 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
     private let footerLabel = NSTextField(labelWithString: "↑↓ Navigate   ↵ Open   ! Waiting   > Commands   Esc Close")
 
     private var catalog: [QuickSwitcherItem] = []
-    private var rowPool: [QuickSwitcherRowView] = []
+    private lazy var rowPool = StackRowPool<QuickSwitcherRowView>(in: resultsStack)
     private var theme: MewtyTheme
     private var displayPreferences: ChromeDisplayPreferences
     private var hasAppliedInitialTheme = false
@@ -461,7 +454,7 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
             footerLabel.textColor = theme.tertiary.nsColor
         }
 
-        for row in rowPool {
+        for row in rowPool.rows {
             row.applyTheme(theme, indicatorStyle: displayPreferences.statusIndicatorStyle)
         }
     }
@@ -469,7 +462,7 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
     public func applyDisplayPreferences(_ preferences: ChromeDisplayPreferences) {
         guard displayPreferences != preferences else { return }
         displayPreferences = preferences
-        for row in rowPool {
+        for row in rowPool.rows {
             row.applyTheme(theme, indicatorStyle: preferences.statusIndicatorStyle)
         }
     }
@@ -674,45 +667,20 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
     private func syncRows() {
         emptyLabel.isHidden = !filteredItems.isEmpty
 
-        while rowPool.count < filteredItems.count {
+        rowPool.show(Array(filteredItems.enumerated())) {
             let row = QuickSwitcherRowView(theme: theme)
             row.onAction = { [weak self, weak row] in
                 guard let item = row?.currentItem else { return }
                 self?.activateItem(item)
             }
-            resultsStack.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: resultsStack.widthAnchor).isActive = true
-            rowPool.append(row)
-        }
-
-        for (idx, item) in filteredItems.enumerated() {
-            let row = rowPool[idx]
+            return row
+        } configure: { row, entry in
             row.configure(
-                item: item,
-                isSelected: idx == selectedIndex,
+                item: entry.element,
+                isSelected: entry.offset == selectedIndex,
                 theme: theme,
                 indicatorStyle: displayPreferences.statusIndicatorStyle
             )
-            if row.isHidden {
-                row.isHidden = false
-            }
-        }
-
-        if filteredItems.count < rowPool.count {
-            let maxRetained = max(filteredItems.count, 24)
-            if rowPool.count > maxRetained {
-                let excess = rowPool[maxRetained...]
-                for row in excess {
-                    resultsStack.removeArrangedSubview(row)
-                    row.removeFromSuperview()
-                }
-                rowPool.removeSubrange(maxRetained...)
-            }
-            for idx in filteredItems.count ..< rowPool.count {
-                if !rowPool[idx].isHidden {
-                    rowPool[idx].isHidden = true
-                }
-            }
         }
 
         scrollView.contentView.scroll(to: .zero)
@@ -720,16 +688,14 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
     }
 
     private func updateSelectionHighlight() {
-        for idx in 0 ..< filteredItems.count where idx < rowPool.count {
-            rowPool[idx].setSelected(idx == selectedIndex)
+        for (index, row) in rowPool.visibleRows.enumerated() {
+            row.setSelected(index == selectedIndex)
         }
     }
 
     private func scrollSelectedRowIntoView() {
-        guard selectedIndex >= 0, selectedIndex < filteredItems.count, selectedIndex < rowPool.count else {
-            return
-        }
-        let row = rowPool[selectedIndex]
+        guard rowPool.visibleRows.indices.contains(selectedIndex) else { return }
+        let row = rowPool.visibleRows[selectedIndex]
         row.scrollToVisible(row.bounds)
     }
 

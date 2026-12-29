@@ -214,7 +214,7 @@ public final class DetailsPromptsTabView: NSView {
         wrappingLabelWithString: "No agent prompts yet.\nSubmitted coding agent prompts appear here for quick jump."
     )
 
-    private var rowPool: [PromptHistoryRowView] = []
+    private lazy var rowPool = StackRowPool<PromptHistoryRowView>(in: promptsStack)
     private var visibleEntries: [(index: Int, entry: PromptHistoryEntry)] = []
     private var currentSnapshot: TabSnapshot?
     private var lastSelectedPromptID: String?
@@ -311,7 +311,7 @@ public final class DetailsPromptsTabView: NSView {
         searchField.applyTheme(theme)
         emptyLabel.textColor = theme.tertiary.nsColor
 
-        for row in rowPool {
+        for row in rowPool.rows {
             row.applyTheme(theme)
         }
     }
@@ -338,9 +338,7 @@ public final class DetailsPromptsTabView: NSView {
         guard let snapshot = currentSnapshot else {
             lastRenderedSignature = nil
             visibleEntries = []
-            for row in rowPool where !row.isHidden {
-                row.isHidden = true
-            }
+            rowPool.hideAll()
             emptyLabel.stringValue = "No agent prompts yet.\nSubmitted coding agent prompts appear here for quick jump."
             emptyLabel.isHidden = false
             return
@@ -379,7 +377,7 @@ public final class DetailsPromptsTabView: NSView {
             emptyLabel.stringValue = "No matching prompts."
         }
 
-        while rowPool.count < filtered.count {
+        rowPool.show(filtered) {
             let row = PromptHistoryRowView(theme: theme)
             row.onAction = { [weak self, weak row] in
                 guard let promptID = row?.currentEntry?.id else { return }
@@ -389,46 +387,22 @@ public final class DetailsPromptsTabView: NSView {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(text, forType: .string)
             }
-            promptsStack.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: promptsStack.widthAnchor).isActive = true
-            rowPool.append(row)
-        }
-
-        for (idx, item) in filtered.enumerated() {
-            let row = rowPool[idx]
+            return row
+        } configure: { row, item in
             row.configure(
                 entry: item.entry,
                 index: item.index,
                 isSelected: item.entry.id == lastSelectedPromptID,
                 theme: theme
             )
-            if row.isHidden {
-                row.isHidden = false
-            }
-        }
-
-        if filtered.count < rowPool.count {
-            let maxRetained = max(filtered.count, 32)
-            if rowPool.count > maxRetained {
-                for row in rowPool[maxRetained...] {
-                    promptsStack.removeArrangedSubview(row)
-                    row.removeFromSuperview()
-                }
-                rowPool.removeSubrange(maxRetained...)
-            }
-            for idx in filtered.count ..< rowPool.count {
-                if !rowPool[idx].isHidden {
-                    rowPool[idx].isHidden = true
-                }
-            }
         }
     }
 
     private func activatePrompt(id promptID: String) {
         guard let tabID = currentSnapshot?.id else { return }
         lastSelectedPromptID = promptID
-        for idx in 0 ..< visibleEntries.count where idx < rowPool.count {
-            rowPool[idx].setSelected(visibleEntries[idx].entry.id == promptID)
+        for row in rowPool.visibleRows {
+            row.setSelected(row.currentEntry?.id == promptID)
         }
         onJumpToPrompt?(tabID, promptID)
     }

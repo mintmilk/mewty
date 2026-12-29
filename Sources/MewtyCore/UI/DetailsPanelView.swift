@@ -124,8 +124,7 @@ public final class DetailsPanelView: NSView {
     private var dragHeaderHeightConstraint: NSLayoutConstraint?
     private var tabStackCenterYConstraint: NSLayoutConstraint?
     private var hideButtonCenterYConstraint: NSLayoutConstraint?
-    private var isPanelHovered = false
-    private var trackingArea: NSTrackingArea?
+    private let hover = HoverReveal()
 
     public init(
         theme: MewtyTheme = ThemeManager.shared.activeTheme,
@@ -164,6 +163,10 @@ public final class DetailsPanelView: NSView {
 
     private func setup() {
         wantsLayer = true
+        hover.onChange = { [weak self] animated in
+            guard let self else { return }
+            self.hideButton.setRevealed(self.hover.isHovered, animated: animated)
+        }
 
         dragHeader.translatesAutoresizingMaskIntoConstraints = false
         addSubview(dragHeader)
@@ -323,10 +326,7 @@ public final class DetailsPanelView: NSView {
                 onRequestFocusTerminal?()
             }
             infoTabView.cancelPendingWork()
-            if isPanelHovered {
-                isPanelHovered = false
-                hideButton.alphaValue = 0.0
-            }
+            hover.reset()
             return
         }
         if !wasVisible || needsRefreshWhenVisible {
@@ -351,54 +351,24 @@ public final class DetailsPanelView: NSView {
 
     public override func viewDidHide() {
         super.viewDidHide()
-        if isPanelHovered {
-            isPanelHovered = false
-            hideButton.alphaValue = 0.0
-        }
+        hover.reset()
     }
 
     public override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
         if newWindow == nil {
-            removeHoverTrackingArea(&trackingArea)
-            if isPanelHovered {
-                isPanelHovered = false
-                hideButton.alphaValue = 0.0
-            }
+            hover.removeTrackingArea(from: self)
+            hover.reset()
         }
     }
 
     public override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        let inside = reinstallHoverTrackingArea(existing: &trackingArea)
-        if isPanelHovered != inside {
-            isPanelHovered = inside
-            hideButton.alphaValue = inside ? 1.0 : 0.0
-        }
+        hover.updateTrackingArea(of: self)
     }
 
     public func syncHoverStateFromCursor() {
-        let inside = isCursorInsideHoverBounds()
-        isPanelHovered = inside
-        hideButton.alphaValue = inside ? 1.0 : 0.0
+        hover.syncWithPointer(over: self)
         hideButton.refreshHoverStateFromCursor(rebuildTrackingArea: true)
-    }
-
-    public override func mouseEntered(with _: NSEvent) {
-        guard !isPanelHovered else { return }
-        isPanelHovered = true
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = MotionTokens.hoverRevealDuration
-            hideButton.animator().alphaValue = 1.0
-        }
-    }
-
-    public override func mouseExited(with _: NSEvent) {
-        guard isPanelHovered else { return }
-        isPanelHovered = false
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = MotionTokens.hoverRevealDuration
-            hideButton.animator().alphaValue = 0.0
-        }
     }
 }

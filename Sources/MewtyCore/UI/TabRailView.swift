@@ -51,10 +51,9 @@ public final class TabRailView: NSView {
     private var latestSnapshots: [TabSnapshot] = []
     private var hasWaitingAttention = false
     private var hasAttentionItems = false
-    private var isRailHovered = false
+    private let hover = HoverReveal()
     private var needsRowHoverSyncAfterLayout = false
     private var isRefreshingHoverInLayout = false
-    private var trackingArea: NSTrackingArea?
 
     public init(
         theme: MewtyTheme,
@@ -94,6 +93,7 @@ public final class TabRailView: NSView {
     private func setup() {
         wantsLayer = true
         setAccessibilityIdentifier("tabRail.container")
+        hover.onChange = { [weak self] in self?.updateHoverToolbarVisibility(animated: $0) }
 
         dragHeader.translatesAutoresizingMaskIntoConstraints = false
         addSubview(dragHeader)
@@ -443,18 +443,9 @@ public final class TabRailView: NSView {
     }
 
     private func updateHoverToolbarVisibility(animated: Bool) {
-        let showToolbar = isRailHovered || isInboxMode
-        let targetAlpha: CGFloat = showToolbar ? 1.0 : 0.0
+        let showToolbar = hover.isHovered || isInboxMode
         idleAttentionDot.isHidden = showToolbar || !hasAttentionItems
-
-        if animated {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = MotionTokens.hoverRevealDuration
-                hoverToolbar.animator().alphaValue = targetAlpha
-            }
-        } else {
-            hoverToolbar.alphaValue = targetAlpha
-        }
+        hoverToolbar.setRevealed(showToolbar, animated: animated)
     }
 
     private func makeNewTabMenu() -> NSMenu {
@@ -503,11 +494,7 @@ public final class TabRailView: NSView {
     // MARK: - Hover Tracking
 
     public func syncHoverStateFromCursor() {
-        let inside = isCursorInsideHoverBounds(useVisibleRectIntersection: true)
-        if isRailHovered != inside {
-            isRailHovered = inside
-            updateHoverToolbarVisibility(animated: false)
-        }
+        hover.syncWithPointer(over: self)
         addButton.refreshHoverStateFromCursor(rebuildTrackingArea: true)
         inboxButton.refreshHoverStateFromCursor(rebuildTrackingArea: true)
         hideSidebarButton.refreshHoverStateFromCursor(rebuildTrackingArea: true)
@@ -531,50 +518,25 @@ public final class TabRailView: NSView {
 
     public override func viewDidHide() {
         super.viewDidHide()
-        if isRailHovered {
-            isRailHovered = false
-            updateHoverToolbarVisibility(animated: false)
-        }
+        hover.reset()
     }
 
     public override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
         if newWindow == nil {
-            removeHoverTrackingArea(&trackingArea)
-            if isRailHovered {
-                isRailHovered = false
-                updateHoverToolbarVisibility(animated: false)
-            }
+            hover.removeTrackingArea(from: self)
+            hover.reset()
         }
     }
 
     public override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        let inside = reinstallHoverTrackingArea(
-            existing: &trackingArea,
-            useVisibleRectIntersection: true
-        )
-        if isRailHovered != inside {
-            isRailHovered = inside
-            updateHoverToolbarVisibility(animated: false)
-        }
-    }
-
-    public override func mouseEntered(with _: NSEvent) {
-        guard !isRailHovered else { return }
-        isRailHovered = true
-        updateHoverToolbarVisibility(animated: true)
+        hover.updateTrackingArea(of: self)
     }
 
     public override func mouseDown(with event: NSEvent) {
         window?.commitActiveTextEditor()
         super.mouseDown(with: event)
-    }
-
-    public override func mouseExited(with _: NSEvent) {
-        guard isRailHovered else { return }
-        isRailHovered = false
-        updateHoverToolbarVisibility(animated: true)
     }
 }
 

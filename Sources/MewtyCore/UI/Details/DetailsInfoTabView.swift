@@ -530,20 +530,17 @@ public final class DetailsInfoTabView: NSView {
     // 3. Subagents
     private let subagentsSection = DetailsSectionView(title: "SUBAGENTS", spacing: 4)
     private let subagentsStack = NSStackView()
-    private var subagentRowPool: [DetailsSubagentRowView] = []
-    private var visibleSubagentCount: Int = 0
+    private lazy var subagentRows = StackRowPool<DetailsSubagentRowView>(in: subagentsStack)
 
     // 4. Running Processes
     private let processesSection = DetailsSectionView(title: "PROCESSES", spacing: 4)
     private let processesStack = NSStackView()
-    private var processRowPool: [DetailsKeyValueRow] = []
-    private var visibleProcessCount: Int = 0
+    private lazy var processRows = StackRowPool<DetailsKeyValueRow>(in: processesStack)
 
     // 5. Directory Files (Async)
     private let filesSection = DetailsSectionView(title: "FILES", spacing: 2)
     private let filesStack = NSStackView()
-    private var fileRowPool: [DetailsFileRowView] = []
-    private var visibleFileCount: Int = 0
+    private lazy var fileRows = StackRowPool<DetailsFileRowView>(in: filesStack)
     private let filesOverflowLabel = NSTextField(labelWithString: "")
 
     private var currentSnapshot: TabSnapshot?
@@ -554,7 +551,6 @@ public final class DetailsInfoTabView: NSView {
     private nonisolated(unsafe) var directoryLoadTask: Task<Void, Never>?
     private nonisolated(unsafe) var trailingDirectoryRefreshTask: Task<Void, Never>?
     private static let directoryRefreshThrottleSeconds: TimeInterval = 5.0
-    private static let maxRetainedPooledRows = 32
 
     public init(
         theme: MewtyTheme = ThemeManager.shared.activeTheme,
@@ -759,7 +755,7 @@ public final class DetailsInfoTabView: NSView {
         directoryLoadTask = nil
         trailingDirectoryRefreshTask?.cancel()
         trailingDirectoryRefreshTask = nil
-        for row in fileRowPool {
+        for row in fileRows.rows {
             row.cancelPendingClick()
         }
     }
@@ -786,10 +782,10 @@ public final class DetailsInfoTabView: NSView {
             )
         }
 
-        for row in subagentRowPool {
+        for row in subagentRows.rows {
             row.applyTheme(theme, indicatorStyle: preferences.statusIndicatorStyle)
         }
-        for row in fileRowPool {
+        for row in fileRows.rows {
             row.applyDisplayPreferences(preferences)
         }
     }
@@ -827,13 +823,13 @@ public final class DetailsInfoTabView: NSView {
             )
         }
 
-        for row in subagentRowPool {
+        for row in subagentRows.rows {
             row.applyTheme(theme, indicatorStyle: indicatorStyle)
         }
-        for row in processRowPool {
+        for row in processRows.rows {
             row.applyTheme(theme)
         }
-        for row in fileRowPool {
+        for row in fileRows.rows {
             row.applyTheme(theme)
         }
     }
@@ -895,8 +891,8 @@ public final class DetailsInfoTabView: NSView {
         updateProcesses(processes)
 
         // 5. Directory Files (async off-MainActor with mtime cache invalidation)
-        for idx in 0 ..< visibleFileCount where idx < fileRowPool.count {
-            fileRowPool[idx].refreshTooltip()
+        for row in fileRows.visibleRows {
+            row.refreshTooltip()
         }
         scheduleDirectoryListing(for: snapshot.workingDirectory)
     }
@@ -906,10 +902,7 @@ public final class DetailsInfoTabView: NSView {
     private func updateSubagents(snapshot: TabSnapshot, indicatorStyle: TabStatusIndicatorStyle) {
         if snapshot.subagents.isEmpty {
             subagentsSection.isHidden = true
-            visibleSubagentCount = 0
-            for row in subagentRowPool where !row.isHidden {
-                row.isHidden = true
-            }
+            subagentRows.hideAll()
             return
         }
 
@@ -922,21 +915,14 @@ public final class DetailsInfoTabView: NSView {
         subagentsSection.setTitle(title)
         subagentsSection.isHidden = false
 
-        let items = snapshot.subagents.flattenedTreeItems()
-        while subagentRowPool.count < items.count {
+        subagentRows.show(snapshot.subagents.flattenedTreeItems()) {
             let row = DetailsSubagentRowView(theme: theme)
             row.onAction = { [weak self, weak row] in
                 guard let tabID = row?.tabID, let subID = row?.subagentID else { return }
                 self?.onSelectSubagent?(tabID, subID)
             }
-            subagentsStack.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: subagentsStack.widthAnchor).isActive = true
-            subagentRowPool.append(row)
-        }
-
-        visibleSubagentCount = items.count
-        for (idx, item) in items.enumerated() {
-            let row = subagentRowPool[idx]
+            return row
+        } configure: { row, item in
             row.configure(
                 item: item,
                 tabID: snapshot.id,
@@ -944,25 +930,6 @@ public final class DetailsInfoTabView: NSView {
                 indicatorStyle: indicatorStyle,
                 theme: theme
             )
-            if row.isHidden {
-                row.isHidden = false
-            }
-        }
-
-        if items.count < subagentRowPool.count {
-            let maxRetained = max(items.count, Self.maxRetainedPooledRows)
-            if subagentRowPool.count > maxRetained {
-                for row in subagentRowPool[maxRetained...] {
-                    subagentsStack.removeArrangedSubview(row)
-                    row.removeFromSuperview()
-                }
-                subagentRowPool.removeSubrange(maxRetained...)
-            }
-            for idx in items.count ..< subagentRowPool.count {
-                if !subagentRowPool[idx].isHidden {
-                    subagentRowPool[idx].isHidden = true
-                }
-            }
         }
     }
 
@@ -970,45 +937,24 @@ public final class DetailsInfoTabView: NSView {
         let capped = Array(processes.prefix(6))
         if capped.isEmpty {
             processesSection.isHidden = true
-            visibleProcessCount = 0
-            for row in processRowPool where !row.isHidden {
-                row.isHidden = true
-            }
+            processRows.hideAll()
             return
         }
 
         processesSection.isHidden = false
-        while processRowPool.count < capped.count {
-            let row = DetailsKeyValueRow(theme: theme)
-            processesStack.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: processesStack.widthAnchor).isActive = true
-            processRowPool.append(row)
-        }
-
-        visibleProcessCount = capped.count
-        for (idx, proc) in capped.enumerated() {
-            let label = proc.arguments.first.map { ($0 as NSString).lastPathComponent }
-                ?? proc.processName
-                ?? proc.executablePath.map { ($0 as NSString).lastPathComponent }
-                ?? "pid \(proc.pid)"
-            let row = processRowPool[idx]
+        processRows.show(capped) {
+            DetailsKeyValueRow(theme: theme)
+        } configure: { row, process in
+            let label = process.arguments.first.map { ($0 as NSString).lastPathComponent }
+                ?? process.processName
+                ?? process.executablePath.map { ($0 as NSString).lastPathComponent }
+                ?? "pid \(process.pid)"
             row.configure(
-                key: "\(proc.pid)",
+                key: "\(process.pid)",
                 value: label,
-                tooltip: proc.arguments.joined(separator: " "),
+                tooltip: process.arguments.joined(separator: " "),
                 theme: theme
             )
-            if row.isHidden {
-                row.isHidden = false
-            }
-        }
-
-        if capped.count < processRowPool.count {
-            for idx in capped.count ..< processRowPool.count {
-                if !processRowPool[idx].isHidden {
-                    processRowPool[idx].isHidden = true
-                }
-            }
         }
     }
 
@@ -1020,7 +966,7 @@ public final class DetailsInfoTabView: NSView {
             trailingDirectoryRefreshTask?.cancel()
             trailingDirectoryRefreshTask = nil
             filesSection.isHidden = true
-            visibleFileCount = 0
+            fileRows.hideAll()
         }
 
         // Throttle rapid metadata ticks for the same directory while scheduling a single
@@ -1089,52 +1035,24 @@ public final class DetailsInfoTabView: NSView {
 
         if result.entries.isEmpty {
             filesSection.isHidden = true
-            visibleFileCount = 0
             filesOverflowLabel.isHidden = true
-            for row in fileRowPool where !row.isHidden {
-                row.cancelPendingClick()
-                row.isHidden = true
-            }
+            fileRows.rows.forEach { $0.cancelPendingClick() }
+            fileRows.hideAll()
             return
         }
 
         filesSection.isHidden = false
-        while fileRowPool.count < result.entries.count {
+        fileRows.show(result.entries) {
             let row = DetailsFileRowView(theme: theme, displayPreferences: displayPreferences)
             row.onWillBeginClick = { [weak self] clickedRow in
                 guard let self else { return }
-                for other in self.fileRowPool where other !== clickedRow {
+                for other in self.fileRows.rows where other !== clickedRow {
                     other.cancelPendingClick()
                 }
             }
-            filesStack.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: filesStack.widthAnchor).isActive = true
-            fileRowPool.append(row)
-        }
-
-        visibleFileCount = result.entries.count
-        for (idx, entry) in result.entries.enumerated() {
-            let row = fileRowPool[idx]
+            return row
+        } configure: { row, entry in
             row.configure(entry: entry, theme: theme)
-            if row.isHidden {
-                row.isHidden = false
-            }
-        }
-
-        if result.entries.count < fileRowPool.count {
-            let maxRetained = max(result.entries.count, Self.maxRetainedPooledRows)
-            if fileRowPool.count > maxRetained {
-                for row in fileRowPool[maxRetained...] {
-                    filesStack.removeArrangedSubview(row)
-                    row.removeFromSuperview()
-                }
-                fileRowPool.removeSubrange(maxRetained...)
-            }
-            for idx in result.entries.count ..< fileRowPool.count {
-                if !fileRowPool[idx].isHidden {
-                    fileRowPool[idx].isHidden = true
-                }
-            }
         }
 
         if result.overflowCount > 0 {

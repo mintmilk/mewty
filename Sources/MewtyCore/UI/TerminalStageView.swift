@@ -55,11 +55,10 @@ public final class StageHeaderView: WindowDragHeaderView {
     private var chromeLayout = WindowChromeMetrics.Layout()
     private var isLeftSidebarCollapsed = false
     private var isDetailsPanelVisible = false
-    private var isHeaderHovered = false
+    private let hover = HoverReveal()
     private var isRightEdgeHovered = false
     private var currentSnapshot: TabSnapshot?
     private var lastHeaderSignature: HeaderSignature?
-    private var trackingArea: NSTrackingArea?
 
     let showLeftSidebarButton: IconButton
     let toggleDetailsButton: IconButton
@@ -105,6 +104,7 @@ public final class StageHeaderView: WindowDragHeaderView {
         wantsLayer = true
         translatesAutoresizingMaskIntoConstraints = false
         setAccessibilityIdentifier("stageHeader.container")
+        hover.onChange = { [weak self] in self?.updateButtonVisibility(animated: $0) }
 
         showLeftSidebarButton.setAccessibilityIdentifier("stageHeader.leftSidebarButton")
         showLeftSidebarButton.toolTip = "Show Sidebar (\(Shortcut.toggleSidebar))"
@@ -318,51 +318,24 @@ public final class StageHeaderView: WindowDragHeaderView {
     }
 
     private func updateButtonVisibility(animated: Bool) {
-        let showLeftAlpha: CGFloat = (isLeftSidebarCollapsed && isHeaderHovered) ? 1.0 : 0.0
-        let showRightAlpha: CGFloat = (!isDetailsPanelVisible && (isHeaderHovered || isRightEdgeHovered)) ? 1.0 : 0.0
-
-        if animated {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = MotionTokens.hoverRevealDuration
-                showLeftSidebarButton.animator().alphaValue = showLeftAlpha
-                toggleDetailsButton.animator().alphaValue = showRightAlpha
-            }
-        } else {
-            showLeftSidebarButton.alphaValue = showLeftAlpha
-            toggleDetailsButton.alphaValue = showRightAlpha
-        }
+        showLeftSidebarButton.setRevealed(isLeftSidebarCollapsed && hover.isHovered, animated: animated)
+        toggleDetailsButton.setRevealed(
+            !isDetailsPanelVisible && (hover.isHovered || isRightEdgeHovered),
+            animated: animated
+        )
     }
 
     public override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
         if newWindow == nil {
-            removeHoverTrackingArea(&trackingArea)
-            if isHeaderHovered {
-                isHeaderHovered = false
-                updateButtonVisibility(animated: false)
-            }
+            hover.removeTrackingArea(from: self)
+            hover.reset()
         }
     }
 
     public override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        let inside = reinstallHoverTrackingArea(existing: &trackingArea)
-        if isHeaderHovered != inside {
-            isHeaderHovered = inside
-            updateButtonVisibility(animated: false)
-        }
-    }
-
-    public override func mouseEntered(with _: NSEvent) {
-        guard !isHeaderHovered else { return }
-        isHeaderHovered = true
-        updateButtonVisibility(animated: true)
-    }
-
-    public override func mouseExited(with _: NSEvent) {
-        guard isHeaderHovered else { return }
-        isHeaderHovered = false
-        updateButtonVisibility(animated: true)
+        hover.updateTrackingArea(of: self)
     }
 }
 

@@ -790,31 +790,12 @@ public final class StatusDotView: NSView {
             dotColor = theme.statusColor(for: status)
         }
 
-        let glowOpacity: Float
-        let glowRadius: CGFloat
-        if indicatorStyle == .glowDot {
-            switch status {
-            case .waitingInput:
-                glowOpacity = 0.80
-                glowRadius = 3.5
-            case .running:
-                glowOpacity = 0.65
-                glowRadius = 3.2
-            case .idle:
-                if hasUnreadIdle {
-                    glowOpacity = 0.55
-                    glowRadius = 2.8
-                } else if !isPlainIdleShell {
-                    glowOpacity = 0.28
-                    glowRadius = 2.0
-                } else {
-                    glowOpacity = 0
-                    glowRadius = 0
-                }
-            }
-        } else {
-            glowOpacity = 0
-            glowRadius = 0
+        let (glowOpacity, glowRadius): (Float, CGFloat) = switch status {
+        case _ where indicatorStyle != .glowDot: (0, 0)
+        case .waitingInput: (0.80, 3.5)
+        case .running: (0.65, 3.2)
+        case .idle where hasUnreadIdle: (0.55, 2.8)
+        case .idle: isPlainIdleShell ? (0, 0) : (0.28, 2.0)
         }
 
         configure(
