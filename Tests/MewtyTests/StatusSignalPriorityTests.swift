@@ -275,4 +275,40 @@ struct StatusSignalPriorityTests {
         report(.running, from: .log)
         #expect(machine.status == .running)
     }
+
+    @Test("A title spinner from before a progress report no longer counts once the report ends")
+    func progressSupersedesEarlierSpinner() {
+        var machine = AgentSessionStateMachine(agentKind: .claude, status: .idle)
+        func title(_ text: String) {
+            _ = machine.applyTitle(
+                text, allowShellProgramsToSetTitle: false, hasTrackedAgent: true,
+                isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false
+            )
+        }
+        func progress(_ state: TerminalProgressState) {
+            _ = machine.applyProgressReport(
+                state: state, isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false
+            )
+        }
+
+        title("⠋ Fix parser")
+        progress(.indeterminate)
+        title("✳ Fix parser")
+        progress(.remove)
+        #expect(machine.status == .idle)
+        #expect(machine.authority == .none)
+
+        // A plain title ends a turn only if it replaces a spinner, and there has been none since.
+        _ = machine.applyTelemetryStatus(
+            .running, from: .log, notification: nil, markUnreadWhenUnfocused: false,
+            isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false
+        )
+        title("Fix parser")
+        #expect(machine.status == .running)
+
+        title("⠙ Fix parser")
+        #expect(machine.authority == .titleSpinner)
+        title("Fix parser")
+        #expect(machine.status == .idle)
+    }
 }

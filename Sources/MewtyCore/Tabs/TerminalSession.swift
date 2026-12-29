@@ -560,7 +560,7 @@ public final class TerminalSession: TabSessionProviding {
                 scheduleForegroundInspection(delaysMs: [150, 500, 1200, 2500])
             }
 
-            if !stateMachine.hasProgressOwnership && !stateMachine.titleHadActiveSpinner {
+            if stateMachine.authority == .none {
                 if let inferred = inferStatusFromScreen() {
                     if applyTelemetry(
                         inferred,

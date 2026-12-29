@@ -71,7 +71,6 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
     public private(set) var authority: SignalAuthority
     /// `nil` when there is no log, or when the user has since done something it may not reflect yet.
     public private(set) var loggedTurn: LoggedTurn?
-    public private(set) var titleHadActiveSpinner: Bool
     public private(set) var oscTitle: String?
     public private(set) var agentTitle: String?
     public private(set) var titleBeforeLastCommand: String?
@@ -84,7 +83,6 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         self.status = status
         self.authority = .none
         self.loggedTurn = nil
-        self.titleHadActiveSpinner = false
         self.oscTitle = nil
         self.agentTitle = nil
         self.titleBeforeLastCommand = nil
@@ -162,7 +160,6 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
     public mutating func resetRunTelemetry() {
         authority = .none
         loggedTurn = nil
-        titleHadActiveSpinner = false
         hasCompletedTurn = false
     }
 
@@ -251,6 +248,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
     ///
     /// Releases `.progressOSC94` authority back to `.none` on `.remove` so a single progress
     /// burst from a sub-tool never permanently disables title/log/screen telemetry afterward.
+    /// A spinner seen before then no longer counts; the next title that has one does.
     /// A `.remove` with no progress to end says nothing about the agent, so it is ignored rather
     /// than overriding the status another signal reported.
     public mutating func applyProgressReport(
@@ -381,8 +379,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         notifyWhenCompleted: Bool,
         priorChanged: Bool
     ) -> AgentStatusTransitionOutcome {
-        let signal = AgentStatusTelemetry.classifyTitle(title, previouslyHadSpinner: titleHadActiveSpinner)
-        titleHadActiveSpinner = signal.hasActiveSpinner
+        let signal = AgentStatusTelemetry.classifyTitle(title, previouslyHadSpinner: authority == .titleSpinner)
         if signal.hasActiveSpinner {
             if authority < .titleSpinner {
                 authority = .titleSpinner
