@@ -5,72 +5,6 @@ import Testing
 @testable import MewtyCore
 
 @MainActor
-private final class LayerTestSession: TabSessionProviding {
-    let id = UUID()
-    var workingDirectory: String
-    var resolvedWorkingDirectory: String
-    var projectName: String
-    var gitBranch: String? = "main"
-    var agentKind: AgentKind
-    var status: AgentStatus
-    var baseTitle: String
-    var customTitle: String?
-    var agentTitle: String?
-    var ttyName: String?
-    var foregroundPID: pid_t?
-    var trackedAgentPID: pid_t?
-    var sessionID: String?
-    var transcriptPath: String?
-    var promptHistory: [PromptHistoryEntry] = []
-    var latestNotification: String?
-    var hasUnreadNotification = false
-    var isTabSelected = false
-    var subagents: [SubagentNode] = []
-    var isSubagentTreeExpanded = true
-    var hasExited = false
-    var terminateCallCount = 0
-
-    var onChange: ((any TabSessionProviding) -> Void)?
-    var onExited: ((any TabSessionProviding) -> Void)?
-
-    var displayTitle: String {
-        if let customTitle, !customTitle.isEmpty {
-            return customTitle
-        }
-        if agentKind != .shell, let agentTitle, !agentTitle.isEmpty {
-            return agentTitle
-        }
-        return baseTitle
-    }
-
-    init(profile: TabLaunchProfile) {
-        let dir = profile.workingDirectory ?? "/tmp/project"
-        self.workingDirectory = dir
-        self.resolvedWorkingDirectory = dir
-        let name = (dir as NSString).lastPathComponent
-        self.projectName = name
-        self.agentKind = profile.agentKind
-        self.status = profile.agentKind == .shell ? .idle : .running
-        self.baseTitle = profile.agentKind == .shell ? name : "\(name) · \(profile.agentKind.displayName)"
-        self.customTitle = profile.titleOverride
-    }
-
-    func setCustomTitle(_ title: String?) {
-        customTitle = title
-        onChange?(self)
-    }
-
-    func markNotificationsRead() { hasUnreadNotification = false }
-    func jumpToPrompt(id _: String) -> Bool { false }
-    func currentProcessTree() -> [ProcessDescriptor] { [] }
-
-    func terminate() {
-        terminateCallCount += 1
-        hasExited = true
-    }
-}
-
-@MainActor
 private func makeEnterExitEvent(
     type: NSEvent.EventType,
     in view: NSView,
@@ -144,16 +78,16 @@ struct TabInteractionsTests {
         let (settings, tempDir) = try makeIsolatedSettings()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        var created: [LayerTestSession] = []
+        var created: [StubSession] = []
         let store = TabStore(settings: settings) { profile in
-            let session = LayerTestSession(profile: profile)
+            let session = StubSession(profile: profile)
             created.append(session)
             return session
         }
 
-        let idleShell = store.createTab(profile: .shell(workingDirectory: "/tmp/alpha")) as! LayerTestSession
-        let runningClaude = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/beta")) as! LayerTestSession
-        let activeShell = store.createTab(profile: .shell(workingDirectory: "/tmp/gamma")) as! LayerTestSession
+        let idleShell = store.createTab(profile: .shell(workingDirectory: "/tmp/alpha")) as! StubSession
+        let runningClaude = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/beta")) as! StubSession
+        let activeShell = store.createTab(profile: .shell(workingDirectory: "/tmp/gamma")) as! StubSession
 
         let controller = MainWindowController(tabStore: store, settings: settings)
         defer { controller.close() }
@@ -164,7 +98,7 @@ struct TabInteractionsTests {
 
         var confirmPrompts: [(title: String, message: String, confirmTitle: String)] = []
         var shouldConfirmClose = false
-        controller.closeConfirmationHandlerForTesting = { title, message, confirmTitle in
+        controller.closeConfirmationAnswer = { title, message, confirmTitle in
             confirmPrompts.append((title, message, confirmTitle))
             return shouldConfirmClose
         }
@@ -174,7 +108,7 @@ struct TabInteractionsTests {
         window.contentView?.layoutSubtreeIfNeeded()
 
         // 1. Middle-click down + drag OFF + release outside -> MUST NOT close!
-        let idleRow = try #require(controller.railView.rowViewsForTesting[idleShell.id])
+        let idleRow = try #require(controller.railView.rowViewsByID[idleShell.id])
         let insidePt = NSPoint(x: idleRow.bounds.midX, y: idleRow.bounds.midY)
         let outsidePt = NSPoint(x: idleRow.bounds.maxX + 40, y: idleRow.bounds.maxY + 40)
 
@@ -203,7 +137,7 @@ struct TabInteractionsTests {
         #expect(store.activeTabID == activeShell.id)
 
         // 5. Middle-click on background running Claude tab -> prompts with custom name; Cancel keeps tab alive!
-        let claudeRow = try #require(controller.railView.rowViewsForTesting[runningClaude.id])
+        let claudeRow = try #require(controller.railView.rowViewsByID[runningClaude.id])
         let claudeCenter = NSPoint(x: claudeRow.bounds.midX, y: claudeRow.bounds.midY)
         shouldConfirmClose = false
         claudeRow.otherMouseDown(with: try makeMouseEvent(type: .otherMouseDown, in: claudeRow, localPoint: claudeCenter, buttonNumber: 2))
@@ -226,13 +160,13 @@ struct TabInteractionsTests {
         #expect(store.activeTabID == activeShell.id)
 
         // 7. Honors ignoreIdleAgentsOnClose & confirmBeforeClosingActiveTabs settings!
-        let idleAgent = store.createTab(profile: .agent(.codex, workingDirectory: "/tmp/delta")) as! LayerTestSession
+        let idleAgent = store.createTab(profile: .agent(.codex, workingDirectory: "/tmp/delta")) as! StubSession
         idleAgent.status = .idle
         window.contentView?.layoutSubtreeIfNeeded()
 
         // Default (ignoreIdleAgentsOnClose == false) -> prompts for idle agent
         shouldConfirmClose = false
-        let codexRow = try #require(controller.railView.rowViewsForTesting[idleAgent.id])
+        let codexRow = try #require(controller.railView.rowViewsByID[idleAgent.id])
         let codexCenter = NSPoint(x: codexRow.bounds.midX, y: codexRow.bounds.midY)
         codexRow.otherMouseDown(with: try makeMouseEvent(type: .otherMouseDown, in: codexRow, localPoint: codexCenter, buttonNumber: 2))
         codexRow.otherMouseUp(with: try makeMouseEvent(type: .otherMouseUp, in: codexRow, localPoint: codexCenter, buttonNumber: 2))
@@ -254,11 +188,11 @@ struct TabInteractionsTests {
         let (settings, tempDir) = try makeIsolatedSettings()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let store = TabStore(settings: settings) { LayerTestSession(profile: $0) }
-        let tabA = store.createTab(profile: .agent(.claude, workingDirectory: "/Users/dev/frontend")) as! LayerTestSession
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        let tabA = store.createTab(profile: .agent(.claude, workingDirectory: "/Users/dev/frontend")) as! StubSession
         tabA.resolvedWorkingDirectory = "/Users/dev/frontend/packages/web"
         tabA.subagents = [SubagentNode(id: "sub-1", name: "Explore", state: .running)]
-        let tabB = store.createTab(profile: .shell(workingDirectory: "/Users/dev/backend")) as! LayerTestSession
+        let tabB = store.createTab(profile: .shell(workingDirectory: "/Users/dev/backend")) as! StubSession
 
         let controller = MainWindowController(tabStore: store, settings: settings)
         defer { controller.close() }
@@ -268,15 +202,15 @@ struct TabInteractionsTests {
         window.contentView?.layoutSubtreeIfNeeded()
 
         var copiedPaths: [String] = []
-        controller.copyToPasteboardForTesting = { copiedPaths.append($0) }
+        controller.copyToPasteboard = { copiedPaths.append($0) }
 
         var closePromptCount = 0
-        controller.closeConfirmationHandlerForTesting = { _, _, _ in
+        controller.closeConfirmationAnswer = { _, _, _ in
             closePromptCount += 1
             return false
         }
 
-        let rowA = try #require(controller.railView.rowViewsForTesting[tabA.id])
+        let rowA = try #require(controller.railView.rowViewsByID[tabA.id])
         let menuA = rowA.makeContextMenu()
         let topTitles = menuA.items.filter { !$0.isSeparatorItem }.map(\.title)
         #expect(topTitles.contains("Rename…"))
@@ -288,7 +222,7 @@ struct TabInteractionsTests {
         #expect(topTitles.contains("Close Tab"))
 
         // Tab without subagents omits Subagents menu item cleanly.
-        let rowB = try #require(controller.railView.rowViewsForTesting[tabB.id])
+        let rowB = try #require(controller.railView.rowViewsByID[tabB.id])
         let topTitlesB = rowB.makeContextMenu().items.filter { !$0.isSeparatorItem }.map(\.title)
         #expect(!topTitlesB.contains { $0.contains("Subagents") })
 
@@ -300,7 +234,7 @@ struct TabInteractionsTests {
         // 2. Inline Rename -> commit updates tab title, window/stage header, and reveals Reset Name!
         let renameItem = try #require(menuA.items.first { $0.title == "Rename…" })
         triggerMenuItem(renameItem)
-        #expect(rowA.isEditingTitleForTesting == true)
+        #expect(rowA.isEditingTitle == true)
         #expect(rowA.renameTextField.isHidden == false)
         #expect(rowA.titleTextField.isHidden == true)
 
@@ -308,26 +242,26 @@ struct TabInteractionsTests {
         rowA.renameTextField.stringValue = "Vector UI"
         tabA.status = .waitingInput
         tabA.onChange?(tabA)
-        #expect(rowA.isEditingTitleForTesting == true)
+        #expect(rowA.isEditingTitle == true)
         #expect(rowA.renameTextField.stringValue == "Vector UI")
 
         rowA.finishInlineRename(commit: true)
-        #expect(rowA.isEditingTitleForTesting == false)
-        #expect(store.displayTitle(for: tabA) == "Vector UI")
+        #expect(rowA.isEditingTitle == false)
+        #expect(tabA.displayTitle == "Vector UI")
         #expect(store.snapshots.first(where: { $0.id == tabA.id })?.customTitle == "Vector UI")
 
         // Escape cancels inline rename without altering custom title!
         rowA.beginInlineRename()
         rowA.renameTextField.stringValue = "Should Discard"
         rowA.finishInlineRename(commit: false)
-        #expect(store.displayTitle(for: tabA) == "Vector UI")
+        #expect(tabA.displayTitle == "Vector UI")
 
         // Reset Name restores dynamic auto title!
         let menuRenamed = rowA.makeContextMenu()
         let resetItem = try #require(menuRenamed.items.first { $0.title == "Reset Name" })
         triggerMenuItem(resetItem)
         #expect(store.snapshots.first(where: { $0.id == tabA.id })?.customTitle == nil)
-        #expect(store.displayTitle(for: tabA) == "frontend · claude")
+        #expect(tabA.displayTitle == "frontend · claude")
 
         // Confirming unchanged auto title keeps customTitle == nil (never locks dynamic title).
         rowA.beginInlineRename()
@@ -395,9 +329,9 @@ struct TabInteractionsTests {
         let (settings, tempDir) = try makeIsolatedSettings()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let store = TabStore(settings: settings) { LayerTestSession(profile: $0) }
-        let tabA = store.createTab(profile: .shell(workingDirectory: "/tmp/alpha")) as! LayerTestSession
-        let tabB = store.createTab(profile: .shell(workingDirectory: "/tmp/beta")) as! LayerTestSession
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        let tabA = store.createTab(profile: .shell(workingDirectory: "/tmp/alpha")) as! StubSession
+        let tabB = store.createTab(profile: .shell(workingDirectory: "/tmp/beta")) as! StubSession
 
         let controller = MainWindowController(tabStore: store, settings: settings)
         defer { controller.close() }
@@ -405,7 +339,7 @@ struct TabInteractionsTests {
         window.layoutIfNeeded()
         window.contentView?.layoutSubtreeIfNeeded()
 
-        let rowA = try #require(controller.railView.rowViewsForTesting[tabA.id])
+        let rowA = try #require(controller.railView.rowViewsByID[tabA.id])
         rowA.beginInlineRename()
         rowA.renameTextField.stringValue = "In Progress"
         window.contentView?.layoutSubtreeIfNeeded()
@@ -414,8 +348,8 @@ struct TabInteractionsTests {
         #expect(rowA.renameTextField.alignmentRect(forFrame: rowA.renameTextField.frame).minX == 5)
         #expect(rowA.renameTextField.frame.minX >= 3)
         #expect(rowA.renameTextField.frame.minY > 0)
-        #expect(rowA.renameTextField.frame.maxY < rowA.renameContainerViewForTesting.bounds.height)
-        #expect(rowA.renameContainerViewForTesting.isHidden == false)
+        #expect(rowA.renameTextField.frame.maxY < rowA.renameContainerView.bounds.height)
+        #expect(rowA.renameContainerView.isHidden == false)
 
         let fieldCenterInRow = rowA.convert(
             NSPoint(x: rowA.renameTextField.bounds.midX, y: rowA.renameTextField.bounds.midY),
@@ -430,7 +364,7 @@ struct TabInteractionsTests {
         hitView.otherMouseDragged(with: try makeMouseEvent(type: .otherMouseDragged, in: rowA, localPoint: outsidePt, buttonNumber: 2))
         hitView.otherMouseUp(with: try makeMouseEvent(type: .otherMouseUp, in: rowA, localPoint: outsidePt, buttonNumber: 2))
         #expect(store.sessions.count == 2)
-        #expect(rowA.isEditingTitleForTesting == true)
+        #expect(rowA.isEditingTitle == true)
         #expect(rowA.renameTextField.stringValue == "In Progress")
 
         // 2. Genuine middle-click down + up over active field editor -> closes tab cleanly!
@@ -445,8 +379,8 @@ struct TabInteractionsTests {
         let (settings, tempDir) = try makeIsolatedSettings()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let store = TabStore(settings: settings) { LayerTestSession(profile: $0) }
-        let tabA = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/my folder ")) as! LayerTestSession
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        let tabA = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/my folder ")) as! StubSession
         tabA.resolvedWorkingDirectory = "/tmp/my folder "
         tabA.status = .waitingInput
 
@@ -458,12 +392,12 @@ struct TabInteractionsTests {
 
         // 1. Copy Working Folder Path preserves legitimate trailing spaces in macOS APFS paths.
         var copiedPath: String?
-        controller.copyToPasteboardForTesting = { copiedPath = $0 }
+        controller.copyToPasteboard = { copiedPath = $0 }
         controller.copyWorkingDirectory(forTabID: tabA.id)
         #expect(copiedPath == "/tmp/my folder ")
 
         // 2. IME marked text on TabRowView: Return & Escape must NOT prematurely commit/cancel inline rename.
-        let rowA = try #require(controller.railView.rowViewsForTesting[tabA.id])
+        let rowA = try #require(controller.railView.rowViewsByID[tabA.id])
         rowA.beginInlineRename()
         let tabEditor = try #require(rowA.renameTextField.currentEditor() as? NSTextView)
         tabEditor.setMarkedText(
@@ -474,7 +408,7 @@ struct TabInteractionsTests {
         #expect(tabEditor.hasMarkedText() == true)
         #expect(rowA.control(rowA.renameTextField, textView: tabEditor, doCommandBy: #selector(NSResponder.insertNewline(_:))) == false)
         #expect(rowA.control(rowA.renameTextField, textView: tabEditor, doCommandBy: #selector(NSResponder.cancelOperation(_:))) == false)
-        #expect(rowA.isEditingTitleForTesting == true)
+        #expect(rowA.isEditingTitle == true)
         tabEditor.unmarkText()
         rowA.finishInlineRename(commit: false)
 
@@ -482,8 +416,8 @@ struct TabInteractionsTests {
         rowA.beginInlineRename()
         rowA.renameTextField.stringValue = "Committed On Hide"
         controller.toggleSidebar(nil)
-        #expect(rowA.isEditingTitleForTesting == false)
-        #expect(store.displayTitle(for: tabA) == "Committed On Hide")
+        #expect(rowA.isEditingTitle == false)
+        #expect(tabA.displayTitle == "Committed On Hide")
         controller.toggleSidebar(nil)
     }
 
@@ -492,10 +426,10 @@ struct TabInteractionsTests {
         let (settings, tempDir) = try makeIsolatedSettings()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let store = TabStore(settings: settings) { LayerTestSession(profile: $0) }
-        let tabA = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/a")) as! LayerTestSession
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        let tabA = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/a")) as! StubSession
         tabA.subagents = [SubagentNode(id: "sub-1", name: "Explore", state: .running)]
-        let tabB = store.createTab(profile: .shell(workingDirectory: "/tmp/b")) as! LayerTestSession
+        let tabB = store.createTab(profile: .shell(workingDirectory: "/tmp/b")) as! StubSession
 
         let controller = MainWindowController(tabStore: store, settings: settings)
         defer { controller.close() }
@@ -506,9 +440,9 @@ struct TabInteractionsTests {
         // Active tab is tabB; Control+Click on background tabA (including over SubagentDisclosureButton!)
         // must open tabA's menu WITHOUT selecting tabA or collapsing its subagents!
         #expect(store.activeTabID == tabB.id)
-        let rowA = try #require(controller.railView.rowViewsForTesting[tabA.id])
+        let rowA = try #require(controller.railView.rowViewsByID[tabA.id])
         var tabMenus: [NSMenu] = []
-        rowA.contextMenuPresenterForTesting = { tabMenus.append($0) }
+        rowA.presentContextMenu = { menu, _, _ in tabMenus.append(menu) }
 
         let disclosure = rowA.subagentDisclosureView
         let disclosureCenter = NSPoint(x: disclosure.bounds.midX, y: disclosure.bounds.midY)
@@ -519,9 +453,9 @@ struct TabInteractionsTests {
         #expect(tabA.isSubagentTreeExpanded == true)
 
         // Control+Click on SubagentRowView opens subagent menu WITHOUT selecting subagent/tab!
-        let subRow = try #require(controller.railView.subagentRowViewForTesting(tabID: tabA.id, subagentID: "sub-1"))
+        let subRow = try #require(controller.railView.subagentRowView(tabID: tabA.id, subagentID: "sub-1"))
         var subMenus: [NSMenu] = []
-        subRow.contextMenuPresenterForTesting = { subMenus.append($0) }
+        subRow.presentContextMenu = { menu, _, _ in subMenus.append(menu) }
         let subCenter = NSPoint(x: subRow.bounds.midX, y: subRow.bounds.midY)
         subRow.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, in: subRow, localPoint: subCenter, buttonNumber: 0, modifiers: [.control]))
         subRow.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, in: subRow, localPoint: subCenter, buttonNumber: 0, modifiers: [.control]))
@@ -535,8 +469,8 @@ struct TabInteractionsTests {
         rowA.renameTextField.stringValue = "Live Committed Name"
         let leftEdge = NSPoint(x: 4, y: rowA.bounds.midY)
         rowA.rightMouseDown(with: try makeMouseEvent(type: .rightMouseDown, in: rowA, localPoint: leftEdge, buttonNumber: 1))
-        #expect(rowA.isEditingTitleForTesting == false)
-        #expect(store.displayTitle(for: tabA) == "Live Committed Name")
+        #expect(rowA.isEditingTitle == false)
+        #expect(tabA.displayTitle == "Live Committed Name")
         #expect(tabMenus.count == 2)
         #expect(tabMenus[1].items.contains { $0.title == "Reset Name" })
     }
@@ -548,11 +482,11 @@ struct TabInteractionsTests {
         let (settings, tempDir) = try makeIsolatedSettings()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let store = TabStore(settings: settings) { LayerTestSession(profile: $0) }
-        let tabA = store.createTab(profile: .shell(workingDirectory: "/tmp/alpha")) as! LayerTestSession
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        let tabA = store.createTab(profile: .shell(workingDirectory: "/tmp/alpha")) as! StubSession
         tabA.subagents = [SubagentNode(id: "sub-1", name: "Explore", state: .running)]
-        let tabB = store.createTab(profile: .shell(workingDirectory: "/tmp/beta")) as! LayerTestSession
-        let tabC = store.createTab(profile: .shell(workingDirectory: "/tmp/gamma")) as! LayerTestSession
+        let tabB = store.createTab(profile: .shell(workingDirectory: "/tmp/beta")) as! StubSession
+        let tabC = store.createTab(profile: .shell(workingDirectory: "/tmp/gamma")) as! StubSession
 
         let controller = MainWindowController(tabStore: store, settings: settings)
         defer { controller.close() }
@@ -560,9 +494,9 @@ struct TabInteractionsTests {
         window.layoutIfNeeded()
         window.contentView?.layoutSubtreeIfNeeded()
 
-        let rowA = try #require(controller.railView.rowViewsForTesting[tabA.id])
-        let rowB = try #require(controller.railView.rowViewsForTesting[tabB.id])
-        let rowC = try #require(controller.railView.rowViewsForTesting[tabC.id])
+        let rowA = try #require(controller.railView.rowViewsByID[tabA.id])
+        let rowB = try #require(controller.railView.rowViewsByID[tabB.id])
+        let rowC = try #require(controller.railView.rowViewsByID[tabC.id])
         let disclosure = rowA.subagentDisclosureView
 
         // 1. hitTest routes non-interactive labels/pill to TabRowView itself, and disclosure pill to SubagentDisclosureButton.
@@ -636,23 +570,23 @@ struct TabInteractionsTests {
         rowC.otherMouseDown(with: try makeMouseEvent(type: .otherMouseDown, in: rowC, localPoint: rowCCenter, buttonNumber: 2))
         rowC.otherMouseDragged(with: try makeMouseEvent(type: .otherMouseDragged, in: rowC, localPoint: outsideRowC, buttonNumber: 2))
         rowC.otherMouseUp(with: try makeMouseEvent(type: .otherMouseUp, in: rowC, localPoint: outsideRowC, buttonNumber: 2))
-        #expect(rowA.isEditingTitleForTesting == true)
+        #expect(rowA.isEditingTitle == true)
         #expect(rowA.renameTextField.stringValue == "Renamed Alpha")
         #expect(tabC.terminateCallCount == 0)
 
         rowC.otherMouseDown(with: try makeMouseEvent(type: .otherMouseDown, in: rowC, localPoint: rowCCenter, buttonNumber: 2))
         rowC.otherMouseUp(with: try makeMouseEvent(type: .otherMouseUp, in: rowC, localPoint: rowCCenter, buttonNumber: 2))
-        #expect(rowA.isEditingTitleForTesting == false)
-        #expect(store.displayTitle(for: tabA) == "Renamed Alpha")
+        #expect(rowA.isEditingTitle == false)
+        #expect(tabA.displayTitle == "Renamed Alpha")
         #expect(tabC.terminateCallCount == 1)
         #expect(store.sessions.map(\.id) == [tabA.id])
 
         // 6. Middle-click directly on SubagentDisclosureButton bubbles to TabRowView, inherits
         //    close confirmation for the running subagent, and closes tab WITHOUT toggling subagents!
-        let tabD = store.createTab(profile: .shell(workingDirectory: "/tmp/delta")) as! LayerTestSession
+        let tabD = store.createTab(profile: .shell(workingDirectory: "/tmp/delta")) as! StubSession
         window.contentView?.layoutSubtreeIfNeeded()
         var disclosureClosePrompts = 0
-        controller.closeConfirmationHandlerForTesting = { _, _, _ in
+        controller.closeConfirmationAnswer = { _, _, _ in
             disclosureClosePrompts += 1
             return true
         }
@@ -763,11 +697,11 @@ struct TabInteractionsTests {
         let (settings, tempDir) = try makeIsolatedSettings()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let store = TabStore(settings: settings) { LayerTestSession(profile: $0) }
-        let tabA = store.createTab(profile: .shell(workingDirectory: "/tmp/alpha")) as! LayerTestSession
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        let tabA = store.createTab(profile: .shell(workingDirectory: "/tmp/alpha")) as! StubSession
         tabA.subagents = [SubagentNode(id: "sub-1", name: "Explore", state: .running)]
-        let tabB = store.createTab(profile: .shell(workingDirectory: "/tmp/beta")) as! LayerTestSession
-        let tabC = store.createTab(profile: .shell(workingDirectory: "/tmp/gamma")) as! LayerTestSession
+        let tabB = store.createTab(profile: .shell(workingDirectory: "/tmp/beta")) as! StubSession
+        let tabC = store.createTab(profile: .shell(workingDirectory: "/tmp/gamma")) as! StubSession
 
         let controller = MainWindowController(tabStore: store, settings: settings)
         defer { controller.close() }
@@ -775,9 +709,9 @@ struct TabInteractionsTests {
         window.layoutIfNeeded()
         window.contentView?.layoutSubtreeIfNeeded()
 
-        let rowA = try #require(controller.railView.rowViewsForTesting[tabA.id])
-        let rowB = try #require(controller.railView.rowViewsForTesting[tabB.id])
-        let rowC = try #require(controller.railView.rowViewsForTesting[tabC.id])
+        let rowA = try #require(controller.railView.rowViewsByID[tabA.id])
+        let rowB = try #require(controller.railView.rowViewsByID[tabB.id])
+        let rowC = try #require(controller.railView.rowViewsByID[tabC.id])
         let disclosure = rowA.subagentDisclosureView
         let rowACenter = NSPoint(x: rowA.bounds.midX, y: rowA.bounds.midY)
         let rowBCenter = NSPoint(x: rowB.bounds.midX, y: rowB.bounds.midY)
@@ -801,14 +735,14 @@ struct TabInteractionsTests {
         rowA.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, in: rowA, localPoint: rowACenter, buttonNumber: 0))
         rowA.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, in: rowA, localPoint: rowACenter, buttonNumber: 0))
         #expect(store.activeTabID == tabB.id)
-        #expect(rowC.isEditingTitleForTesting == true)
+        #expect(rowC.isEditingTitle == true)
         rowA.otherMouseDragged(with: try makeMouseEvent(type: .otherMouseDragged, in: rowA, localPoint: outsideRowA, buttonNumber: 2))
         rowA.otherMouseUp(with: try makeMouseEvent(type: .otherMouseUp, in: rowA, localPoint: outsideRowA, buttonNumber: 2))
         rowC.finishInlineRename(commit: false)
 
         // 1C. Left on SubagentDisclosureButton + Middle chord must NOT bubble to press or close TabRowView.
         var confirmCalled = false
-        controller.closeConfirmationHandlerForTesting = { _, _, _ in
+        controller.closeConfirmationAnswer = { _, _, _ in
             confirmCalled = true
             return true
         }
@@ -823,7 +757,7 @@ struct TabInteractionsTests {
         // 2. Right-click while holding middle/left press clears isPressed BEFORE menu opens
         //    and prevents subsequent release from closing or firing action.
         var pressedDuringMenu: Bool?
-        rowB.contextMenuPresenterForTesting = { _ in
+        rowB.presentContextMenu = { _, _, _ in
             pressedDuringMenu = rowB.isPressed
         }
         rowB.otherMouseDown(with: try makeMouseEvent(type: .otherMouseDown, in: rowB, localPoint: rowBCenter, buttonNumber: 2))
@@ -847,9 +781,9 @@ struct TabInteractionsTests {
         #expect(basePrimaryCount == 0)
         baseView.removeFromSuperview()
 
-        let subRow = try #require(controller.railView.subagentRowViewForTesting(tabID: tabA.id, subagentID: "sub-1"))
+        let subRow = try #require(controller.railView.subagentRowView(tabID: tabA.id, subagentID: "sub-1"))
         var subPressedDuringMenu: Bool?
-        subRow.contextMenuPresenterForTesting = { _ in subPressedDuringMenu = subRow.isPressed }
+        subRow.presentContextMenu = { _, _, _ in subPressedDuringMenu = subRow.isPressed }
         let subCenter = NSPoint(x: subRow.bounds.midX, y: subRow.bounds.midY)
         subRow.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, in: subRow, localPoint: subCenter, buttonNumber: 0))
         subRow.rightMouseDown(with: try makeMouseEvent(type: .rightMouseDown, in: subRow, localPoint: subCenter, buttonNumber: 1))
@@ -865,8 +799,8 @@ struct TabInteractionsTests {
         let dotPt = NSPoint(x: 8, y: rowA.bounds.midY)
         rowA.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, in: rowA, localPoint: dotPt, buttonNumber: 0))
         rowA.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, in: rowA, localPoint: dotPt, buttonNumber: 0))
-        #expect(rowA.isEditingTitleForTesting == false)
-        #expect(store.displayTitle(for: tabA) == "Renamed Without Switch")
+        #expect(rowA.isEditingTitle == false)
+        #expect(tabA.displayTitle == "Renamed Without Switch")
         #expect(store.activeTabID == tabB.id)
 
         // 4. Subclass overriding handlesMiddleClick + performMiddleAction() works without assigning onMiddleAction.
@@ -914,7 +848,7 @@ struct TabInteractionsTests {
         rowA.beginInlineRename()
         rowA.renameTextField.stringValue = "NonKey Rename"
         window.contentView?.layoutSubtreeIfNeeded()
-        let padPtInRow = rowA.convert(NSPoint(x: 1, y: rowA.renameContainerViewForTesting.bounds.midY), from: rowA.renameContainerViewForTesting)
+        let padPtInRow = rowA.convert(NSPoint(x: 1, y: rowA.renameContainerView.bounds.midY), from: rowA.renameContainerView)
         let padHit = try #require(window.contentView?.hitTest(rowA.convert(padPtInRow, to: window.contentView)))
         let middleDownAtPad = try makeMouseEvent(type: .otherMouseDown, in: rowA, localPoint: padPtInRow, buttonNumber: 2)
         #expect(padHit === rowA)
@@ -929,7 +863,7 @@ struct TabInteractionsTests {
         NSApplication.shared.sendEvent(try makeMouseEvent(type: .otherMouseDragged, in: rowA, localPoint: outsideRowA, buttonNumber: 2))
         #expect(rowA.isPressed == false)
         NSApplication.shared.sendEvent(try makeMouseEvent(type: .otherMouseUp, in: rowA, localPoint: outsideRowA, buttonNumber: 2))
-        #expect(rowA.isEditingTitleForTesting == true)
+        #expect(rowA.isEditingTitle == true)
         #expect(rowA.renameTextField.stringValue == "NonKey Rename")
         rowA.finishInlineRename(commit: false)
 
@@ -955,7 +889,7 @@ struct TabInteractionsTests {
         inactiveView.removeFromSuperview()
 
         // 7. Switching to Inbox mode mid-press resets pressed state cleanly.
-        let rowCAgain = try #require(controller.railView.rowViewsForTesting[tabC.id])
+        let rowCAgain = try #require(controller.railView.rowViewsByID[tabC.id])
         let rowCCenter = NSPoint(x: rowCAgain.bounds.midX, y: rowCAgain.bounds.midY)
         rowCAgain.otherMouseDown(with: try makeMouseEvent(type: .otherMouseDown, in: rowCAgain, localPoint: rowCCenter, buttonNumber: 2))
         #expect(rowCAgain.isPressed == true)
@@ -973,13 +907,13 @@ struct TabInteractionsTests {
         let (settings, tempDir) = try makeIsolatedSettings()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let store = TabStore(settings: settings) { LayerTestSession(profile: $0) }
-        let idleShell = store.createTab(profile: .shell(workingDirectory: "/tmp/super-long-repository-name-alpha")) as! LayerTestSession
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        let idleShell = store.createTab(profile: .shell(workingDirectory: "/tmp/super-long-repository-name-alpha")) as! StubSession
         idleShell.subagents = [SubagentNode(id: "sub-idle", name: "Explore", state: .done)]
-        let runningClaude = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/beta")) as! LayerTestSession
-        let idleCodex = store.createTab(profile: .agent(.codex, workingDirectory: "/tmp/gamma")) as! LayerTestSession
+        let runningClaude = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/beta")) as! StubSession
+        let idleCodex = store.createTab(profile: .agent(.codex, workingDirectory: "/tmp/gamma")) as! StubSession
         idleCodex.status = .idle
-        let activeShell = store.createTab(profile: .shell(workingDirectory: "/tmp/delta")) as! LayerTestSession
+        let activeShell = store.createTab(profile: .shell(workingDirectory: "/tmp/delta")) as! StubSession
 
         let controller = MainWindowController(tabStore: store, settings: settings)
         defer { controller.close() }
@@ -989,7 +923,7 @@ struct TabInteractionsTests {
 
         var confirmPrompts: [(title: String, message: String, confirmTitle: String)] = []
         var shouldConfirmClose = false
-        controller.closeConfirmationHandlerForTesting = { title, message, confirmTitle in
+        controller.closeConfirmationAnswer = { title, message, confirmTitle in
             confirmPrompts.append((title, message, confirmTitle))
             return shouldConfirmClose
         }
@@ -997,7 +931,7 @@ struct TabInteractionsTests {
         store.renameTab(id: runningClaude.id, title: "Deploy Pipeline")
         window.contentView?.layoutSubtreeIfNeeded()
 
-        let rowIdle = try #require(controller.railView.rowViewsForTesting[idleShell.id])
+        let rowIdle = try #require(controller.railView.rowViewsByID[idleShell.id])
         let closeBtn = rowIdle.closeButtonView
         let disclosure = rowIdle.subagentDisclosureView
         let indexField = rowIdle.indexTextField
@@ -1124,7 +1058,7 @@ struct TabInteractionsTests {
         #expect(store.sessions.map(\.id) == [runningClaude.id, idleCodex.id, activeShell.id])
 
         // 8. Hover × on background running agent tab inherits close confirmation (with renamed title) without selecting tab!
-        let rowClaude = try #require(controller.railView.rowViewsForTesting[runningClaude.id])
+        let rowClaude = try #require(controller.railView.rowViewsByID[runningClaude.id])
         let claudeClose = rowClaude.closeButtonView
         rowClaude.mouseEntered(with: try makeEnterExitEvent(type: .mouseEntered, in: rowClaude, localPoint: NSPoint(x: rowClaude.bounds.midX, y: rowClaude.bounds.midY)))
         let claudeCloseCenter = NSPoint(x: claudeClose.bounds.midX, y: claudeClose.bounds.midY)
@@ -1147,7 +1081,7 @@ struct TabInteractionsTests {
         #expect(store.sessions.map(\.id) == [idleCodex.id, activeShell.id])
 
         // 9. Hover × honors ignoreIdleAgentsOnClose setting symmetrically with middle-click & ⌘W!
-        let rowCodex = try #require(controller.railView.rowViewsForTesting[idleCodex.id])
+        let rowCodex = try #require(controller.railView.rowViewsByID[idleCodex.id])
         let codexClose = rowCodex.closeButtonView
         rowCodex.mouseEntered(with: try makeEnterExitEvent(type: .mouseEntered, in: rowCodex, localPoint: NSPoint(x: rowCodex.bounds.midX, y: rowCodex.bounds.midY)))
         let codexCloseCenter = NSPoint(x: codexClose.bounds.midX, y: codexClose.bounds.midY)
@@ -1185,13 +1119,13 @@ struct TabInteractionsTests {
         let (settings, tempDir) = try makeIsolatedSettings()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let store = TabStore(settings: settings) { LayerTestSession(profile: $0) }
-        let tabA = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/frontend")) as! LayerTestSession
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        let tabA = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/frontend")) as! StubSession
         tabA.status = .waitingInput
         tabA.latestNotification = "Approval needed for deploy script"
         tabA.subagents = [SubagentNode(id: "sub-1", name: "Explore", state: .running)]
-        let tabB = store.createTab(profile: .shell(workingDirectory: "/tmp/backend")) as! LayerTestSession
-        let tabC = store.createTab(profile: .shell(workingDirectory: "/tmp/ops")) as! LayerTestSession
+        let tabB = store.createTab(profile: .shell(workingDirectory: "/tmp/backend")) as! StubSession
+        let tabC = store.createTab(profile: .shell(workingDirectory: "/tmp/ops")) as! StubSession
 
         let controller = MainWindowController(tabStore: store, settings: settings)
         defer { controller.close() }
@@ -1201,7 +1135,7 @@ struct TabInteractionsTests {
 
         var confirmPrompts = 0
         var shouldConfirmClose = false
-        controller.closeConfirmationHandlerForTesting = { _, _, _ in
+        controller.closeConfirmationAnswer = { _, _, _ in
             confirmPrompts += 1
             return shouldConfirmClose
         }
@@ -1212,7 +1146,7 @@ struct TabInteractionsTests {
         controller.railView.setInboxMode(true)
         window.contentView?.layoutSubtreeIfNeeded()
 
-        let inboxRowA = try #require(controller.railView.rowViewsForTesting[tabA.id])
+        let inboxRowA = try #require(controller.railView.rowViewsByID[tabA.id])
         let inboxCloseA = inboxRowA.closeButtonView
         #expect(inboxRowA.bounds.height == 44)
         #expect(inboxCloseA.isHidden == true)
@@ -1244,7 +1178,7 @@ struct TabInteractionsTests {
         window.contentView?.layoutSubtreeIfNeeded()
 
         // 2. Inline Rename hides × immediately, blocks hitTest over × slot even if hovered, and restores cleanly on exit!
-        let rowA = try #require(controller.railView.rowViewsForTesting[tabA.id])
+        let rowA = try #require(controller.railView.rowViewsByID[tabA.id])
         let closeA = rowA.closeButtonView
         rowA.mouseEntered(with: try makeEnterExitEvent(type: .mouseEntered, in: rowA, localPoint: NSPoint(x: rowA.bounds.midX, y: rowA.bounds.midY)))
         #expect(closeA.isHidden == false)
@@ -1276,12 +1210,12 @@ struct TabInteractionsTests {
         #expect(rowA.indexTextField.isHidden == false)
 
         // 3. Clicking × on Tab B while Tab A is being inline-renamed commits Tab A's rename AND closes Tab B!
-        let rowB = try #require(controller.railView.rowViewsForTesting[tabB.id])
+        let rowB = try #require(controller.railView.rowViewsByID[tabB.id])
         let closeB = rowB.closeButtonView
         rowB.mouseEntered(with: try makeEnterExitEvent(type: .mouseEntered, in: rowB, localPoint: NSPoint(x: rowB.bounds.midX, y: rowB.bounds.midY)))
         window.contentView?.layoutSubtreeIfNeeded()
 
-        #expect(closeB.frame.maxX <= rowB.pillBackgroundViewForTesting.frame.maxX)
+        #expect(closeB.frame.maxX <= rowB.pillBackgroundView.frame.maxX)
         #expect(!closeB.frame.intersects(rowB.titleTextField.frame))
 
         let closeBCenter = NSPoint(x: closeB.bounds.midX, y: closeB.bounds.midY)
@@ -1306,8 +1240,8 @@ struct TabInteractionsTests {
         rowA.renameTextField.stringValue = "Committed Before Close"
         closeB.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, in: closeB, localPoint: closeBCenter, buttonNumber: 0))
         closeB.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, in: closeB, localPoint: closeBCenter, buttonNumber: 0))
-        #expect(rowA.isEditingTitleForTesting == false)
-        #expect(store.displayTitle(for: tabA) == "Committed Before Close")
+        #expect(rowA.isEditingTitle == false)
+        #expect(tabA.displayTitle == "Committed Before Close")
         #expect(tabB.terminateCallCount == 1)
         #expect(store.sessions.map(\.id) == [tabA.id, tabC.id])
     }
@@ -1317,11 +1251,11 @@ struct TabInteractionsTests {
         let (settings, tempDir) = try makeIsolatedSettings()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let store = TabStore(settings: settings) { LayerTestSession(profile: $0) }
-        let tabA = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/alpha")) as! LayerTestSession
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        let tabA = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/alpha")) as! StubSession
         tabA.subagents = [SubagentNode(id: "sub-1", name: "Explore", state: .running)]
-        let tabB = store.createTab(profile: .shell(workingDirectory: "/tmp/beta")) as! LayerTestSession
-        let tabC = store.createTab(profile: .shell(workingDirectory: "/tmp/gamma")) as! LayerTestSession
+        let tabB = store.createTab(profile: .shell(workingDirectory: "/tmp/beta")) as! StubSession
+        let tabC = store.createTab(profile: .shell(workingDirectory: "/tmp/gamma")) as! StubSession
 
         let controller = MainWindowController(tabStore: store, settings: settings)
         defer { controller.close() }
@@ -1330,13 +1264,13 @@ struct TabInteractionsTests {
         window.contentView?.layoutSubtreeIfNeeded()
 
         var confirmPrompts = 0
-        controller.closeConfirmationHandlerForTesting = { _, _, _ in
+        controller.closeConfirmationAnswer = { _, _, _ in
             confirmPrompts += 1
             return true
         }
 
-        let rowA = try #require(controller.railView.rowViewsForTesting[tabA.id])
-        let rowB = try #require(controller.railView.rowViewsForTesting[tabB.id])
+        let rowA = try #require(controller.railView.rowViewsByID[tabA.id])
+        let rowB = try #require(controller.railView.rowViewsByID[tabB.id])
         let closeA = rowA.closeButtonView
         let closeB = rowB.closeButtonView
         let disclosureA = rowA.subagentDisclosureView
@@ -1352,7 +1286,7 @@ struct TabInteractionsTests {
         // 1. Control+Click on closeButton opens TabRowView context menu WITHOUT closing or selecting!
         #expect(store.activeTabID == tabC.id)
         var menusA: [NSMenu] = []
-        rowA.contextMenuPresenterForTesting = { menusA.append($0) }
+        rowA.presentContextMenu = { menu, _, _ in menusA.append(menu) }
         closeA.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, in: closeA, localPoint: closeACenter, buttonNumber: 0, modifiers: [.control]))
         closeA.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, in: closeA, localPoint: closeACenter, buttonNumber: 0, modifiers: [.control]))
         #expect(menusA.count == 1)
@@ -1363,7 +1297,7 @@ struct TabInteractionsTests {
         // 2. Right-click while holding left press on closeButton cancels press BEFORE menu opens and blocks close on release!
         rowA.mouseEntered(with: try makeEnterExitEvent(type: .mouseEntered, in: rowA, localPoint: NSPoint(x: rowA.bounds.midX, y: rowA.bounds.midY)))
         var closePressedDuringMenu: Bool?
-        rowA.contextMenuPresenterForTesting = { _ in
+        rowA.presentContextMenu = { _, _, _ in
             closePressedDuringMenu = (closeA as? HoverTrackingView)?.isPressed
         }
         closeA.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, in: closeA, localPoint: closeACenter, buttonNumber: 0))
@@ -1415,7 +1349,7 @@ struct TabInteractionsTests {
         #expect(tabA.terminateCallCount == 0)
 
         // 5. Right-clicking TabRowView body while closeButton has a dragged-off primary press cancels closeButton press!
-        rowB.contextMenuPresenterForTesting = { _ in }
+        rowB.presentContextMenu = { _, _, _ in }
         closeB.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, in: closeB, localPoint: closeBCenter, buttonNumber: 0))
         closeB.mouseDragged(with: try makeMouseEvent(type: .leftMouseDragged, in: closeB, localPoint: NSPoint(x: -10, y: closeBCenter.y), buttonNumber: 0))
         #expect((closeB as? HoverTrackingView)?.isTrackingPress == true)
@@ -1469,17 +1403,17 @@ struct TabInteractionsTests {
         let (settings, tempDir) = try makeIsolatedSettings()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let store = TabStore(settings: settings) { LayerTestSession(profile: $0) }
-        let tab1 = store.createTab(profile: .shell(workingDirectory: "/tmp/one")) as! LayerTestSession
-        let tab2 = store.createTab(profile: .shell(workingDirectory: "/tmp/two")) as! LayerTestSession
-        let tab3 = store.createTab(profile: .shell(workingDirectory: "/tmp/three")) as! LayerTestSession
-        let tab4 = store.createTab(profile: .shell(workingDirectory: "/tmp/four")) as! LayerTestSession
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        let tab1 = store.createTab(profile: .shell(workingDirectory: "/tmp/one")) as! StubSession
+        let tab2 = store.createTab(profile: .shell(workingDirectory: "/tmp/two")) as! StubSession
+        let tab3 = store.createTab(profile: .shell(workingDirectory: "/tmp/three")) as! StubSession
+        let tab4 = store.createTab(profile: .shell(workingDirectory: "/tmp/four")) as! StubSession
         tab4.subagents = [SubagentNode(id: "sub-4", name: "Explore", state: .done)]
 
         let controller = MainWindowController(tabStore: store, settings: settings)
         defer { controller.close() }
         let window = try #require(controller.window)
-        defer { HoverTrackingView.clearCursorOverrideForTesting(for: window) }
+        defer { TestCursor.clear(for: window) }
         window.layoutIfNeeded()
         window.contentView?.layoutSubtreeIfNeeded()
 
@@ -1489,10 +1423,10 @@ struct TabInteractionsTests {
 
         // 1. At rest (unhovered): hidden closeButtons register ZERO self-owned NSTrackingAreas,
         //    and stale mouseEntered events while hidden are ignored!
-        let row1 = try #require(controller.railView.rowViewsForTesting[tab1.id])
-        let row2 = try #require(controller.railView.rowViewsForTesting[tab2.id])
-        let row3 = try #require(controller.railView.rowViewsForTesting[tab3.id])
-        let row4 = try #require(controller.railView.rowViewsForTesting[tab4.id])
+        let row1 = try #require(controller.railView.rowViewsByID[tab1.id])
+        let row2 = try #require(controller.railView.rowViewsByID[tab2.id])
+        let row3 = try #require(controller.railView.rowViewsByID[tab3.id])
+        let row4 = try #require(controller.railView.rowViewsByID[tab4.id])
         let close1 = try #require(row1.closeButtonView as? HoverTrackingView)
         let close2 = try #require(row2.closeButtonView as? HoverTrackingView)
         let close3 = try #require(row3.closeButtonView as? HoverTrackingView)
@@ -1507,7 +1441,7 @@ struct TabInteractionsTests {
         // 2. Stationary cursor over tab1's ×: unhiding close1 syncs isHovered AND sets .assumeInside!
         //    Clicking × repeatedly WITHOUT moving the cursor closes tab1 -> tab2 -> tab3 cleanly!
         let fixedWindowPoint = close1.convert(NSPoint(x: close1.bounds.midX, y: close1.bounds.midY), to: nil)
-        HoverTrackingView.setCursorOverrideForTesting(pointInWindow: fixedWindowPoint, isKeyWindow: true, for: window)
+        TestCursor.set(pointInWindow: fixedWindowPoint, isKeyWindow: true, for: window)
 
         row1.mouseEntered(with: try makeEnterExitEvent(type: .mouseEntered, in: row1, localPoint: NSPoint(x: row1.bounds.midX, y: row1.bounds.midY)))
         #expect(close1.isHidden == false)
@@ -1567,9 +1501,9 @@ struct TabInteractionsTests {
 
         // 3. Window resign-key & app deactivation during held mouse press on close4 and row4:
         //    cancels trackingPress, hides ×, restores badge, and leaves both clickable (never deadlocked)!
-        let tab5 = store.createTab(profile: .shell(workingDirectory: "/tmp/five")) as! LayerTestSession
+        let tab5 = store.createTab(profile: .shell(workingDirectory: "/tmp/five")) as! StubSession
         contentView.layoutSubtreeIfNeeded()
-        let row5 = try #require(controller.railView.rowViewsForTesting[tab5.id])
+        let row5 = try #require(controller.railView.rowViewsByID[tab5.id])
         let close5 = try #require(row5.closeButtonView as? HoverTrackingView)
 
         let close4Center = NSPoint(x: close4.bounds.midX, y: close4.bounds.midY)
@@ -1653,17 +1587,17 @@ struct TabInteractionsTests {
         // 6. NSScrollView scrolling under stationary cursor clips scrolled-off rows via visibleRect
         //    and immediately reveals × on the newly scrolled-in row!
         window.setContentSize(NSSize(width: 680, height: 220))
-        var extraTabs: [LayerTestSession] = [tab4, tab5]
+        var extraTabs: [StubSession] = [tab4, tab5]
         for idx in 6 ... 18 {
-            extraTabs.append(store.createTab(profile: .shell(workingDirectory: "/tmp/scroll-\(idx)")) as! LayerTestSession)
+            extraTabs.append(store.createTab(profile: .shell(workingDirectory: "/tmp/scroll-\(idx)")) as! StubSession)
         }
         contentView.layoutSubtreeIfNeeded()
 
-        let scrollView = controller.railView.scrollViewForTesting
-        let topRow = try #require(controller.railView.rowViewsForTesting[extraTabs[0].id])
+        let scrollView = controller.railView.scrollView
+        let topRow = try #require(controller.railView.rowViewsByID[extraTabs[0].id])
         let topClose = try #require(topRow.closeButtonView as? HoverTrackingView)
         let topCloseWindowPt = topClose.convert(NSPoint(x: topClose.bounds.midX, y: topClose.bounds.midY), to: nil)
-        HoverTrackingView.setCursorOverrideForTesting(pointInWindow: topCloseWindowPt, isKeyWindow: true, for: window)
+        TestCursor.set(pointInWindow: topCloseWindowPt, isKeyWindow: true, for: window)
         controller.railView.syncHoverStateFromCursor()
         #expect(topRow.isHovered == true)
         #expect(topClose.isHidden == false)
@@ -1678,7 +1612,7 @@ struct TabInteractionsTests {
         #expect(topClose.isHidden == true)
         #expect(ownedTrackingAreas(of: topClose).isEmpty == true)
 
-        let newlyHoveredRows = extraTabs.compactMap { controller.railView.rowViewsForTesting[$0.id] }.filter(\.isHovered)
+        let newlyHoveredRows = extraTabs.compactMap { controller.railView.rowViewsByID[$0.id] }.filter(\.isHovered)
         #expect(newlyHoveredRows.count == 1)
         let scrolledInRow = try #require(newlyHoveredRows.first)
         #expect(scrolledInRow.tabID != topRow.tabID)
@@ -1705,7 +1639,7 @@ struct TabInteractionsTests {
                     activeWeight: baseLight.tabs.activeWeight
                 )
             )
-            let activeRow = try #require(controller.railView.rowViewsForTesting[extraTabs.last!.id])
+            let activeRow = try #require(controller.railView.rowViewsByID[extraTabs.last!.id])
             let activeClose = try #require(activeRow.closeButtonView as? HoverTrackingView)
             activeRow.mouseEntered(with: try makeEnterExitEvent(type: .mouseEntered, in: activeRow, localPoint: NSPoint(x: activeRow.bounds.midX, y: activeRow.bounds.midY)))
             activeClose.mouseEntered(with: try makeEnterExitEvent(type: .mouseEntered, in: activeClose, localPoint: NSPoint(x: 9, y: 9)))
@@ -1728,11 +1662,11 @@ struct TabInteractionsTests {
         let (settings, tempDir) = try makeIsolatedSettings()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let store = TabStore(settings: settings) { LayerTestSession(profile: $0) }
-        let agyTab = store.createTab(profile: .agent(.agy, workingDirectory: "/Users/dev/mewty")) as! LayerTestSession
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        let agyTab = store.createTab(profile: .agent(.agy, workingDirectory: "/Users/dev/mewty")) as! StubSession
         agyTab.agentTitle = "优化左侧tab标题和修复inbox"
         agyTab.subagents = [SubagentNode(id: "sub-1", name: "Explore", state: .running)]
-        let shellTab = store.createTab(profile: .shell(workingDirectory: "/Users/dev/docs")) as! LayerTestSession
+        let shellTab = store.createTab(profile: .shell(workingDirectory: "/Users/dev/docs")) as! StubSession
 
         let controller = MainWindowController(tabStore: store, settings: settings)
         defer { controller.close() }
@@ -1740,8 +1674,8 @@ struct TabInteractionsTests {
         window.layoutIfNeeded()
         window.contentView?.layoutSubtreeIfNeeded()
 
-        let agyRow = try #require(controller.railView.rowViewsForTesting[agyTab.id])
-        let shellRow = try #require(controller.railView.rowViewsForTesting[shellTab.id])
+        let agyRow = try #require(controller.railView.rowViewsByID[agyTab.id])
+        let shellRow = try #require(controller.railView.rowViewsByID[shellTab.id])
 
         // 1. Agent tab with title is 44pt (2 lines): line 1 = working directory format, line 2 = agent title!
         #expect(agyRow.bounds.height == 44)
@@ -1803,23 +1737,23 @@ struct TabInteractionsTests {
         let (settings, tempDir) = try makeIsolatedSettings()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let store = TabStore(settings: settings) { LayerTestSession(profile: $0) }
-        let idleShell = store.createTab(profile: .shell(workingDirectory: "/tmp/shell-only")) as! LayerTestSession
-        let runningCodex = store.createTab(profile: .agent(.codex, workingDirectory: "/tmp/codex-repo")) as! LayerTestSession
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        let idleShell = store.createTab(profile: .shell(workingDirectory: "/tmp/shell-only")) as! StubSession
+        let runningCodex = store.createTab(profile: .agent(.codex, workingDirectory: "/tmp/codex-repo")) as! StubSession
         runningCodex.status = .running
         runningCodex.agentTitle = "Build worker"
 
-        let completedReadAgy = store.createTab(profile: .agent(.agy, workingDirectory: "/tmp/agy-done")) as! LayerTestSession
+        let completedReadAgy = store.createTab(profile: .agent(.agy, workingDirectory: "/tmp/agy-done")) as! StubSession
         completedReadAgy.status = .idle
         completedReadAgy.hasUnreadNotification = false
         completedReadAgy.agentTitle = "Finished refactor"
 
-        let completedUnreadClaude = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/claude-done")) as! LayerTestSession
+        let completedUnreadClaude = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/claude-done")) as! StubSession
         completedUnreadClaude.status = .idle
         completedUnreadClaude.hasUnreadNotification = true
         completedUnreadClaude.agentTitle = "Tests passing"
 
-        let waitingPi = store.createTab(profile: .agent(.pi, workingDirectory: "/tmp/pi-wait")) as! LayerTestSession
+        let waitingPi = store.createTab(profile: .agent(.pi, workingDirectory: "/tmp/pi-wait")) as! StubSession
         waitingPi.status = .waitingInput
         waitingPi.latestNotification = "Approve shell tool?"
 
@@ -1842,18 +1776,18 @@ struct TabInteractionsTests {
         controller.railView.setInboxMode(true)
         window.contentView?.layoutSubtreeIfNeeded()
 
-        #expect(controller.railView.visibleTabIDsForTesting == [
+        #expect(controller.railView.visibleTabIDs == [
             waitingPi.id,
             completedUnreadClaude.id,
             completedReadAgy.id,
             runningCodex.id,
         ])
 
-        let agyInboxRow = try #require(controller.railView.rowViewsForTesting[completedReadAgy.id])
+        let agyInboxRow = try #require(controller.railView.rowViewsByID[completedReadAgy.id])
         #expect(agyInboxRow.titleTextField.stringValue == "agy-done · agy")
         #expect(agyInboxRow.subtitleTextField.stringValue == "Done · Finished refactor")
 
-        let codexInboxRow = try #require(controller.railView.rowViewsForTesting[runningCodex.id])
+        let codexInboxRow = try #require(controller.railView.rowViewsByID[runningCodex.id])
         #expect(codexInboxRow.titleTextField.stringValue == "codex-repo · codex")
         #expect(codexInboxRow.subtitleTextField.stringValue == "Running · Build worker")
 
@@ -1861,7 +1795,7 @@ struct TabInteractionsTests {
         store.selectTab(id: completedUnreadClaude.id)
         window.contentView?.layoutSubtreeIfNeeded()
         #expect(completedUnreadClaude.hasUnreadNotification == false)
-        #expect(controller.railView.visibleTabIDsForTesting.contains(completedUnreadClaude.id) == true)
+        #expect(controller.railView.visibleTabIDs.contains(completedUnreadClaude.id) == true)
 
         // 4. Resolve waitingPi to completed (unread) -> badge dot switches from red to green (`success`)!
         waitingPi.status = .idle
@@ -1879,7 +1813,7 @@ struct TabInteractionsTests {
         controller.railView.setInboxMode(true)
         window.contentView?.layoutSubtreeIfNeeded()
         #expect(controller.railView.inboxButton.showsBadgeDot == false)
-        #expect(Set(controller.railView.visibleTabIDsForTesting) == Set([
+        #expect(Set(controller.railView.visibleTabIDs) == Set([
             runningCodex.id,
             completedReadAgy.id,
             completedUnreadClaude.id,
@@ -1887,8 +1821,10 @@ struct TabInteractionsTests {
         ]))
 
         // 6. Closing all agent tabs leaving only plain idleShell empties Inbox cleanly.
-        store.closeTabs(ids: [runningCodex.id, completedReadAgy.id, completedUnreadClaude.id, waitingPi.id])
+        for tab in [runningCodex, completedReadAgy, completedUnreadClaude, waitingPi] {
+            store.closeTab(id: tab.id)
+        }
         window.contentView?.layoutSubtreeIfNeeded()
-        #expect(controller.railView.visibleTabIDsForTesting.isEmpty == true)
+        #expect(controller.railView.visibleTabIDs.isEmpty == true)
     }
 }

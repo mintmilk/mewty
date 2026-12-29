@@ -46,7 +46,7 @@ public final class StageHeaderView: WindowDragHeaderView {
     public var onToggleDetailsPanel: (() -> Void)?
 
     public private(set) var currentTitleText: String = ""
-    var currentAgentSuffixForTesting: String? {
+    var agentSuffixText: String? {
         agentSuffixLabel.isHidden ? nil : agentSuffixLabel.stringValue
     }
 
@@ -61,9 +61,9 @@ public final class StageHeaderView: WindowDragHeaderView {
     private var lastHeaderSignature: HeaderSignature?
     private var trackingArea: NSTrackingArea?
 
-    private let showLeftSidebarButton: IconButton
-    private let toggleDetailsButton: IconButton
-    private let titleStack = NSStackView()
+    let showLeftSidebarButton: IconButton
+    let toggleDetailsButton: IconButton
+    let titleStack = NSStackView()
     private let statusDot = StatusDotView(diameter: 6)
     private let titleLabel = NSTextField(labelWithString: "")
     private let agentSuffixLabel = NSTextField(labelWithString: "")
@@ -207,10 +207,6 @@ public final class StageHeaderView: WindowDragHeaderView {
         rightButtonCenterYConstraint?.constant = layout.trafficLightCenterY
         updateTitleLeadingClearance()
     }
-
-    public var leftSidebarButtonForTesting: NSView { showLeftSidebarButton }
-    public var rightSidebarButtonForTesting: NSView { toggleDetailsButton }
-    public var titleContainerForTesting: NSView { titleStack }
 
     public func setSidebarStates(leftCollapsed: Bool, detailsVisible: Bool) {
         isLeftSidebarCollapsed = leftCollapsed

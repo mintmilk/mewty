@@ -174,6 +174,7 @@ public enum TabStatusIndicatorStyle: String, CaseIterable, Codable, Sendable {
 
 // MARK: - Serializable Settings Payload
 
+/// Every setting, with its default. The property names are the keys in the settings file.
 public struct MewtySettingsValues: Codable, Equatable, Sendable {
     public static let currentSchemaVersion: Int = 2
 
@@ -253,7 +254,7 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
     public var cursorBlink: Bool = false
     public var windowPaddingX: Int = 10
     public var windowPaddingY: Int = 8
-    public var customizedGhosttyKeys: Set<String> = []
+    @SortedInFile public var customizedGhosttyKeys: Set<String> = []
 
     public init() {}
 
@@ -348,200 +349,72 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
         if termValue != previous.termValue { customizedGhosttyKeys.insert(GhosttyOverrideKey.termValue) }
     }
 
-    // MARK: - Resilient Codable
+    // MARK: - Reading a Settings File
 
-    private enum CodingKeys: String, CodingKey {
-        case settingsSchemaVersion
-        case quitWhenLastWindowClosed
-        case confirmBeforeClosingActiveTabs
-        case ignoreIdleAgentsOnClose
-        case externalEditor
-        case customShellPath
-        case workingDirectoryMode
-        case customWorkingDirectory
-        case termValue
-        case shellIntegration
-        case optionAsAlt
-        case scrollbackLimitMB
-        case copyOnSelect
-        case pasteProtection
-        case clickFileBehavior
-        case promptJumpHighlightSeconds
-        case defaultAgent
-        case preventSleepWhileProcessing
-        case notifyWhenWaitingInput
-        case notifyWhenCompleted
-        case notificationSoundEnabled
-        case showDockBadge
-        case autoDiscoverTranscriptPrompts
-        case claudeConfigDir
-        case codexHomeDir
-        case showSidebarOnLaunch
-        case showDetailsPanelOnLaunch
-        case sidebarWidth
-        case detailsPanelWidth
-        case showTabShortcutNumbers
-        case allowProgramsToSetTitle
-        case statusIndicatorStyle
-        case themeFollowsSystem
-        case selectedThemeName
-        case lightThemeName
-        case darkThemeName
-        case hasInitializedThemePreferences
-        case fontFamily
-        case fontSize
-        case fontThicken
-        case cursorStyle
-        case cursorBlink
-        case windowPaddingX
-        case windowPaddingY
-        case customizedGhosttyKeys
-    }
-
-    private static func decodeField<T: Decodable>(
-        _ type: T.Type,
-        from container: KeyedDecodingContainer<CodingKeys>,
-        forKey key: CodingKeys,
-        default defaultValue: T
-    ) -> T {
-        do {
-            return try container.decodeIfPresent(type, forKey: key) ?? defaultValue
-        } catch {
-            settingsLogger.warning(
-                "Invalid value for settings key '\(key.stringValue, privacy: .public)'; falling back to default: \(error.localizedDescription, privacy: .public)"
-            )
-            return defaultValue
+    /// Reads a settings file. A setting that is missing or has an invalid value gets its default.
+    ///
+    /// - Throws: If `data` is not a JSON object.
+    init(settingsFile data: Data) throws {
+        guard let file = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw CocoaError(.propertyListReadCorrupt)
         }
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
         let defaults = MewtySettingsValues()
+        var fallback = defaults
+        // Files from before schema v2 do not say so.
+        fallback.settingsSchemaVersion = 1
+        fallback.hasInitializedThemePreferences = [
+            "themeFollowsSystem", "selectedThemeName", "lightThemeName", "darkThemeName",
+        ].contains { file[$0] != nil }
 
-        // Legacy settings files created prior to schema v2 omitted `settingsSchemaVersion`.
-        settingsSchemaVersion = Self.decodeField(Int.self, from: container, forKey: .settingsSchemaVersion, default: 1)
-        quitWhenLastWindowClosed = Self.decodeField(Bool.self, from: container, forKey: .quitWhenLastWindowClosed, default: defaults.quitWhenLastWindowClosed)
-        confirmBeforeClosingActiveTabs = Self.decodeField(Bool.self, from: container, forKey: .confirmBeforeClosingActiveTabs, default: defaults.confirmBeforeClosingActiveTabs)
-        ignoreIdleAgentsOnClose = Self.decodeField(Bool.self, from: container, forKey: .ignoreIdleAgentsOnClose, default: defaults.ignoreIdleAgentsOnClose)
-        externalEditor = Self.decodeField(ExternalEditorApp.self, from: container, forKey: .externalEditor, default: defaults.externalEditor)
-
-        customShellPath = Self.decodeField(String.self, from: container, forKey: .customShellPath, default: defaults.customShellPath)
-        workingDirectoryMode = Self.decodeField(WorkingDirectoryInheritance.self, from: container, forKey: .workingDirectoryMode, default: defaults.workingDirectoryMode)
-        customWorkingDirectory = Self.decodeField(String.self, from: container, forKey: .customWorkingDirectory, default: defaults.customWorkingDirectory)
-        termValue = Self.decodeField(String.self, from: container, forKey: .termValue, default: defaults.termValue)
-        shellIntegration = Self.decodeField(Bool.self, from: container, forKey: .shellIntegration, default: defaults.shellIntegration)
-        optionAsAlt = Self.decodeField(Bool.self, from: container, forKey: .optionAsAlt, default: defaults.optionAsAlt)
-        scrollbackLimitMB = Self.decodeField(Int.self, from: container, forKey: .scrollbackLimitMB, default: defaults.scrollbackLimitMB)
-
-        copyOnSelect = Self.decodeField(Bool.self, from: container, forKey: .copyOnSelect, default: defaults.copyOnSelect)
-        pasteProtection = Self.decodeField(Bool.self, from: container, forKey: .pasteProtection, default: defaults.pasteProtection)
-
-        clickFileBehavior = Self.decodeField(FileClickBehavior.self, from: container, forKey: .clickFileBehavior, default: defaults.clickFileBehavior)
-        promptJumpHighlightSeconds = Self.decodeField(Double.self, from: container, forKey: .promptJumpHighlightSeconds, default: defaults.promptJumpHighlightSeconds)
-
-        defaultAgent = Self.decodeField(String.self, from: container, forKey: .defaultAgent, default: defaults.defaultAgent)
-        preventSleepWhileProcessing = Self.decodeField(Bool.self, from: container, forKey: .preventSleepWhileProcessing, default: defaults.preventSleepWhileProcessing)
-        notifyWhenWaitingInput = Self.decodeField(Bool.self, from: container, forKey: .notifyWhenWaitingInput, default: defaults.notifyWhenWaitingInput)
-        notifyWhenCompleted = Self.decodeField(Bool.self, from: container, forKey: .notifyWhenCompleted, default: defaults.notifyWhenCompleted)
-        notificationSoundEnabled = Self.decodeField(Bool.self, from: container, forKey: .notificationSoundEnabled, default: defaults.notificationSoundEnabled)
-        showDockBadge = Self.decodeField(Bool.self, from: container, forKey: .showDockBadge, default: defaults.showDockBadge)
-        autoDiscoverTranscriptPrompts = Self.decodeField(Bool.self, from: container, forKey: .autoDiscoverTranscriptPrompts, default: defaults.autoDiscoverTranscriptPrompts)
-        claudeConfigDir = Self.decodeField(String.self, from: container, forKey: .claudeConfigDir, default: defaults.claudeConfigDir)
-        codexHomeDir = Self.decodeField(String.self, from: container, forKey: .codexHomeDir, default: defaults.codexHomeDir)
-
-        showSidebarOnLaunch = Self.decodeField(Bool.self, from: container, forKey: .showSidebarOnLaunch, default: defaults.showSidebarOnLaunch)
-        showDetailsPanelOnLaunch = Self.decodeField(Bool.self, from: container, forKey: .showDetailsPanelOnLaunch, default: defaults.showDetailsPanelOnLaunch)
-        sidebarWidth = Self.decodeField(Double.self, from: container, forKey: .sidebarWidth, default: defaults.sidebarWidth)
-        detailsPanelWidth = Self.decodeField(Double.self, from: container, forKey: .detailsPanelWidth, default: defaults.detailsPanelWidth)
-        showTabShortcutNumbers = Self.decodeField(Bool.self, from: container, forKey: .showTabShortcutNumbers, default: defaults.showTabShortcutNumbers)
-        allowProgramsToSetTitle = Self.decodeField(Bool.self, from: container, forKey: .allowProgramsToSetTitle, default: defaults.allowProgramsToSetTitle)
-        statusIndicatorStyle = Self.decodeField(TabStatusIndicatorStyle.self, from: container, forKey: .statusIndicatorStyle, default: defaults.statusIndicatorStyle)
-
-        themeFollowsSystem = Self.decodeField(Bool.self, from: container, forKey: .themeFollowsSystem, default: defaults.themeFollowsSystem)
-        selectedThemeName = Self.decodeField(String.self, from: container, forKey: .selectedThemeName, default: defaults.selectedThemeName)
-        lightThemeName = Self.decodeField(String.self, from: container, forKey: .lightThemeName, default: defaults.lightThemeName)
-        darkThemeName = Self.decodeField(String.self, from: container, forKey: .darkThemeName, default: defaults.darkThemeName)
-        let explicitThemeFieldPresent = container.contains(.themeFollowsSystem)
-            || container.contains(.selectedThemeName)
-            || container.contains(.lightThemeName)
-            || container.contains(.darkThemeName)
-        hasInitializedThemePreferences = Self.decodeField(
-            Bool.self,
-            from: container,
-            forKey: .hasInitializedThemePreferences,
-            default: explicitThemeFieldPresent
-        )
-
-        fontFamily = Self.decodeField(String.self, from: container, forKey: .fontFamily, default: defaults.fontFamily)
-        fontSize = Self.decodeField(Double.self, from: container, forKey: .fontSize, default: defaults.fontSize)
-        fontThicken = Self.decodeField(Bool.self, from: container, forKey: .fontThicken, default: defaults.fontThicken)
-        cursorStyle = Self.decodeField(MewtyCursorStyle.self, from: container, forKey: .cursorStyle, default: defaults.cursorStyle)
-        cursorBlink = Self.decodeField(Bool.self, from: container, forKey: .cursorBlink, default: defaults.cursorBlink)
-        windowPaddingX = Self.decodeField(Int.self, from: container, forKey: .windowPaddingX, default: defaults.windowPaddingX)
-        windowPaddingY = Self.decodeField(Int.self, from: container, forKey: .windowPaddingY, default: defaults.windowPaddingY)
-        customizedGhosttyKeys = Self.decodeField(Set<String>.self, from: container, forKey: .customizedGhosttyKeys, default: defaults.customizedGhosttyKeys)
+        self = try Self.merging(file.filter { !($0.value is NSNull) }, into: fallback)
         customizedGhosttyKeys.remove("fontFamily")
         // Ensure Ghostty keys externally edited away from defaults in settings.json take effect
         // even if the user did not manually maintain `customizedGhosttyKeys`.
         recordCustomizedGhosttyKeys(comparedTo: defaults)
     }
 
+    private static func merging(_ file: [String: Any], into fallback: Self) throws -> Self {
+        func decode(_ object: [String: Any]) throws -> Self {
+            try JSONDecoder().decode(Self.self, from: JSONSerialization.data(withJSONObject: object))
+        }
+        let base = try JSONSerialization.jsonObject(with: JSONEncoder().encode(fallback)) as? [String: Any] ?? [:]
+        if let values = try? decode(base.merging(file) { $1 }) {
+            return values
+        }
+
+        // Something is invalid. Add one setting at a time to leave out only what cannot be read.
+        var merged = base
+        for (key, value) in file where base[key] != nil {
+            var candidate = merged
+            candidate[key] = value
+            do {
+                _ = try decode(candidate)
+                merged = candidate
+            } catch {
+                settingsLogger.warning(
+                    "Invalid value for settings key '\(key, privacy: .public)'; falling back to default: \(error.localizedDescription, privacy: .public)"
+                )
+            }
+        }
+        return try decode(merged)
+    }
+}
+
+/// A set written in a stable order, so that saving the same settings again gives the same file.
+@propertyWrapper
+public struct SortedInFile: Codable, Equatable, Sendable {
+    public var wrappedValue: Set<String>
+
+    public init(wrappedValue: Set<String>) {
+        self.wrappedValue = wrappedValue
+    }
+
+    public init(from decoder: Decoder) throws {
+        wrappedValue = try Set(from: decoder)
+    }
+
     public func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-
-        try container.encode(settingsSchemaVersion, forKey: .settingsSchemaVersion)
-        try container.encode(quitWhenLastWindowClosed, forKey: .quitWhenLastWindowClosed)
-        try container.encode(confirmBeforeClosingActiveTabs, forKey: .confirmBeforeClosingActiveTabs)
-        try container.encode(ignoreIdleAgentsOnClose, forKey: .ignoreIdleAgentsOnClose)
-        try container.encode(externalEditor, forKey: .externalEditor)
-
-        try container.encode(customShellPath, forKey: .customShellPath)
-        try container.encode(workingDirectoryMode, forKey: .workingDirectoryMode)
-        try container.encode(customWorkingDirectory, forKey: .customWorkingDirectory)
-        try container.encode(termValue, forKey: .termValue)
-        try container.encode(shellIntegration, forKey: .shellIntegration)
-        try container.encode(optionAsAlt, forKey: .optionAsAlt)
-        try container.encode(scrollbackLimitMB, forKey: .scrollbackLimitMB)
-
-        try container.encode(copyOnSelect, forKey: .copyOnSelect)
-        try container.encode(pasteProtection, forKey: .pasteProtection)
-
-        try container.encode(clickFileBehavior, forKey: .clickFileBehavior)
-        try container.encode(promptJumpHighlightSeconds, forKey: .promptJumpHighlightSeconds)
-
-        try container.encode(defaultAgent, forKey: .defaultAgent)
-        try container.encode(preventSleepWhileProcessing, forKey: .preventSleepWhileProcessing)
-        try container.encode(notifyWhenWaitingInput, forKey: .notifyWhenWaitingInput)
-        try container.encode(notifyWhenCompleted, forKey: .notifyWhenCompleted)
-        try container.encode(notificationSoundEnabled, forKey: .notificationSoundEnabled)
-        try container.encode(showDockBadge, forKey: .showDockBadge)
-        try container.encode(autoDiscoverTranscriptPrompts, forKey: .autoDiscoverTranscriptPrompts)
-        try container.encode(claudeConfigDir, forKey: .claudeConfigDir)
-        try container.encode(codexHomeDir, forKey: .codexHomeDir)
-
-        try container.encode(showSidebarOnLaunch, forKey: .showSidebarOnLaunch)
-        try container.encode(showDetailsPanelOnLaunch, forKey: .showDetailsPanelOnLaunch)
-        try container.encode(sidebarWidth, forKey: .sidebarWidth)
-        try container.encode(detailsPanelWidth, forKey: .detailsPanelWidth)
-        try container.encode(showTabShortcutNumbers, forKey: .showTabShortcutNumbers)
-        try container.encode(allowProgramsToSetTitle, forKey: .allowProgramsToSetTitle)
-        try container.encode(statusIndicatorStyle, forKey: .statusIndicatorStyle)
-
-        try container.encode(themeFollowsSystem, forKey: .themeFollowsSystem)
-        try container.encode(selectedThemeName, forKey: .selectedThemeName)
-        try container.encode(lightThemeName, forKey: .lightThemeName)
-        try container.encode(darkThemeName, forKey: .darkThemeName)
-        try container.encode(hasInitializedThemePreferences, forKey: .hasInitializedThemePreferences)
-
-        try container.encode(fontFamily, forKey: .fontFamily)
-        try container.encode(fontSize, forKey: .fontSize)
-        try container.encode(fontThicken, forKey: .fontThicken)
-        try container.encode(cursorStyle, forKey: .cursorStyle)
-        try container.encode(cursorBlink, forKey: .cursorBlink)
-        try container.encode(windowPaddingX, forKey: .windowPaddingX)
-        try container.encode(windowPaddingY, forKey: .windowPaddingY)
-        // Encode sorted for deterministic JSON diffs.
-        try container.encode(customizedGhosttyKeys.sorted(), forKey: .customizedGhosttyKeys)
+        try wrappedValue.sorted().encode(to: encoder)
     }
 }
 
@@ -659,7 +532,7 @@ public final class MewtySettings {
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         do {
             let data = try Data(contentsOf: url)
-            return try JSONDecoder().decode(MewtySettingsValues.self, from: data)
+            return try MewtySettingsValues(settingsFile: data)
         } catch {
             settingsLogger.error(
                 "Failed to load settings from \(url.path, privacy: .public): \(error.localizedDescription, privacy: .public)"

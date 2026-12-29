@@ -63,7 +63,7 @@ public struct AgyLogAdapter: AgentLogAdapter {
     }
 
     public func discoverLatestTranscript(context: TranscriptDiscoveryContext) -> URL? {
-        let agyHome = context.homeDirectory.appendingPathComponent(".gemini/antigravity-cli", isDirectory: true)
+        let agyHome = context.agentDirectory
         let brainDir = agyHome.appendingPathComponent("brain", isDirectory: true)
 
         let excludedCanonical = Set(
@@ -161,14 +161,54 @@ public struct AgyLogAdapter: AgentLogAdapter {
         return nil
     }
 
-    /// Resolves the canonical main transcript path for a known Agy `conversationId`.
-    public static func transcriptURL(
-        forConversationID conversationID: String,
-        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
-    ) -> URL {
-        let agyHome = homeDirectory.appendingPathComponent(".gemini/antigravity-cli", isDirectory: true)
-        return transcriptURL(forConversationID: conversationID, agyHome: agyHome)
+    /// The conversation is a directory: `<agyHome>/brain/<conversationID>/.system_generated/logs/transcript.jsonl`.
+    public func sessionID(forMainTranscriptPath mainPath: String) -> String? {
+        let components = URL(fileURLWithPath: mainPath).pathComponents
+        guard let brain = components.lastIndex(of: "brain"), brain + 1 < components.count,
+              !components[brain + 1].isEmpty
+        else { return nil }
+        return components[brain + 1]
     }
+
+    // MARK: - User Prompts
+
+    private static let recordTypesWithoutPrompt: Set<String> = [
+        "PLANNER_RESPONSE",
+        "GENERIC",
+        "SYSTEM_MESSAGE",
+        "TOOL_RESPONSE",
+    ]
+
+    static func prompt(in record: [String: Any]) -> PromptHistoryEntry? {
+        let type = record["type"] as? String
+        if let type, recordTypesWithoutPrompt.contains(type) { return nil }
+
+        let message = record["message"] as? [String: Any]
+        let role = record["role"] as? String ?? message?["role"] as? String
+        guard type == "USER_INPUT" || role?.lowercased() == "user",
+              let content = PromptRecord.text(in: record["content"] ?? message?["content"] ?? record["text"])?
+              .trimmingCharacters(in: .whitespacesAndNewlines),
+              // A system message may quote a request.
+              !content.hasPrefix("<SYSTEM_MESSAGE>")
+        else { return nil }
+
+        let request = StringSanitizers.extractXMLTag("USER_REQUEST", from: content)
+        if request == nil,
+           content.contains("<SYSTEM_MESSAGE>")
+           || content.hasPrefix("[Message]")
+           || content.hasPrefix("Created the following subagent:")
+        {
+            return nil
+        }
+        return PromptRecord.entry(
+            .agy,
+            text: request ?? content,
+            ids: [record["id"], record["uuid"]],
+            timestamp: AdapterJSON.parseTimestamp(record["created_at"] ?? record["timestamp"])
+        )
+    }
+
+    // MARK: - Finding Files
 
     /// Validates a conversation ID against path traversal before constructing a `brain/<cid>` URL.
     fileprivate static func validatedConversationID(_ raw: String?) -> String? {
@@ -634,7 +674,7 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
 
         // Single-pass user prompt extraction on the already-parsed JSON dict.
         if extractPrompts,
-           let prompt = PromptTranscriptReader.extractPrompt(fromObject: obj, agentKind: .agy)
+           let prompt = AgyLogAdapter.prompt(in: obj)
         {
             events.append(.userPrompt(prompt))
         }

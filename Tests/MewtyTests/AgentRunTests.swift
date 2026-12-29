@@ -8,24 +8,6 @@ import Testing
 @Suite("Agent Run")
 @MainActor
 final class AgentRunTests {
-    @MainActor
-    private final class PresenterSpy: TerminalSessionPresenter {
-        var triggers: [AgentNotificationTrigger] = []
-        var clearCount = 0
-
-        func session(_: TerminalSession, requestClipboardConfirmation request: TerminalClipboardConfirmationRequest) {
-            request.respond(allow: false)
-        }
-
-        func session(_: TerminalSession, openExternalURL _: URL) {}
-
-        func session(_: TerminalSession, didEmitNotification payload: AgentNotificationPayload) {
-            triggers.append(payload.trigger)
-        }
-
-        func sessionDidClearNotifications(_: TerminalSession) { clearCount += 1 }
-    }
-
     private let directory: URL
     private let settings: MewtySettings
     private let presenter = PresenterSpy()
@@ -71,7 +53,7 @@ final class AgentRunTests {
         afterCommandFinished: Bool = false
     ) {
         session.applyForegroundInspection(
-            TerminalSession.BackgroundInspectionPayload(
+            ForegroundProbe.Result(
                 inspection: ForegroundInspection(
                     foregroundPID: firstPID,
                     workingDirectory: nil,
@@ -83,9 +65,8 @@ final class AgentRunTests {
                     foregroundProcess: nil
                 ),
                 isWatchedAgentAlive: true,
-                resolvedWorkingDirectory: nil,
-                resolvedProjectName: nil,
-                resolvedGitBranch: nil,
+                workingDirectory: nil,
+                project: nil,
                 discoveredTranscriptPath: transcript,
                 didAttemptTranscriptDiscovery: transcript != nil
             ),
@@ -95,12 +76,11 @@ final class AgentRunTests {
 
     private func reportAgentGone(_ session: TerminalSession) {
         session.applyForegroundInspection(
-            TerminalSession.BackgroundInspectionPayload(
+            ForegroundProbe.Result(
                 inspection: nil,
                 isWatchedAgentAlive: false,
-                resolvedWorkingDirectory: nil,
-                resolvedProjectName: nil,
-                resolvedGitBranch: nil,
+                workingDirectory: nil,
+                project: nil,
                 discoveredTranscriptPath: nil,
                 didAttemptTranscriptDiscovery: false
             ),
@@ -239,13 +219,13 @@ final class AgentRunTests {
         inspect(session, finds: .claude, pid: firstPID)
         blockSubagent()
         blockSubagent()
-        #expect(presenter.triggers.count == 1)
+        #expect(presenter.notifications.count == 1)
 
         let clearsBefore = presenter.clearCount
         inspect(session, finds: .claude, pid: secondPID)
         #expect(presenter.clearCount == clearsBefore + 1)
         blockSubagent()
-        #expect(presenter.triggers.count == 2)
+        #expect(presenter.notifications.count == 2)
     }
 }
 

@@ -33,7 +33,7 @@ struct AgentRun {
     mutating func attachTranscript(path: String, agentKind: AgentKind) {
         transcriptPath = path
         if sessionID == nil {
-            sessionID = Self.sessionID(fromTranscriptPath: path, agentKind: agentKind)
+            sessionID = AgentLogAdapterRegistry.adapter(for: agentKind)?.sessionID(forMainTranscriptPath: path)
         }
         isAwaitingResumedTranscript = false
         transcriptSearch = TranscriptSearch()
@@ -48,25 +48,6 @@ struct AgentRun {
         transcriptPath = nil
         sessionID = nil
         transcriptSearch = TranscriptSearch()
-    }
-
-    private static func sessionID(fromTranscriptPath path: String, agentKind: AgentKind) -> String? {
-        let url = URL(fileURLWithPath: path)
-        switch agentKind {
-        case .agy:
-            // `.../brain/<conversation-id>/.system_generated/logs/transcript.jsonl`
-            let components = url.pathComponents
-            if let brainIdx = components.lastIndex(of: "brain"), brainIdx + 1 < components.count {
-                let candidate = components[brainIdx + 1]
-                return candidate.isEmpty ? nil : candidate
-            }
-            return nil
-        case .claude, .codex, .pi:
-            let stem = url.deletingPathExtension().lastPathComponent
-            return stem.isEmpty ? nil : stem
-        case .shell:
-            return nil
-        }
     }
 }
 

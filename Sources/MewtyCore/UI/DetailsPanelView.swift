@@ -105,15 +105,13 @@ public final class DetailsPanelView: NSView {
         !isHidden && selectedTab == .prompts && promptsTabView.isFilterFieldFocused
     }
 
-    public var headerHideButtonForTesting: NSView { hideButton }
-
     private var theme: MewtyTheme
     private var displayPreferences: ChromeDisplayPreferences
 
     private let dragHeader = WindowDragHeaderView()
     private let infoTabButton: DetailsTabButton
     private let promptsTabButton: DetailsTabButton
-    private let hideButton: IconButton
+    let hideButton: IconButton
     private let infoTabView: DetailsInfoTabView
     private let promptsTabView: DetailsPromptsTabView
 

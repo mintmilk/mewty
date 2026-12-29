@@ -3,67 +3,6 @@ import Foundation
 import Testing
 @testable import MewtyCore
 
-@MainActor
-private final class FakeTabSession: TabSessionProviding {
-    let id: UUID
-    var workingDirectory: String
-    var resolvedWorkingDirectory: String
-    var projectName: String
-    var gitBranch: String?
-    var agentKind: AgentKind
-    var status: AgentStatus
-    var displayTitle: String
-    var ttyName: String?
-    var foregroundPID: pid_t?
-    var trackedAgentPID: pid_t?
-    var sessionID: String?
-    var transcriptPath: String?
-    var promptHistory: [PromptHistoryEntry] = []
-    var latestNotification: String?
-    var hasUnreadNotification: Bool = false
-    var isTabSelected: Bool = false
-    var subagents: [SubagentNode] = []
-    var isSubagentTreeExpanded: Bool = true
-    var hasExited: Bool = false
-    var terminateCallCount: Int = 0
-    var jumpedPromptIDs: [String] = []
-
-    var onChange: ((any TabSessionProviding) -> Void)?
-    var onExited: ((any TabSessionProviding) -> Void)?
-
-    init(profile: TabLaunchProfile) {
-        self.id = UUID()
-        let dir = profile.workingDirectory ?? "/tmp/default"
-        self.workingDirectory = dir
-        self.resolvedWorkingDirectory = dir
-        self.projectName = (dir as NSString).lastPathComponent
-        self.agentKind = profile.agentKind
-        self.status = profile.agentKind == .shell ? .idle : .running
-        self.displayTitle = profile.titleOverride ?? (dir as NSString).lastPathComponent
-    }
-
-    func markNotificationsRead() {
-        hasUnreadNotification = false
-    }
-
-    func jumpToPrompt(id: String) -> Bool {
-        jumpedPromptIDs.append(id)
-        return promptHistory.contains { $0.id == id }
-    }
-
-    func currentProcessTree() -> [ProcessDescriptor] { [] }
-
-    func terminate() {
-        terminateCallCount += 1
-        hasExited = true
-    }
-
-    func simulateSpontaneousExit() {
-        hasExited = true
-        onExited?(self)
-    }
-}
-
 @Suite("TabStore")
 @MainActor
 struct TabStoreTests {
@@ -74,10 +13,10 @@ struct TabStoreTests {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: folder) }
 
-        let store = TabStore { FakeTabSession(profile: $0) }
+        let store = TabStore { StubSession(profile: $0) }
         let profile = TabLaunchProfile.shell(workingDirectory: folder.path)
         store.launchProfiles([profile])
-        let first = try #require(store.activeSession as? FakeTabSession)
+        let first = try #require(store.activeSession as? StubSession)
         #expect(store.sessions.count == 1)
         #expect(TerminalLaunchConfiguration.resolveInitialDirectory(first.workingDirectory) == folder.path)
 
@@ -95,13 +34,13 @@ struct TabStoreTests {
         var createdProfiles: [TabLaunchProfile] = []
         let store = TabStore { profile in
             createdProfiles.append(profile)
-            return FakeTabSession(profile: profile)
+            return StubSession(profile: profile)
         }
 
-        let first = store.createTab(profile: .shell(workingDirectory: "/Users/dev/project-a")) as! FakeTabSession
+        let first = store.createTab(profile: .shell(workingDirectory: "/Users/dev/project-a")) as! StubSession
         first.resolvedWorkingDirectory = "/Users/dev/project-a/subdir"
 
-        let second = store.createTab(profile: .agent(.claude)) as! FakeTabSession
+        let second = store.createTab(profile: .agent(.claude)) as! StubSession
 
         #expect(store.sessions.count == 2)
         #expect(store.activeTabID == second.id)
@@ -113,7 +52,7 @@ struct TabStoreTests {
 
     @Test("Switches tabs by 1-based index and wraps with next/previous")
     func switchesTabsAndWraps() {
-        let store = TabStore { FakeTabSession(profile: $0) }
+        let store = TabStore { StubSession(profile: $0) }
         let a = store.createTab(profile: .shell(workingDirectory: "/a"))
         let b = store.createTab(profile: .shell(workingDirectory: "/b"))
         let c = store.createTab(profile: .shell(workingDirectory: "/c"))
@@ -138,11 +77,11 @@ struct TabStoreTests {
     @Test("Closes active tab, terminates session, selects neighbor, and notifies when empty")
     func closesTabsAndNotifiesWhenLastCloses() {
         var lastTabClosedCount = 0
-        let store = TabStore { FakeTabSession(profile: $0) }
+        let store = TabStore { StubSession(profile: $0) }
         store.onLastTabClosed = { lastTabClosedCount += 1 }
 
-        let a = store.createTab(profile: .shell(workingDirectory: "/a")) as! FakeTabSession
-        let b = store.createTab(profile: .shell(workingDirectory: "/b")) as! FakeTabSession
+        let a = store.createTab(profile: .shell(workingDirectory: "/a")) as! StubSession
+        let b = store.createTab(profile: .shell(workingDirectory: "/b")) as! StubSession
 
         store.closeActiveTab()
         #expect(b.terminateCallCount == 1)
@@ -160,7 +99,7 @@ struct TabStoreTests {
 
     @Test("Toggles subagent tree expansion per tab")
     func togglesSubagentTree() {
-        let store = TabStore { FakeTabSession(profile: $0) }
+        let store = TabStore { StubSession(profile: $0) }
         let tab = store.createTab()
         #expect(tab.isSubagentTreeExpanded == true)
 
@@ -170,10 +109,10 @@ struct TabStoreTests {
 
     @Test("Cycles through waiting_input tabs with selectNextWaitingTab")
     func selectsNextWaitingTab() {
-        let store = TabStore { FakeTabSession(profile: $0) }
-        let a = store.createTab(profile: .shell(workingDirectory: "/a")) as! FakeTabSession
-        let b = store.createTab(profile: .shell(workingDirectory: "/b")) as! FakeTabSession
-        let c = store.createTab(profile: .shell(workingDirectory: "/c")) as! FakeTabSession
+        let store = TabStore { StubSession(profile: $0) }
+        let a = store.createTab(profile: .shell(workingDirectory: "/a")) as! StubSession
+        let b = store.createTab(profile: .shell(workingDirectory: "/b")) as! StubSession
+        let c = store.createTab(profile: .shell(workingDirectory: "/c")) as! StubSession
 
         a.status = .waitingInput
         b.status = .running
@@ -189,9 +128,9 @@ struct TabStoreTests {
 
     @Test("Tracks prompt history, clears unread on selection, and routes quick jump")
     func tracksPromptsAttentionAndJump() {
-        let store = TabStore { FakeTabSession(profile: $0) }
-        let a = store.createTab(profile: .agent(.claude, workingDirectory: "/a")) as! FakeTabSession
-        let b = store.createTab(profile: .shell(workingDirectory: "/b")) as! FakeTabSession
+        let store = TabStore { StubSession(profile: $0) }
+        let a = store.createTab(profile: .agent(.claude, workingDirectory: "/a")) as! StubSession
+        let b = store.createTab(profile: .shell(workingDirectory: "/b")) as! StubSession
 
         // Prompt and waiting alert arrive for background tab A via read-only transcript/telemetry.
         let entry = PromptHistoryEntry(text: "Inspect Otty docs", source: .transcript, agentKind: .claude)
@@ -218,9 +157,9 @@ struct TabStoreTests {
 
     @Test("Evaluates per-tab close confirmation rules honoring ignoreIdleAgents")
     func evaluatesPerTabCloseConfirmation() {
-        let store = TabStore { FakeTabSession(profile: $0) }
-        let shellTab = store.createTab(profile: .shell(workingDirectory: "/a")) as! FakeTabSession
-        let agentTab = store.createTab(profile: .agent(.claude, workingDirectory: "/b")) as! FakeTabSession
+        let store = TabStore { StubSession(profile: $0) }
+        let shellTab = store.createTab(profile: .shell(workingDirectory: "/a")) as! StubSession
+        let agentTab = store.createTab(profile: .agent(.claude, workingDirectory: "/b")) as! StubSession
 
         // Idle shell never prompts
         shellTab.status = .idle
@@ -295,14 +234,12 @@ struct TabStoreTests {
         #expect(reloaded.values.ignoreIdleAgentsOnClose == true)
 
         // 3. Close confirmation messages reflect agent status and multi-tab count clearly.
-        let store = TabStore { FakeTabSession(profile: $0) }
-        let claude = store.createTab(profile: .agent(.claude, workingDirectory: "/repo-a")) as! FakeTabSession
-        claude.displayTitle = "repo-a · claude"
+        let store = TabStore { StubSession(profile: $0) }
+        let claude = store.createTab(profile: .agent(.claude, workingDirectory: "/repo-a")) as! StubSession
         claude.status = .waitingInput
         #expect(MainWindowController.closeConfirmationMessage(for: [claude]).contains("waiting for your input"))
 
-        let codex = store.createTab(profile: .agent(.codex, workingDirectory: "/repo-b")) as! FakeTabSession
-        codex.displayTitle = "repo-b · codex"
+        let codex = store.createTab(profile: .agent(.codex, workingDirectory: "/repo-b")) as! StubSession
         let multiMsg = MainWindowController.closeConfirmationMessage(for: [claude, codex])
         #expect(multiMsg.contains("2 tabs"))
         #expect(multiMsg.contains("repo-a · claude"))

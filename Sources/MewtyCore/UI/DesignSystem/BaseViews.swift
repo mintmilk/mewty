@@ -74,41 +74,10 @@ open class HoverTrackingView: NSView {
         }
     }
 
-    #if DEBUG
-    private struct TestCursorOverride {
-        let pointInWindow: NSPoint
-        let isKeyWindow: Bool
+    /// Where the pointer is relative to a window, and whether that window has the keyboard.
+    static var cursorState: (NSWindow) -> (pointInWindow: NSPoint, isKeyWindow: Bool) = {
+        ($0.mouseLocationOutsideOfEventStream, $0.isKeyWindow)
     }
-
-    private static var testCursorOverrides: [ObjectIdentifier: TestCursorOverride] = [:]
-
-    /// Test-only window-coordinate cursor override enabling deterministic verification of
-    /// cursor-based hover transitions, scroll clipping, and `.assumeInside` tracking areas
-    /// without warping the real hardware cursor. Compiled out in Release builds.
-    static func setCursorOverrideForTesting(
-        pointInWindow: NSPoint,
-        isKeyWindow: Bool = true,
-        for window: NSWindow
-    ) {
-        testCursorOverrides[ObjectIdentifier(window)] = TestCursorOverride(
-            pointInWindow: pointInWindow,
-            isKeyWindow: isKeyWindow
-        )
-    }
-
-    static func clearCursorOverrideForTesting(for window: NSWindow) {
-        testCursorOverrides.removeValue(forKey: ObjectIdentifier(window))
-    }
-
-    static func cursorOverrideForTesting(in window: NSWindow) -> (pointInWindow: NSPoint, isKeyWindow: Bool)? {
-        guard let override = testCursorOverrides[ObjectIdentifier(window)] else { return nil }
-        return (override.pointInWindow, override.isKeyWindow)
-    }
-    #else
-    static func cursorOverrideForTesting(in _: NSWindow) -> (pointInWindow: NSPoint, isKeyWindow: Bool)? {
-        nil
-    }
-    #endif
 
     /// When `false`, this view tracks hover only and forwards mouse press/accessibility
     /// to child controls (ideal for hover-highlighted container rows).
@@ -230,11 +199,7 @@ open class HoverTrackingView: NSView {
     }
 
     private func currentWindowCursorState() -> (pointInWindow: NSPoint, isKeyWindow: Bool)? {
-        guard let window else { return nil }
-        if let override = Self.cursorOverrideForTesting(in: window) {
-            return override
-        }
-        return (window.mouseLocationOutsideOfEventStream, window.isKeyWindow)
+        window.map(Self.cursorState)
     }
 
     private var canDisplayHover: Bool {

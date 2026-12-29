@@ -224,7 +224,7 @@ struct AgentStatusSimulationTests {
         )
         stage.updateHeader(snapshot: apiPiSnapshot)
         #expect(stage.headerView.currentTitleText == "api")
-        #expect(stage.headerView.currentAgentSuffixForTesting == "· pi")
+        #expect(stage.headerView.agentSuffixText == "· pi")
     }
 
     @Test("Agent OSC titles sanitize spinner/ready prefixes and sync into both left tab and right stage header")
@@ -283,36 +283,9 @@ struct AgentStatusSimulationTests {
     @Test("MainWindowController aligns +, Notifications, Left Rail, Stage Title, and Right Details Panel to Apple official traffic lights")
     @MainActor
     func mainWindowHeaderControlsAlignWithAppleTrafficLights() throws {
-        final class StubSession: TabSessionProviding {
-            let id = UUID()
-            var workingDirectory = "/tmp/Mewty"
-            var resolvedWorkingDirectory = "/tmp/Mewty"
-            var projectName = "Mewty"
-            var gitBranch: String? = "main"
-            var agentKind: AgentKind = .claude
-            var status: AgentStatus = .running
-            var displayTitle = "Align traffic lights"
-            var ttyName: String?
-            var foregroundPID: pid_t?
-            var trackedAgentPID: pid_t?
-            var sessionID: String?
-            var transcriptPath: String?
-            var promptHistory: [PromptHistoryEntry] = []
-            var latestNotification: String?
-            var hasUnreadNotification = false
-            var isTabSelected = true
-            var subagents: [SubagentNode] = []
-            var isSubagentTreeExpanded = true
-            var hasExited = false
-            var onChange: ((any TabSessionProviding) -> Void)?
-            var onExited: ((any TabSessionProviding) -> Void)?
-            func markNotificationsRead() {}
-            func jumpToPrompt(id _: String) -> Bool { false }
-            func currentProcessTree() -> [ProcessDescriptor] { [] }
-            func terminate() { hasExited = true }
-        }
-
-        let store = TabStore { _ in StubSession() }
+        let stub = StubSession(profile: .agent(.claude, workingDirectory: "/tmp/Mewty"))
+        stub.agentTitle = "Align traffic lights"
+        let store = TabStore { _ in stub }
         let controller = MainWindowController(tabStore: store)
         defer { controller.close() }
 
@@ -332,17 +305,17 @@ struct AgentStatusSimulationTests {
         let closeRect = closeBtn.convert(closeBtn.bounds, to: contentView)
         let zoomRect = zoomBtn.convert(zoomBtn.bounds, to: contentView)
 
-        let leftControls = controller.railView.headerControlsViewForTesting
+        let leftControls = controller.railView.hoverToolbar
         let leftRect = leftControls.convert(leftControls.bounds, to: contentView)
         #expect(abs(leftRect.midY - closeRect.midY) < 0.5)
         #expect(leftRect.minX > zoomRect.maxX)
 
-        let stageTitle = controller.stageView.headerView.titleContainerForTesting
+        let stageTitle = controller.stageView.headerView.titleStack
         let titleRect = stageTitle.convert(stageTitle.bounds, to: contentView)
         #expect(abs(titleRect.midY - closeRect.midY) < 0.5)
         #expect(controller.stageView.headerView.currentTitleText == "Align traffic lights")
 
-        let detailsHide = controller.detailsPanelView.headerHideButtonForTesting
+        let detailsHide = controller.detailsPanelView.hideButton
         let detailsHideRect = detailsHide.convert(detailsHide.bounds, to: contentView)
         #expect(abs(detailsHideRect.midY - closeRect.midY) < 0.5)
 
@@ -352,12 +325,12 @@ struct AgentStatusSimulationTests {
         window.layoutIfNeeded()
         contentView.layoutSubtreeIfNeeded()
 
-        let stageLeftBtn = controller.stageView.headerView.leftSidebarButtonForTesting
+        let stageLeftBtn = controller.stageView.headerView.showLeftSidebarButton
         let stageLeftRect = stageLeftBtn.convert(stageLeftBtn.bounds, to: contentView)
         #expect(abs(stageLeftRect.midY - closeRect.midY) < 0.5)
         #expect(stageLeftRect.minX >= zoomRect.maxX + 8)
 
-        let stageRightBtn = controller.stageView.headerView.rightSidebarButtonForTesting
+        let stageRightBtn = controller.stageView.headerView.toggleDetailsButton
         let stageRightRect = stageRightBtn.convert(stageRightBtn.bounds, to: contentView)
         #expect(abs(stageRightRect.midY - closeRect.midY) < 0.5)
     }

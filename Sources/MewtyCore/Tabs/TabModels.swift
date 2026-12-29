@@ -18,34 +18,16 @@ public enum AgentKind: String, CaseIterable, Equatable, Sendable {
     }
 
     public var cliName: String? {
-        switch self {
-        case .shell: nil
-        case .claude: "claude"
-        case .codex: "codex"
-        case .pi: "pi"
-        case .agy: "agy"
-        }
+        self == .shell ? nil : rawValue
     }
 
     public var displayName: String {
-        switch self {
-        case .shell: "shell"
-        case .claude: "claude"
-        case .codex: "codex"
-        case .pi: "pi"
-        case .agy: "agy"
-        }
+        rawValue
     }
 
     /// Canonical user-facing title shared across Settings, menus, notifications, and command palette.
     public var displayTitle: String {
-        switch self {
-        case .shell: "Shell"
-        case .claude: "Claude Code"
-        case .codex: "Codex"
-        case .pi: "Pi"
-        case .agy: "Agy"
-        }
+        descriptor?.title ?? "Shell"
     }
 }
 
@@ -617,11 +599,7 @@ public protocol TabSessionProviding: AnyObject, Identifiable where ID == UUID {
 }
 
 public extension TabSessionProviding {
-    var customTitle: String? { nil }
-    var agentTitle: String? { nil }
     var hasCompletedTurn: Bool { agentKind != .shell && status == .idle }
-
-    func setCustomTitle(_: String?) {}
 
     func markNotificationsRead(notify _: Bool) {
         markNotificationsRead()

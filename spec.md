@@ -16,9 +16,9 @@
    - 自动读取本机现有的 Ghostty 配置（字体、配色、基本快捷键），保证渲染手感和原版 Ghostty 一致。
 2. **Agent 自动发现与状态接入**
    - 利用本应用天然持有每个 Tab PTY 的优势，通过 macOS 原生 `libproc` 监听子进程树与工作目录（CWD），自动识别当前标签正在运行的 Agent 与项目名。
-   - 提供本地 Unix Domain Socket，接收来自 Agent Hooks 的轻量 JSON 状态事件（`running` / `waiting_input` / `idle`）。
+   - 只读观察 Agent 的会话日志、终端标题与进度信号，判断 `running` / `waiting_input` / `idle`；不安装 Hook，不启动 Socket，不改动 Agent 的任何文件。
 3. **Subagent 层级展示**
-   - 识别主 Agent 派生的 Subagent（通过 Hooks 事件 + `DispatchSourceFileSystemObject` / kqueue 增量 tail 本地会话 `.jsonl` 日志）。
+   - 识别主 Agent 派生的 Subagent（通过 `DispatchSourceFileSystemObject` / kqueue 增量 tail 本地会话 `.jsonl` 日志）。
    - 在极简导航区以可折叠树形结构展示 `Main Agent -> Subagent` 及当前任务状态，不遮挡主终端视野。
 4. **对话标签导航栏（核心交互）**
    - 顶部或极窄侧边对话标签栏，每个标签仅显示：项目/任务名 + 极简 3 态指示点（运行中 / 等待确认 / 空闲）。
@@ -28,7 +28,7 @@
 1. **不要直接开始写全部代码**。
 2. 先基于以上需求，输出一份简洁的 `ARCHITECTURE.md`（目录结构、`libghostty` 集成方案、核心数据流、关键 macOS API 选型）以及分 4 个阶段的实施计划：
    - **Phase 1**：最小可编译工程 + `libghostty` 单窗口多标签终端壳子（先跑通渲染与基本输入）。
-   - **Phase 2**：Otty 风格极简对话标签栏 + PTY 进程/CWD 识别 + 本地 Unix Socket 接收 Hook 状态。
-   - **Phase 3**：Subagent 解析（Hooks + kqueue 增量日志监听）与极简折叠树 UI。
+   - **Phase 2**：Otty 风格极简对话标签栏 + PTY 进程/CWD 识别 + 只读识别 Agent 状态。
+   - **Phase 3**：Subagent 解析（kqueue 增量日志监听）与极简折叠树 UI。
    - **Phase 4**：全键盘交互（`⌘1–9`、`⌘K` 面板）与内存/CPU 占用优化。
 3. 等我确认方案后，再逐个阶段编码和编译验证。

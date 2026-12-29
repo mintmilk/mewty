@@ -28,11 +28,6 @@ public final class GhosttyRuntime {
         currentTheme.terminalBackground.nsColor
     }
 
-    /// Relative luminance polarity so window chrome matches the terminal's theme.
-    public var isDarkBackground: Bool {
-        currentTheme.isDark
-    }
-
     internal init(
         settings: MewtySettings = .shared,
         themeManager: ThemeManager = .shared

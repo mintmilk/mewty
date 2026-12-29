@@ -160,9 +160,8 @@ public enum LogStreamEvent: Equatable, Sendable {
 public struct TranscriptDiscoveryContext: Equatable, Sendable {
     public var workingDirectory: String
     public var sessionID: String?
-    public var claudeConfigDir: String?
-    public var codexHomeDir: String?
-    public var homeDirectory: URL
+    /// Where the agent keeps its files, as `AgentDescriptor` locates it.
+    public var agentDirectory: URL
     /// Canonical transcript paths already claimed by other open tabs — discovery must never claim these.
     public var excludedTranscriptPaths: Set<String>
     /// When non-nil (e.g. `agentStartTime - 3s` for a freshly launched non-resumed agent),
@@ -179,9 +178,7 @@ public struct TranscriptDiscoveryContext: Equatable, Sendable {
     public init(
         workingDirectory: String,
         sessionID: String? = nil,
-        claudeConfigDir: String? = nil,
-        codexHomeDir: String? = nil,
-        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        agentDirectory: URL,
         excludedTranscriptPaths: Set<String> = [],
         minimumModificationDate: Date? = nil,
         minimumCreationDate: Date? = nil,
@@ -189,9 +186,7 @@ public struct TranscriptDiscoveryContext: Equatable, Sendable {
     ) {
         self.workingDirectory = workingDirectory
         self.sessionID = sessionID
-        self.claudeConfigDir = claudeConfigDir
-        self.codexHomeDir = codexHomeDir
-        self.homeDirectory = homeDirectory
+        self.agentDirectory = agentDirectory
         self.excludedTranscriptPaths = excludedTranscriptPaths
         self.minimumModificationDate = minimumModificationDate
         self.minimumCreationDate = minimumCreationDate
@@ -234,6 +229,9 @@ public protocol AgentLogAdapter: Sendable {
     /// Best-effort 1-shot transcript discovery for an active tab.
     func discoverLatestTranscript(context: TranscriptDiscoveryContext) -> URL?
 
+    /// The session a main transcript belongs to, going by where it is.
+    func sessionID(forMainTranscriptPath mainPath: String) -> String?
+
     /// Optional out-of-band session title lookup for agents that persist conversation/thread titles
     /// in a sidecar database or index (e.g. Agy `conversation_summaries.db`, Codex `session_index.jsonl`)
     /// rather than emitting OSC 0/2 window titles. Always invoked off-MainActor.
@@ -247,6 +245,11 @@ public protocol AgentLogAdapter: Sendable {
 }
 
 public extension AgentLogAdapter {
+    func sessionID(forMainTranscriptPath mainPath: String) -> String? {
+        let name = URL(fileURLWithPath: mainPath).deletingPathExtension().lastPathComponent
+        return name.isEmpty ? nil : name
+    }
+
     func readSessionTitle(forMainTranscriptPath _: String) -> String? {
         nil
     }
@@ -324,16 +327,6 @@ public enum AdapterJSON {
     public static func firstString(in dict: [String: Any], keys: [String]) -> String? {
         for key in keys {
             if let value = string(dict[key]) {
-                return value
-            }
-        }
-        return nil
-    }
-
-    /// Returns the first non-empty unquoted string value found across `keys` in `dict`.
-    public static func firstUnquotedString(in dict: [String: Any], keys: [String]) -> String? {
-        for key in keys {
-            if let value = unquoteJSONString(dict[key]) {
                 return value
             }
         }

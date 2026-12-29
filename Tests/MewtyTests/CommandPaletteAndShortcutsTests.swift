@@ -54,53 +54,8 @@ struct CommandPaletteAndShortcutsTests {
     @Test("selectTabShortcut implements Ghostty goto_tab:1..8 and ⌘9 last_tab, and ⌘⇧U finds waiting subagents")
     @MainActor
     func ghosttyTabSlotShortcutsAndWaitingSubagentJump() {
-        final class SlotSession: TabSessionProviding {
-            let id = UUID()
-            var workingDirectory: String
-            var resolvedWorkingDirectory: String
-            var projectName: String
-            var gitBranch: String?
-            var agentKind: AgentKind = .claude
-            var status: AgentStatus = .idle
-            var displayTitle: String
-            var ttyName: String?
-            var foregroundPID: pid_t?
-            var trackedAgentPID: pid_t?
-            var sessionID: String?
-            var transcriptPath: String?
-            var promptHistory: [PromptHistoryEntry] = []
-            var latestNotification: String?
-            var hasUnreadNotification = false
-            var isTabSelected = false
-            var subagents: [SubagentNode] = []
-            var isSubagentTreeExpanded = true
-            var hasExited = false
-            var onChange: ((any TabSessionProviding) -> Void)?
-            var onExited: ((any TabSessionProviding) -> Void)?
-
-            init(index: Int) {
-                self.workingDirectory = "/tmp/tab-\(index)"
-                self.resolvedWorkingDirectory = "/tmp/tab-\(index)"
-                self.projectName = "tab-\(index)"
-                self.displayTitle = "tab-\(index)"
-            }
-
-            func markNotificationsRead() { hasUnreadNotification = false }
-            func jumpToPrompt(id _: String) -> Bool { false }
-            func currentProcessTree() -> [ProcessDescriptor] { [] }
-            func terminate() { hasExited = true }
-        }
-
-        var nextIdx = 0
-        let store = TabStore { _ in
-            nextIdx += 1
-            return SlotSession(index: nextIdx)
-        }
-
-        var created: [SlotSession] = []
-        for _ in 1 ... 10 {
-            created.append(store.createTab() as! SlotSession)
-        }
+        let store = TabStore { StubSession(profile: $0) }
+        let created = (1 ... 10).map { store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/tab-\($0)")) as! StubSession }
 
         // ⌘1 -> Tab 1, ⌘8 -> Tab 8, ⌘9 -> Tab 10 (last_tab, matching Ghostty!)
         store.selectTabShortcut(slot: 1)
@@ -209,57 +164,19 @@ struct CommandPaletteAndShortcutsTests {
     @Test("MainWindowController executes Command Palette actions (launch agent, expand subagent, toggle sidebar) and pauses rendering when occluded")
     @MainActor
     func commandPaletteIntegrationAndWindowOcclusion() throws {
-        final class PaletteStubSession: TabSessionProviding {
-            let id = UUID()
-            var workingDirectory: String
-            var resolvedWorkingDirectory: String
-            var projectName = "Mewty"
-            var gitBranch: String? = "main"
-            var agentKind: AgentKind
-            var status: AgentStatus = .idle
-            var displayTitle: String
-            var ttyName: String?
-            var foregroundPID: pid_t?
-            var trackedAgentPID: pid_t?
-            var sessionID: String?
-            var transcriptPath: String?
-            var promptHistory: [PromptHistoryEntry] = []
-            var latestNotification: String?
-            var hasUnreadNotification = false
-            var isTabSelected = false
-            var subagents: [SubagentNode] = []
-            var isSubagentTreeExpanded = false
-            var hasExited = false
-            var onChange: ((any TabSessionProviding) -> Void)?
-            var onExited: ((any TabSessionProviding) -> Void)?
-
-            init(profile: TabLaunchProfile) {
-                let dir = profile.workingDirectory ?? "/tmp/Mewty"
-                self.workingDirectory = dir
-                self.resolvedWorkingDirectory = dir
-                self.agentKind = profile.agentKind
-                self.displayTitle = profile.agentKind == .shell ? "Mewty" : "Mewty · \(profile.agentKind.displayName)"
-            }
-
-            func markNotificationsRead() { hasUnreadNotification = false }
-            func jumpToPrompt(id _: String) -> Bool { false }
-            func currentProcessTree() -> [ProcessDescriptor] { [] }
-            func terminate() { hasExited = true }
-        }
-
-        let store = TabStore { PaletteStubSession(profile: $0) }
+        let store = TabStore { StubSession(profile: $0) }
         let controller = MainWindowController(tabStore: store)
         defer { controller.close() }
 
-        let first = try #require(store.sessions.first as? PaletteStubSession)
+        let first = try #require(store.sessions.first as? StubSession)
         first.subagents = [SubagentNode(id: "sub-1", name: "Explore", state: .running)]
         first.isSubagentTreeExpanded = false
 
         // 1. Toggle Command Palette on & off
         controller.toggleCommandPalette(nil)
-        #expect(controller.isCommandPaletteVisibleForTesting == true)
+        #expect(controller.quickSwitcher?.isVisible == true)
         controller.toggleCommandPalette(nil)
-        #expect(controller.isCommandPaletteVisibleForTesting == false)
+        #expect(controller.quickSwitcher?.isVisible == false)
 
         // 2. Selecting a subagent via palette activates parent tab and expands its collapsed tree!
         controller.executeQuickSwitcherAction(.selectSubagent(tabID: first.id, subagentID: "sub-1"))
@@ -277,11 +194,11 @@ struct CommandPaletteAndShortcutsTests {
 
         // 5. Window miniaturization pauses stage rendering & dismisses palette; deminiaturization restores it.
         controller.toggleCommandPalette(nil)
-        #expect(controller.isCommandPaletteVisibleForTesting == true)
+        #expect(controller.quickSwitcher?.isVisible == true)
         let window = try #require(controller.window)
         controller.windowDidMiniaturize(Notification(name: NSWindow.didMiniaturizeNotification, object: window))
         #expect(controller.stageView.isWindowOccluded == true)
-        #expect(controller.isCommandPaletteVisibleForTesting == false)
+        #expect(controller.quickSwitcher?.isVisible == false)
 
         controller.windowDidDeminiaturize(Notification(name: NSWindow.didDeminiaturizeNotification, object: window))
         #expect(controller.stageView.isWindowOccluded == false)

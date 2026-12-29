@@ -59,7 +59,7 @@ mewty/
 ├── scripts/
 │   ├── bundle-app.sh                   # 编译、组装并 Ad-hoc 签名 build/Mewty.app
 │   ├── mew                             # 命令行启动器（打入 Mewty.app/Contents/Resources/mew）
-│   └── test.sh                         # 运行 Swift Testing 测试套件
+│   └── test.sh                         # 运行 Swift Testing 测试套件；不带参数时再编译一次正式版
 ├── Resources/
 │   ├── Info.plist                      # dev.mewty.terminal
 │   ├── Mewty.svg                       # 图标矢量源文件
@@ -68,28 +68,29 @@ mewty/
 │   ├── Mewty/                          # main.swift, AppDelegate.swift, MainMenu.swift
 │   └── MewtyCore/
 │       ├── Commands/                   # QuickSwitcherEngine（⌘⇧P 模糊检索与命令目录）
-│       ├── Discovery/                  # ProcessInspector, ProcessExitWatcher, AgentClassifier,
-│       │                               # AgentStatusTelemetry, PromptTranscriptReader,
-│       │                               # GitInfoReader, CLIBinaryLocator
+│       ├── Discovery/                  # AgentDescriptor, AgentClassifier, AgentStatusTelemetry,
+│       │                               # ForegroundProbe, ProcessInspector, ProcessExitWatcher,
+│       │                               # TranscriptFileSearch, PromptRecord, GitInfoReader, CLIBinaryLocator
 │       ├── Ghostty/                    # GhosttyConfigLoader, GhosttyRuntime, MewtyTerminalView
 │       ├── IO/                         # VnodeMonitor, LogTailWatcher, DirectoryFileWatcher, SessionTitleMonitor
 │       ├── Notifications/              # AgentNotificationCenter（UNUserNotificationCenter + Dock 徽标）
 │       ├── Settings/                   # MewtySettings, MewtySettings+AppKit, RecipeStore,
-│       │                               # AgentIntegrationDescriptor
+│       │                               # AgentIntegrationSnapshot
 │       ├── Subagents/                  # AgentLogFollower, SubagentTracker, SubagentState,
 │       │                               # Adapters/{AgentLog,Claude,Codex,Pi,Agy}LogAdapter
 │       ├── Support/                    # PathUtils, DateParsing, KeyCode, POSIXFileReader,
 │       │                               # SQLiteReadOnly, StringSanitizers
 │       ├── Tabs/                       # TabModels, TabStore, TerminalSession, TerminalSessionPresenter,
-│       │                               # AgentRun, AgentSessionStateMachine, ScreenIdleConfirmation, PromptHistoryController,
+│       │                               # AgentRun, AgentSessionStateMachine, RetrySchedule, ScreenTurnMonitor,
+│       │                               # ScreenIdleConfirmation, PromptHistoryController,
 │       │                               # TerminalLaunchConfiguration, TerminalScreenTextHelper
 │       ├── Theme/                      # MewtyTheme, MewtyTheme+Platform, ThemeParser,
 │       │                               # ThemeManager, TOMLScanner
-│       └── UI/                         # MainWindowController, TabRailView, TabGroupHeaderView, TabRowView,
+│       └── UI/                         # MainWindowController, TabRailView, TabGroupHeaderView, TabGroupMenu, TabRowView,
 │                                       # SubagentRowView, TerminalStageView, DetailsPanelView, QuickSwitcherPanel,
 │                                       # ChromeDisplayPreferences, Details/, DesignSystem/, Settings/, Themes/
 └── Tests/
-    └── MewtyTests/                     # 21 个 Swift Testing 测试套件
+    └── MewtyTests/                     # 23 个 Swift Testing 测试套件；共用替身在 TestSupport.swift
 ```
 
 ---
@@ -160,11 +161,14 @@ flowchart LR
   4. **屏幕推断**（可见屏幕底部 6 行、响铃、用户提交）：没有日志时独立判断；有日志时只在回合内区分 `.running` 与 `.waitingInput`，因为审批弹窗不会写进日志。
      - 屏幕不能结束日志认为仍在进行的回合，也不能重新打开日志认为已结束的回合；用户提交或按 Esc / Ctrl+C 后，日志的旧结论作废，直到它再次更新。
      - 日志漏记结束时，屏幕连续 30 秒看起来空闲且日志没有新状态，才判定回合结束（`ScreenIdleConfirmation`）。
-     - 持续读屏只在回合进行中运行，间隔 1.2–5 秒，超过 3 分钟的回合降到 8 秒；回合结束即停止。此外只在识别进程、响铃和用户按键时各读一两次。
+     - 持续读屏（`ScreenTurnMonitor`）只在回合进行中运行，间隔 1.2–5 秒，超过 3 分钟的回合降到 8 秒；回合结束即停止。此外只在识别进程、响铃和用户按键时各读一两次。
   - 桌面通知（OSC 9 / 777）是 Agent 的明确表态，不参与上述排序，始终生效。
   - Agent 进程退出由 `kqueue NOTE_EXIT` 触发归位。
 - **Subagent 状态 (`SubagentState`)**：运行中、等待输入、完成、失败（未读 / 已读）是同一个枚举的取值；日志记录用 `SubagentChange` 描述发生了什么，只有“开始”和“等待输入”能重开已结束的节点，迟到的进度记录不能。
 - **一次 Agent 运行 (`AgentRun`)**：`TerminalSession` 把 PID、启动时间、会话 ID、日志路径、日志查找节奏与已发通知集中放在一个值里；Agent 退出或被另一个进程替换时整体换新，上一个 Agent 的状态不会带到下一个。跨运行的状态（如已停用的日志路径、终端标题）仍由 `TerminalSession` 与状态机持有。
+- **Agent 之间的差异**：名称、配置目录、环境变量与标题前缀集中在 `AgentDescriptor`；日志格式、日志存放方式与提示词提取由各自的 `LogAdapter` 负责，共用的查找与文本处理在 `TranscriptFileSearch` 和 `PromptRecord`。
+- **配置目录**：找日志时以正在运行的 Agent 进程自己的环境变量（`CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `HOME`，经 `KERN_PROCARGS2` 只读获取）为准，因此只写在 `.zshrc` 里的设置也有效；读不到时才依次使用 Mewty 设置、Mewty 自己的环境变量和默认目录。
+- **前台探测 (`ForegroundProbe`)**：一次后台只读检查，得到前台进程、工作目录、项目信息与日志路径；`RetrySchedule` 决定何时重试，`TerminalSession` 只负责应用结果。
 
 ### 4.2 主题系统（纯色极简）
 

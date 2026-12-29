@@ -103,9 +103,7 @@ extension NSView {
         } else {
             targetRect = bounds
         }
-        let windowPoint = HoverTrackingView.cursorOverrideForTesting(in: window)?.pointInWindow
-            ?? window.mouseLocationOutsideOfEventStream
-        let point = convert(windowPoint, from: nil)
+        let point = convert(HoverTrackingView.cursorState(window).pointInWindow, from: nil)
         return targetRect.contains(point)
     }
 }

@@ -32,7 +32,7 @@ final class SubagentRowView: HoverTrackingView {
     private var theme: MewtyTheme
     private var displayPreferences: ChromeDisplayPreferences
 
-    private let pillBackgroundView = NSView()
+    let pillBackgroundView = NSView()
     private let verticalGuide = NSView()
     private let horizontalTick = NSView()
     private let dotView = StatusDotView(diameter: 5)
@@ -47,10 +47,7 @@ final class SubagentRowView: HoverTrackingView {
     private var isSelectedRow = false
     private var isParentTreeExpanded = true
 
-    // Clean internal test accessors.
-    var contextMenuPresenterForTesting: ((NSMenu) -> Void)?
-    var isSelectedForTesting: Bool { isSelectedRow }
-    var pillBackgroundViewForTesting: NSView { pillBackgroundView }
+    var presentContextMenu: (NSMenu, NSEvent, NSView) -> Void = { NSMenu.popUpContextMenu($0, with: $1, for: $2) }
     var statusDotView: StatusDotView { dotView }
     var labelTextField: NSTextField { labelField }
 
@@ -403,11 +400,7 @@ final class SubagentRowView: HoverTrackingView {
             }
         }
 
-        if let testPresenter = contextMenuPresenterForTesting {
-            testPresenter(menu)
-        } else {
-            NSMenu.popUpContextMenu(menu, with: event, for: self)
-        }
+        presentContextMenu(menu, event, self)
         syncHoverStateFromCursor()
     }
 

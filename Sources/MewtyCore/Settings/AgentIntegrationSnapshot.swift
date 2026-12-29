@@ -18,7 +18,6 @@ public struct AgentIntegrationSnapshot: Equatable, Sendable {
     public let cliExecutablePath: String?
     public let configDirectoryPath: String
     public let configDirectoryExists: Bool
-    public let configEnvVarName: String?
     public let autoDiscoverEnabled: Bool
 
     public var isCLIInstalled: Bool {
@@ -49,68 +48,10 @@ public struct AgentIntegrationSnapshot: Equatable, Sendable {
     }
 }
 
-/// Canonical per-agent read-only metadata and readiness inspector (never mutates agent files).
-public enum AgentIntegrationDescriptor {
-    public static func displayTitle(for kind: AgentKind) -> String {
-        kind.displayTitle
-    }
-
-    public static func configEnvVarName(for kind: AgentKind) -> String? {
-        switch kind {
-        case .claude: "CLAUDE_CONFIG_DIR"
-        case .codex: "CODEX_HOME"
-        case .pi, .agy, .shell: nil
-        }
-    }
-
-    public static func defaultConfigSubpath(for kind: AgentKind) -> String {
-        switch kind {
-        case .claude: ".claude"
-        case .codex: ".codex"
-        case .pi: ".pi/agent"
-        case .agy: ".gemini/antigravity-cli"
-        case .shell: ""
-        }
-    }
-
-    public static func resolvedConfigDirectory(
-        for kind: AgentKind,
-        settings: MewtySettingsValues,
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
-    ) -> String {
-        switch kind {
-        case .claude:
-            let custom = settings.claudeConfigDir.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !custom.isEmpty {
-                return PathUtils.normalize(PathUtils.expandTilde(custom, homeDirectory: homeDirectory))
-            }
-            if let envDir = environment["CLAUDE_CONFIG_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !envDir.isEmpty
-            {
-                return PathUtils.normalize(PathUtils.expandTilde(envDir, homeDirectory: homeDirectory))
-            }
-        case .codex:
-            let custom = settings.codexHomeDir.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !custom.isEmpty {
-                return PathUtils.normalize(PathUtils.expandTilde(custom, homeDirectory: homeDirectory))
-            }
-            if let envDir = environment["CODEX_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !envDir.isEmpty
-            {
-                return PathUtils.normalize(PathUtils.expandTilde(envDir, homeDirectory: homeDirectory))
-            }
-        case .pi, .agy, .shell:
-            break
-        }
-        return homeDirectory
-            .appendingPathComponent(defaultConfigSubpath(for: kind), isDirectory: true)
-            .path
-    }
-
+public extension AgentIntegrationSnapshot {
     /// Inspects all supported coding agents for Settings -> Agents without spawning subprocesses
     /// or modifying any external agent configuration.
-    public static func inspectAll(
+    static func inspectAll(
         settings: MewtySettingsValues,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
@@ -118,14 +59,13 @@ public enum AgentIntegrationDescriptor {
         cliLocator: (String) -> String? = { CLIBinaryLocator.locateCLI(named: $0) }
     ) -> [AgentIntegrationSnapshot] {
         let fm = FileManager.default
-        return AgentKind.codingAgents.map { kind in
-            let cliName = kind.cliName ?? kind.rawValue
-            let configDir = resolvedConfigDirectory(
-                for: kind,
+        return AgentKind.codingAgents.compactMap { kind in
+            guard let descriptor = kind.descriptor, let cliName = kind.cliName else { return nil }
+            let configDir = descriptor.directory(
                 settings: settings,
                 environment: environment,
                 homeDirectory: homeDirectory
-            )
+            ).path
             let dirExists: Bool
             if checkDirectoryExists {
                 var isDir: ObjCBool = false
@@ -136,12 +76,11 @@ public enum AgentIntegrationDescriptor {
 
             return AgentIntegrationSnapshot(
                 agentKind: kind,
-                displayTitle: displayTitle(for: kind),
+                displayTitle: descriptor.title,
                 cliName: cliName,
                 cliExecutablePath: cliLocator(cliName),
                 configDirectoryPath: configDir,
                 configDirectoryExists: dirExists,
-                configEnvVarName: configEnvVarName(for: kind),
                 autoDiscoverEnabled: settings.autoDiscoverTranscriptPrompts
             )
         }

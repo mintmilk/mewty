@@ -11,3 +11,8 @@ if [[ -d "$CLT_TESTING_PLUGINS" ]]; then
 fi
 
 swift test "${EXTRA_ARGS[@]}" "$@"
+
+# The release build compiles differently: `#if DEBUG` code is gone and optimizations are on.
+if [[ $# -eq 0 ]]; then
+  swift build -c release --product Mewty
+fi

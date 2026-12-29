@@ -23,7 +23,7 @@ struct PromptHistoryTests {
         #expect(liveInfo?.branch != nil)
     }
 
-    @Test("PromptTranscriptReader extracts real Claude user prompts while filtering tool_result, sidechains, and internal tags")
+    @Test("Log adapters extract real Claude user prompts while filtering tool_result, sidechains, and internal tags")
     func extractsClaudePromptsCleanly() {
         let jsonl = """
         {"type":"user","uuid":"u1","isSidechain":false,"message":{"role":"user","content":"Implement Otty right sidebar with prompt jump"}}
@@ -34,7 +34,7 @@ struct PromptHistoryTests {
         {"type":"user","uuid":"u5","isSidechain":false,"message":{"role":"user","content":[{"type":"text","text":"Add hover buttons to tabs"}]}}
         """
 
-        let prompts = PromptTranscriptReader.extractPrompts(fromJSONLText: jsonl, agentKind: .claude)
+        let prompts = prompts(in: jsonl, of: .claude)
         #expect(prompts.count == 2)
         #expect(prompts[0].id == "u1")
         #expect(prompts[0].text == "Implement Otty right sidebar with prompt jump")
@@ -42,21 +42,21 @@ struct PromptHistoryTests {
         #expect(prompts[1].text == "Add hover buttons to tabs")
     }
 
-    @Test("PromptTranscriptReader extracts Pi, Codex, and Agy user prompts")
+    @Test("Log adapters extract Pi, Codex, and Agy user prompts")
     func extractsPiCodexAndAgyPrompts() {
         let piLine = #"{"type":"message","id":"p1","message":{"role":"user","content":"Refactor TabRailView"}}"#
-        let piEntry = PromptTranscriptReader.extractPrompt(fromJSONLLine: piLine, agentKind: .pi)
+        let piEntry = prompts(in: piLine, of: .pi).first
         #expect(piEntry?.id == "p1")
         #expect(piEntry?.text == "Refactor TabRailView")
         #expect(piEntry?.agentKind == .pi)
 
         let codexLine = #"{"type":"event_msg","id":"c1","payload":{"type":"user_message","message":"Run unit tests"}}"#
-        let codexEntry = PromptTranscriptReader.extractPrompt(fromJSONLLine: codexLine, agentKind: .codex)
+        let codexEntry = prompts(in: codexLine, of: .codex).first
         #expect(codexEntry?.text == "Run unit tests")
         #expect(codexEntry?.agentKind == .codex)
 
         let agyLine = #"{"id":"g1","role":"user","content":"<USER_REQUEST>\n继续phase2\n</USER_REQUEST>"}"#
-        let agyEntry = PromptTranscriptReader.extractPrompt(fromJSONLLine: agyLine, agentKind: .agy)
+        let agyEntry = prompts(in: agyLine, of: .agy).first
         #expect(agyEntry?.text == "继续phase2")
         #expect(agyEntry?.agentKind == .agy)
     }
@@ -134,8 +134,8 @@ struct PromptHistoryTests {
         let realEventMsg = #"{"type":"event_msg","timestamp":"2026-04-01T10:00:01.050Z","payload":{"type":"user_message","message":"重构 prompt 跳转和高亮逻辑"}}"#
         let secondTurn = #"{"type":"event_msg","timestamp":"2026-04-01T10:00:15.000Z","payload":{"type":"user_message","message":"重构 prompt 跳转和高亮逻辑"}}"#
 
-        #expect(PromptTranscriptReader.extractPrompt(fromJSONLLine: envWrapper, agentKind: .codex) == nil)
-        #expect(PromptTranscriptReader.extractPrompt(fromJSONLLine: agentsMdWrapper, agentKind: .codex) == nil)
+        #expect(prompts(in: envWrapper, of: .codex).isEmpty)
+        #expect(prompts(in: agentsMdWrapper, of: .codex).isEmpty)
 
         let parser = CodexLogAdapter().makeSessionParser(mainTranscriptPath: "/tmp/rollout.jsonl")
         var prompts: [PromptHistoryEntry] = []
@@ -256,7 +256,7 @@ struct PromptHistoryTests {
         var ready = false
         while Date() < deadline {
             try? await Task.sleep(nanoseconds: 50_000_000)
-            if let text = session.activeSurfaceForTesting?.readScreenText(fromRow: 0),
+            if let text = session.attachedSurface?.readScreenText(fromRow: 0),
                text.contains("BOTTOM_MARKER_END")
             {
                 ready = true
@@ -296,7 +296,7 @@ struct PromptHistoryTests {
         )
         #expect(session.mergePromptEntries([pAlpha, pRepeat1, pWrapped, pRepeat2]) == true)
 
-        let surface = try #require(session.activeSurfaceForTesting)
+        let surface = try #require(session.attachedSurface)
         let metrics = try #require(surface.size())
         let columns = Int(metrics.columns)
         let visibleCells = 0 ... (Int(metrics.rows) * columns - 1)
@@ -429,7 +429,7 @@ struct PromptHistoryTests {
         let discoveredViaHistory = adapter.discoverLatestTranscript(
             context: TranscriptDiscoveryContext(
                 workingDirectory: workspace,
-                homeDirectory: tempHome,
+                agentDirectory: tempHome.appendingPathComponent(".gemini/antigravity-cli"),
                 minimumModificationDate: cutoff,
                 minimumCreationDate: cutoff
             )
@@ -471,7 +471,7 @@ struct PromptHistoryTests {
         let discoveredViaDB = adapter.discoverLatestTranscript(
             context: TranscriptDiscoveryContext(
                 workingDirectory: workspace,
-                homeDirectory: tempHome,
+                agentDirectory: tempHome.appendingPathComponent(".gemini/antigravity-cli"),
                 minimumModificationDate: cutoff,
                 minimumCreationDate: cutoff
             )

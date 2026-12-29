@@ -189,10 +189,6 @@ public actor DirectoryListingService {
         cache.removeValue(forKey: normalized)
     }
 
-    public func invalidateAll() {
-        cache.removeAll(keepingCapacity: false)
-    }
-
     private func evictIfNeeded(excluding incomingKey: String) {
         guard cache[incomingKey] == nil, cache.count >= maxCachedDirectories else { return }
         if let oldest = cache.min(by: { $0.value.lastAccessCounter < $1.value.lastAccessCounter })?.key {

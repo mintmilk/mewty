@@ -244,7 +244,7 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
         panel.isVisible
     }
 
-    var panelFrameForTesting: NSRect {
+    var panelFrame: NSRect {
         panel.frame
     }
 

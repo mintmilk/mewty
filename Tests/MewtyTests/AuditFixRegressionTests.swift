@@ -13,37 +13,8 @@ struct AuditFixRegressionTests {
     @Test("TabSessionProviding default hasCompletedTurn distinguishes completed agents from idle shells")
     @MainActor
     func tabSessionProvidingDefaultsAndForegroundPID() {
-        final class MinimalPIDSession: TabSessionProviding {
-            let id = UUID()
-            var workingDirectory = "/tmp"
-            var resolvedWorkingDirectory = "/tmp"
-            var projectName = "tmp"
-            var gitBranch: String?
-            var agentKind: AgentKind = .shell
-            var status: AgentStatus = .idle
-            var displayTitle = "tmp"
-            var ttyName: String?
-            var foregroundPID: pid_t? = 4242
-            var trackedAgentPID: pid_t?
-            var sessionID: String?
-            var transcriptPath: String?
-            var promptHistory: [PromptHistoryEntry] = []
-            var latestNotification: String?
-            var hasUnreadNotification = false
-            var isTabSelected = false
-            var subagents: [SubagentNode] = []
-            var isSubagentTreeExpanded = true
-            var hasExited = false
-            var onChange: ((any TabSessionProviding) -> Void)?
-            var onExited: ((any TabSessionProviding) -> Void)?
-
-            func markNotificationsRead() {}
-            func jumpToPrompt(id _: String) -> Bool { false }
-            func currentProcessTree() -> [ProcessDescriptor] { [] }
-            func terminate() { hasExited = true }
-        }
-
-        let session = MinimalPIDSession()
+        let session = StubSession()
+        session.foregroundPID = 4242
         #expect(session.foregroundPID == 4242)
         #expect(session.hasCompletedTurn == false)
         session.agentKind = .claude
@@ -347,41 +318,12 @@ struct AuditFixRegressionTests {
     @Test("TabStore prevents sleep for active subagents and batches multi-tab recipe structural updates")
     @MainActor
     func tabStoreSubagentSleepPrevention() {
-        final class StubTab: TabSessionProviding {
-            let id = UUID()
-            var workingDirectory = "/tmp/repo"
-            var resolvedWorkingDirectory = "/tmp/repo"
-            var projectName = "repo"
-            var gitBranch: String?
-            var agentKind: AgentKind = .claude
-            var status: AgentStatus = .idle
-            var displayTitle = "repo · claude"
-            var ttyName: String?
-            var foregroundPID: pid_t?
-            var trackedAgentPID: pid_t? = 777_001
-            var sessionID: String?
-            var transcriptPath: String?
-            var promptHistory: [PromptHistoryEntry] = []
-            var latestNotification: String?
-            var hasUnreadNotification = false
-            var isTabSelected = false
-            var subagents: [SubagentNode] = []
-            var isSubagentTreeExpanded = true
-            var hasExited = false
-            var onChange: ((any TabSessionProviding) -> Void)?
-            var onExited: ((any TabSessionProviding) -> Void)?
-
-            func markNotificationsRead() {}
-            func jumpToPrompt(id _: String) -> Bool { false }
-            func currentProcessTree() -> [ProcessDescriptor] { [] }
-            func terminate() { hasExited = true }
-        }
-
         let tempSettings = MewtySettings(
             configFileURL: FileManager.default.temporaryDirectory
                 .appendingPathComponent("mewty-sleep-\(UUID().uuidString)/settings.json")
         )
-        let tab = StubTab()
+        let tab = StubSession(profile: .agent(.claude, workingDirectory: "/tmp/repo"))
+        tab.trackedAgentPID = 777_001
         let store = TabStore(settings: tempSettings) { _ in tab }
         _ = store.createTab()
 
@@ -389,11 +331,11 @@ struct AuditFixRegressionTests {
         tab.status = .idle
         tab.subagents = [SubagentNode(id: "s1", name: "Worker", state: .running)]
         store.syncSleepPrevention()
-        #expect(store.isPreventingSleepForTesting == true)
+        #expect(store.isPreventingSleep == true)
 
         tab.subagents = [SubagentNode(id: "s1", name: "Worker", state: .done)]
         store.syncSleepPrevention()
-        #expect(store.isPreventingSleepForTesting == false)
+        #expect(store.isPreventingSleep == false)
 
         // 2. Batched launchRecipe emits only ONE structural change notification for multi-tab recipes.
         var structuralCount = 0
@@ -542,8 +484,7 @@ struct AuditFixRegressionTests {
         let discovered = CodexLogAdapter().discoverLatestTranscript(
             context: TranscriptDiscoveryContext(
                 workingDirectory: "/Users/dev/Mewty",
-                codexHomeDir: tempDir.path,
-                homeDirectory: tempDir
+                agentDirectory: tempDir
             )
         )
         #expect(discovered?.standardizedFileURL.path == rollout.standardizedFileURL.path)
@@ -582,16 +523,6 @@ struct AuditFixRegressionTests {
     @Test("TerminalSession bell guard stops after terminate and respects notifyWhenWaitingInput; early shell OSC 9;4 does not pollute shell status")
     @MainActor
     func terminalSessionBellAndEarlyProgressGuards() {
-        final class RecordingPresenter: TerminalSessionPresenter {
-            var emittedPayloads: [AgentNotificationPayload] = []
-
-            func session(_: TerminalSession, requestClipboardConfirmation _: TerminalClipboardConfirmationRequest) {}
-            func session(_: TerminalSession, openExternalURL _: URL) {}
-            func session(_: TerminalSession, didEmitNotification payload: AgentNotificationPayload) {
-                emittedPayloads.append(payload)
-            }
-        }
-
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("mewty-bell-prog-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -604,7 +535,7 @@ struct AuditFixRegressionTests {
             profile: TabLaunchProfile(agentKind: .shell, command: "/bin/cat"),
             settings: settings
         )
-        let presenter = RecordingPresenter()
+        let presenter = PresenterSpy()
         session.presenter = presenter
 
         // Early OSC 9;4 in `.shell` must NOT flip shell status to `.running` or `.waitingInput`
@@ -614,13 +545,13 @@ struct AuditFixRegressionTests {
 
         // Bell with `notifyWhenWaitingInput == false` must NOT emit alerts
         session.terminalDidRingBell()
-        #expect(presenter.emittedPayloads.isEmpty)
+        #expect(presenter.notifications.isEmpty)
 
         // Bell after `terminate()` must be ignored even when `notifyWhenWaitingInput == true`
         settings.update { $0.notifyWhenWaitingInput = true }
         session.terminate()
         session.terminalDidRingBell()
-        #expect(presenter.emittedPayloads.isEmpty)
+        #expect(presenter.notifications.isEmpty)
     }
 
     @Test("MainWindowController preserves pre-populated TabStore without spawning an extra tab, and QuickSwitcherPanel clamps within screen bounds")
@@ -673,7 +604,7 @@ struct AuditFixRegressionTests {
             )
             defer { palette.dismiss(restoreParentFocus: false) }
 
-            let frame = palette.panelFrameForTesting
+            let frame = palette.panelFrame
             #expect(frame.minX >= visible.minX - 1)
             #expect(frame.minY >= visible.minY - 1)
             #expect(frame.maxX <= visible.maxX + 1)
@@ -717,7 +648,7 @@ struct AuditFixRegressionTests {
 
         let codexAdapter = CodexLogAdapter()
         let foundMain = codexAdapter.discoverLatestTranscript(
-            context: TranscriptDiscoveryContext(workingDirectory: workspace, homeDirectory: tempHome)
+            context: TranscriptDiscoveryContext(workingDirectory: workspace, agentDirectory: codexHome)
         )
         #expect(foundMain.map { PathUtils.canonicalPath($0.path) } == PathUtils.canonicalPath(mainRollout.path))
 
@@ -733,7 +664,7 @@ struct AuditFixRegressionTests {
             context: TranscriptDiscoveryContext(
                 workingDirectory: workspace,
                 sessionID: oldResumeID,
-                homeDirectory: tempHome,
+                agentDirectory: codexHome,
                 isResuming: true
             )
         )
@@ -741,7 +672,7 @@ struct AuditFixRegressionTests {
 
         // 2. Claude: exact sessionID lookup ignores 7-day cutoff when resuming!
         let claudeProjDir = tempHome.appendingPathComponent(
-            ".claude/projects/\(PromptTranscriptReader.encodeClaudeProjectDir(workspace))",
+            ".claude/projects/\(ClaudeLogAdapter.projectDirectoryName(for: workspace))",
             isDirectory: true
         )
         try FileManager.default.createDirectory(at: claudeProjDir, withIntermediateDirectories: true)
@@ -754,7 +685,7 @@ struct AuditFixRegressionTests {
             context: TranscriptDiscoveryContext(
                 workingDirectory: workspace,
                 sessionID: "sess-old-99",
-                homeDirectory: tempHome,
+                agentDirectory: tempHome.appendingPathComponent(".claude"),
                 isResuming: true
             )
         )
@@ -762,7 +693,7 @@ struct AuditFixRegressionTests {
 
         // 3. Pi: exact sessionID lookup ignores 7-day cutoff when resuming!
         let piProjDir = tempHome.appendingPathComponent(
-            ".pi/agent/sessions/\(PromptTranscriptReader.encodePiProjectDir(workspace))",
+            ".pi/agent/sessions/\(PiLogAdapter.projectDirectoryName(for: workspace))",
             isDirectory: true
         )
         try FileManager.default.createDirectory(at: piProjDir, withIntermediateDirectories: true)
@@ -774,7 +705,7 @@ struct AuditFixRegressionTests {
             context: TranscriptDiscoveryContext(
                 workingDirectory: workspace,
                 sessionID: "pi-old-42",
-                homeDirectory: tempHome,
+                agentDirectory: tempHome.appendingPathComponent(".pi/agent"),
                 isResuming: true
             )
         )
@@ -1021,7 +952,7 @@ struct AuditFixRegressionTests {
         let multiBlockClaude = """
         {"type":"user","uuid":"u-rem-1","timestamp":"2026-12-29T00:00:09Z","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>Internal hint</system-reminder>"},{"type":"text","text":"Fix the sidebar layout bug"}]}}
         """
-        let extracted = try #require(PromptTranscriptReader.extractPrompt(fromJSONLLine: multiBlockClaude, agentKind: .claude))
+        let extracted = try #require(prompts(in: multiBlockClaude, of: .claude).first)
         #expect(extracted.text == "Fix the sidebar layout bug")
     }
 
@@ -1062,7 +993,6 @@ struct AuditFixRegressionTests {
             cliExecutablePath: "/usr/local/bin/claude",
             configDirectoryPath: tempDir.path,
             configDirectoryExists: true,
-            configEnvVarName: "CLAUDE_CONFIG_DIR",
             autoDiscoverEnabled: true
         )
         let missingCodex = AgentIntegrationSnapshot(
@@ -1072,7 +1002,6 @@ struct AuditFixRegressionTests {
             cliExecutablePath: nil,
             configDirectoryPath: tempDir.path,
             configDirectoryExists: false,
-            configEnvVarName: "CODEX_HOME",
             autoDiscoverEnabled: true
         )
         binder.applyIntegrations([readyClaude, missingCodex], values: settings.values)

@@ -13,7 +13,7 @@ final class AgentsSectionBinder {
     }
 
     struct DirectoryRowRefs {
-        let agentKind: AgentKind
+        let setting: WritableKeyPath<MewtySettingsValues, String>
         let defaultPathDisplay: String
         let envVarName: String
         weak var input: TextInputView?
@@ -58,7 +58,7 @@ final class AgentsSectionBinder {
         inspectionTask?.cancel()
         inspectionTask = Task { @MainActor [weak self] in
             let integrations = await Task.detached(priority: .utility) {
-                AgentIntegrationDescriptor.inspectAll(settings: values)
+                AgentIntegrationSnapshot.inspectAll(settings: values)
             }.value
             guard !Task.isCancelled,
                   let self,
@@ -101,13 +101,8 @@ final class AgentsSectionBinder {
             )
 
             if let dirRefs = directoryRows[item.agentKind] {
-                let rawValue: String = switch item.agentKind {
-                case .claude: values.claudeConfigDir
-                case .codex: values.codexHomeDir
-                default: ""
-                }
                 dirRefs.subtitleLabel?.stringValue = Self.directorySubtitle(
-                    rawValue: rawValue,
+                    rawValue: values[keyPath: dirRefs.setting],
                     envVarName: dirRefs.envVarName,
                     defaultPathDisplay: dirRefs.defaultPathDisplay,
                     directoryExists: item.configDirectoryExists
@@ -118,12 +113,8 @@ final class AgentsSectionBinder {
     }
 
     private func refreshDirectorySubtitles(values: MewtySettingsValues) {
-        for (kind, refs) in directoryRows {
-            let rawValue: String = switch kind {
-            case .claude: values.claudeConfigDir
-            case .codex: values.codexHomeDir
-            default: ""
-            }
+        for refs in directoryRows.values {
+            let rawValue = values[keyPath: refs.setting]
             let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
             refs.clearButton?.isHidden = trimmed.isEmpty
             refs.subtitleLabel?.stringValue = Self.directorySubtitle(
@@ -226,28 +217,15 @@ final class AgentsSectionBinder {
             ? "Read-only (kqueue transcripts & terminal status)"
             : "Basic (terminal status only; transcripts paused)"
 
-        switch item.agentKind {
-        case .claude:
-            return [
-                (key: "CLI Binary", value: cliDisplay, monospaced: item.isCLIInstalled),
-                (key: "Observation", value: integrationSummary, monospaced: false),
-                (key: "Projects", value: "\(item.abbreviatedConfigDirectory)/projects", monospaced: true),
-            ]
-        case .codex, .pi:
-            return [
-                (key: "CLI Binary", value: cliDisplay, monospaced: item.isCLIInstalled),
-                (key: "Observation", value: integrationSummary, monospaced: false),
-                (key: "Sessions", value: "\(item.abbreviatedConfigDirectory)/sessions", monospaced: true),
-            ]
-        case .agy:
-            return [
-                (key: "CLI Binary", value: cliDisplay, monospaced: item.isCLIInstalled),
-                (key: "Observation", value: integrationSummary, monospaced: false),
-                (key: "Data Directory", value: item.abbreviatedConfigDirectory, monospaced: true),
-            ]
-        case .shell:
-            return []
-        }
+        let descriptor = item.agentKind.descriptor
+        let sessions = [item.abbreviatedConfigDirectory, descriptor?.sessionsSubdirectory ?? ""]
+            .filter { !$0.isEmpty }
+            .joined(separator: "/")
+        return [
+            (key: "CLI Binary", value: cliDisplay, monospaced: item.isCLIInstalled),
+            (key: "Observation", value: integrationSummary, monospaced: false),
+            (key: descriptor?.sessionsTitle ?? "Sessions", value: sessions, monospaced: true),
+        ]
     }
 
     static func directorySubtitle(
@@ -480,21 +458,17 @@ extension SettingsWindowController {
 
         // Build lightweight placeholder snapshots immediately on `@MainActor` (zero stat calls),
         // then populate live CLI detection and directory checks off-MainActor via `binder.refreshInPlaceAsync`.
-        let placeholderSnapshots = AgentIntegrationDescriptor.inspectAll(
+        let placeholderSnapshots = AgentIntegrationSnapshot.inspectAll(
             settings: v,
             checkDirectoryExists: false,
             cliLocator: { _ in nil }
         )
 
         if expandedAgentIntegrations == nil {
-            var initialExpanded: Set<AgentKind> = []
-            if !v.claudeConfigDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                initialExpanded.insert(.claude)
-            }
-            if !v.codexHomeDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                initialExpanded.insert(.codex)
-            }
-            expandedAgentIntegrations = initialExpanded
+            expandedAgentIntegrations = Set(AgentKind.codingAgents.filter { kind in
+                guard let override = kind.descriptor?.directoryOverride else { return false }
+                return !v[keyPath: override.setting].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            })
         }
 
         // 1. Workflow (Launch & Power)
@@ -699,45 +673,21 @@ extension SettingsWindowController {
         var drawerViews: [NSView] = []
         var drawerSearchableRows: [SettingsRowContainerView] = []
 
-        switch item.agentKind {
-        case .claude:
+        if let descriptor = item.agentKind.descriptor, let override = descriptor.directoryOverride {
+            let setting = override.setting
             let dirRow = makeAgentDirectoryRow(
-                agentKind: .claude,
-                title: "Config Directory",
-                accessibilityLabel: "Claude Config Directory",
-                envVarName: "CLAUDE_CONFIG_DIR",
-                value: settingsValues.claudeConfigDir,
-                placeholder: "~/.claude",
-                pickerTitle: "Select Claude Config Directory",
+                agentKind: item.agentKind,
+                override: override,
+                value: settingsValues[keyPath: setting],
+                placeholder: "~/\(descriptor.defaultDirectory)",
                 binder: binder
             ) { [weak self] nextValue in
                 guard let self else { return }
-                self.updateSettings { $0.claudeConfigDir = nextValue }
+                self.updateSettings { $0[keyPath: setting] = nextValue }
                 self.agentsSectionBinder?.refreshInPlaceAsync(settings: self.settings.values)
             }
             drawerViews.append(dirRow)
             drawerSearchableRows.append(dirRow)
-
-        case .codex:
-            let dirRow = makeAgentDirectoryRow(
-                agentKind: .codex,
-                title: "Home Directory",
-                accessibilityLabel: "Codex Home Directory",
-                envVarName: "CODEX_HOME",
-                value: settingsValues.codexHomeDir,
-                placeholder: "~/.codex",
-                pickerTitle: "Select Codex Home Directory",
-                binder: binder
-            ) { [weak self] nextValue in
-                guard let self else { return }
-                self.updateSettings { $0.codexHomeDir = nextValue }
-                self.agentsSectionBinder?.refreshInPlaceAsync(settings: self.settings.values)
-            }
-            drawerViews.append(dirRow)
-            drawerSearchableRows.append(dirRow)
-
-        case .pi, .agy, .shell:
-            break
         }
 
         let metadataEntries = AgentsSectionBinder.metadataItems(for: item)
@@ -789,41 +739,38 @@ extension SettingsWindowController {
 
     private func makeAgentDirectoryRow(
         agentKind: AgentKind,
-        title: String,
-        accessibilityLabel: String,
-        envVarName: String,
+        override: AgentDescriptor.DirectoryOverride,
         value: String,
         placeholder: String,
-        pickerTitle: String,
         binder: AgentsSectionBinder,
         onCommit: @escaping (String) -> Void
     ) -> SettingsRowContainerView {
         let initialSubtitle = AgentsSectionBinder.directorySubtitle(
             rawValue: value,
-            envVarName: envVarName,
+            envVarName: override.environmentVariable,
             defaultPathDisplay: placeholder
         )
 
         let (controls, input, clearButton) = makeDirectoryPickerControl(
             value: value,
             placeholder: placeholder,
-            accessibilityLabel: accessibilityLabel,
-            pickerTitle: pickerTitle,
+            accessibilityLabel: override.fullTitle,
+            pickerTitle: "Select \(override.fullTitle)",
             onCommit: onCommit
         )
 
         let (row, subtitleLabel) = formBuilder.makeControlRowWithSubtitleRef(
-            title: title,
+            title: override.title,
             subtitle: initialSubtitle,
             control: controls,
             leadingInset: SettingsExpandableRowView.contentLeadingInset,
-            extraSearchText: "\(accessibilityLabel) \(envVarName)",
+            extraSearchText: "\(override.fullTitle) \(override.environmentVariable)",
             registerInFormBuilder: false
         )
         binder.directoryRows[agentKind] = AgentsSectionBinder.DirectoryRowRefs(
-            agentKind: agentKind,
+            setting: override.setting,
             defaultPathDisplay: placeholder,
-            envVarName: envVarName,
+            envVarName: override.environmentVariable,
             input: input,
             subtitleLabel: subtitleLabel,
             clearButton: clearButton

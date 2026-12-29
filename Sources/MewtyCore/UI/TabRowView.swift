@@ -505,11 +505,11 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
     private var theme: MewtyTheme
     private var displayPreferences: ChromeDisplayPreferences
 
-    private let pillBackgroundView = NSView()
+    let pillBackgroundView = NSView()
     private let indicatorBar = NSView()
     private let dotView = StatusDotView(diameter: 6)
     private let titleField = NSTextField(labelWithString: "")
-    private let renameContainerView = NSView()
+    let renameContainerView = NSView()
     private let renameField = NSTextField()
     private let subtitleField = NSTextField(labelWithString: "")
     private let indexField = NSTextField(labelWithString: "")
@@ -532,23 +532,19 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
     private var isActive = false
     private var hasDisplayableSubagents = false
     private var effectiveSubagentExpanded = false
-    private var isEditingTitle = false
+    private(set) var isEditingTitle = false
     private var initialRenameText = ""
     private var deferredHeightTwoLines: Bool?
 
-    // Clean internal accessors for deterministic UI tests.
-    var contextMenuPresenterForTesting: ((NSMenu) -> Void)?
-    var pillBackgroundViewForTesting: NSView { pillBackgroundView }
+    var presentContextMenu: (NSMenu, NSEvent, NSView) -> Void = { NSMenu.popUpContextMenu($0, with: $1, for: $2) }
     var indicatorBarView: NSView { indicatorBar }
     var statusDotView: StatusDotView { dotView }
     var titleTextField: NSTextField { titleField }
-    var renameContainerViewForTesting: NSView { renameContainerView }
     var renameTextField: NSTextField { renameField }
     var subtitleTextField: NSTextField { subtitleField }
     var indexTextField: NSTextField { indexField }
     var subagentDisclosureView: NSView { subagentToggle }
     var closeButtonView: NSView { closeButton }
-    var isEditingTitleForTesting: Bool { isEditingTitle }
 
     init(
         tabID: UUID,
@@ -1184,38 +1180,14 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
 
         let groupItem = NSMenuItem(title: "Group", action: nil, keyEquivalent: "")
         let groupMenu = NSMenu(title: "Group")
-        for group in availableGroups {
-            let item = NSMenuItem(
-                title: group.name,
-                action: #selector(handleJoinGroupMenu(_:)),
-                keyEquivalent: ""
-            )
-            item.target = self
-            item.representedObject = group.id
-            item.image = TabGroupColorDotRenderer.menuDotImage(color: group.color.color(for: theme))
-            item.state = (snapshot.group?.id == group.id) ? .on : .off
-            groupMenu.addItem(item)
-        }
-        if !availableGroups.isEmpty {
-            groupMenu.addItem(.separator())
-        }
-        let newGroupItem = NSMenuItem(
-            title: "New Group",
-            action: #selector(handleNewGroupMenu),
-            keyEquivalent: ""
+        TabGroupMenu.fill(
+            groupMenu,
+            tabID: tabID,
+            groups: availableGroups,
+            currentGroupID: snapshot.group?.id,
+            theme: theme,
+            perform: onRailAction
         )
-        newGroupItem.target = self
-        groupMenu.addItem(newGroupItem)
-
-        if snapshot.group != nil {
-            let removeFromGroupItem = NSMenuItem(
-                title: "Remove from Group",
-                action: #selector(handleRemoveFromGroupMenu),
-                keyEquivalent: ""
-            )
-            removeFromGroupItem.target = self
-            groupMenu.addItem(removeFromGroupItem)
-        }
         groupItem.submenu = groupMenu
         menu.addItem(groupItem)
 
@@ -1269,11 +1241,7 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
             super.rightMouseDown(with: event)
             return
         }
-        if let testPresenter = contextMenuPresenterForTesting {
-            testPresenter(menu)
-        } else {
-            NSMenu.popUpContextMenu(menu, with: event, for: self)
-        }
+        presentContextMenu(menu, event, self)
         syncHoverStateFromCursor()
     }
 
@@ -1287,19 +1255,6 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
 
     @objc private func handleCopyWorkingDirectoryMenu() {
         onRailAction(.copyWorkingDirectory(tabID))
-    }
-
-    @objc private func handleJoinGroupMenu(_ sender: NSMenuItem) {
-        guard let groupID = sender.representedObject as? UUID else { return }
-        onRailAction(.moveTabToGroup(tabID: tabID, groupID: groupID))
-    }
-
-    @objc private func handleNewGroupMenu() {
-        onRailAction(.createGroup(tabID: tabID))
-    }
-
-    @objc private func handleRemoveFromGroupMenu() {
-        onRailAction(.removeTabFromGroup(tabID))
     }
 
     @objc private func handleToggleSubagentsMenu() {

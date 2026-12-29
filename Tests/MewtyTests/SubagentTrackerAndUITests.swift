@@ -178,8 +178,7 @@ struct SubagentTrackerAndUITests {
         let discovered = codex.discoverLatestTranscript(
             context: TranscriptDiscoveryContext(
                 workingDirectory: "/Users/dev/Mewty",
-                codexHomeDir: tempHome.path,
-                homeDirectory: tempHome
+                agentDirectory: tempHome
             )
         )
         #expect(discovered?.standardizedFileURL.path == rolloutURL.standardizedFileURL.path)
@@ -309,37 +308,8 @@ struct SubagentTrackerAndUITests {
     @Test("TabRailView renders hierarchical subagent tree, toggles with ⌘⇧E without encroaching on terminal stage, and surfaces waiting subagents in Inbox")
     @MainActor
     func railViewCollapsibleTreeAndNonOcclusion() throws {
-        final class SubagentStubSession: TabSessionProviding {
-            let id = UUID()
-            var workingDirectory = "/tmp/Mewty"
-            var resolvedWorkingDirectory = "/tmp/Mewty"
-            var projectName = "Mewty"
-            var gitBranch: String? = "main"
-            var agentKind: AgentKind = .claude
-            var status: AgentStatus = .running
-            var displayTitle = "Mewty · claude"
-            var ttyName: String?
-            var foregroundPID: pid_t?
-            var trackedAgentPID: pid_t?
-            var sessionID: String? = "sess-ui"
-            var transcriptPath: String?
-            var promptHistory: [PromptHistoryEntry] = []
-            var latestNotification: String?
-            var hasUnreadNotification = false
-            var isTabSelected = true
-            var subagents: [SubagentNode] = []
-            var isSubagentTreeExpanded = true
-            var hasExited = false
-            var onChange: ((any TabSessionProviding) -> Void)?
-            var onExited: ((any TabSessionProviding) -> Void)?
-
-            func markNotificationsRead() { hasUnreadNotification = false }
-            func jumpToPrompt(id _: String) -> Bool { false }
-            func currentProcessTree() -> [ProcessDescriptor] { [] }
-            func terminate() { hasExited = true }
-        }
-
-        let stub = SubagentStubSession()
+        let stub = StubSession(profile: .agent(.claude, workingDirectory: "/tmp/Mewty"))
+        stub.sessionID = "sess-ui"
         let t0 = Date(timeIntervalSince1970: 1000)
         stub.subagents = [
             SubagentNode(id: "root-1", name: "Explore", task: "Inspect libghostty", state: .running, startedAt: t0, updatedAt: t0),
@@ -365,7 +335,7 @@ struct SubagentTrackerAndUITests {
         let railWidthExpanded = controller.railView.frame.width
 
         // Expanded tree renders all 3 subagent rows in depth-first order.
-        #expect(controller.railView.visibleSubagentIDsForTesting == ["root-1", "child-1", "root-2"])
+        #expect(controller.railView.visibleSubagentIDs == ["root-1", "child-1", "root-2"])
         // Attention count includes tab because child-1 is waitingInput!
         #expect(store.attentionCount == 1)
 
@@ -373,7 +343,7 @@ struct SubagentTrackerAndUITests {
         controller.toggleSubagentTree(nil)
         window.contentView?.layoutSubtreeIfNeeded()
         #expect(stub.isSubagentTreeExpanded == false)
-        #expect(controller.railView.visibleSubagentIDsForTesting.isEmpty)
+        #expect(controller.railView.visibleSubagentIDs.isEmpty)
 
         // Terminal viewport width must remain 100% untouched (zero occlusion).
         #expect(controller.stageView.frame.width == stageWidthExpanded)
@@ -382,11 +352,11 @@ struct SubagentTrackerAndUITests {
         // Toggle again re-expands all 3 subagent rows cleanly.
         controller.toggleSubagentTree(nil)
         #expect(stub.isSubagentTreeExpanded == true)
-        #expect(controller.railView.visibleSubagentIDsForTesting == ["root-1", "child-1", "root-2"])
+        #expect(controller.railView.visibleSubagentIDs == ["root-1", "child-1", "root-2"])
 
         // Inbox mode shows only active subagents (`root-1` running + `child-1` waitingInput), hiding finished `root-2`.
         controller.railView.setInboxMode(true)
-        #expect(controller.railView.visibleSubagentIDsForTesting == ["root-1", "child-1"])
+        #expect(controller.railView.visibleSubagentIDs == ["root-1", "child-1"])
 
         // Right Details Panel renders SUBAGENTS cleanly when opened.
         controller.toggleDetailsPanel(nil)
@@ -448,7 +418,7 @@ struct SubagentTrackerAndUITests {
             context: TranscriptDiscoveryContext(
                 workingDirectory: "/Users/dev/unrelated",
                 sessionID: convID,
-                homeDirectory: tempHome,
+                agentDirectory: tempHome.appendingPathComponent(".gemini/antigravity-cli"),
                 minimumModificationDate: Date(),
                 minimumCreationDate: Date()
             )

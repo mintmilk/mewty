@@ -154,15 +154,13 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         quickSwitcherPanel
     }
 
-    public var isCommandPaletteVisibleForTesting: Bool {
-        quickSwitcherPanel?.isVisible ?? false
+    /// Answers for the user when closing something that is still working, instead of an alert.
+    var closeConfirmationAnswer: ((_ title: String, _ message: String, _ confirmButtonTitle: String) -> Bool)?
+
+    var copyToPasteboard: (String) -> Void = {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString($0, forType: .string)
     }
-
-    /// Optional deterministic test hook replacing modal close-confirmation alerts without blocking.
-    var closeConfirmationHandlerForTesting: ((_ title: String, _ message: String, _ confirmButtonTitle: String) -> Bool)?
-
-    /// Optional deterministic test hook capturing clipboard writes without mutating the host pasteboard.
-    var copyToPasteboardForTesting: ((String) -> Void)?
 
     /// Installs a lightweight window-scoped key monitor for Ghostty shortcuts that AppKit's
     /// NSMenu does not route reliably (`⌃⇥` next_tab, `⌃⇧⇥` previous_tab, and `⌘⇧P` toggle
@@ -954,9 +952,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
            tabStore.shouldConfirmClosing(session: target, ignoreIdleAgents: v.ignoreIdleAgentsOnClose)
         {
             let title = "Close Active Tab?"
-            let message = Self.closeConfirmationMessage(for: [target]) { [tabStore] in
-                tabStore.displayTitle(for: $0)
-            }
+            let message = Self.closeConfirmationMessage(for: [target])
             presentCloseConfirmation(
                 title: title,
                 message: message,
@@ -970,49 +966,14 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         tabStore.closeTab(id: targetID)
     }
 
-    public func requestCloseTabs(ids targetIDs: [UUID]) {
-        let targetSet = Set(targetIDs)
-        let targets = tabStore.sessions.filter { targetSet.contains($0.id) }
-        guard !targets.isEmpty else { return }
-
-        if targets.count == 1 {
-            requestCloseTab(id: targets[0].id)
-            return
-        }
-
-        let v = settings.values
-        let blocking = v.confirmBeforeClosingActiveTabs
-            ? targets.filter { tabStore.shouldConfirmClosing(session: $0, ignoreIdleAgents: v.ignoreIdleAgentsOnClose) }
-            : []
-
-        if !blocking.isEmpty {
-            let message = Self.closeConfirmationMessage(for: blocking) { [tabStore] in
-                tabStore.displayTitle(for: $0)
-            }
-            presentCloseConfirmation(
-                title: "Close Active Tabs?",
-                message: message,
-                confirmButtonTitle: "Close \(targets.count) Tabs"
-            ) { [weak self] in
-                guard let self else { return }
-                let liveTargets = self.tabStore.sessions.filter { targetSet.contains($0.id) }
-                guard !liveTargets.isEmpty else { return }
-                self.tabStore.closeTabs(ids: liveTargets.map(\.id))
-            }
-            return
-        }
-
-        tabStore.closeTabs(ids: targets.map(\.id))
-    }
-
     private func presentCloseConfirmation(
         title: String,
         message: String,
         confirmButtonTitle: String,
         onConfirm: @escaping () -> Void
     ) {
-        if let testHandler = closeConfirmationHandlerForTesting {
-            if testHandler(title, message, confirmButtonTitle) {
+        if let closeConfirmationAnswer {
+            if closeConfirmationAnswer(title, message, confirmButtonTitle) {
                 onConfirm()
             }
             return
@@ -1040,12 +1001,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     /// Copies the live working directory path of `tabID` to the macOS pasteboard.
     public func copyWorkingDirectory(forTabID tabID: UUID) {
         guard let path = tabStore.workingDirectoryForCopy(tabID: tabID) else { return }
-        if let testCopy = copyToPasteboardForTesting {
-            testCopy(path)
-            return
-        }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(path, forType: .string)
+        copyToPasteboard(path)
     }
 
     /// Prompts for confirmation before quitting the application (`⌘Q` / menu / Dock) whenever
@@ -1057,20 +1013,19 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         guard !blocking.isEmpty else { return true }
 
         let title = "Quit Mewty?"
-        let message = Self.closeConfirmationMessage(for: blocking) { [tabStore] in
-            tabStore.displayTitle(for: $0)
+        let message = Self.closeConfirmationMessage(for: blocking)
+        if closeConfirmationAnswer == nil {
+            window?.makeKeyAndOrderFront(nil)
         }
-        if let testHandler = closeConfirmationHandlerForTesting {
-            return testHandler(title, message, "Quit Mewty")
-        }
+        return confirmClosingModally(title: title, message: message, confirmButtonTitle: "Quit Mewty")
+    }
 
-        window?.makeKeyAndOrderFront(nil)
-        let alert = makeCloseConfirmationAlert(
-            title: title,
-            message: message,
-            confirmButtonTitle: "Quit Mewty"
-        )
-        return alert.runModal() == .alertFirstButtonReturn
+    private func confirmClosingModally(title: String, message: String, confirmButtonTitle: String) -> Bool {
+        if let closeConfirmationAnswer {
+            return closeConfirmationAnswer(title, message, confirmButtonTitle)
+        }
+        return makeCloseConfirmationAlert(title: title, message: message, confirmButtonTitle: confirmButtonTitle)
+            .runModal() == .alertFirstButtonReturn
     }
 
     private func makeCloseConfirmationAlert(
@@ -1091,13 +1046,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     }
 
     public static func closeConfirmationMessage(for sessions: [any TabSessionProviding]) -> String {
-        closeConfirmationMessage(for: sessions, titleResolver: \.displayTitle)
-    }
-
-    public static func closeConfirmationMessage(
-        for sessions: [any TabSessionProviding],
-        titleResolver: (any TabSessionProviding) -> String
-    ) -> String {
         guard let first = sessions.first else {
             return "One or more tabs still have an active coding agent."
         }
@@ -1116,10 +1064,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             } else {
                 reason = "still has an active session"
             }
-            return "\"\(titleResolver(first))\" \(reason)."
+            return "\"\(first.displayTitle)\" \(reason)."
         }
 
-        let listedNames = sessions.prefix(3).map(titleResolver).joined(separator: ", ")
+        let listedNames = sessions.prefix(3).map(\.displayTitle).joined(separator: ", ")
         let overflow = sessions.count > 3 ? " and \(sessions.count - 3) more" : ""
         return "\(sessions.count) tabs still have active coding agents (\(listedNames)\(overflow))."
     }
@@ -1266,19 +1214,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         }
 
         let title = "Close Active Terminal Window?"
-        let message = Self.closeConfirmationMessage(for: blocking) { [tabStore] in
-            tabStore.displayTitle(for: $0)
-        }
-        if let testHandler = closeConfirmationHandlerForTesting {
-            return testHandler(title, message, "Close Window")
-        }
-
-        let alert = makeCloseConfirmationAlert(
-            title: title,
-            message: message,
-            confirmButtonTitle: "Close Window"
-        )
-        return alert.runModal() == .alertFirstButtonReturn
+        let message = Self.closeConfirmationMessage(for: blocking)
+        return confirmClosingModally(title: title, message: message, confirmButtonTitle: "Close Window")
     }
 
     public func windowWillClose(_: Notification) {

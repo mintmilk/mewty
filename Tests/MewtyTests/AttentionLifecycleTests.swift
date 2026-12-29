@@ -8,25 +8,6 @@ import Testing
 @MainActor
 struct AttentionLifecycleTests {
     @MainActor
-    private final class PresenterSpy: TerminalSessionPresenter {
-        var triggers: [AgentNotificationTrigger] = []
-
-        func session(_: TerminalSession, requestClipboardConfirmation request: TerminalClipboardConfirmationRequest) {
-            request.respond(allow: false)
-        }
-
-        func session(_: TerminalSession, openExternalURL _: URL) {}
-
-        func session(_: TerminalSession, didEmitNotification payload: AgentNotificationPayload) {
-            triggers.append(payload.trigger)
-        }
-
-        func sessionDidClearNotifications(_: TerminalSession) {}
-        func session(_: TerminalSession, didClearSubagentNotification _: String) {}
-        func sessionDidTerminate(_: TerminalSession) {}
-    }
-
-    @MainActor
     private final class AppFocus {
         var isActive = true
     }
@@ -126,15 +107,15 @@ struct AttentionLifecycleTests {
         let rail = TabRailView(theme: ThemeManager.fallbackOneDark)
         rail.setInboxMode(true)
         rail.update(snapshots: store.snapshots)
-        #expect(rail.visibleTabIDsForTesting.contains(first.id))
-        #expect(rail.visibleSubagentIDsForTesting == ["a"])
+        #expect(rail.visibleTabIDs.contains(first.id))
+        #expect(rail.visibleSubagentIDs == ["a"])
 
         store.selectTab(id: first.id)
         store.selectTab(id: second.id)
         #expect(store.attentionCount == 0)
         #expect(first.subagents.first?.isError == true)
         rail.update(snapshots: store.snapshots)
-        #expect(rail.visibleSubagentIDsForTesting.isEmpty)
+        #expect(rail.visibleSubagentIDs.isEmpty)
     }
 
     @Test("Clicking the already active tab redraws when that acknowledges a failure")
@@ -164,21 +145,21 @@ struct AttentionLifecycleTests {
         session.isTabSelected = true
 
         apply(.finished(id: "failed", isError: true), .waitingInput(id: "waiting"), to: session.subagentTracker)
-        #expect(presenter.triggers.isEmpty)
+        #expect(presenter.notifications.isEmpty)
 
         focus.isActive = false
         apply(.activity(id: "other", activity: "Read"), to: session.subagentTracker)
-        #expect(presenter.triggers.isEmpty)
+        #expect(presenter.notifications.isEmpty)
         // Still blocked, so it keeps counting as attention even though it is not announced again.
         #expect(session.subagents.first { $0.id == "waiting" }?.needsAttention == true)
 
         apply(.finished(id: "other", isError: true), to: session.subagentTracker)
-        #expect(presenter.triggers.count == 1)
+        #expect(presenter.notifications.count == 1)
 
         // Answered, then blocked again: that is a new request.
         apply(.started(id: "waiting"), to: session.subagentTracker)
         apply(.waitingInput(id: "waiting"), to: session.subagentTracker)
-        #expect(presenter.triggers.count == 2)
+        #expect(presenter.notifications.count == 2)
     }
 
     // MARK: - One definition of attention

@@ -92,15 +92,31 @@ public struct PiLogAdapter: AgentLogAdapter {
     }
 
     public func discoverLatestTranscript(context: TranscriptDiscoveryContext) -> URL? {
-        PromptTranscriptReader.discoverLatestTranscript(
-            agentKind: .pi,
-            workingDirectory: context.workingDirectory,
-            sessionID: context.sessionID,
-            homeDirectory: context.homeDirectory,
-            ignoreMaxAge: context.isResuming || (context.sessionID?.isEmpty == false),
-            excludedTranscriptPaths: context.excludedTranscriptPaths,
-            minimumModificationDate: context.minimumModificationDate,
-            minimumCreationDate: context.minimumCreationDate
+        TranscriptFileSearch.find(for: context) { workingDirectory in
+            context.agentDirectory
+                .appendingPathComponent("sessions", isDirectory: true)
+                .appendingPathComponent(Self.projectDirectoryName(for: workingDirectory), isDirectory: true)
+        }
+    }
+
+    static func projectDirectoryName(for workingDirectory: String) -> String {
+        let path = PathUtils.normalize(workingDirectory)
+        let relative = path.hasPrefix("/") ? String(path.dropFirst()) : path
+        return "--\(relative.replacingOccurrences(of: "/", with: "-"))--"
+    }
+
+    static func prompt(in record: [String: Any]) -> PromptHistoryEntry? {
+        guard record["type"] as? String == "message",
+              let message = record["message"] as? [String: Any],
+              message["role"] as? String == "user",
+              let text = PromptRecord.text(in: message["content"])
+        else { return nil }
+        return PromptRecord.entry(
+            .pi,
+            text: text,
+            ids: [record["id"]],
+            timestamp: AdapterJSON.parseTimestamp(record["timestamp"])
+                ?? AdapterJSON.parseTimestamp(message["timestamp"])
         )
     }
 
@@ -179,7 +195,7 @@ private final class PiSessionParser: AgentSessionParser, @unchecked Sendable {
             switch role {
             case "user":
                 if extractPrompts,
-                   let prompt = PromptTranscriptReader.extractPrompt(fromObject: obj, agentKind: .pi)
+                   let prompt = PiLogAdapter.prompt(in: obj)
                 {
                     events.append(.userPrompt(prompt))
                 }

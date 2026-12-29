@@ -83,17 +83,10 @@ public enum AgentStatusTelemetry {
         "confirm to", "requires confirmation",
     ]
 
-    /// Explicit completion / idle notification phrases (evaluated BEFORE broad words like
-    /// `"prompt"`, `"select"`, `"paused"`, `"blocked"`, or `"error"` so e.g.
-    /// `"Completed fixing prompt error"` or `"Task unblocked and finished"` -> `.idle`).
+    /// Phrases announcing that a turn ended.
     private static let idleNotificationPhrases: [String] = [
         "turn complete", "turn ended", "task complete", "task finished",
         "completed", "complete", "finished", "done", "ready", "idle",
-    ]
-
-    private static let broadWaitingNotificationPhrases: [String] = [
-        "waiting", "question", "choose", "select", "prompt", "error", "failed",
-        "paused", "blocked", "confirm", "allow",
     ]
 
     private static let strongWaitingScreenPhrases: [String] = [
@@ -192,6 +185,7 @@ public enum AgentStatusTelemetry {
         }
         cleaned = String(scalars).trimmingCharacters(in: .whitespacesAndNewlines)
 
+
         // Strip redundant leading agent-name prefixes (e.g. `π - <title>`, `agy · <title>`,
         // `Antigravity - <title>`, `Claude Code - <title>`) since line 1 already identifies the agent.
         cleaned = stripAgentTitlePrefix(cleaned, agentKind: agentKind)
@@ -204,30 +198,7 @@ public enum AgentStatusTelemetry {
     }
 
     private static func stripAgentTitlePrefix(_ title: String, agentKind: AgentKind) -> String {
-        let prefixes: [String]
-        switch agentKind {
-        case .pi:
-            prefixes = ["π - ", "π · ", "π — ", "pi - ", "pi · ", "pi — "]
-        case .agy:
-            prefixes = [
-                "antigravity cli - ", "antigravity cli · ", "antigravity cli — ", "antigravity cli: ",
-                "antigravity - ", "antigravity · ", "antigravity — ", "antigravity: ",
-                "agy - ", "agy · ", "agy — ", "agy: ",
-            ]
-        case .claude:
-            prefixes = [
-                "claude code - ", "claude code · ", "claude code — ", "claude code: ",
-                "claude - ", "claude · ", "claude — ", "claude: ",
-            ]
-        case .codex:
-            prefixes = [
-                "codex cli - ", "codex cli · ", "codex cli — ", "codex cli: ",
-                "codex - ", "codex · ", "codex — ", "codex: ",
-            ]
-        case .shell:
-            return title
-        }
-
+        let prefixes = agentKind.descriptor?.windowTitlePrefixes ?? []
         let lower = title.lowercased()
         for prefix in prefixes where lower.hasPrefix(prefix) {
             let start = title.index(title.startIndex, offsetBy: prefix.count)
@@ -333,20 +304,11 @@ public enum AgentStatusTelemetry {
             return .waitingInput
         }
 
-        if idleNotificationPhrases.contains(where: {
+        // Anything that does not announce an end needs attention.
+        let announcesEnd = idleNotificationPhrases.contains {
             StringSanitizers.containsPhrase($0, inLowercased: combined, rejectNegated: true)
-        }) {
-            return .idle
         }
-
-        if broadWaitingNotificationPhrases.contains(where: {
-            StringSanitizers.containsPhrase($0, inLowercased: combined, rejectNegated: true)
-        }) {
-            return .waitingInput
-        }
-
-        // Uncategorized desktop notification from an agent defaults to needing attention.
-        return .waitingInput
+        return announcesEnd ? .idle : .waitingInput
     }
 
     // MARK: - 4. Visible Terminal Screen Tail Classification (Fallback without OSC 9;4)

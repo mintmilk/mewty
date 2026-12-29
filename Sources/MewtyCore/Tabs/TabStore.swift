@@ -63,7 +63,6 @@ public final class TabStore {
 
     private var selectedSubagent: (tabID: UUID, subagentID: String)?
     private var groupIDByTab: [UUID: UUID] = [:]
-    private var customTitleOverrides: [UUID: String] = [:]
     private var isMutatingSessionMetadata = false
 
     /// Currently highlighted subagent ID for the active tab (cleared when switching tabs or
@@ -93,8 +92,7 @@ public final class TabStore {
     private let sleepAssertion = SleepAssertionGuard()
     private nonisolated(unsafe) var settingsObserver: (any NSObjectProtocol)?
 
-    /// Exposes current macOS sleep-prevention assertion state for unit tests.
-    public var isPreventingSleepForTesting: Bool {
+    public var isPreventingSleep: Bool {
         sleepAssertion.isActive
     }
 
@@ -166,8 +164,6 @@ public final class TabStore {
         isActive: Bool,
         groupsByID: [UUID: TabGroup]? = nil
     ) -> TabSnapshot {
-        let customTitle = customTitleOverrides[session.id] ?? session.customTitle
-        let resolvedDisplayTitle = customTitle ?? session.displayTitle
         let activeSubagentID: String? = (isActive && selectedSubagent?.tabID == session.id)
             ? selectedSubagent?.subagentID
             : nil
@@ -176,8 +172,8 @@ public final class TabStore {
         }
         return TabSnapshot(
             id: session.id,
-            displayTitle: resolvedDisplayTitle,
-            customTitle: customTitle,
+            displayTitle: session.displayTitle,
+            customTitle: session.customTitle,
             agentTitle: session.agentTitle,
             projectName: session.projectName,
             workingDirectory: session.workingDirectory,
@@ -199,11 +195,6 @@ public final class TabStore {
             group: resolvedGroup,
             isActive: isActive
         )
-    }
-
-    /// Returns the effective display title for a session, honoring user renames.
-    public func displayTitle(for session: any TabSessionProviding) -> String {
-        customTitleOverrides[session.id] ?? session.displayTitle
     }
 
     /// Returns the live working directory path for copying to the clipboard (`resolvedWorkingDirectory`
@@ -545,31 +536,16 @@ public final class TabStore {
         removeSessions(ids: [id], terminate: true)
     }
 
-    /// Closes multiple tabs in one coalesced structural update.
-    public func closeTabs(ids: [UUID]) {
-        removeSessions(ids: ids, terminate: true)
-    }
-
     /// Sets or clears a custom user-defined title for a tab.
     /// Passing `nil` or whitespace restores dynamic auto-titling.
     public func renameTab(id: UUID, title: String?) {
         guard let session = sessions.first(where: { $0.id == id }) else { return }
         let resolved = StringSanitizers.sanitizedSingleLineName(title)
-        let previousEffective = customTitleOverrides[id] ?? session.customTitle
-        guard previousEffective != resolved else { return }
+        guard session.customTitle != resolved else { return }
 
         isMutatingSessionMetadata = true
         session.setCustomTitle(resolved)
         isMutatingSessionMetadata = false
-
-        // Keep an override fallback only for stub sessions whose `setCustomTitle` is a no-op.
-        if session.customTitle == resolved {
-            customTitleOverrides.removeValue(forKey: id)
-        } else if let resolved {
-            customTitleOverrides[id] = resolved
-        } else {
-            customTitleOverrides.removeValue(forKey: id)
-        }
 
         emitChange(.tabMetadata)
     }
@@ -703,7 +679,6 @@ public final class TabStore {
         selectedSubagent = nil
         groups.removeAll()
         groupIDByTab.removeAll()
-        customTitleOverrides.removeAll()
         for session in all {
             session.onChange = nil
             session.onExited = nil
@@ -748,7 +723,6 @@ public final class TabStore {
                 selectedSubagent = nil
             }
             groupIDByTab.removeValue(forKey: removed.id)
-            customTitleOverrides.removeValue(forKey: removed.id)
             removed.onChange = nil
             removed.onExited = nil
             if terminate {

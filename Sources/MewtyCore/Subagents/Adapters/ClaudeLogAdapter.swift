@@ -165,16 +165,57 @@ public struct ClaudeLogAdapter: SubagentDirectoryAdapter {
     }
 
     public func discoverLatestTranscript(context: TranscriptDiscoveryContext) -> URL? {
-        PromptTranscriptReader.discoverLatestTranscript(
-            agentKind: .claude,
-            workingDirectory: context.workingDirectory,
-            sessionID: context.sessionID,
-            claudeConfigDir: context.claudeConfigDir,
-            homeDirectory: context.homeDirectory,
-            ignoreMaxAge: context.isResuming || (context.sessionID?.isEmpty == false),
-            excludedTranscriptPaths: context.excludedTranscriptPaths,
-            minimumModificationDate: context.minimumModificationDate,
-            minimumCreationDate: context.minimumCreationDate
+        TranscriptFileSearch.find(for: context) { workingDirectory in
+            context.agentDirectory
+                .appendingPathComponent("projects", isDirectory: true)
+                .appendingPathComponent(Self.projectDirectoryName(for: workingDirectory), isDirectory: true)
+        }
+    }
+
+    /// Claude Code replaces `/`, `_`, `.`, spaces, and anything else but letters and digits with `-`.
+    static func projectDirectoryName(for workingDirectory: String) -> String {
+        String(PathUtils.normalize(workingDirectory).map { character in
+            character.isASCII && (character.isLetter || character.isNumber) ? character : "-"
+        })
+    }
+
+    // MARK: - User Prompts
+
+    private static let promptNoisePrefixes: [String] = [
+        "<local-command-caveat>",
+        "<command-name>",
+        "<command-message>",
+        "<command-args>",
+        "<local-command-stdout>",
+        "<local-command-stderr>",
+        "<bash-input>",
+        "<bash-stdout>",
+        "<bash-stderr>",
+        "<system-reminder>",
+        "<task-notification>",
+        "[request interrupted by user",
+    ]
+
+    /// Whether the harness wrote this in the user's name.
+    private static func isPromptNoise(_ text: String) -> Bool {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return text.isEmpty || promptNoisePrefixes.contains { text.hasPrefix($0) }
+    }
+
+    static func prompt(in record: [String: Any]) -> PromptHistoryEntry? {
+        guard record["type"] as? String == "user",
+              AdapterJSON.bool(record["isSidechain"]) != true,
+              AdapterJSON.bool(record["isMeta"]) != true,
+              let message = record["message"] as? [String: Any],
+              message["role"] as? String == "user",
+              let text = PromptRecord.text(in: message["content"], ignoring: isPromptNoise),
+              !isPromptNoise(text)
+        else { return nil }
+        return PromptRecord.entry(
+            .claude,
+            text: text,
+            ids: [record["uuid"], record["promptId"]],
+            timestamp: AdapterJSON.parseTimestamp(record["timestamp"])
         )
     }
 
@@ -382,7 +423,7 @@ private final class ClaudeSessionParser: AgentSessionParser, @unchecked Sendable
             guard AdapterJSON.bool(obj["isSidechain"]) != true else { return [] }
 
             // Single-pass user prompt extraction on the already-parsed JSON dict.
-            let extractedPrompt = PromptTranscriptReader.extractPrompt(fromObject: obj, agentKind: .claude)
+            let extractedPrompt = ClaudeLogAdapter.prompt(in: obj)
             if extractPrompts, let prompt = extractedPrompt {
                 events.append(.userPrompt(prompt))
             }

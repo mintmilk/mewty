@@ -51,7 +51,7 @@ struct RefactoringRegressionTests {
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
         let repoPath = "/Users/dev/MewtyIso"
-        let encoded = PromptTranscriptReader.encodeClaudeProjectDir(repoPath)
+        let encoded = ClaudeLogAdapter.projectDirectoryName(for: repoPath)
         let projectDir = tempRoot
             .appendingPathComponent("projects", isDirectory: true)
             .appendingPathComponent(encoded, isDirectory: true)
@@ -75,7 +75,7 @@ struct RefactoringRegressionTests {
         let foundForFreshTab2 = adapter.discoverLatestTranscript(
             context: TranscriptDiscoveryContext(
                 workingDirectory: repoPath,
-                claudeConfigDir: tempRoot.path,
+                agentDirectory: tempRoot,
                 excludedTranscriptPaths: claimed,
                 minimumModificationDate: Date().addingTimeInterval(-60)
             )
@@ -88,7 +88,7 @@ struct RefactoringRegressionTests {
         let foundNow = adapter.discoverLatestTranscript(
             context: TranscriptDiscoveryContext(
                 workingDirectory: repoPath,
-                claudeConfigDir: tempRoot.path,
+                agentDirectory: tempRoot,
                 excludedTranscriptPaths: claimed,
                 minimumModificationDate: Date().addingTimeInterval(-60)
             )
@@ -101,45 +101,13 @@ struct RefactoringRegressionTests {
     @Test("TabStore.jumpToSubagent selects parent tab, highlights clicked subagent, and triggers session jump")
     @MainActor
     func l1SubagentClickNavigationWorks() {
-        final class JumpStubSession: TabSessionProviding {
-            let id = UUID()
-            var workingDirectory = "/tmp/Mewty"
-            var resolvedWorkingDirectory = "/tmp/Mewty"
-            var projectName = "Mewty"
-            var gitBranch: String?
-            var agentKind: AgentKind = .claude
-            var status: AgentStatus = .running
-            var displayTitle = "Mewty · claude"
-            var ttyName: String?
-            var foregroundPID: pid_t?
-            var trackedAgentPID: pid_t?
-            var sessionID: String?
-            var transcriptPath: String?
-            var promptHistory: [PromptHistoryEntry] = []
-            var latestNotification: String?
-            var hasUnreadNotification = false
-            var isTabSelected = false
-            var subagents: [SubagentNode] = [
+        let stubA = StubSession(profile: .agent(.claude))
+        let stubB = StubSession(profile: .agent(.claude))
+        for stub in [stubA, stubB] {
+            stub.subagents = [
                 SubagentNode(id: "sub-42", name: "Explore", task: "Audit GhosttyRuntime lifecycle", state: .running),
             ]
-            var isSubagentTreeExpanded = true
-            var hasExited = false
-            var onChange: ((any TabSessionProviding) -> Void)?
-            var onExited: ((any TabSessionProviding) -> Void)?
-            var jumpedSubagentIDs: [String] = []
-
-            func markNotificationsRead() { hasUnreadNotification = false }
-            func jumpToPrompt(id _: String) -> Bool { false }
-            func jumpToSubagent(id: String) -> Bool {
-                jumpedSubagentIDs.append(id)
-                return true
-            }
-            func currentProcessTree() -> [ProcessDescriptor] { [] }
-            func terminate() { hasExited = true }
         }
-
-        let stubA = JumpStubSession()
-        let stubB = JumpStubSession()
         var queue = [stubA, stubB]
         let store = TabStore { _ in queue.removeFirst() }
         _ = store.createTab(profile: .agent(.claude))
@@ -485,7 +453,7 @@ struct RefactoringRegressionTests {
         let discovered = adapter.discoverLatestTranscript(
             context: TranscriptDiscoveryContext(
                 workingDirectory: workspace,
-                homeDirectory: tempHome,
+                agentDirectory: tempHome.appendingPathComponent(".gemini/antigravity-cli"),
                 minimumModificationDate: freshAgentCutoff,
                 minimumCreationDate: freshAgentCutoff
             )
@@ -581,7 +549,7 @@ struct RefactoringRegressionTests {
         var vals = MewtySettingsValues()
         vals.claudeConfigDir = tempDir.appendingPathComponent("custom-claude").path
         vals.codexHomeDir = tempDir.appendingPathComponent("custom-codex").path
-        let snapshots = AgentIntegrationDescriptor.inspectAll(
+        let snapshots = AgentIntegrationSnapshot.inspectAll(
             settings: vals,
             environment: [:],
             homeDirectory: tempDir,
@@ -603,7 +571,7 @@ struct RefactoringRegressionTests {
         // Verify clean read-only semantic statuses across transcript toggle (never mutates external agents).
         var pausedVals = vals
         pausedVals.autoDiscoverTranscriptPrompts = false
-        let pausedSnapshots = AgentIntegrationDescriptor.inspectAll(
+        let pausedSnapshots = AgentIntegrationSnapshot.inspectAll(
             settings: pausedVals,
             environment: [:],
             homeDirectory: tempDir,

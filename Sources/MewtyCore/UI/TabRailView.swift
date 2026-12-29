@@ -3,7 +3,7 @@ import Foundation
 import QuartzCore
 
 @MainActor
-private final class LayoutNotifyingStackView: NSStackView {
+final class LayoutNotifyingStackView: NSStackView {
     var onDidLayout: (() -> Void)?
 
     override func layout() {
@@ -40,7 +40,7 @@ public final class TabRailView: NSView {
     private var displayPreferences: ChromeDisplayPreferences
 
     private let dragHeader = WindowDragHeaderView()
-    private let hoverToolbar = NSStackView()
+    let hoverToolbar = NSStackView()
     let addButton: IconButton
     let inboxButton: IconButton
     let hideSidebarButton: IconButton
@@ -50,16 +50,16 @@ public final class TabRailView: NSView {
     private let inboxTitleField = NSTextField(labelWithString: "INBOX")
     private let emptyInboxLabel = NSTextField(labelWithString: "All caught up")
 
-    private let scrollView = NSScrollView()
+    let scrollView = NSScrollView()
     private let documentContainer = FlippedView()
-    private let stackView = LayoutNotifyingStackView()
+    let stackView = LayoutNotifyingStackView()
 
     private var dragHeaderHeightConstraint: NSLayoutConstraint?
     private var hoverToolbarCenterYConstraint: NSLayoutConstraint?
     private var idleAttentionDotCenterYConstraint: NSLayoutConstraint?
     private var inboxBannerHeightConstraint: NSLayoutConstraint?
-    private var groupHeaderViewsByID: [UUID: TabGroupHeaderView] = [:]
-    private var rowViewsByID: [UUID: TabRowView] = [:]
+    private(set) var groupHeaderViewsByID: [UUID: TabGroupHeaderView] = [:]
+    private(set) var rowViewsByID: [UUID: TabRowView] = [:]
     private var subagentViewsByKey: [SubagentRowKey: SubagentRowView] = [:]
     private var itemWidthConstraints: [RailItemKey: NSLayoutConstraint] = [:]
     private var orderedItems: [RailItemKey] = []
@@ -252,35 +252,28 @@ public final class TabRailView: NSView {
         idleAttentionDotCenterYConstraint?.constant = layout.trafficLightCenterY
     }
 
-    // MARK: - Testing Accessors
+    // MARK: - What Is Listed
 
-    public var headerControlsViewForTesting: NSView { hoverToolbar }
-
-    public var visibleGroupIDsForTesting: [UUID] {
+    var visibleGroupIDs: [UUID] {
         orderedItems.compactMap { item in
             if case let .groupHeader(id) = item { return id }
             return nil
         }
     }
 
-    public var visibleTabIDsForTesting: [UUID] {
+    var visibleTabIDs: [UUID] {
         orderedItems.compactMap { item in
             if case let .tab(id) = item { return id }
             return nil
         }
     }
 
-    public var visibleSubagentIDsForTesting: [String] {
+    var visibleSubagentIDs: [String] {
         orderedItems.compactMap { item in
             if case let .subagent(key) = item { return key.subagentID }
             return nil
         }
     }
-
-    var groupHeaderViewsForTesting: [UUID: TabGroupHeaderView] { groupHeaderViewsByID }
-    var rowViewsForTesting: [UUID: TabRowView] { rowViewsByID }
-    var stackViewForTesting: NSStackView { stackView }
-    var scrollViewForTesting: NSScrollView { scrollView }
 
     public func beginInlineRename(forTabID id: UUID) {
         guard let row = rowViewsByID[id] else { return }
@@ -294,14 +287,7 @@ public final class TabRailView: NSView {
         header.beginInlineRename()
     }
 
-    var subagentViewsForTesting: [SubagentRowView] {
-        orderedItems.compactMap { item in
-            if case let .subagent(key) = item { return subagentViewsByKey[key] }
-            return nil
-        }
-    }
-
-    func subagentRowViewForTesting(tabID: UUID, subagentID: String) -> SubagentRowView? {
+    func subagentRowView(tabID: UUID, subagentID: String) -> SubagentRowView? {
         subagentViewsByKey[SubagentRowKey(tabID: tabID, subagentID: subagentID)]
     }
 
@@ -752,11 +738,7 @@ public final class TabRailView: NSView {
     }
 
     private var isWindowEffectivelyKey: Bool {
-        guard let window else { return false }
-        if let override = HoverTrackingView.cursorOverrideForTesting(in: window) {
-            return override.isKeyWindow
-        }
-        return window.isKeyWindow
+        window.map { HoverTrackingView.cursorState($0).isKeyWindow } ?? false
     }
 
     private func refreshVisibleRowHoverStatesIfKey(rebuildTrackingAreas: Bool) {

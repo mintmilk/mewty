@@ -251,11 +251,11 @@ final class TabGroupHeaderView: HoverTrackingView, NSTextFieldDelegate {
     private var theme: MewtyTheme
     private var displayPreferences: ChromeDisplayPreferences
 
-    private let pillBackgroundView = NSView()
+    let pillBackgroundView = NSView()
     private let titleField = NSTextField(labelWithString: "")
     private let countField = NSTextField(labelWithString: "")
     private let statusDot = StatusDotView(diameter: 6)
-    private let renameContainerView = NSView()
+    let renameContainerView = NSView()
     private let renameField = NSTextField()
 
     private var titleTrailingExpandedConstraint: NSLayoutConstraint?
@@ -268,17 +268,13 @@ final class TabGroupHeaderView: HoverTrackingView, NSTextFieldDelegate {
     private var currentCollapsedStatus: CollapsedStatus?
     private var hasActiveMember = false
     private var lastRenderSignature: RenderSignature?
-    private var isEditingTitle = false
+    private(set) var isEditingTitle = false
 
-    // Clean internal accessors for deterministic UI tests.
-    var contextMenuPresenterForTesting: ((NSMenu) -> Void)?
-    var pillBackgroundViewForTesting: NSView { pillBackgroundView }
+    var presentContextMenu: (NSMenu, NSEvent, NSView) -> Void = { NSMenu.popUpContextMenu($0, with: $1, for: $2) }
     var titleTextField: NSTextField { titleField }
     var countTextField: NSTextField { countField }
     var collapsedStatusDotView: StatusDotView { statusDot }
-    var renameContainerViewForTesting: NSView { renameContainerView }
     var renameTextField: NSTextField { renameField }
-    var isEditingTitleForTesting: Bool { isEditingTitle }
 
     init(
         groupID: UUID,
@@ -672,11 +668,7 @@ final class TabGroupHeaderView: HoverTrackingView, NSTextFieldDelegate {
             super.rightMouseDown(with: event)
             return
         }
-        if let testPresenter = contextMenuPresenterForTesting {
-            testPresenter(menu)
-        } else {
-            NSMenu.popUpContextMenu(menu, with: event, for: self)
-        }
+        presentContextMenu(menu, event, self)
         syncHoverStateFromCursor()
     }
 

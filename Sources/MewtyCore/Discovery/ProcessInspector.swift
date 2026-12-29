@@ -23,6 +23,9 @@ public struct ForegroundInspection: Equatable, Sendable {
     public let detectedAgent: AgentKind?
     public let agentPID: pid_t?
     public let agentStartTime: Date?
+    /// Those of `AgentDescriptor.directoryVariables` that the agent's process has. `nil` if they
+    /// cannot be read.
+    public let agentEnvironment: [String: String]?
     public let isResumingSession: Bool
     public let resumedSessionID: String?
     public let foregroundProcess: ProcessDescriptor?
@@ -33,6 +36,7 @@ public struct ForegroundInspection: Equatable, Sendable {
         detectedAgent: AgentKind?,
         agentPID: pid_t?,
         agentStartTime: Date? = nil,
+        agentEnvironment: [String: String]? = nil,
         isResumingSession: Bool = false,
         resumedSessionID: String? = nil,
         foregroundProcess: ProcessDescriptor?
@@ -42,6 +46,7 @@ public struct ForegroundInspection: Equatable, Sendable {
         self.detectedAgent = detectedAgent
         self.agentPID = agentPID
         self.agentStartTime = agentStartTime
+        self.agentEnvironment = agentEnvironment
         self.isResumingSession = isResumingSession
         self.resumedSessionID = resumedSessionID
         self.foregroundProcess = foregroundProcess
@@ -193,6 +198,9 @@ public enum ProcessInspector {
             detectedAgent: matchedAgent?.kind,
             agentPID: matchedAgent?.process.pid,
             agentStartTime: matchedAgent?.process.startTime,
+            agentEnvironment: matchedAgent.flatMap {
+                environment(pid: $0.process.pid, names: AgentDescriptor.directoryVariables)
+            },
             isResumingSession: isResumingSession,
             resumedSessionID: resumedSessionID,
             foregroundProcess: primaryProcess
@@ -397,17 +405,37 @@ public enum ProcessInspector {
         return (enriched, nil)
     }
 
-    /// Reads `argv` for `pid` using `sysctl([CTL_KERN, KERN_PROCARGS2, pid])`.
+    /// Reads the `argv` of `pid`.
+    public static func arguments(pid: pid_t) -> [String] {
+        procArgs2(pid: pid).map(parseProcArgs2) ?? []
+    }
+
+    /// Reads the variables called `names` from the environment `pid` was started with. Returns `nil`
+    /// if the kernel does not show it, as for programs that are part of macOS.
+    static func environment(pid: pid_t, names: Set<String>) -> [String: String]? {
+        guard let entries = procArgs2(pid: pid).map(environmentEntries), !entries.isEmpty else { return nil }
+        var environment: [String: String] = [:]
+        for entry in entries {
+            guard let separator = entry.firstIndex(of: "=") else { continue }
+            let name = String(entry[..<separator])
+            if names.contains(name) {
+                environment[name] = String(entry[entry.index(after: separator)...])
+            }
+        }
+        return environment
+    }
+
+    /// Fetches `sysctl([CTL_KERN, KERN_PROCARGS2, pid])`.
     /// Allocates the kernel-reported buffer size (capped at 1MB) and retries once on `ENOMEM`
     /// if the target process's environment grew between size query and fetch.
-    public static func arguments(pid: pid_t) -> [String] {
-        guard pid > 0 else { return [] }
+    private static func procArgs2(pid: pid_t) -> Data? {
+        guard pid > 0 else { return nil }
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var size: size_t = 0
         guard sysctl(&mib, UInt32(mib.count), nil, &size, nil, 0) == 0,
               size > MemoryLayout<Int32>.size
         else {
-            return []
+            return nil
         }
 
         var allocSize = min(size + 1024, maxProcArgsBytes)
@@ -419,59 +447,56 @@ public enum ProcessInspector {
                 return (rc, rc == 0 ? 0 : errno)
             }
             if status == 0 {
-                guard actualSize > MemoryLayout<Int32>.size else { return [] }
-                return parseProcArgs2(buffer.prefix(actualSize))
+                guard actualSize > MemoryLayout<Int32>.size else { return nil }
+                return buffer.prefix(actualSize)
             }
             if err == ENOMEM && attempt == 0 && allocSize < maxProcArgsBytes {
                 allocSize = min(allocSize * 2, maxProcArgsBytes)
                 continue
             }
-            return []
+            return nil
         }
-        return []
+        return nil
     }
 
-    /// Parses Darwin `KERN_PROCARGS2` raw buffer directly into `argv` strings (`0 ..< argc`)
-    /// with zero intermediate byte-array copy.
-    ///
-    /// Layout returned by the XNU kernel:
-    /// `[argc: Int32][exec_path\0][\0 padding...][argv[0]\0][argv[1]\0]...[envp...]`
+    /// Parses the `argv` strings (`0 ..< argc`) out of a Darwin `KERN_PROCARGS2` buffer.
     public static func parseProcArgs2(_ data: Data) -> [String] {
-        let int32Size = MemoryLayout<Int32>.size
-        guard data.count > int32Size else { return [] }
+        strings(inProcArgs2: data).arguments
+    }
 
-        return data.withUnsafeBytes { raw -> [String] in
-            let argc = raw.loadUnaligned(as: Int32.self)
-            guard argc > 0 else { return [] }
-            let safeArgc = min(Int(argc), 1024)
+    static func environmentEntries(_ data: Data) -> [String] {
+        strings(inProcArgs2: data).environment
+    }
 
-            let totalBytes = raw.count
-            var cursor = int32Size
+    /// Layout returned by the XNU kernel:
+    /// `[argc: Int32][exec_path\0][\0 padding...][argv[0]\0][argv[1]\0]...[envp[0]\0]...[\0][apple...]`
+    private static func strings(inProcArgs2 data: Data) -> (arguments: [String], environment: [String]) {
+        data.withUnsafeBytes { raw in
+            guard raw.count > MemoryLayout<Int32>.size else { return ([], []) }
+            let argc = min(Int(raw.loadUnaligned(as: Int32.self)), 1024)
+            guard argc > 0 else { return ([], []) }
 
-            // 1. Skip `exec_path` up to its terminating NUL.
-            while cursor < totalBytes && raw[cursor] != 0 {
-                cursor += 1
-            }
-            // 2. Skip NUL alignment padding between `exec_path` and `argv[0]`.
-            while cursor < totalBytes && raw[cursor] == 0 {
-                cursor += 1
-            }
-
-            // 3. Extract exactly `argc` NUL-terminated argument strings directly from `raw`.
-            var args: [String] = []
-            args.reserveCapacity(min(safeArgc, 16))
-            while args.count < safeArgc && cursor < totalBytes {
+            var cursor = MemoryLayout<Int32>.size
+            func nextString() -> String {
                 let start = cursor
-                while cursor < totalBytes && raw[cursor] != 0 {
-                    cursor += 1
-                }
-                let slice = UnsafeRawBufferPointer(rebasing: raw[start ..< cursor])
-                args.append(String(decoding: slice, as: UTF8.self))
-                if cursor < totalBytes && raw[cursor] == 0 {
-                    cursor += 1
-                }
+                while cursor < raw.count, raw[cursor] != 0 { cursor += 1 }
+                defer { cursor += 1 }
+                return String(decoding: UnsafeRawBufferPointer(rebasing: raw[start ..< cursor]), as: UTF8.self)
             }
-            return args
+
+            // `exec_path` and the padding that aligns `argv[0]`.
+            _ = nextString()
+            while cursor < raw.count, raw[cursor] == 0 { cursor += 1 }
+
+            var arguments: [String] = []
+            while arguments.count < argc, cursor < raw.count {
+                arguments.append(nextString())
+            }
+            var environment: [String] = []
+            while cursor < raw.count, raw[cursor] != 0 {
+                environment.append(nextString())
+            }
+            return (arguments, environment)
         }
     }
 

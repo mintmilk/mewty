@@ -5,91 +5,6 @@ import Testing
 @testable import MewtyCore
 
 @MainActor
-private final class GroupTestSession: TabSessionProviding {
-    let id = UUID()
-    var workingDirectory: String
-    var resolvedWorkingDirectory: String
-    var projectName: String
-    var gitBranch: String? = "main"
-    var agentKind: AgentKind
-    var status: AgentStatus
-    var baseTitle: String
-    var customTitle: String?
-    var agentTitle: String?
-    var ttyName: String?
-    var foregroundPID: pid_t?
-    var trackedAgentPID: pid_t?
-    var sessionID: String?
-    var transcriptPath: String?
-    var promptHistory: [PromptHistoryEntry] = []
-    var latestNotification: String?
-    var hasUnreadNotification = false
-    var isTabSelected = false
-    var subagents: [SubagentNode] = []
-    var isSubagentTreeExpanded = true
-    var hasExited = false
-    var terminateCallCount = 0
-    var jumpedPromptIDs: [String] = []
-    var jumpedSubagentIDs: [String] = []
-
-    var onChange: ((any TabSessionProviding) -> Void)?
-    var onExited: ((any TabSessionProviding) -> Void)?
-
-    var displayTitle: String {
-        if let customTitle, !customTitle.isEmpty {
-            return customTitle
-        }
-        if agentKind != .shell, let agentTitle, !agentTitle.isEmpty {
-            return agentTitle
-        }
-        return baseTitle
-    }
-
-    init(profile: TabLaunchProfile) {
-        let dir = profile.workingDirectory ?? "/tmp/mewty"
-        self.workingDirectory = dir
-        self.resolvedWorkingDirectory = dir
-        let name = (dir as NSString).lastPathComponent
-        self.projectName = name
-        self.agentKind = profile.agentKind
-        self.status = profile.agentKind == .shell ? .idle : .running
-        self.baseTitle = profile.agentKind == .shell ? name : "\(name) · \(profile.agentKind.displayName)"
-        self.customTitle = profile.titleOverride
-    }
-
-    func setCustomTitle(_ title: String?) {
-        customTitle = title
-        onChange?(self)
-    }
-
-    func markNotificationsRead() {
-        hasUnreadNotification = false
-    }
-
-    func jumpToPrompt(id: String) -> Bool {
-        jumpedPromptIDs.append(id)
-        return true
-    }
-
-    func jumpToSubagent(id: String) -> Bool {
-        jumpedSubagentIDs.append(id)
-        return true
-    }
-
-    func currentProcessTree() -> [ProcessDescriptor] { [] }
-
-    func terminate() {
-        terminateCallCount += 1
-        hasExited = true
-    }
-
-    func simulateSpontaneousExit() {
-        hasExited = true
-        onExited?(self)
-    }
-}
-
-@MainActor
 private func makeGroupTestMouseEvent(
     type: NSEvent.EventType,
     in view: NSView,
@@ -201,12 +116,12 @@ private func assertGroupInvariants(_ store: TabStore) {
 struct TabGroupTests {
     @Test("Enforces all three invariants across create, move, remove, close, spontaneous exit, and ungroup")
     func invariantsAcrossMutations() throws {
-        let store = TabStore { GroupTestSession(profile: $0) }
-        let t1 = store.createTab(profile: .shell(workingDirectory: "/work/alpha")) as! GroupTestSession
-        let t2 = store.createTab(profile: .shell(workingDirectory: "/work/beta")) as! GroupTestSession
-        let t3 = store.createTab(profile: .shell(workingDirectory: "/work/gamma")) as! GroupTestSession
-        let t4 = store.createTab(profile: .shell(workingDirectory: "/work/delta")) as! GroupTestSession
-        let t5 = store.createTab(profile: .shell(workingDirectory: "/work/epsilon")) as! GroupTestSession
+        let store = TabStore { StubSession(profile: $0) }
+        let t1 = store.createTab(profile: .shell(workingDirectory: "/work/alpha")) as! StubSession
+        let t2 = store.createTab(profile: .shell(workingDirectory: "/work/beta")) as! StubSession
+        let t3 = store.createTab(profile: .shell(workingDirectory: "/work/gamma")) as! StubSession
+        let t4 = store.createTab(profile: .shell(workingDirectory: "/work/delta")) as! StubSession
+        let t5 = store.createTab(profile: .shell(workingDirectory: "/work/epsilon")) as! StubSession
         assertGroupInvariants(store)
 
         // Create group A on t1, then move t3 and t5 into group A -> contiguous [t1, t3, t5, t2, t4].
@@ -281,7 +196,7 @@ struct TabGroupTests {
 
     @Test("Assigns default projectName with case-insensitive duplicate numbering and cycles cool colors skipping gray")
     func defaultNamingAndAutoColorCycling() throws {
-        let store = TabStore { GroupTestSession(profile: $0) }
+        let store = TabStore { StubSession(profile: $0) }
         let m1 = store.createTab(profile: .shell(workingDirectory: "/code/mewty"))
         let m2 = store.createTab(profile: .shell(workingDirectory: "/other/MEWTY"))
         let m3 = store.createTab(profile: .shell(workingDirectory: "/third/Mewty"))
@@ -332,7 +247,7 @@ struct TabGroupTests {
 
     @Test("Auto-joins active tab's group only when creating single tabs with nil workingDirectory")
     func autoJoinAndNonJoiningCases() throws {
-        let store = TabStore { GroupTestSession(profile: $0) }
+        let store = TabStore { StubSession(profile: $0) }
         let gTab1 = store.createTab(profile: .shell(workingDirectory: "/work/app"))
         let gTab2 = store.createTab(profile: .agent(.claude, workingDirectory: "/work/app"))
         let ungroupedTail = store.createTab(profile: .shell(workingDirectory: "/work/other"))
@@ -383,12 +298,12 @@ struct TabGroupTests {
         let (settings, tempDir) = try makeIsolatedGroupSettings()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let store = TabStore(settings: settings) { GroupTestSession(profile: $0) }
-        let t1 = store.createTab(profile: .agent(.claude, workingDirectory: "/work/one")) as! GroupTestSession
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        let t1 = store.createTab(profile: .agent(.claude, workingDirectory: "/work/one")) as! StubSession
         t1.promptHistory = [PromptHistoryEntry(id: "p1", text: "Fix bug", agentKind: .claude)]
         t1.subagents = [SubagentNode(id: "sub-1", name: "Explore", state: .done)]
-        let t2 = store.createTab(profile: .shell(workingDirectory: "/work/one")) as! GroupTestSession
-        let t3 = store.createTab(profile: .shell(workingDirectory: "/work/outside")) as! GroupTestSession
+        let t2 = store.createTab(profile: .shell(workingDirectory: "/work/one")) as! StubSession
+        let t3 = store.createTab(profile: .shell(workingDirectory: "/work/outside")) as! StubSession
 
         let group = try #require(store.createGroup(forTabID: t1.id))
         store.moveTabToGroup(tabID: t2.id, groupID: group.id)
@@ -484,10 +399,10 @@ struct TabGroupTests {
         let (settings, tempDir) = try makeIsolatedGroupSettings()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let store = TabStore(settings: settings) { GroupTestSession(profile: $0) }
-        let t1 = store.createTab(profile: .shell(workingDirectory: "/work/mewty")) as! GroupTestSession
-        let t2 = store.createTab(profile: .shell(workingDirectory: "/work/mewty")) as! GroupTestSession
-        let t3 = store.createTab(profile: .shell(workingDirectory: "/work/docs")) as! GroupTestSession
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        let t1 = store.createTab(profile: .shell(workingDirectory: "/work/mewty")) as! StubSession
+        let t2 = store.createTab(profile: .shell(workingDirectory: "/work/mewty")) as! StubSession
+        let t3 = store.createTab(profile: .shell(workingDirectory: "/work/docs")) as! StubSession
 
         let group = try #require(store.createGroup(forTabID: t1.id))
         store.moveTabToGroup(tabID: t2.id, groupID: group.id)
@@ -500,9 +415,9 @@ struct TabGroupTests {
         window.layoutIfNeeded()
         window.contentView?.layoutSubtreeIfNeeded()
 
-        let header = try #require(controller.railView.groupHeaderViewsForTesting[group.id])
-        let row1 = try #require(controller.railView.rowViewsForTesting[t1.id])
-        let row3 = try #require(controller.railView.rowViewsForTesting[t3.id])
+        let header = try #require(controller.railView.groupHeaderViewsByID[group.id])
+        let row1 = try #require(controller.railView.rowViewsByID[t1.id])
+        let row3 = try #require(controller.railView.rowViewsByID[t3.id])
 
         // Geometry & expanded state: height 22, title alignment minX=10 aligned with tab status dot x=10, no count/dot/bg.
         let titleAlign = header.titleTextField.alignmentRect(forFrame: header.titleTextField.frame)
@@ -512,7 +427,7 @@ struct TabGroupTests {
         #expect(titleAlign.minX == 10)
         #expect(header.countTextField.isHidden == true)
         #expect(header.collapsedStatusDotView.isHidden == true)
-        #expect(header.pillBackgroundViewForTesting.layer?.backgroundColor == NSColor.clear.cgColor)
+        #expect(header.pillBackgroundView.layer?.backgroundColor == NSColor.clear.cgColor)
         #expect(header.accessibilityRole() == .button)
         let expandedLabel = try #require(header.accessibilityLabel())
         #expect(expandedLabel.contains("mewty"))
@@ -522,8 +437,8 @@ struct TabGroupTests {
         // Hover uses tabHoverBackground & matching corner radius.
         let center = NSPoint(x: header.bounds.midX, y: header.bounds.midY)
         header.mouseEntered(with: try makeGroupTestEnterExitEvent(type: .mouseEntered, in: header, localPoint: center))
-        #expect(header.pillBackgroundViewForTesting.layer?.backgroundColor == ThemeManager.fallbackPaper.tabHoverBackground.cgColor)
-        #expect(header.pillBackgroundViewForTesting.layer?.cornerRadius == ThemeManager.fallbackPaper.tabCornerRadius)
+        #expect(header.pillBackgroundView.layer?.backgroundColor == ThemeManager.fallbackPaper.tabHoverBackground.cgColor)
+        #expect(header.pillBackgroundView.layer?.cornerRadius == ThemeManager.fallbackPaper.tabCornerRadius)
         header.mouseExited(with: try makeGroupTestEnterExitEvent(type: .mouseExited, in: header, localPoint: NSPoint(x: -10, y: -10)))
 
         // Middle-click on group header does nothing.
@@ -539,12 +454,12 @@ struct TabGroupTests {
 
         #expect(store.activeTabID == t1.id)
         #expect(store.groups.first(where: { $0.id == group.id })?.isCollapsed == true)
-        #expect(controller.railView.visibleTabIDsForTesting == [t3.id])
+        #expect(controller.railView.visibleTabIDs == [t3.id])
 
         // Active tab inside collapsed group highlights header with tabActiveBackground & tabActiveBorder!
-        #expect(header.pillBackgroundViewForTesting.layer?.backgroundColor == ThemeManager.fallbackPaper.tabActiveBackground.cgColor)
-        #expect(header.pillBackgroundViewForTesting.layer?.borderWidth == 1)
-        #expect(header.pillBackgroundViewForTesting.layer?.borderColor == ThemeManager.fallbackPaper.tabActiveBorder?.cgColor)
+        #expect(header.pillBackgroundView.layer?.backgroundColor == ThemeManager.fallbackPaper.tabActiveBackground.cgColor)
+        #expect(header.pillBackgroundView.layer?.borderWidth == 1)
+        #expect(header.pillBackgroundView.layer?.borderColor == ThemeManager.fallbackPaper.tabActiveBorder?.cgColor)
 
         // Collapsed count sits 5pt after group name; t3 keeps shortcut badge "3" (NOT "1"!).
         #expect(header.countTextField.isHidden == false)
@@ -566,10 +481,10 @@ struct TabGroupTests {
         let (settings, tempDir) = try makeIsolatedGroupSettings()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let store = TabStore(settings: settings) { GroupTestSession(profile: $0) }
-        let a = store.createTab(profile: .agent(.claude, workingDirectory: "/work/mewty")) as! GroupTestSession
-        let b = store.createTab(profile: .agent(.codex, workingDirectory: "/work/mewty")) as! GroupTestSession
-        let c = store.createTab(profile: .shell(workingDirectory: "/work/other")) as! GroupTestSession
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        let a = store.createTab(profile: .agent(.claude, workingDirectory: "/work/mewty")) as! StubSession
+        let b = store.createTab(profile: .agent(.codex, workingDirectory: "/work/mewty")) as! StubSession
+        let c = store.createTab(profile: .shell(workingDirectory: "/work/other")) as! StubSession
         a.status = .idle
         b.status = .idle
         store.selectTab(id: c.id)
@@ -586,8 +501,8 @@ struct TabGroupTests {
         window.layoutIfNeeded()
         window.contentView?.layoutSubtreeIfNeeded()
 
-        let header = try #require(controller.railView.groupHeaderViewsForTesting[group.id])
-        let rowC = try #require(controller.railView.rowViewsForTesting[c.id])
+        let header = try #require(controller.railView.groupHeaderViewsByID[group.id])
+        let rowC = try #require(controller.railView.rowViewsByID[c.id])
         let dot = header.collapsedStatusDotView
 
         // 1. All idle & read -> dot is hidden.
@@ -626,10 +541,10 @@ struct TabGroupTests {
         let (settings, tempDir) = try makeIsolatedGroupSettings()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let store = TabStore(settings: settings) { GroupTestSession(profile: $0) }
-        let groupedWaiting = store.createTab(profile: .agent(.claude, workingDirectory: "/work/mewty")) as! GroupTestSession
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        let groupedWaiting = store.createTab(profile: .agent(.claude, workingDirectory: "/work/mewty")) as! StubSession
         groupedWaiting.status = .waitingInput
-        let ungroupedRunning = store.createTab(profile: .agent(.codex, workingDirectory: "/work/api")) as! GroupTestSession
+        let ungroupedRunning = store.createTab(profile: .agent(.codex, workingDirectory: "/work/api")) as! StubSession
         ungroupedRunning.status = .running
 
         let group = try #require(store.createGroup(forTabID: groupedWaiting.id))
@@ -641,15 +556,15 @@ struct TabGroupTests {
         window.layoutIfNeeded()
         window.contentView?.layoutSubtreeIfNeeded()
 
-        #expect(controller.railView.visibleGroupIDsForTesting == [group.id])
-        #expect(controller.railView.visibleTabIDsForTesting == [ungroupedRunning.id])
+        #expect(controller.railView.visibleGroupIDs == [group.id])
+        #expect(controller.railView.visibleTabIDs == [ungroupedRunning.id])
 
         controller.railView.setInboxMode(true)
         window.contentView?.layoutSubtreeIfNeeded()
 
-        #expect(controller.railView.visibleGroupIDsForTesting.isEmpty)
-        #expect(controller.railView.visibleTabIDsForTesting == [groupedWaiting.id, ungroupedRunning.id])
-        let inboxRow = try #require(controller.railView.rowViewsForTesting[groupedWaiting.id])
+        #expect(controller.railView.visibleGroupIDs.isEmpty)
+        #expect(controller.railView.visibleTabIDs == [groupedWaiting.id, ungroupedRunning.id])
+        let inboxRow = try #require(controller.railView.rowViewsByID[groupedWaiting.id])
         #expect(inboxRow.titleTextField.stringValue == "mewty · claude")
     }
 
@@ -658,11 +573,11 @@ struct TabGroupTests {
         let (settings, tempDir) = try makeIsolatedGroupSettings()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let store = TabStore(settings: settings) { GroupTestSession(profile: $0) }
-        let agentTab = store.createTab(profile: .agent(.claude, workingDirectory: "/work/mewty")) as! GroupTestSession
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        let agentTab = store.createTab(profile: .agent(.claude, workingDirectory: "/work/mewty")) as! StubSession
         agentTab.agentTitle = "Implement colored subheadings"
-        let shellTab = store.createTab(profile: .shell(workingDirectory: "/work/mewty")) as! GroupTestSession
-        let customShellTab = store.createTab(profile: .shell(workingDirectory: "/work/mewty")) as! GroupTestSession
+        let shellTab = store.createTab(profile: .shell(workingDirectory: "/work/mewty")) as! StubSession
+        let customShellTab = store.createTab(profile: .shell(workingDirectory: "/work/mewty")) as! StubSession
         customShellTab.baseTitle = "vim Package.swift"
 
         let group = try #require(store.createGroup(forTabID: agentTab.id))
@@ -678,9 +593,9 @@ struct TabGroupTests {
         window.layoutIfNeeded()
         window.contentView?.layoutSubtreeIfNeeded()
 
-        let agentRow = try #require(controller.railView.rowViewsForTesting[agentTab.id])
-        let shellRow = try #require(controller.railView.rowViewsForTesting[shellTab.id])
-        let programShellRow = try #require(controller.railView.rowViewsForTesting[customShellTab.id])
+        let agentRow = try #require(controller.railView.rowViewsByID[agentTab.id])
+        let shellRow = try #require(controller.railView.rowViewsByID[shellTab.id])
+        let programShellRow = try #require(controller.railView.rowViewsByID[customShellTab.id])
 
         // 1. Deduplicated rail titles: `claude` for agent, `shell` for plain shell, untouched for `vim Package.swift`.
         #expect(agentRow.titleTextField.stringValue == "claude")
@@ -733,7 +648,7 @@ struct TabGroupTests {
         store.renameGroup(id: group.id, name: "mewty")
         controller.railView.setInboxMode(true)
         window.contentView?.layoutSubtreeIfNeeded()
-        let inboxAgentRow = try #require(controller.railView.rowViewsForTesting[agentTab.id])
+        let inboxAgentRow = try #require(controller.railView.rowViewsByID[agentTab.id])
         #expect(inboxAgentRow.titleTextField.stringValue == "mewty · claude")
     }
 
@@ -742,7 +657,7 @@ struct TabGroupTests {
         let (settings, tempDir) = try makeIsolatedGroupSettings()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let store = TabStore(settings: settings) { GroupTestSession(profile: $0) }
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
         let tab = store.createTab(profile: .shell(workingDirectory: "/work/mewty"))
         let group = try #require(store.createGroup(forTabID: tab.id))
 
@@ -759,11 +674,11 @@ struct TabGroupTests {
             baseHandler?(action)
         }
 
-        let header = try #require(controller.railView.groupHeaderViewsForTesting[group.id])
+        let header = try #require(controller.railView.groupHeaderViewsByID[group.id])
 
         // 1. IME marked text: Return & Escape must not commit/cancel while composing CJK characters.
         header.beginInlineRename()
-        #expect(header.isEditingTitleForTesting == true)
+        #expect(header.isEditingTitle == true)
         #expect(header.renameTextField.stringValue == "mewty")
         let editor = try #require(header.renameTextField.currentEditor() as? NSTextView)
         editor.setMarkedText(
@@ -774,13 +689,13 @@ struct TabGroupTests {
         #expect(editor.hasMarkedText() == true)
         #expect(header.control(header.renameTextField, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:))) == false)
         #expect(header.control(header.renameTextField, textView: editor, doCommandBy: #selector(NSResponder.cancelOperation(_:))) == false)
-        #expect(header.isEditingTitleForTesting == true)
+        #expect(header.isEditingTitle == true)
         editor.unmarkText()
 
         // 2. Escape cancels and restores terminal focus without changing group name.
         header.renameTextField.stringValue = "Discarded"
         #expect(header.control(header.renameTextField, textView: editor, doCommandBy: #selector(NSResponder.cancelOperation(_:))) == true)
-        #expect(header.isEditingTitleForTesting == false)
+        #expect(header.isEditingTitle == false)
         #expect(store.groups.first?.name == "mewty")
         #expect(observedActions.last == .finishInlineRename)
 
@@ -789,7 +704,7 @@ struct TabGroupTests {
         let editor2 = try #require(header.renameTextField.currentEditor() as? NSTextView)
         header.renameTextField.stringValue = "Core Services"
         #expect(header.control(header.renameTextField, textView: editor2, doCommandBy: #selector(NSResponder.insertNewline(_:))) == true)
-        #expect(header.isEditingTitleForTesting == false)
+        #expect(header.isEditingTitle == false)
         #expect(store.groups.first?.name == "Core Services")
         #expect(observedActions.contains(.renameGroup(id: group.id, name: "Core Services")))
         #expect(observedActions.last == .finishInlineRename)
@@ -805,7 +720,7 @@ struct TabGroupTests {
         header.beginInlineRename()
         header.renameTextField.stringValue = "Blur Committed"
         window.makeFirstResponder(nil)
-        #expect(header.isEditingTitleForTesting == false)
+        #expect(header.isEditingTitle == false)
         #expect(store.groups.first?.name == "Blur Committed")
     }
 
@@ -814,7 +729,7 @@ struct TabGroupTests {
         let (settings, tempDir) = try makeIsolatedGroupSettings()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let store = TabStore(settings: settings) { GroupTestSession(profile: $0) }
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
         let t1 = store.createTab(profile: .shell(workingDirectory: "/work/alpha"))
         let t2 = store.createTab(profile: .shell(workingDirectory: "/work/beta"))
 
@@ -824,8 +739,8 @@ struct TabGroupTests {
         window.layoutIfNeeded()
         window.contentView?.layoutSubtreeIfNeeded()
 
-        let row1 = try #require(controller.railView.rowViewsForTesting[t1.id])
-        let row2 = try #require(controller.railView.rowViewsForTesting[t2.id])
+        let row1 = try #require(controller.railView.rowViewsByID[t1.id])
+        let row2 = try #require(controller.railView.rowViewsByID[t2.id])
 
         // 1. Before any groups exist: Group sits right before Copy Working Folder Path,
         //    and its submenu contains ONLY "New Group" (no separator, no Remove from Group).
@@ -877,7 +792,7 @@ struct TabGroupTests {
         #expect(store.group(forTabID: t2.id) == nil)
 
         // 3. Group header context menu has ONLY 3 items: Rename…, custom 5-swatch view (no submenu), Ungroup.
-        let header = try #require(controller.railView.groupHeaderViewsForTesting[groupAlpha.id])
+        let header = try #require(controller.railView.groupHeaderViewsByID[groupAlpha.id])
         let headerMenu = header.makeContextMenu()
         #expect(headerMenu.items.count == 3)
         #expect(headerMenu.items[0].title == "Rename…")
@@ -901,7 +816,7 @@ struct TabGroupTests {
 
         // Clicking Rename… starts inline rename; clicking Ungroup dissolves group.
         triggerGroupTestMenuItem(headerMenu.items[0])
-        #expect(header.isEditingTitleForTesting == true)
+        #expect(header.isEditingTitle == true)
         header.finishInlineRename(commit: false)
 
         triggerGroupTestMenuItem(headerMenu.items[2])
@@ -914,16 +829,16 @@ struct TabGroupTests {
         let (settings, tempDir) = try makeIsolatedGroupSettings()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let store = TabStore(settings: settings) { GroupTestSession(profile: $0) }
-        let uTop = store.createTab(profile: .shell(workingDirectory: "/work/top")) as! GroupTestSession
-        let g1a = store.createTab(profile: .agent(.claude, workingDirectory: "/work/g1")) as! GroupTestSession
-        let g1b = store.createTab(profile: .agent(.codex, workingDirectory: "/work/g1")) as! GroupTestSession
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        let uTop = store.createTab(profile: .shell(workingDirectory: "/work/top")) as! StubSession
+        let g1a = store.createTab(profile: .agent(.claude, workingDirectory: "/work/g1")) as! StubSession
+        let g1b = store.createTab(profile: .agent(.codex, workingDirectory: "/work/g1")) as! StubSession
         g1b.subagents = [
             SubagentNode(id: "s1", name: "Explore", state: .running),
             SubagentNode(id: "s2", name: "Verify", state: .running),
         ]
-        let g2a = store.createTab(profile: .shell(workingDirectory: "/work/g2")) as! GroupTestSession
-        let uBottom = store.createTab(profile: .shell(workingDirectory: "/work/bottom")) as! GroupTestSession
+        let g2a = store.createTab(profile: .shell(workingDirectory: "/work/g2")) as! StubSession
+        let uBottom = store.createTab(profile: .shell(workingDirectory: "/work/bottom")) as! StubSession
 
         let group1 = try #require(store.createGroup(forTabID: g1a.id))
         store.moveTabToGroup(tabID: g1b.id, groupID: group1.id)
@@ -936,15 +851,15 @@ struct TabGroupTests {
         window.contentView?.layoutSubtreeIfNeeded()
 
         let rail = controller.railView
-        let stack = rail.stackViewForTesting
-        let rowUTop = try #require(rail.rowViewsForTesting[uTop.id])
-        let header1 = try #require(rail.groupHeaderViewsForTesting[group1.id])
-        let rowG1a = try #require(rail.rowViewsForTesting[g1a.id])
-        let rowG1b = try #require(rail.rowViewsForTesting[g1b.id])
-        let sub1 = try #require(rail.subagentRowViewForTesting(tabID: g1b.id, subagentID: "s1"))
-        let sub2 = try #require(rail.subagentRowViewForTesting(tabID: g1b.id, subagentID: "s2"))
-        let header2 = try #require(rail.groupHeaderViewsForTesting[group2.id])
-        let rowG2a = try #require(rail.rowViewsForTesting[g2a.id])
+        let stack = rail.stackView
+        let rowUTop = try #require(rail.rowViewsByID[uTop.id])
+        let header1 = try #require(rail.groupHeaderViewsByID[group1.id])
+        let rowG1a = try #require(rail.rowViewsByID[g1a.id])
+        let rowG1b = try #require(rail.rowViewsByID[g1b.id])
+        let sub1 = try #require(rail.subagentRowView(tabID: g1b.id, subagentID: "s1"))
+        let sub2 = try #require(rail.subagentRowView(tabID: g1b.id, subagentID: "s2"))
+        let header2 = try #require(rail.groupHeaderViewsByID[group2.id])
+        let rowG2a = try #require(rail.rowViewsByID[g2a.id])
 
         // Ungrouped tab -> Group 1 header: 14
         #expect(stack.customSpacing(after: rowUTop) == 14)
@@ -1002,13 +917,13 @@ struct TabGroupTests {
         let (settings, tempDir) = try makeIsolatedGroupSettings()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let store = TabStore(settings: settings) { GroupTestSession(profile: $0) }
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
         let tab = store.createTab(profile: .shell(workingDirectory: "/work/mewty"))
         let group = try #require(store.createGroup(forTabID: tab.id))
 
         let controller = MainWindowController(tabStore: store, settings: settings)
         defer { controller.close() }
-        let header = try #require(controller.railView.groupHeaderViewsForTesting[group.id])
+        let header = try #require(controller.railView.groupHeaderViewsByID[group.id])
 
         for groupColor in TabGroupColor.allCases {
             store.setGroupColor(id: group.id, color: groupColor)

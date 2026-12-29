@@ -63,8 +63,7 @@ public struct CodexLogAdapter: AgentLogAdapter {
     }
 
     public func discoverLatestTranscript(context: TranscriptDiscoveryContext) -> URL? {
-        let baseDir = Self.resolveCodexHome(context: context)
-        let sessionsRoot = baseDir.appendingPathComponent("sessions", isDirectory: true)
+        let sessionsRoot = context.agentDirectory.appendingPathComponent("sessions", isDirectory: true)
         let canonicalTarget = AdapterJSON.canonicalPath(context.workingDirectory)
         let normalizedTarget = AdapterJSON.normalizePath(context.workingDirectory)
         let excludedCanonical = Set(
@@ -154,22 +153,49 @@ public struct CodexLogAdapter: AgentLogAdapter {
         return nil
     }
 
-    private static func resolveCodexHome(context: TranscriptDiscoveryContext) -> URL {
-        let trimmed = context.codexHomeDir?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !trimmed.isEmpty {
-            let expanded = PathUtils.expandTilde(trimmed, homeDirectory: context.homeDirectory)
-            return URL(fileURLWithPath: expanded, isDirectory: true)
-        }
-        let defaultHome = FileManager.default.homeDirectoryForCurrentUser
-        if PathUtils.canonicalPath(context.homeDirectory.path) == PathUtils.canonicalPath(defaultHome.path),
-           let envCodexHome = ProcessInfo.processInfo.environment["CODEX_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !envCodexHome.isEmpty
-        {
-            let expanded = PathUtils.expandTilde(envCodexHome, homeDirectory: context.homeDirectory)
-            return URL(fileURLWithPath: expanded, isDirectory: true)
-        }
-        return context.homeDirectory.appendingPathComponent(".codex", isDirectory: true)
+    // MARK: - User Prompts
+
+    private static let promptNoisePrefixes: [String] = [
+        "<environment_context>",
+        "<user_instructions>",
+        "<permissions instructions>",
+        "<collaboration_mode>",
+        "<instructions>",
+        "<turn_aborted>",
+        "<subagent_notification>",
+        "# agents.md",
+    ]
+
+    /// Whether the harness wrote this in the user's name.
+    private static func isPromptNoise(_ text: String) -> Bool {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return text.isEmpty || promptNoisePrefixes.contains { text.hasPrefix($0) }
     }
+
+    static func prompt(in record: [String: Any]) -> PromptHistoryEntry? {
+        guard let payload = record["payload"] as? [String: Any] else { return nil }
+        let text: String?
+        let ids: [Any?]
+        switch record["type"] as? String {
+        case "event_msg" where payload["type"] as? String == "user_message":
+            text = payload["message"] as? String
+            ids = [record["id"]]
+        case "response_item" where payload["role"] as? String == "user":
+            text = PromptRecord.text(in: payload["content"], ignoring: isPromptNoise)
+            ids = [payload["id"], record["id"]]
+        default:
+            return nil
+        }
+        guard let text, !isPromptNoise(text) else { return nil }
+        return PromptRecord.entry(
+            .codex,
+            text: text,
+            ids: ids,
+            timestamp: AdapterJSON.parseTimestamp(record["timestamp"])
+        )
+    }
+
+    // MARK: - Finding Files
 
     /// Walks `sessions/YYYY/MM/DD` directories newest-first up to `maxDirectories` without touching file contents.
     private static func recentSessionDayDirectories(under sessionsRoot: URL, maxDirectories: Int) -> [URL] {
@@ -436,7 +462,7 @@ private final class CodexSessionParser: AgentSessionParser, @unchecked Sendable 
         // (user_message) back-to-back for the exact same user turn; deduplicate cross-type pairs
         // within 2s while preserving intentional repeated prompts of the same record type.
         if extractPrompts,
-           let prompt = PromptTranscriptReader.extractPrompt(fromObject: obj, agentKind: .codex)
+           let prompt = CodexLogAdapter.prompt(in: obj)
         {
             let isBackToBackCrossTypeDuplicate: Bool
             if let last = lastEmittedUserPrompt,
