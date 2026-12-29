@@ -184,6 +184,7 @@ public final class TabStore {
                 id: session.id,
                 displayTitle: resolvedDisplayTitle,
                 customTitle: customTitle,
+                agentTitle: session.agentTitle,
                 projectName: session.projectName,
                 workingDirectory: session.workingDirectory,
                 gitBranch: session.gitBranch,

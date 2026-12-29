@@ -32,6 +32,14 @@ public final class IconButton: HoverTrackingView, PaletteUpdatable {
         didSet { badgeDot.isHidden = !showsBadgeDot }
     }
 
+    /// Optional semantic override for the badge dot color (defaults to `danger` when `nil`).
+    public var badgeColor: MewtyColor? {
+        didSet {
+            guard badgeColor != oldValue else { return }
+            performAppearanceUpdate()
+        }
+    }
+
     private enum ColorSource {
         case theme(MewtyTheme)
         case palette(SurfacePalette)
@@ -143,7 +151,7 @@ public final class IconButton: HoverTrackingView, PaletteUpdatable {
     public override func updateAppearance() {
         switch colorSource {
         case let .theme(theme):
-            badgeDot.layer?.backgroundColor = theme.danger.withAlpha(0.98).cgColor
+            badgeDot.layer?.backgroundColor = (badgeColor ?? theme.danger.withAlpha(0.98)).cgColor
             switch style {
             case .ghost:
                 if isPressed {
@@ -174,7 +182,7 @@ public final class IconButton: HoverTrackingView, PaletteUpdatable {
             }
 
         case let .palette(palette):
-            badgeDot.layer?.backgroundColor = palette.danger.withAlpha(0.98).cgColor
+            badgeDot.layer?.backgroundColor = (badgeColor ?? palette.danger.withAlpha(0.98)).cgColor
             switch style {
             case .ghost:
                 if isPressed {

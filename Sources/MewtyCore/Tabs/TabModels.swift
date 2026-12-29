@@ -491,6 +491,7 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
     public let id: UUID
     public let displayTitle: String
     public let customTitle: String?
+    public let agentTitle: String?
     public let projectName: String
     public let workingDirectory: String
     public let gitBranch: String?
@@ -522,11 +523,14 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
         tag?.color ?? groupColor
     }
 
+    /// Whether this tab or any of its subagents is currently blocked waiting for user input.
+    public var isWaitingForIntervention: Bool {
+        status == .waitingInput || subagents.contains(where: \.isWaitingInput)
+    }
+
     /// Whether this tab currently requires user attention (waiting input, unread alert, or waiting subagent).
     public var needsAttention: Bool {
-        status == .waitingInput
-            || hasUnreadNotification
-            || subagents.contains(where: \.isWaitingInput)
+        isWaitingForIntervention || hasUnreadNotification
     }
 
     /// Whether this tab or any of its subagents is actively running.
@@ -534,10 +538,17 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
         status == .running || subagents.contains(where: \.isActive)
     }
 
+    /// Whether this tab is a completed / ready coding agent (not a plain idle shell,
+    /// and neither waiting for intervention nor actively running).
+    public var isCompletedAgent: Bool {
+        agentKind != .shell && status == .idle && !isRunningOrActive && !isWaitingForIntervention
+    }
+
     public init(
         id: UUID,
         displayTitle: String,
         customTitle: String? = nil,
+        agentTitle: String? = nil,
         projectName: String? = nil,
         workingDirectory: String,
         gitBranch: String? = nil,
@@ -563,6 +574,7 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
         self.id = id
         self.displayTitle = displayTitle
         self.customTitle = customTitle
+        self.agentTitle = agentTitle
         self.projectName = projectName ?? displayTitle
         self.workingDirectory = workingDirectory
         self.gitBranch = gitBranch
@@ -599,6 +611,7 @@ public protocol TabSessionProviding: AnyObject, Identifiable where ID == UUID {
     var status: AgentStatus { get }
     var displayTitle: String { get }
     var customTitle: String? { get }
+    var agentTitle: String? { get }
     var ttyName: String? { get }
     var foregroundPID: pid_t? { get }
     var trackedAgentPID: pid_t? { get }
@@ -633,6 +646,7 @@ public extension TabSessionProviding {
     var foregroundPid: pid_t? { foregroundPID }
     var isResumingSession: Bool { false }
     var customTitle: String? { nil }
+    var agentTitle: String? { nil }
 
     func setCustomTitle(_: String?) {}
 

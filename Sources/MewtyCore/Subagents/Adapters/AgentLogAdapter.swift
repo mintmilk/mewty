@@ -153,6 +153,7 @@ public struct SubagentUpdate: Equatable, Sendable {
 /// Agent-agnostic incremental stream event produced from a single JSONL line or metadata file.
 public enum LogStreamEvent: Equatable, Sendable {
     case sessionStatus(AgentStatus)
+    case sessionTitle(String)
     case subagentUpsert(SubagentUpdate)
     case subagentMarkAllFinished(Date)
     case userPrompt(PromptHistoryEntry)
@@ -161,6 +162,7 @@ public enum LogStreamEvent: Equatable, Sendable {
 /// Shared parameter bundle passed to `AgentLogAdapter.discoverLatestTranscript(context:)`.
 public struct TranscriptDiscoveryContext: Equatable, Sendable {
     public var workingDirectory: String
+    public var sessionID: String?
     public var claudeConfigDir: String?
     public var codexHomeDir: String?
     public var homeDirectory: URL
@@ -177,6 +179,7 @@ public struct TranscriptDiscoveryContext: Equatable, Sendable {
 
     public init(
         workingDirectory: String,
+        sessionID: String? = nil,
         claudeConfigDir: String? = nil,
         codexHomeDir: String? = nil,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
@@ -185,6 +188,7 @@ public struct TranscriptDiscoveryContext: Equatable, Sendable {
         minimumCreationDate: Date? = nil
     ) {
         self.workingDirectory = workingDirectory
+        self.sessionID = sessionID
         self.claudeConfigDir = claudeConfigDir
         self.codexHomeDir = codexHomeDir
         self.homeDirectory = homeDirectory
@@ -228,6 +232,24 @@ public protocol AgentLogAdapter: Sendable {
 
     /// Best-effort 1-shot transcript discovery for an active tab when Hooks did not provide `transcript_path`.
     func discoverLatestTranscript(context: TranscriptDiscoveryContext) -> URL?
+
+    /// Optional out-of-band session title lookup for agents that persist conversation/thread titles
+    /// in a sidecar database or index (e.g. Agy `conversation_summaries.db`, Codex `session_index.jsonl`)
+    /// rather than emitting OSC 0/2 window titles. Always invoked off-MainActor.
+    func readSessionTitle(forMainTranscriptPath mainPath: String) -> String?
+
+    /// Optional file paths watched via `kqueue` for live out-of-band title updates.
+    func sessionTitleWatchPaths(forMainTranscriptPath mainPath: String) -> [String]
+}
+
+public extension AgentLogAdapter {
+    func readSessionTitle(forMainTranscriptPath _: String) -> String? {
+        nil
+    }
+
+    func sessionTitleWatchPaths(forMainTranscriptPath _: String) -> [String] {
+        []
+    }
 }
 
 /// Optional extension protocol for agents that store child subagent transcripts and sidecar

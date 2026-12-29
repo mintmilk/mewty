@@ -15,6 +15,7 @@ private final class LayerTestSession: TabSessionProviding {
     var status: AgentStatus
     var baseTitle: String
     var customTitle: String?
+    var agentTitle: String?
     var ttyName: String?
     var foregroundPID: pid_t?
     var trackedAgentPID: pid_t?
@@ -35,6 +36,9 @@ private final class LayerTestSession: TabSessionProviding {
     var displayTitle: String {
         if let customTitle, !customTitle.isEmpty {
             return customTitle
+        }
+        if agentKind != .shell, let agentTitle, !agentTitle.isEmpty {
+            return agentTitle
         }
         return baseTitle
     }
@@ -2094,5 +2098,186 @@ struct TabInteractionsAndLayersTests {
             #expect(standardLightHover != invertedLightHover)
             #expect(close5.isHidden == true)
         }
+    }
+
+    // MARK: - 9. Two-Line Agent Title Rows & Inbox Completed Agents
+
+    @Test("Standard tab rail shows working directory on line 1 and agent title on line 2 without breaking hover ×, click targets, or inline rename")
+    func twoLineStandardTabRowGeometryAndInlineRename() throws {
+        let (settings, tempDir) = try makeIsolatedSettings()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = TabStore(settings: settings) { LayerTestSession(profile: $0) }
+        let agyTab = store.createTab(profile: .agent(.agy, workingDirectory: "/Users/dev/mewty")) as! LayerTestSession
+        agyTab.agentTitle = "优化左侧tab标题和修复inbox"
+        agyTab.subagents = [SubagentNode(id: "sub-1", name: "Explore", status: .running)]
+        let shellTab = store.createTab(profile: .shell(workingDirectory: "/Users/dev/docs")) as! LayerTestSession
+
+        let controller = MainWindowController(tabStore: store, settings: settings)
+        defer { controller.close() }
+        let window = try #require(controller.window)
+        window.layoutIfNeeded()
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        let agyRow = try #require(controller.railView.rowViewsForTesting[agyTab.id])
+        let shellRow = try #require(controller.railView.rowViewsForTesting[shellTab.id])
+
+        // 1. Agent tab with title is 44pt (2 lines): line 1 = working directory format, line 2 = agent title!
+        #expect(agyRow.bounds.height == 44)
+        #expect(agyRow.titleTextField.stringValue == "mewty · agy")
+        #expect(agyRow.subtitleTextField.isHidden == false)
+        #expect(agyRow.subtitleTextField.stringValue == "优化左侧tab标题和修复inbox")
+        #expect(shellRow.bounds.height == 28)
+        #expect(shellRow.titleTextField.stringValue == "docs")
+        #expect(shellRow.subtitleTextField.isHidden == true)
+
+        // Stage header still displays the agent title when agyTab is active.
+        store.selectTab(id: agyTab.id)
+        #expect(controller.stageView.headerView.currentTitleText == "优化左侧tab标题和修复inbox")
+
+        // 2. Hover × aligns with Line 1, never intersects Line 2 subtitle or subagent pill;
+        //    clicking directly below × on Line 2 routes to TabRowView (selects tab, never closes!).
+        store.selectTab(id: shellTab.id)
+        window.contentView?.layoutSubtreeIfNeeded()
+        agyRow.mouseEntered(with: try makeEnterExitEvent(type: .mouseEntered, in: agyRow, localPoint: NSPoint(x: agyRow.bounds.midX, y: agyRow.bounds.midY)))
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        let closeBtn = agyRow.closeButtonView
+        #expect(closeBtn.isHidden == false)
+        #expect(!closeBtn.frame.intersects(agyRow.titleTextField.frame))
+        #expect(!closeBtn.frame.intersects(agyRow.subtitleTextField.frame))
+        #expect(!closeBtn.frame.intersects(agyRow.subagentDisclosureView.frame))
+        #expect(!agyRow.titleTextField.frame.intersects(agyRow.subtitleTextField.frame))
+
+        let belowCloseOnLine2 = NSPoint(x: closeBtn.frame.midX, y: agyRow.subtitleTextField.frame.midY)
+        #expect(window.contentView?.hitTest(agyRow.convert(belowCloseOnLine2, to: window.contentView)) === agyRow)
+
+        // 3. Inline rename prefills Line 1 (`mewty · agy`), hides Line 2 while editing,
+        //    and restores Line 2 cleanly on cancel or distinct rename!
+        agyRow.beginInlineRename()
+        #expect(agyRow.renameTextField.stringValue == "mewty · agy")
+        #expect(agyRow.subtitleTextField.isHidden == true)
+        agyRow.finishInlineRename(commit: false)
+        #expect(agyRow.subtitleTextField.isHidden == false)
+        #expect(agyRow.subtitleTextField.stringValue == "优化左侧tab标题和修复inbox")
+
+        agyRow.beginInlineRename()
+        agyRow.renameTextField.stringValue = "Main Workspace"
+        agyRow.finishInlineRename(commit: true)
+        window.contentView?.layoutSubtreeIfNeeded()
+        #expect(agyRow.titleTextField.stringValue == "Main Workspace")
+        #expect(agyRow.subtitleTextField.isHidden == false)
+        #expect(agyRow.subtitleTextField.stringValue == "优化左侧tab标题和修复inbox")
+
+        // 4. Clearing agentTitle collapses row smoothly back to 28pt (1 line)
+        agyTab.agentTitle = nil
+        agyTab.onChange?(agyTab)
+        window.contentView?.layoutSubtreeIfNeeded()
+        #expect(agyRow.bounds.height == 28)
+        #expect(agyRow.subtitleTextField.isHidden == true)
+    }
+
+    @Test("Inbox mode displays completed agents in priority order, keeps them after clicking, excludes plain idle shells, and colors badges semantically")
+    func inboxDisplaysCompletedAgentsAndSemanticBadges() throws {
+        let (settings, tempDir) = try makeIsolatedSettings()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = TabStore(settings: settings) { LayerTestSession(profile: $0) }
+        let idleShell = store.createTab(profile: .shell(workingDirectory: "/tmp/shell-only")) as! LayerTestSession
+        let runningCodex = store.createTab(profile: .agent(.codex, workingDirectory: "/tmp/codex-repo")) as! LayerTestSession
+        runningCodex.status = .running
+        runningCodex.agentTitle = "Build worker"
+
+        let completedReadAgy = store.createTab(profile: .agent(.agy, workingDirectory: "/tmp/agy-done")) as! LayerTestSession
+        completedReadAgy.status = .idle
+        completedReadAgy.hasUnreadNotification = false
+        completedReadAgy.agentTitle = "Finished refactor"
+
+        let completedUnreadClaude = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/claude-done")) as! LayerTestSession
+        completedUnreadClaude.status = .idle
+        completedUnreadClaude.hasUnreadNotification = true
+        completedUnreadClaude.agentTitle = "Tests passing"
+
+        let waitingPi = store.createTab(profile: .agent(.pi, workingDirectory: "/tmp/pi-wait")) as! LayerTestSession
+        waitingPi.status = .waitingInput
+        waitingPi.latestNotification = "Approve shell tool?"
+
+        // Select idleShell so unread state on background tabs stays intact.
+        store.selectTab(id: idleShell.id)
+
+        let controller = MainWindowController(tabStore: store, settings: settings)
+        defer { controller.close() }
+        let window = try #require(controller.window)
+        window.layoutIfNeeded()
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        let theme = ThemeManager.shared.activeTheme
+
+        // 1. While waitingPi is waitingInput -> inbox badge is shown in red (`danger`).
+        #expect(controller.railView.inboxButton.showsBadgeDot == true)
+        #expect(controller.railView.inboxButton.badgeColor?.hexRGB == theme.danger.hexRGB)
+
+        // 2. Inbox mode surfaces waiting -> unread completed -> read completed -> running, excluding plain idle shell!
+        controller.railView.setInboxMode(true)
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        #expect(controller.railView.visibleTabIDsForTesting == [
+            waitingPi.id,
+            completedUnreadClaude.id,
+            completedReadAgy.id,
+            runningCodex.id,
+        ])
+
+        let agyInboxRow = try #require(controller.railView.rowViewsForTesting[completedReadAgy.id])
+        #expect(agyInboxRow.titleTextField.stringValue == "agy-done · agy")
+        #expect(agyInboxRow.subtitleTextField.stringValue == "Done · Finished refactor")
+
+        let codexInboxRow = try #require(controller.railView.rowViewsForTesting[runningCodex.id])
+        #expect(codexInboxRow.titleTextField.stringValue == "codex-repo · codex")
+        #expect(codexInboxRow.subtitleTextField.stringValue == "Running · Build worker")
+
+        // 3. Clicking unread completed Claude tab clears its unread flag, yet it REMAINS visible in Inbox!
+        store.selectTab(id: completedUnreadClaude.id)
+        window.contentView?.layoutSubtreeIfNeeded()
+        #expect(completedUnreadClaude.hasUnreadNotification == false)
+        #expect(controller.railView.visibleTabIDsForTesting.contains(completedUnreadClaude.id) == true)
+
+        // 4. Resolve waitingPi to completed (unread) -> badge dot switches from red to green (`success`)!
+        waitingPi.status = .idle
+        waitingPi.latestNotification = nil
+        waitingPi.hasUnreadNotification = true
+        waitingPi.onChange?(waitingPi)
+        window.contentView?.layoutSubtreeIfNeeded()
+        #expect(controller.railView.inboxButton.showsBadgeDot == true)
+        #expect(controller.railView.inboxButton.badgeColor?.hexRGB == theme.success.hexRGB)
+
+        // 5. Collapsed group containing ONLY an unread completed agent shows a green collapsed dot (not red!).
+        controller.railView.setInboxMode(false)
+        let group = try #require(store.createGroup(name: "Completed Layer", color: .green, tabIDs: [waitingPi.id]))
+        store.setGroupCollapsed(id: group.id, collapsed: true)
+        window.contentView?.layoutSubtreeIfNeeded()
+        let groupHeader = try #require(controller.railView.groupHeaderViewsForTesting[group.id])
+        #expect(groupHeader.collapsedStatusDotView.isHidden == false)
+        #expect(groupHeader.collapsedStatusDotView.layer?.backgroundColor == theme.statusColor(for: .idle, agentKind: .claude).cgColor)
+
+        // 6. When ONLY read completed agents exist (0 waiting, 0 running, 0 unread), Inbox STILL shows them!
+        store.ungroup(id: group.id)
+        waitingPi.hasUnreadNotification = false
+        runningCodex.status = .idle
+        runningCodex.onChange?(runningCodex)
+        controller.railView.setInboxMode(true)
+        window.contentView?.layoutSubtreeIfNeeded()
+        #expect(controller.railView.inboxButton.showsBadgeDot == false)
+        #expect(Set(controller.railView.visibleTabIDsForTesting) == Set([
+            runningCodex.id,
+            completedReadAgy.id,
+            completedUnreadClaude.id,
+            waitingPi.id,
+        ]))
+
+        // 7. Closing all agent tabs leaving only plain idleShell empties Inbox cleanly.
+        store.closeTabs(ids: [runningCodex.id, completedReadAgy.id, completedUnreadClaude.id, waitingPi.id])
+        window.contentView?.layoutSubtreeIfNeeded()
+        #expect(controller.railView.visibleTabIDsForTesting.isEmpty == true)
     }
 }

@@ -108,6 +108,23 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         return true
     }
 
+    /// Updates `agentTitle` from a transcript or sidecar metadata store (e.g. Agy
+    /// `conversation_summaries.db`, Claude `custom-title`, Codex `session_index.jsonl`,
+    /// Pi `session_info`). During `.initialReplay`, preserves any live OSC title already set.
+    @discardableResult
+    public mutating func applyLogTitle(_ rawTitle: String, isInitialReplay: Bool) -> Bool {
+        guard agentKind != .shell else { return false }
+        guard let cleaned = AgentStatusTelemetry.sanitizedAgentTitle(rawTitle, agentKind: agentKind) else {
+            return false
+        }
+        if isInitialReplay && agentTitle != nil {
+            return false
+        }
+        guard agentTitle != cleaned else { return false }
+        agentTitle = cleaned
+        return true
+    }
+
     @discardableResult
     public mutating func markNotificationsRead() -> Bool {
         guard hasUnreadNotification else { return false }
@@ -206,11 +223,12 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         case .idle:
             authority = .hook
             shouldStopTracking = true
+            let shouldMarkUnread = (status == .running) || (nonEmptyNote != nil)
             let result = transitionStatus(
                 to: .idle,
                 notification: nonEmptyNote,
                 clearNotificationIfNil: false,
-                markUnreadWhenUnfocused: false,
+                markUnreadWhenUnfocused: shouldMarkUnread,
                 isUnfocused: isUnfocused,
                 notifyWhenWaitingInput: notifyWhenWaitingInput,
                 isAppActive: isAppActive
@@ -292,12 +310,13 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         }
 
         let nextStatus = AgentStatusTelemetry.status(forProgressState: state)
+        let markUnread = nextStatus == .waitingInput || (nextStatus == .idle && status == .running)
         let note: String? = (state == .error) ? "Agent reported an error" : nil
         let result = transitionStatus(
             to: nextStatus,
             notification: note,
             clearNotificationIfNil: nextStatus == .running,
-            markUnreadWhenUnfocused: nextStatus == .waitingInput,
+            markUnreadWhenUnfocused: markUnread,
             isUnfocused: !isTabSelected || !isAppActive,
             notifyWhenWaitingInput: notifyWhenWaitingInput,
             isAppActive: isAppActive
@@ -401,11 +420,12 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
             return AgentStatusTransitionOutcome(changed: priorChanged)
         }
 
+        let markUnread = nextStatus == .waitingInput || (nextStatus == .idle && status == .running)
         let result = transitionStatus(
             to: nextStatus,
             notification: nil,
             clearNotificationIfNil: nextStatus == .running,
-            markUnreadWhenUnfocused: nextStatus == .waitingInput,
+            markUnreadWhenUnfocused: markUnread,
             isUnfocused: !isTabSelected || !isAppActive,
             notifyWhenWaitingInput: notifyWhenWaitingInput,
             isAppActive: isAppActive

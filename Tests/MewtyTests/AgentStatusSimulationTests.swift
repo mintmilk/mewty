@@ -419,4 +419,330 @@ struct AgentStatusSimulationTests {
         #expect(state.modeIndex == 2)
         #expect(state.query == "nord")
     }
+
+    @Test("sanitizedAgentTitle strips agent prefixes and TabRowView keeps working directory on line 1 with agent title on line 2")
+    @MainActor
+    func twoLineTabRowKeepsWorkingDirectoryAndShowsAgentTitle() {
+        #expect(AgentStatusTelemetry.sanitizedAgentTitle("agy · Modify tab layout", agentKind: .agy) == "Modify tab layout")
+        #expect(AgentStatusTelemetry.sanitizedAgentTitle("Antigravity - Fix Inbox", agentKind: .agy) == "Fix Inbox")
+        #expect(AgentStatusTelemetry.sanitizedAgentTitle("✦ 优化左侧tab标题", agentKind: .agy) == "优化左侧tab标题")
+        #expect(AgentStatusTelemetry.sanitizedAgentTitle("Claude Code - Audit hooks", agentKind: .claude) == "Audit hooks")
+        #expect(AgentStatusTelemetry.sanitizedAgentTitle("Codex - Run tests", agentKind: .codex) == "Run tests")
+        #expect(AgentStatusTelemetry.sanitizedAgentTitle("Antigravity CLI", agentKind: .agy) == nil)
+
+        let theme = ThemeManager.fallbackOneDark
+        let prefs = ChromeDisplayPreferences.default
+        let tabID = UUID()
+        let row = TabRowView(tabID: tabID, theme: theme, displayPreferences: prefs, onSelect: { _ in })
+
+        // 1. Agent without agentTitle -> single line (28pt) showing working directory format `Mewty · agy`
+        let noTitleSnap = TabSnapshot(
+            id: tabID,
+            displayTitle: "Mewty · agy",
+            agentTitle: nil,
+            projectName: "Mewty",
+            workingDirectory: "/Users/dev/Mewty",
+            agentKind: .agy,
+            status: .running,
+            subagents: [],
+            isSubagentTreeExpanded: true,
+            isActive: true
+        )
+        let grew0 = row.configure(snapshot: noTitleSnap, index: 1, isInboxMode: false, displayPreferences: prefs)
+        #expect(grew0 == false)
+        #expect(row.titleTextField.stringValue == "Mewty · agy")
+        #expect(row.subtitleTextField.isHidden == true)
+
+        // 2. Agent emits title -> expands to 2 lines: line 1 stays `Mewty · agy`, line 2 shows agentTitle!
+        let withTitleSnap = TabSnapshot(
+            id: tabID,
+            displayTitle: "Modify tab layout and fix inbox",
+            agentTitle: "Modify tab layout and fix inbox",
+            projectName: "Mewty",
+            workingDirectory: "/Users/dev/Mewty",
+            agentKind: .agy,
+            status: .idle,
+            subagents: [],
+            isSubagentTreeExpanded: true,
+            isActive: true
+        )
+        let grew1 = row.configure(snapshot: withTitleSnap, index: 1, isInboxMode: false, displayPreferences: prefs)
+        #expect(grew1 == true)
+        #expect(row.titleTextField.stringValue == "Mewty · agy")
+        #expect(row.subtitleTextField.isHidden == false)
+        #expect(row.subtitleTextField.stringValue == "Modify tab layout and fix inbox")
+
+        // 3. Redundant agentTitle matching projectName (e.g. Pi default `π - Mewty`) collapses cleanly to 1 line
+        let redundantSnap = TabSnapshot(
+            id: tabID,
+            displayTitle: "Mewty",
+            agentTitle: "Mewty",
+            projectName: "Mewty",
+            workingDirectory: "/Users/dev/Mewty",
+            agentKind: .pi,
+            status: .idle,
+            subagents: [],
+            isSubagentTreeExpanded: true,
+            isActive: false
+        )
+        let shrank = row.configure(snapshot: redundantSnap, index: 1, isInboxMode: false, displayPreferences: prefs)
+        #expect(shrank == true)
+        #expect(row.titleTextField.stringValue == "Mewty · pi")
+        #expect(row.subtitleTextField.isHidden == true)
+
+        // 4. Custom rename on line 1 preserves distinct agentTitle on line 2; matching customTitle hides duplicate
+        let renamedSnap = TabSnapshot(
+            id: tabID,
+            displayTitle: "UI Sprint",
+            customTitle: "UI Sprint",
+            agentTitle: "Modify tab layout and fix inbox",
+            projectName: "Mewty",
+            workingDirectory: "/Users/dev/Mewty",
+            agentKind: .agy,
+            status: .idle,
+            subagents: [],
+            isSubagentTreeExpanded: true,
+            isActive: true
+        )
+        row.configure(snapshot: renamedSnap, index: 1, isInboxMode: false, displayPreferences: prefs)
+        #expect(row.titleTextField.stringValue == "UI Sprint")
+        #expect(row.subtitleTextField.isHidden == false)
+        #expect(row.subtitleTextField.stringValue == "Modify tab layout and fix inbox")
+
+        let matchingRenameSnap = TabSnapshot(
+            id: tabID,
+            displayTitle: "Modify tab layout and fix inbox",
+            customTitle: "Modify tab layout and fix inbox",
+            agentTitle: "Modify tab layout and fix inbox",
+            projectName: "Mewty",
+            workingDirectory: "/Users/dev/Mewty",
+            agentKind: .agy,
+            status: .idle,
+            subagents: [],
+            isSubagentTreeExpanded: true,
+            isActive: true
+        )
+        row.configure(snapshot: matchingRenameSnap, index: 1, isInboxMode: false, displayPreferences: prefs)
+        #expect(row.titleTextField.stringValue == "Modify tab layout and fix inbox")
+        #expect(row.subtitleTextField.isHidden == true)
+    }
+
+    @Test("Background agent turn completions mark unread across Hook, OSC 9;4, OSC title, and JSONL log pathways without false positives on SessionStart")
+    @MainActor
+    func backgroundAgentCompletionsMarkUnreadAcrossAllPathways() {
+        // 1. Hook pathway: SessionStart (.idle while already .idle) does NOT mark unread;
+        //    running -> idle while unfocused marks unread; running -> idle while focused does NOT mark unread.
+        var hookSM = AgentSessionStateMachine(agentKind: .claude, status: .idle)
+        _ = hookSM.applyHookEvent(
+            HookEvent(agent: .claude, event: .idle),
+            isTabSelected: false,
+            isAppActive: true,
+            notifyWhenWaitingInput: false
+        )
+        #expect(hookSM.hasUnreadNotification == false)
+
+        _ = hookSM.applyHookEvent(
+            HookEvent(agent: .claude, event: .running),
+            isTabSelected: false,
+            isAppActive: true,
+            notifyWhenWaitingInput: false
+        )
+        #expect(hookSM.status == .running)
+        #expect(hookSM.hasUnreadNotification == false)
+
+        _ = hookSM.applyHookEvent(
+            HookEvent(agent: .claude, event: .idle),
+            isTabSelected: false,
+            isAppActive: true,
+            notifyWhenWaitingInput: false
+        )
+        #expect(hookSM.status == .idle)
+        #expect(hookSM.hasUnreadNotification == true)
+
+        // Focused tab finishing a turn stays read.
+        var focusedSM = AgentSessionStateMachine(agentKind: .agy, status: .idle)
+        _ = focusedSM.applyHookEvent(
+            HookEvent(agent: .agy, event: .running),
+            isTabSelected: true,
+            isAppActive: true,
+            notifyWhenWaitingInput: false
+        )
+        _ = focusedSM.applyHookEvent(
+            HookEvent(agent: .agy, event: .idle),
+            isTabSelected: true,
+            isAppActive: true,
+            notifyWhenWaitingInput: false
+        )
+        #expect(focusedSM.status == .idle)
+        #expect(focusedSM.hasUnreadNotification == false)
+
+        // 2. OSC 9;4 pathway: indeterminate -> remove while unfocused marks unread; repeated remove while idle does not.
+        var progressSM = AgentSessionStateMachine(agentKind: .pi, status: .idle)
+        _ = progressSM.applyProgressReport(
+            state: .remove,
+            isTabSelected: false,
+            isAppActive: true,
+            notifyWhenWaitingInput: false
+        )
+        #expect(progressSM.hasUnreadNotification == false)
+
+        _ = progressSM.applyProgressReport(
+            state: .indeterminate,
+            isTabSelected: false,
+            isAppActive: true,
+            notifyWhenWaitingInput: false
+        )
+        _ = progressSM.applyProgressReport(
+            state: .remove,
+            isTabSelected: false,
+            isAppActive: true,
+            notifyWhenWaitingInput: false
+        )
+        #expect(progressSM.status == .idle)
+        #expect(progressSM.hasUnreadNotification == true)
+
+        // 3. OSC 0/2 title pathway: spinner -> ready marker while unfocused marks unread; initial ready marker does not.
+        var titleSM = AgentSessionStateMachine(agentKind: .claude, status: .idle)
+        _ = titleSM.applyTitle(
+            "✳ Claude Code",
+            allowShellProgramsToSetTitle: false,
+            hasTrackedAgent: true,
+            isTabSelected: false,
+            isAppActive: true,
+            notifyWhenWaitingInput: false
+        )
+        #expect(titleSM.hasUnreadNotification == false)
+
+        _ = titleSM.applyTitle(
+            "⠋ Refactor inbox",
+            allowShellProgramsToSetTitle: false,
+            hasTrackedAgent: true,
+            isTabSelected: false,
+            isAppActive: true,
+            notifyWhenWaitingInput: false
+        )
+        #expect(titleSM.status == .running)
+        #expect(titleSM.agentTitle == "Refactor inbox")
+
+        _ = titleSM.applyTitle(
+            "✳ Refactor inbox",
+            allowShellProgramsToSetTitle: false,
+            hasTrackedAgent: true,
+            isTabSelected: false,
+            isAppActive: true,
+            notifyWhenWaitingInput: false
+        )
+        #expect(titleSM.status == .idle)
+        #expect(titleSM.hasUnreadNotification == true)
+
+        // 4. JSONL log pathway on live TerminalSession (e.g. Agy PLANNER_RESPONSE DONE):
+        let agySession = TerminalSession(profile: TabLaunchProfile(agentKind: .agy, command: "/bin/cat"))
+        defer { agySession.terminate() }
+        agySession.isTabSelected = false
+        agySession.subagentTracker.applyLogEvents([.sessionStatus(.running)], origin: .liveLog)
+        #expect(agySession.status == .running)
+        #expect(agySession.hasUnreadNotification == false)
+
+        agySession.subagentTracker.applyLogEvents([.sessionStatus(.idle)], origin: .liveLog)
+        #expect(agySession.status == .idle)
+        #expect(agySession.hasUnreadNotification == true)
+    }
+
+    @Test("AgentClassifier.resumedSessionID extracts resumed IDs safely across CLI styles and wrappers")
+    func resumedSessionIDExtraction() {
+        #expect(
+            AgentClassifier.resumedSessionID(arguments: ["agy", "-r", "769d8d11-3646"], agentKind: .agy)
+                == "769d8d11-3646"
+        )
+        #expect(
+            AgentClassifier.resumedSessionID(arguments: ["agy", "--conversation=conv-abc"], agentKind: .agy)
+                == "conv-abc"
+        )
+        #expect(
+            AgentClassifier.resumedSessionID(arguments: ["env", "-u", "FOO", "claude", "--resume", "sess-99"], agentKind: .claude)
+                == "sess-99"
+        )
+        #expect(
+            AgentClassifier.resumedSessionID(arguments: ["codex", "-c", "model=o3", "resume", "thread-7"], agentKind: .codex)
+                == "thread-7"
+        )
+        // Bare `-r` followed by another flag or path traversal must be rejected.
+        #expect(
+            AgentClassifier.resumedSessionID(arguments: ["agy", "-r", "--model", "pro"], agentKind: .agy) == nil
+        )
+        #expect(
+            AgentClassifier.resumedSessionID(arguments: ["agy", "--conversation=../escape"], agentKind: .agy) == nil
+        )
+        // Codex `-c` is `--config`, not a resume flag.
+        #expect(
+            AgentClassifier.resumedSessionID(arguments: ["codex", "-c", "foo=bar"], agentKind: .codex) == nil
+        )
+    }
+
+    @Test("AgentSessionStateMachine.applyLogTitle respects live OSC precedence on replay and updates two-line Agy tab via TerminalSession")
+    @MainActor
+    func logTitlePrecedenceAndTwoLineTabSync() {
+        var sm = AgentSessionStateMachine(agentKind: .claude, status: .running)
+        // Initial replay populates agentTitle when none is set.
+        #expect(sm.applyLogTitle("Initial log title", isInitialReplay: true) == true)
+        #expect(sm.agentTitle == "Initial log title")
+
+        // Live OSC title wins; a subsequent replay does not overwrite an existing title.
+        _ = sm.applyTitle(
+            "⠋ Live OSC title",
+            allowShellProgramsToSetTitle: false,
+            hasTrackedAgent: true,
+            isTabSelected: true,
+            isAppActive: true,
+            notifyWhenWaitingInput: false
+        )
+        #expect(sm.agentTitle == "Live OSC title")
+        #expect(sm.applyLogTitle("Stale replay title", isInitialReplay: true) == false)
+        #expect(sm.agentTitle == "Live OSC title")
+
+        // Live log update (e.g. Claude `/rename` or Agy summarizer) updates immediately and strips matching agent prefix.
+        #expect(sm.applyLogTitle("Claude Code - Renamed live title", isInitialReplay: false) == true)
+        #expect(sm.agentTitle == "Renamed live title")
+
+        // Plain shell tabs ignore log titles.
+        var shellSM = AgentSessionStateMachine(agentKind: .shell, status: .idle)
+        #expect(shellSM.applyLogTitle("Ignored", isInitialReplay: false) == false)
+        #expect(shellSM.agentTitle == nil)
+
+        // End-to-end TerminalSession -> TabStore -> TabRowView two-line verification for Agy:
+        let session = TerminalSession(profile: TabLaunchProfile(
+            agentKind: .agy,
+            command: "/bin/cat",
+            workingDirectory: "/tmp/openwrt"
+        ))
+        defer { session.terminate() }
+
+        let store = TabStore { _ in session }
+        _ = store.createTab(profile: TabLaunchProfile(agentKind: .agy, command: "/bin/cat", workingDirectory: "/tmp/openwrt"))
+        session.subagentTracker.applyLogEvents([.sessionTitle("agy · test")], origin: .initialReplay)
+        #expect(session.agentTitle == "test")
+        #expect(store.snapshots.first?.agentTitle == "test")
+
+        let row = TabRowView(tabID: session.id, theme: ThemeManager.fallbackOneDark, onSelect: { _ in })
+        row.configure(
+            snapshot: store.snapshots[0],
+            index: 1,
+            isInboxMode: false,
+            displayPreferences: .default
+        )
+        #expect(row.titleTextField.stringValue == "\(session.projectName) · agy")
+        #expect(row.subtitleTextField.isHidden == false)
+        #expect(row.subtitleTextField.stringValue == "test")
+
+        // Live title upgrade refreshes Line 2 seamlessly while keeping Line 1 working directory intact.
+        session.subagentTracker.applyLogEvents([.sessionTitle("Configure OpenWrt firewall")], origin: .liveLog)
+        row.configure(
+            snapshot: store.snapshots[0],
+            index: 1,
+            isInboxMode: false,
+            displayPreferences: .default
+        )
+        #expect(row.titleTextField.stringValue == "\(session.projectName) · agy")
+        #expect(row.subtitleTextField.stringValue == "Configure OpenWrt firewall")
+    }
 }

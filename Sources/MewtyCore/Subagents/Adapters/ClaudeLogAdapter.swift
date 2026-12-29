@@ -303,6 +303,9 @@ private final class ClaudeSessionParser: AgentSessionParser, @unchecked Sendable
             && !line.contains("\"user\"")
             && !line.contains("\"queue-operation\"")
             && !line.contains("\"progress\"")
+            && !line.contains("\"custom-title\"")
+            && !line.contains("\"ai-title\"")
+            && !line.contains("\"summary\"")
         {
             return []
         }
@@ -483,6 +486,30 @@ private final class ClaudeSessionParser: AgentSessionParser, @unchecked Sendable
                     transcriptPath: derivedTranscript,
                     timestamp: timestamp
                 )))
+            }
+
+        case "custom-title":
+            if let title = AdapterJSON.compactSummary(
+                AdapterJSON.firstString(in: obj, keys: ["customTitle", "custom_title", "title"]),
+                maxLength: 120
+            ) {
+                events.append(.sessionTitle(title))
+            }
+
+        case "ai-title":
+            if let title = AdapterJSON.compactSummary(
+                AdapterJSON.firstString(in: obj, keys: ["aiTitle", "ai_title", "title"]),
+                maxLength: 120
+            ) {
+                events.append(.sessionTitle(title))
+            }
+
+        case "summary":
+            if let title = AdapterJSON.compactSummary(
+                AdapterJSON.string(obj["summary"]),
+                maxLength: 120
+            ) {
+                events.append(.sessionTitle(title))
             }
 
         default:

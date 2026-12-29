@@ -42,7 +42,7 @@ public enum PaletteCommand: String, CaseIterable, Equatable, Sendable {
         case .nextWaitingTab: "Focus next tab or subagent waiting for input"
         case .toggleSubagentTree: "Expand or collapse subagents under the active tab"
         case .toggleSidebar: "Hide or show the conversation rail"
-        case .toggleInbox: "Filter sidebar to attention & running tabs"
+        case .toggleInbox: "Filter sidebar to waiting, completed & running agents"
         case .toggleDetailsPanel: "Show or hide right-side Info & Prompts inspector"
         case .clearScreen: "Ghostty clear_screen on active terminal"
         case .reloadConfig: "Hot-reload Ghostty config, Mewty settings & themes"
@@ -228,7 +228,7 @@ public enum QuickSwitcherSearchEngine {
                 isFinished: false,
                 isError: false,
                 shortcutHint: slotHint,
-                keywords: "\(snapshot.projectName) \(snapshot.agentKind.displayName) \(snapshot.workingDirectory) \(snapshot.gitBranch ?? "") \(snapshot.groupName ?? "") \(snapshot.tag?.displayName ?? "") \(statusTag) \(snapshot.latestNotification ?? "")",
+                keywords: "\(snapshot.projectName) \(snapshot.agentTitle ?? "") \(snapshot.agentKind.displayName) \(snapshot.workingDirectory) \(snapshot.gitBranch ?? "") \(snapshot.groupName ?? "") \(snapshot.tag?.displayName ?? "") \(statusTag) \(snapshot.latestNotification ?? "")",
                 action: .selectTab(snapshot.id)
             ))
 

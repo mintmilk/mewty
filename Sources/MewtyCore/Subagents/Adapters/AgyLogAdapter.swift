@@ -66,6 +66,25 @@ public struct AgyLogAdapter: AgentLogAdapter {
         let agyHome = context.homeDirectory.appendingPathComponent(".gemini/antigravity-cli", isDirectory: true)
         let brainDir = agyHome.appendingPathComponent("brain", isDirectory: true)
 
+        let excludedCanonical = Set(
+            context.excludedTranscriptPaths.map { PathUtils.canonicalPath($0) }.filter { !$0.isEmpty }
+        )
+
+        // Tier 0: Exact conversation ID match (from Hook `conversationId` or CLI `-r <id>`).
+        if let explicitID = context.sessionID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicitID.isEmpty,
+           !explicitID.contains("/"),
+           !explicitID.contains("..")
+        {
+            let direct = Self.transcriptURL(forConversationID: explicitID, agyHome: agyHome)
+            let canonicalDirect = PathUtils.canonicalPath(direct.path)
+            if FileManager.default.fileExists(atPath: direct.path),
+               !excludedCanonical.contains(canonicalDirect)
+            {
+                return direct
+            }
+        }
+
         let canonicalCwd = AdapterJSON.canonicalPath(context.workingDirectory)
         let normalizedCwd = AdapterJSON.normalizePath(context.workingDirectory)
         let candidateCWDs = (canonicalCwd.isEmpty || canonicalCwd == normalizedCwd)
@@ -80,9 +99,6 @@ public struct AgyLogAdapter: AgentLogAdapter {
         } else {
             effectiveCutoff = defaultCutoff
         }
-        let excludedCanonical = Set(
-            context.excludedTranscriptPaths.map { PathUtils.canonicalPath($0) }.filter { !$0.isEmpty }
-        )
         let minCreationDate = context.minimumCreationDate
 
         // Tier 1: Tail `~/.gemini/antigravity-cli/history.jsonl` (written immediately on every
@@ -145,6 +161,99 @@ public struct AgyLogAdapter: AgentLogAdapter {
             }
         }
         return nil
+    }
+
+    /// Resolves the canonical main transcript path for a known Agy `conversationId`.
+    public static func transcriptURL(
+        forConversationID conversationID: String,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        let agyHome = homeDirectory.appendingPathComponent(".gemini/antigravity-cli", isDirectory: true)
+        return transcriptURL(forConversationID: conversationID, agyHome: agyHome)
+    }
+
+    private static func transcriptURL(forConversationID conversationID: String, agyHome: URL) -> URL {
+        agyHome
+            .appendingPathComponent("brain", isDirectory: true)
+            .appendingPathComponent(conversationID, isDirectory: true)
+            .appendingPathComponent(".system_generated/logs/transcript.jsonl")
+    }
+
+    /// Extracts `<agyHome>` and `<conversationID>` from
+    /// `<agyHome>/brain/<conversationID>/.system_generated/logs/transcript.jsonl`.
+    public static func conversationContext(
+        fromMainTranscriptPath mainPath: String
+    ) -> (agyHome: URL, conversationID: String)? {
+        guard !mainPath.isEmpty,
+              let brainRange = mainPath.range(of: "/brain/", options: .backwards)
+        else { return nil }
+        let agyHomePath = String(mainPath[..<brainRange.lowerBound])
+        guard !agyHomePath.isEmpty else { return nil }
+        let afterBrain = mainPath[brainRange.upperBound...]
+        let cid = String(afterBrain.prefix { $0 != "/" }).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cid.isEmpty, !cid.contains("..") else { return nil }
+        return (URL(fileURLWithPath: agyHomePath, isDirectory: true), cid)
+    }
+
+    /// Reads the live conversation title (falling back to `preview` while the summarizer has not
+    /// written a title yet) from `<agyHome>/conversation_summaries.db` using a read-only primary-key lookup.
+    public func readSessionTitle(forMainTranscriptPath mainPath: String) -> String? {
+        guard let ctx = Self.conversationContext(fromMainTranscriptPath: mainPath) else {
+            return nil
+        }
+        let dbURL = ctx.agyHome.appendingPathComponent("conversation_summaries.db")
+        guard FileManager.default.fileExists(atPath: dbURL.path) else { return nil }
+
+        var db: OpaquePointer?
+        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
+        guard sqlite3_open_v2(dbURL.path, &db, flags, nil) == SQLITE_OK, let db else {
+            if let db { sqlite3_close(db) }
+            return nil
+        }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 50)
+
+        let query = """
+        SELECT title, preview
+        FROM conversation_summaries
+        WHERE conversation_id = ?
+        LIMIT 1
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return nil
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        guard sqlite3_bind_text(stmt, 1, ctx.conversationID, -1, sqliteTransient) == SQLITE_OK else {
+            return nil
+        }
+        guard sqlite3_step(stmt) == SQLITE_ROW else {
+            return nil
+        }
+
+        if let titlePtr = sqlite3_column_text(stmt, 0) {
+            let rawTitle = String(cString: titlePtr)
+            if let cleaned = AdapterJSON.compactSummary(rawTitle, maxLength: 120) {
+                return cleaned
+            }
+        }
+        if let previewPtr = sqlite3_column_text(stmt, 1) {
+            let rawPreview = String(cString: previewPtr)
+            if let cleaned = AdapterJSON.compactSummary(rawPreview, maxLength: 120) {
+                return cleaned
+            }
+        }
+        return nil
+    }
+
+    public func sessionTitleWatchPaths(forMainTranscriptPath mainPath: String) -> [String] {
+        guard let ctx = Self.conversationContext(fromMainTranscriptPath: mainPath) else {
+            return []
+        }
+        let dbPath = ctx.agyHome.appendingPathComponent("conversation_summaries.db").path
+        return [dbPath, dbPath + "-wal"]
     }
 
     // MARK: - Authoritative Agy Discovery Helpers

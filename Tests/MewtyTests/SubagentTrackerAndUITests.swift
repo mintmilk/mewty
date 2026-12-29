@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import SQLite3
 import Testing
 @testable import MewtyCore
 
@@ -429,5 +430,189 @@ struct SubagentTrackerAndUITests {
         // Terminating tab immediately releases all kqueue file & directory descriptors.
         session.terminate()
         #expect(openFDPaths(prefix: tempDir.path).isEmpty)
+    }
+
+    // MARK: - 4. Out-of-Band & Transcript Session Title Extraction (Agy, Codex, Claude, Pi)
+
+    @Test("AgyLogAdapter discovers by exact sessionID, reads WAL SQLite preview/title, and SubagentTracker updates live via kqueue with zero leaked fds")
+    @MainActor
+    func agySQLiteTitleDiscoveryAndLiveKqueueUpdates() async throws {
+        let tempHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mewty-agy-titles-\(UUID().uuidString)", isDirectory: true)
+        let agyHome = tempHome.appendingPathComponent(".gemini/antigravity-cli", isDirectory: true)
+        let convID = "conv-title-42"
+        let logsDir = agyHome
+            .appendingPathComponent("brain/\(convID)/.system_generated/logs", isDirectory: true)
+        try FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempHome) }
+
+        let mainTranscript = logsDir.appendingPathComponent("transcript.jsonl")
+        try "{}\n".write(to: mainTranscript, atomically: true, encoding: .utf8)
+
+        // Make transcript older than minimumCreationDate to verify Tier 0 exact sessionID still matches.
+        let oneHourAgo = Date().addingTimeInterval(-3600)
+        try FileManager.default.setAttributes(
+            [.creationDate: oneHourAgo, .modificationDate: oneHourAgo],
+            ofItemAtPath: mainTranscript.path
+        )
+
+        let adapter = AgyLogAdapter()
+        let discovered = adapter.discoverLatestTranscript(
+            context: TranscriptDiscoveryContext(
+                workingDirectory: "/Users/dev/unrelated",
+                sessionID: convID,
+                homeDirectory: tempHome,
+                minimumModificationDate: Date(),
+                minimumCreationDate: Date()
+            )
+        )
+        #expect(discovered?.resolvingSymlinksInPath().path == mainTranscript.resolvingSymlinksInPath().path)
+
+        // Create WAL-mode conversation_summaries.db with empty title + preview="test" (matching real Agy behavior).
+        let dbURL = agyHome.appendingPathComponent("conversation_summaries.db")
+        var db: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &db) == SQLITE_OK)
+        defer { if let db { sqlite3_close(db) } }
+
+        let setupSQL = """
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT "",
+            preview TEXT NOT NULL DEFAULT "",
+            workspace_uris TEXT NOT NULL DEFAULT "",
+            last_modified_time DATETIME NOT NULL DEFAULT "",
+            parent_conversation_id TEXT NOT NULL DEFAULT "",
+            non_top_level NUMERIC NOT NULL DEFAULT 0
+        );
+        INSERT INTO conversation_summaries (conversation_id, title, preview, workspace_uris, last_modified_time)
+        VALUES ('\(convID)', '', 'test', '["file:///Users/dev/openwrt"]', '2026-12-29 03:00:00+00:00');
+        """
+        #expect(sqlite3_exec(db, setupSQL, nil, nil, nil) == SQLITE_OK)
+        #expect(adapter.readSessionTitle(forMainTranscriptPath: mainTranscript.path) == "test")
+
+        // Attach SubagentTracker -> SessionTitleMonitor should emit initial preview "test".
+        let tracker = SubagentTracker(autoCollapseDelaySeconds: 0)
+        var receivedTitles: [(title: String, origin: SubagentTracker.EventOrigin)] = []
+        tracker.onSessionTitleFromLog = { title, origin in
+            receivedTitles.append((title, origin))
+        }
+        tracker.watchMainTranscript(path: mainTranscript.path, agentKind: .agy, extractPrompts: false)
+
+        for _ in 0 ..< 80 {
+            if !receivedTitles.isEmpty { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(receivedTitles.first?.title == "test")
+        #expect(receivedTitles.first?.origin == .initialReplay)
+
+        // Simulate Agy summarizer writing the generated title into SQLite WAL -> kqueue wakes & updates live!
+        let updateSQL = """
+        UPDATE conversation_summaries
+        SET title = 'Modify tab layout and fix inbox'
+        WHERE conversation_id = '\(convID)';
+        """
+        #expect(sqlite3_exec(db, updateSQL, nil, nil, nil) == SQLITE_OK)
+
+        for _ in 0 ..< 100 {
+            if receivedTitles.last?.title == "Modify tab layout and fix inbox" { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        #expect(receivedTitles.last?.title == "Modify tab layout and fix inbox")
+        #expect(receivedTitles.last?.origin == .liveLog)
+
+        // Close writer DB and verify stop() releases 100% of kqueue fds.
+        sqlite3_close(db)
+        db = nil
+        tracker.stop()
+        #expect(openFDPaths(prefix: tempHome.path).isEmpty)
+    }
+
+    @Test("CodexLogAdapter reads session_index.jsonl and state_*.sqlite titles, and Claude/Pi parsers emit .sessionTitle")
+    @MainActor
+    func codexClaudePiSessionTitles() async throws {
+        // 1. Claude JSONL title records
+        let claudeParser = ClaudeLogAdapter().makeSessionParser(mainTranscriptPath: "/tmp/c.jsonl")
+        #expect(
+            claudeParser.parseMainTranscriptLine(#"{"type":"custom-title","customTitle":"Fix inbox badge"}"#)
+                == [.sessionTitle("Fix inbox badge")]
+        )
+        #expect(
+            claudeParser.parseMainTranscriptLine(#"{"type":"ai-title","aiTitle":"Audit subagents"}"#)
+                == [.sessionTitle("Audit subagents")]
+        )
+        #expect(
+            claudeParser.parseMainTranscriptLine(#"{"type":"summary","summary":"Two-line tab layout"}"#)
+                == [.sessionTitle("Two-line tab layout")]
+        )
+
+        // 2. Pi JSONL session_info record
+        let piParser = PiLogAdapter().makeSessionParser(mainTranscriptPath: "/tmp/p.jsonl")
+        #expect(
+            piParser.parseMainTranscriptLine(#"{"type":"session_info","name":"Refactor sidebar"}"#)
+                == [.sessionTitle("Refactor sidebar")]
+        )
+
+        // 3. Codex session_index.jsonl & state_*.sqlite fallback + live kqueue update
+        let tempHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mewty-codex-titles-\(UUID().uuidString)", isDirectory: true)
+        let sessionDir = tempHome.appendingPathComponent("sessions/2026/12/29", isDirectory: true)
+        try FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempHome) }
+
+        let threadID = "019c1234-5678-7000-8000-abcdef123456"
+        let rolloutURL = sessionDir.appendingPathComponent("rollout-2026-12-29-\(threadID).jsonl")
+        try #"{"type":"session_meta","payload":{"id":"\#(threadID)","cwd":"/Users/dev/Mewty"}}"#
+            .appending("\n")
+            .write(to: rolloutURL, atomically: true, encoding: .utf8)
+
+        let codex = CodexLogAdapter()
+
+        // Fallback to state_5.sqlite when session_index.jsonl does not exist yet
+        let stateDBURL = tempHome.appendingPathComponent("state_5.sqlite")
+        var db: OpaquePointer?
+        #expect(sqlite3_open(stateDBURL.path, &db) == SQLITE_OK)
+        let createSQL = """
+        CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT NOT NULL);
+        INSERT INTO threads (id, title) VALUES ('\(threadID)', 'SQLite Codex Title');
+        """
+        #expect(sqlite3_exec(db, createSQL, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(db)
+        db = nil
+        #expect(codex.readSessionTitle(forMainTranscriptPath: rolloutURL.path) == "SQLite Codex Title")
+
+        // session_index.jsonl takes precedence & picks the latest entry for threadID
+        let indexURL = tempHome.appendingPathComponent("session_index.jsonl")
+        let initialIndex = """
+        {"id":"\(threadID)","thread_name":"Initial Codex Thread","updated_at":"2026-12-29T01:00:00Z"}
+        {"id":"other-thread","thread_name":"Unrelated","updated_at":"2026-12-29T01:01:00Z"}
+        """ + "\n"
+        try initialIndex.write(to: indexURL, atomically: true, encoding: .utf8)
+        #expect(codex.readSessionTitle(forMainTranscriptPath: rolloutURL.path) == "Initial Codex Thread")
+
+        let tracker = SubagentTracker(autoCollapseDelaySeconds: 0)
+        var titles: [String] = []
+        tracker.onSessionTitleFromLog = { title, _ in titles.append(title) }
+        tracker.watchMainTranscript(path: rolloutURL.path, agentKind: .codex, extractPrompts: false)
+
+        for _ in 0 ..< 80 {
+            if titles.contains("Initial Codex Thread") { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(titles.last == "Initial Codex Thread")
+
+        let fh = try FileHandle(forWritingTo: indexURL)
+        try fh.seekToEnd()
+        fh.write(Data((#"{"id":"\#(threadID)","thread_name":"Renamed Codex Thread","updated_at":"2026-12-29T01:05:00Z"}"# + "\n").utf8))
+        try fh.close()
+
+        for _ in 0 ..< 100 {
+            if titles.last == "Renamed Codex Thread" { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        #expect(titles.last == "Renamed Codex Thread")
+
+        tracker.stop()
+        #expect(openFDPaths(prefix: tempHome.path).isEmpty)
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 
 /// Log adapter for OpenAI Codex CLI transcripts (`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`).
 ///
@@ -130,6 +131,149 @@ public struct CodexLogAdapter: AgentLogAdapter {
             }
         }
         return nil
+    }
+
+    /// Resolves `<codexHome>` and the Codex thread/session ID for a rollout transcript path.
+    public static func threadContext(
+        fromMainTranscriptPath mainPath: String
+    ) -> (codexHome: URL, threadID: String)? {
+        guard !mainPath.isEmpty,
+              let sessionsRange = mainPath.range(of: "/sessions/", options: .backwards)
+        else { return nil }
+        let codexHomePath = String(mainPath[..<sessionsRange.lowerBound])
+        guard !codexHomePath.isEmpty else { return nil }
+        let codexHome = URL(fileURLWithPath: codexHomePath, isDirectory: true)
+
+        if let id = extractThreadIDFromSessionMeta(atPath: mainPath) ?? extractThreadIDFromFilename(mainPath) {
+            return (codexHome, id)
+        }
+        return nil
+    }
+
+    /// Reads the latest Codex thread title from `<codexHome>/session_index.jsonl`,
+    /// falling back to the newest `<codexHome>/state_*.sqlite` `threads.title` column.
+    public func readSessionTitle(forMainTranscriptPath mainPath: String) -> String? {
+        guard let ctx = Self.threadContext(fromMainTranscriptPath: mainPath) else {
+            return nil
+        }
+
+        let indexURL = ctx.codexHome.appendingPathComponent("session_index.jsonl")
+        if let fromIndex = Self.readTitleFromSessionIndex(at: indexURL, threadID: ctx.threadID) {
+            return fromIndex
+        }
+        if let dbURL = Self.latestStateSQLiteURL(in: ctx.codexHome),
+           let fromDB = Self.readTitleFromStateSQLite(at: dbURL, threadID: ctx.threadID)
+        {
+            return fromDB
+        }
+        return nil
+    }
+
+    public func sessionTitleWatchPaths(forMainTranscriptPath mainPath: String) -> [String] {
+        guard let ctx = Self.threadContext(fromMainTranscriptPath: mainPath) else {
+            return []
+        }
+        var paths = [ctx.codexHome.appendingPathComponent("session_index.jsonl").path]
+        if let dbURL = Self.latestStateSQLiteURL(in: ctx.codexHome) {
+            paths.append(dbURL.path)
+            paths.append(dbURL.path + "-wal")
+        }
+        return paths
+    }
+
+    private static func extractThreadIDFromSessionMeta(atPath path: String) -> String? {
+        guard let firstLineData = POSIXFileReader.readFirstLine(atPath: path, maxBytes: 256 * 1024) else {
+            return nil
+        }
+        let firstLine = String(decoding: firstLineData, as: UTF8.self)
+        guard let obj = AdapterJSON.parseObject(firstLine),
+              AdapterJSON.string(obj["type"]) == "session_meta",
+              let payload = obj["payload"] as? [String: Any]
+        else { return nil }
+        return AdapterJSON.string(payload["id"])
+    }
+
+    private static func extractThreadIDFromFilename(_ path: String) -> String? {
+        let stem = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+        // `rollout-YYYY-MM-DDTHH-MM-SS-<uuid>` -> take the trailing 36-char UUID if present.
+        if stem.count > 36 {
+            let candidate = String(stem.suffix(36))
+            if UUID(uuidString: candidate) != nil {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    private static func readTitleFromSessionIndex(at url: URL, threadID: String) -> String? {
+        guard let tailData = POSIXFileReader.readTail(
+            atPath: url.path,
+            maxBytes: 128 * 1024,
+            dropLeadingPartialLine: true
+        ), !tailData.isEmpty else { return nil }
+        let tailText = String(decoding: tailData, as: UTF8.self)
+        for rawLine in tailText.split(whereSeparator: \.isNewline).reversed() {
+            let line = String(rawLine)
+            guard line.contains(threadID),
+                  let obj = AdapterJSON.parseObject(line),
+                  AdapterJSON.string(obj["id"]) == threadID
+            else { continue }
+            if let name = AdapterJSON.compactSummary(
+                AdapterJSON.firstString(in: obj, keys: ["thread_name", "title", "name"]),
+                maxLength: 120
+            ) {
+                return name
+            }
+        }
+        return nil
+    }
+
+    private static func latestStateSQLiteURL(in codexHome: URL) -> URL? {
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: codexHome,
+            includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return nil }
+
+        return entries
+            .filter { url in
+                let name = url.lastPathComponent
+                return name.hasPrefix("state_") && name.hasSuffix(".sqlite")
+            }
+            .sorted { lhs, rhs in
+                let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return lDate > rDate
+            }
+            .first
+    }
+
+    private static func readTitleFromStateSQLite(at dbURL: URL, threadID: String) -> String? {
+        guard FileManager.default.fileExists(atPath: dbURL.path) else { return nil }
+        var db: OpaquePointer?
+        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
+        guard sqlite3_open_v2(dbURL.path, &db, flags, nil) == SQLITE_OK, let db else {
+            if let db { sqlite3_close(db) }
+            return nil
+        }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 50)
+
+        let query = "SELECT title FROM threads WHERE id = ? LIMIT 1"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return nil
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        guard sqlite3_bind_text(stmt, 1, threadID, -1, sqliteTransient) == SQLITE_OK else {
+            return nil
+        }
+        guard sqlite3_step(stmt) == SQLITE_ROW,
+              let titlePtr = sqlite3_column_text(stmt, 0)
+        else { return nil }
+        return AdapterJSON.compactSummary(String(cString: titlePtr), maxLength: 120)
     }
 
     /// Streams the first JSONL line up to `0x0A` (capped at 256KB) before UTF-8 decoding so

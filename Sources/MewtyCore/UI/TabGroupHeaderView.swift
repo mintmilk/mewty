@@ -32,6 +32,7 @@ final class TabGroupHeaderView: HoverTrackingView, NSTextFieldDelegate {
         let memberCount: Int
         let hasWaiting: Bool
         let hasRunning: Bool
+        let hasUnreadCompleted: Bool
         let hasActiveMember: Bool
         let statusIndicatorStyle: TabStatusIndicatorStyle
     }
@@ -70,6 +71,7 @@ final class TabGroupHeaderView: HoverTrackingView, NSTextFieldDelegate {
     private var memberCount = 0
     private var hasWaiting = false
     private var hasRunning = false
+    private var hasUnreadCompleted = false
     private var hasActiveMember = false
     private var lastSignature: RenderSignature?
     private var isEditingTitle = false
@@ -251,6 +253,7 @@ final class TabGroupHeaderView: HoverTrackingView, NSTextFieldDelegate {
         memberCount: Int,
         hasWaiting: Bool,
         hasRunning: Bool,
+        hasUnreadCompleted: Bool = false,
         hasActiveMember: Bool,
         displayPreferences: ChromeDisplayPreferences
     ) {
@@ -262,6 +265,7 @@ final class TabGroupHeaderView: HoverTrackingView, NSTextFieldDelegate {
             memberCount: memberCount,
             hasWaiting: hasWaiting,
             hasRunning: hasRunning,
+            hasUnreadCompleted: hasUnreadCompleted,
             hasActiveMember: hasActiveMember,
             statusIndicatorStyle: displayPreferences.statusIndicatorStyle
         )
@@ -272,6 +276,7 @@ final class TabGroupHeaderView: HoverTrackingView, NSTextFieldDelegate {
         self.memberCount = memberCount
         self.hasWaiting = hasWaiting
         self.hasRunning = hasRunning
+        self.hasUnreadCompleted = hasUnreadCompleted
         self.hasActiveMember = hasActiveMember
         self.displayPreferences = displayPreferences
 
@@ -284,7 +289,7 @@ final class TabGroupHeaderView: HoverTrackingView, NSTextFieldDelegate {
         titleField.stringValue = group.name
         countField.stringValue = "\(memberCount)"
 
-        let showCollapsedDot = group.isCollapsed && (hasWaiting || hasRunning)
+        let showCollapsedDot = group.isCollapsed && (hasWaiting || hasRunning || hasUnreadCompleted)
         collapsedStatusDot.isHidden = !showCollapsedDot || isEditingTitle
         titleTrailingToCountConstraint?.isActive = !showCollapsedDot
         titleTrailingToDotConstraint?.isActive = showCollapsedDot
@@ -350,12 +355,12 @@ final class TabGroupHeaderView: HoverTrackingView, NSTextFieldDelegate {
         renameContainerView.layer?.borderColor = groupColor.withAlpha(0.85).cgColor
 
         if !collapsedStatusDot.isHidden {
-            let summaryStatus: AgentStatus = hasWaiting ? .waitingInput : .running
+            let summaryStatus: AgentStatus = hasWaiting ? .waitingInput : (hasRunning ? .running : .idle)
             collapsedStatusDot.configure(
                 status: summaryStatus,
                 theme: theme,
                 indicatorStyle: displayPreferences.statusIndicatorStyle,
-                hasUnreadNotification: hasWaiting,
+                hasUnreadNotification: hasWaiting || hasUnreadCompleted,
                 isActiveTab: false,
                 agentKind: .claude
             )
@@ -393,7 +398,7 @@ final class TabGroupHeaderView: HoverTrackingView, NSTextFieldDelegate {
         renameContainerView.isHidden = true
         renameField.isHidden = true
         titleField.isHidden = false
-        let showCollapsedDot = (currentGroup?.isCollapsed == true) && (hasWaiting || hasRunning)
+        let showCollapsedDot = (currentGroup?.isCollapsed == true) && (hasWaiting || hasRunning || hasUnreadCompleted)
         collapsedStatusDot.isHidden = !showCollapsedDot
 
         if resignFirstResponder,

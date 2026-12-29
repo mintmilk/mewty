@@ -143,7 +143,10 @@ private final class PiSessionParser: AgentSessionParser, @unchecked Sendable {
     }
 
     func parseMainTranscriptLine(_ line: String, extractPrompts: Bool) -> [LogStreamEvent] {
-        if !line.contains("\"message\"") && !line.contains("subagent") {
+        if !line.contains("\"message\"")
+            && !line.contains("subagent")
+            && !line.contains("\"session_info\"")
+        {
             return []
         }
 
@@ -280,6 +283,14 @@ private final class PiSessionParser: AgentSessionParser, @unchecked Sendable {
                         timestamp: timestamp
                     )))
                 }
+            }
+
+        case "session_info":
+            if let name = AdapterJSON.compactSummary(
+                AdapterJSON.firstString(in: obj, keys: ["name", "title"]),
+                maxLength: 120
+            ) {
+                events.append(.sessionTitle(name))
             }
 
         default:

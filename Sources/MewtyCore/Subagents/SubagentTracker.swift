@@ -50,10 +50,12 @@ public final class SubagentTracker {
     public var onSubagentsChanged: (() -> Void)?
     public var onPromptsDiscovered: (([PromptHistoryEntry]) -> Void)?
     public var onSessionStatusFromLog: ((AgentStatus) -> Void)?
+    public var onSessionTitleFromLog: ((String, EventOrigin) -> Void)?
 
     private let ioQueue = DispatchQueue(label: "dev.mewty.subagent.tracker", qos: .utility)
     private var mainWatcher: LogTailWatcher?
     private var subagentsDirWatcher: DirectoryFileWatcher?
+    private var titleMonitor: SessionTitleMonitor?
     private var childWatchers: [String: LogTailWatcher] = [:]
     private var childWatcherPathsByID: [String: String] = [:]
     private var aliasToCanonicalID: [String: String] = [:]
@@ -81,6 +83,7 @@ public final class SubagentTracker {
         Self.stopWatchersAsync(
             main: mainWatcher,
             dir: subagentsDirWatcher,
+            titleMonitor: titleMonitor,
             children: Array(childWatchers.values)
         )
     }
@@ -182,6 +185,34 @@ public final class SubagentTracker {
         activeAdapter = adapter
         let sessionParser = adapter?.makeSessionParser(mainTranscriptPath: normalizedPath)
 
+        // Attach zero-polling kqueue watcher for sidecar title stores (e.g. Agy SQLite
+        // `conversation_summaries.db` + `-wal`, Codex `session_index.jsonl`).
+        let titleWatchPaths = adapter?.sessionTitleWatchPaths(forMainTranscriptPath: normalizedPath) ?? []
+        let createdTitleMonitor: SessionTitleMonitor?
+        if let adapter, !titleWatchPaths.isEmpty {
+            let monitor = SessionTitleMonitor(
+                paths: titleWatchPaths,
+                queue: ioQueue,
+                readTitle: {
+                    adapter.readSessionTitle(forMainTranscriptPath: normalizedPath)
+                },
+                onTitle: { [weak self] title, isInitial in
+                    let origin: EventOrigin = isInitial ? .initialReplay : .liveLog
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated {
+                            guard let self, self.watchGeneration == generation else { return }
+                            self.onSessionTitleFromLog?(title, origin)
+                        }
+                    }
+                }
+            )
+            titleMonitor = monitor
+            monitor.start()
+            createdTitleMonitor = monitor
+        } else {
+            createdTitleMonitor = nil
+        }
+
         let watcher = LogTailWatcher(path: normalizedPath, queue: ioQueue) { [weak self] batch in
             var parsedPrompts: [PromptHistoryEntry] = []
             var parsedEvents: [LogStreamEvent] = []
@@ -209,6 +240,10 @@ public final class SubagentTracker {
                         parsedPrompts.append(prompt)
                     }
                 }
+            }
+
+            if !batch.isInitial, !batch.lines.isEmpty {
+                createdTitleMonitor?.scheduleRefresh()
             }
 
             let promptsSnapshot = parsedPrompts
@@ -270,11 +305,13 @@ public final class SubagentTracker {
                         guard let self, self.watchGeneration == generation else { return }
                         var batchChanged = false
                         var latestSessionStatus: AgentStatus?
+                        var resultTitle: String?
 
                         if !eventsSnapshot.isEmpty {
                             let result = self.applyLogEventsWithoutNotifying(eventsSnapshot, origin: origin)
                             if result.changed { batchChanged = true }
                             if let status = result.latestSessionStatus { latestSessionStatus = status }
+                            if let title = result.latestSessionTitle { resultTitle = title }
                         }
 
                         for item in filesSnapshot {
@@ -292,6 +329,9 @@ public final class SubagentTracker {
                         }
                         if let latestSessionStatus {
                             self.onSessionStatusFromLog?(latestSessionStatus)
+                        }
+                        if let latestSessionTitle = resultTitle {
+                            self.onSessionTitleFromLog?(latestSessionTitle, origin)
                         }
                     }
                 }
@@ -401,6 +441,9 @@ public final class SubagentTracker {
         if let latestSessionStatus = result.latestSessionStatus {
             onSessionStatusFromLog?(latestSessionStatus)
         }
+        if let latestSessionTitle = result.latestSessionTitle {
+            onSessionTitleFromLog?(latestSessionTitle, origin)
+        }
     }
 
     /// Marks every tracked subagent finished, releases all file/directory watchers immediately,
@@ -464,9 +507,10 @@ public final class SubagentTracker {
     private func applyLogEventsWithoutNotifying(
         _ events: [LogStreamEvent],
         origin: EventOrigin
-    ) -> (changed: Bool, latestSessionStatus: AgentStatus?, prompts: [PromptHistoryEntry]) {
+    ) -> (changed: Bool, latestSessionStatus: AgentStatus?, latestSessionTitle: String?, prompts: [PromptHistoryEntry]) {
         var changed = false
         var latestSessionStatus: AgentStatus?
+        var latestSessionTitle: String?
         var prompts: [PromptHistoryEntry] = []
 
         for event in events {
@@ -475,6 +519,8 @@ public final class SubagentTracker {
                 if origin != .initialReplay {
                     latestSessionStatus = status
                 }
+            case let .sessionTitle(title):
+                latestSessionTitle = title
             case let .subagentUpsert(update):
                 if applyUpsert(update, origin: origin, resetErrorOnStart: false) {
                     changed = true
@@ -488,7 +534,7 @@ public final class SubagentTracker {
             }
         }
 
-        return (changed, latestSessionStatus, prompts)
+        return (changed, latestSessionStatus, latestSessionTitle, prompts)
     }
 
     @discardableResult
@@ -960,7 +1006,7 @@ public final class SubagentTracker {
         let activeChildren = Array(childWatchers.values)
         childWatchers.removeAll()
         childWatcherPathsByID.removeAll()
-        Self.stopWatchersAsync(main: nil, dir: nil, children: activeChildren)
+        Self.stopWatchersAsync(main: nil, dir: nil, titleMonitor: nil, children: activeChildren)
 
         if pruneFinishedNodesIfNeeded() {
             changed = true
@@ -979,6 +1025,8 @@ public final class SubagentTracker {
         mainWatcher = nil
         let dir = subagentsDirWatcher
         subagentsDirWatcher = nil
+        let title = titleMonitor
+        titleMonitor = nil
         let children = Array(childWatchers.values)
         childWatchers.removeAll()
         childWatcherPathsByID.removeAll()
@@ -988,20 +1036,23 @@ public final class SubagentTracker {
                 ioQueue: ioQueue,
                 main: main,
                 dir: dir,
+                titleMonitor: title,
                 children: children
             )
         } else {
-            Self.stopWatchersAsync(main: main, dir: dir, children: children)
+            Self.stopWatchersAsync(main: main, dir: dir, titleMonitor: title, children: children)
         }
     }
 
     nonisolated private static func stopWatchersAsync(
         main: LogTailWatcher?,
         dir: DirectoryFileWatcher?,
+        titleMonitor: SessionTitleMonitor?,
         children: [LogTailWatcher]
     ) {
         main?.stopAsync()
         dir?.stopAsync()
+        titleMonitor?.stopAsync()
         for child in children {
             child.stopAsync()
         }
@@ -1011,13 +1062,14 @@ public final class SubagentTracker {
         ioQueue: DispatchQueue,
         main: LogTailWatcher?,
         dir: DirectoryFileWatcher?,
+        titleMonitor: SessionTitleMonitor?,
         children: [LogTailWatcher]
     ) {
-        guard main != nil || dir != nil || !children.isEmpty else { return }
+        guard main != nil || dir != nil || titleMonitor != nil || !children.isEmpty else { return }
 
         // Guard against deadlock when teardown is already executing on `ioQueue`.
         if QueueDispatch.isCurrent(ioQueue) {
-            stopWatchersAsync(main: main, dir: dir, children: children)
+            stopWatchersAsync(main: main, dir: dir, titleMonitor: titleMonitor, children: children)
             return
         }
 
@@ -1033,6 +1085,10 @@ public final class SubagentTracker {
                 group.enter()
                 dir.stopAsync { group.leave() }
             }
+            if let titleMonitor {
+                group.enter()
+                titleMonitor.stopAsync { group.leave() }
+            }
             for child in children {
                 group.enter()
                 child.stopAsync { group.leave() }
@@ -1045,5 +1101,187 @@ public final class SubagentTracker {
         ioQueue.async(execute: drainBarrier)
 
         _ = group.wait(timeout: .now() + .milliseconds(250))
+    }
+}
+
+/// Zero-polling `kqueue` (`EVFILT_VNODE`) watcher for out-of-band agent title stores
+/// (such as Agy's `conversation_summaries.db` + `-wal` or Codex's `session_index.jsonl`).
+/// Coalesces write bursts on `queue` and closes all descriptors deterministically via `closeGroup`.
+private final class SessionTitleMonitor: @unchecked Sendable {
+    private static let debounceDelay: DispatchTimeInterval = .milliseconds(180)
+
+    private let paths: [String]
+    private let queue: DispatchQueue
+    private let readTitle: @Sendable () -> String?
+    private let onTitle: @Sendable (String, Bool) -> Void
+    private let closeGroup = DispatchGroup()
+
+    private var fileMonitors: [String: VnodeMonitor] = [:]
+    private var parentMonitors: [String: VnodeMonitor] = [:]
+    private var pendingRefresh: DispatchWorkItem?
+    private var lastEmittedTitle: String?
+    private var isStopped = false
+
+    init(
+        paths: [String],
+        queue: DispatchQueue,
+        readTitle: @escaping @Sendable () -> String?,
+        onTitle: @escaping @Sendable (String, Bool) -> Void
+    ) {
+        var unique: [String] = []
+        for raw in paths {
+            let normalized = PathUtils.normalize(raw)
+            if !normalized.isEmpty, !unique.contains(normalized) {
+                unique.append(normalized)
+            }
+        }
+        self.paths = unique
+        self.queue = queue
+        self.readTitle = readTitle
+        self.onTitle = onTitle
+    }
+
+    deinit {
+        stop()
+    }
+
+    func start() {
+        queue.async { [weak self] in
+            guard let self, !self.isStopped else { return }
+            self.reconcileMonitorsOnQueue()
+            self.performLookupOnQueue(isInitial: true)
+        }
+    }
+
+    func scheduleRefresh() {
+        queue.async { [weak self] in
+            guard let self, !self.isStopped else { return }
+            self.reconcileMonitorsOnQueue()
+            self.scheduleDebouncedLookupOnQueue()
+        }
+    }
+
+    /// Stops watching synchronously and waits deterministically for all `O_EVTONLY` fds to close.
+    /// Safe to invoke from `deinit` without capturing `self` in an escaping closure or deadlocking.
+    func stop() {
+        let onQueue = QueueDispatch.isCurrent(queue)
+        QueueDispatch.sync(on: queue) {
+            self.stopOnQueue()
+        }
+        if !onQueue {
+            _ = closeGroup.wait(timeout: .now() + .milliseconds(250))
+        }
+    }
+
+    func stopAsync(completion: (@Sendable () -> Void)? = nil) {
+        let teardown: @Sendable () -> Void = {
+            self.stopOnQueue()
+            if let completion {
+                self.closeGroup.notify(queue: self.queue, execute: completion)
+            }
+        }
+
+        if QueueDispatch.isCurrent(queue) {
+            teardown()
+        } else {
+            queue.async(execute: teardown)
+        }
+    }
+
+    private func stopOnQueue() {
+        guard !isStopped else { return }
+        isStopped = true
+        pendingRefresh?.cancel()
+        pendingRefresh = nil
+        for monitor in fileMonitors.values {
+            monitor.cancelOnQueue()
+        }
+        fileMonitors.removeAll()
+        for monitor in parentMonitors.values {
+            monitor.cancelOnQueue()
+        }
+        parentMonitors.removeAll()
+    }
+
+    private func reconcileMonitorsOnQueue() {
+        guard !isStopped else { return }
+        var missingParents = Set<String>()
+
+        for path in paths {
+            if let existing = fileMonitors[path] {
+                if let currentID = VnodeMonitor.statIdentity(at: path), currentID == existing.identity {
+                    continue
+                }
+                existing.cancelOnQueue()
+                fileMonitors.removeValue(forKey: path)
+            }
+
+            if let monitor = VnodeMonitor(
+                path: path,
+                eventMask: [.write, .extend, .attrib, .delete, .rename],
+                queue: queue,
+                closeGroup: closeGroup,
+                onEvent: { [weak self] events in
+                    guard let self, !self.isStopped else { return }
+                    if events.contains(.delete) || events.contains(.rename) {
+                        if let stale = self.fileMonitors.removeValue(forKey: path) {
+                            stale.cancelOnQueue()
+                        }
+                        self.reconcileMonitorsOnQueue()
+                    }
+                    self.scheduleDebouncedLookupOnQueue()
+                }
+            ) {
+                fileMonitors[path] = monitor
+            } else {
+                let parent = PathUtils.normalize((path as NSString).deletingLastPathComponent)
+                if !parent.isEmpty && parent != path {
+                    missingParents.insert(parent)
+                }
+            }
+        }
+
+        // Prune parent watchers whose target files have now appeared.
+        for parent in Array(parentMonitors.keys) where !missingParents.contains(parent) {
+            parentMonitors.removeValue(forKey: parent)?.cancelOnQueue()
+        }
+
+        for parent in missingParents where parentMonitors[parent] == nil {
+            if let monitor = VnodeMonitor(
+                path: parent,
+                eventMask: [.write, .rename],
+                queue: queue,
+                closeGroup: closeGroup,
+                onEvent: { [weak self] _ in
+                    guard let self, !self.isStopped else { return }
+                    self.reconcileMonitorsOnQueue()
+                    self.scheduleDebouncedLookupOnQueue()
+                }
+            ) {
+                parentMonitors[parent] = monitor
+            }
+        }
+    }
+
+    private func scheduleDebouncedLookupOnQueue() {
+        guard !isStopped else { return }
+        pendingRefresh?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.isStopped else { return }
+            self.pendingRefresh = nil
+            self.performLookupOnQueue(isInitial: false)
+        }
+        pendingRefresh = work
+        queue.asyncAfter(deadline: .now() + Self.debounceDelay, execute: work)
+    }
+
+    private func performLookupOnQueue(isInitial: Bool) {
+        guard !isStopped else { return }
+        guard let title = readTitle()?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !title.isEmpty,
+              title != lastEmittedTitle
+        else { return }
+        lastEmittedTitle = title
+        onTitle(title, isInitial)
     }
 }

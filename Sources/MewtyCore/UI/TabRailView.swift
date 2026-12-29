@@ -34,6 +34,7 @@ public final class TabRailView: NSView {
         var memberCount = 0
         var hasWaiting = false
         var hasRunning = false
+        var hasUnreadCompleted = false
         var hasActiveMember = false
         var lastTabID: UUID?
     }
@@ -94,6 +95,7 @@ public final class TabRailView: NSView {
     private var orderedGroupMembership: [UUID?] = []
     private var latestSnapshots: [TabSnapshot] = []
     private var latestGroups: [TabGroup] = []
+    private var hasWaitingAttention = false
     private var hasAttentionItems = false
     private var isRailHovered = false
     private var needsRowHoverSyncAfterLayout = false
@@ -392,7 +394,7 @@ public final class TabRailView: NSView {
             inboxTitleField.textColor = theme.tertiary.nsColor
             emptyInboxLabel.textColor = theme.tertiary.nsColor
         }
-        idleAttentionDot.configure(color: theme.danger.withAlpha(0.96).nsColor)
+        updateAttentionIndicatorColors()
 
         addButton.applyTheme(theme)
         inboxButton.applyTheme(theme)
@@ -434,10 +436,20 @@ public final class TabRailView: NSView {
     public func update(snapshots: [TabSnapshot], groups: [TabGroup] = []) {
         latestSnapshots = snapshots
         latestGroups = groups
+        hasWaitingAttention = snapshots.contains(where: \.isWaitingForIntervention)
         hasAttentionItems = snapshots.contains(where: \.needsAttention)
         inboxButton.showsBadgeDot = hasAttentionItems
+        updateAttentionIndicatorColors()
         renderRows()
         updateHoverToolbarVisibility(animated: false)
+    }
+
+    private func updateAttentionIndicatorColors() {
+        let dotColor: MewtyColor = hasWaitingAttention
+            ? theme.danger.withAlpha(0.96)
+            : theme.success.withAlpha(theme.isDark ? 0.92 : 0.94)
+        idleAttentionDot.configure(color: dotColor.nsColor)
+        inboxButton.badgeColor = dotColor
     }
 
     private func renderRows() {
@@ -450,12 +462,24 @@ public final class TabRailView: NSView {
 
         let candidateSnapshots: [TabSnapshot]
         if isInboxMode {
-            let attention = latestSnapshots.filter(\.needsAttention)
-            let attentionIDs = Set(attention.map(\.id))
-            let running = latestSnapshots.filter { snapshot in
-                !attentionIDs.contains(snapshot.id) && snapshot.isRunningOrActive
+            let waiting = latestSnapshots.filter(\.isWaitingForIntervention)
+            var includedIDs = Set(waiting.map(\.id))
+
+            let unread = latestSnapshots.filter { snapshot in
+                !includedIDs.contains(snapshot.id) && snapshot.hasUnreadNotification
             }
-            candidateSnapshots = attention + running
+            includedIDs.formUnion(unread.map(\.id))
+
+            let completed = latestSnapshots.filter { snapshot in
+                !includedIDs.contains(snapshot.id) && snapshot.isCompletedAgent
+            }
+            includedIDs.formUnion(completed.map(\.id))
+
+            let running = latestSnapshots.filter { snapshot in
+                !includedIDs.contains(snapshot.id) && snapshot.isRunningOrActive
+            }
+
+            candidateSnapshots = waiting + unread + completed + running
             emptyInboxLabel.isHidden = !candidateSnapshots.isEmpty
         } else {
             candidateSnapshots = latestSnapshots
@@ -469,8 +493,11 @@ public final class TabRailView: NSView {
                 guard let gid = snapshot.groupID, groupsByID[gid] != nil else { continue }
                 var stats = groupStatsByID[gid] ?? GroupRenderStats()
                 stats.memberCount += 1
-                if snapshot.needsAttention { stats.hasWaiting = true }
+                if snapshot.isWaitingForIntervention { stats.hasWaiting = true }
                 if snapshot.isRunningOrActive { stats.hasRunning = true }
+                if snapshot.hasUnreadNotification && !snapshot.isWaitingForIntervention {
+                    stats.hasUnreadCompleted = true
+                }
                 if snapshot.isActive { stats.hasActiveMember = true }
                 stats.lastTabID = snapshot.id
                 groupStatsByID[gid] = stats
@@ -776,16 +803,18 @@ public final class TabRailView: NSView {
                 memberCount: stats.memberCount,
                 hasWaiting: stats.hasWaiting,
                 hasRunning: stats.hasRunning,
+                hasUnreadCompleted: stats.hasUnreadCompleted,
                 hasActiveMember: stats.hasActiveMember,
                 displayPreferences: displayPreferences
             )
         }
 
+        var anyRowHeightChanged = false
         for snapshot in renderedSnapshots {
             let oneBasedIndex = tabIndexByID[snapshot.id] ?? 1
             let isLastInGroup = (!isInboxMode && snapshot.groupID.flatMap { groupStatsByID[$0]?.lastTabID } == snapshot.id)
             let hasVisibleSubagents = (visibleSubagentCountByTab[snapshot.id] ?? 0) > 0
-            rowViewsByID[snapshot.id]?.configure(
+            if rowViewsByID[snapshot.id]?.configure(
                 snapshot: snapshot,
                 index: oneBasedIndex,
                 totalCount: totalTabCount,
@@ -793,7 +822,9 @@ public final class TabRailView: NSView {
                 isLastInGroup: isLastInGroup,
                 hasVisibleSubagents: hasVisibleSubagents,
                 displayPreferences: displayPreferences
-            )
+            ) == true {
+                anyRowHeightChanged = true
+            }
         }
         for (key, item) in subagentItemsByKey {
             let isSelected = (selectedSubagentByTab[key.tabID] == item.node.id)
@@ -806,7 +837,7 @@ public final class TabRailView: NSView {
             )
         }
 
-        if itemsChanged || spacingChanged {
+        if itemsChanged || spacingChanged || anyRowHeightChanged {
             needsRowHoverSyncAfterLayout = true
             stackView.needsLayout = true
         }

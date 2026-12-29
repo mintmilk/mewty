@@ -271,7 +271,14 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         }
         subagentTracker.onSessionStatusFromLog = { [weak self] inferredStatus in
             guard let self, !self.hasExited, !self.isTerminating, self.agentKind != .shell else { return }
-            self.applyTelemetry(inferredStatus, markUnreadWhenUnfocused: inferredStatus == .waitingInput)
+            let markUnread = inferredStatus == .waitingInput || (inferredStatus == .idle && self.status == .running)
+            self.applyTelemetry(inferredStatus, markUnreadWhenUnfocused: markUnread)
+        }
+        subagentTracker.onSessionTitleFromLog = { [weak self] title, origin in
+            guard let self, !self.hasExited, !self.isTerminating, self.agentKind != .shell else { return }
+            if self.stateMachine.applyLogTitle(title, isInitialReplay: origin == .initialReplay) {
+                self.onChange?(self)
+            }
         }
 
         let initialSettings = settings.values
@@ -524,6 +531,23 @@ public final class TerminalSession: NSObject, TabSessionProviding {
                         changed = true
                     }
                     startTranscriptWatcherIfNeeded(path: path, agentKind: agentKind)
+                } else if transcriptPath == nil,
+                          agentKind == .agy,
+                          let sid = sessionID,
+                          !sid.contains("/"),
+                          !sid.contains("..")
+                {
+                    let derived = PathUtils.canonicalPath(
+                        AgyLogAdapter.transcriptURL(forConversationID: sid).path
+                    )
+                    if !derived.isEmpty && !retiredTranscriptPaths.contains(derived) {
+                        transcriptPath = derived
+                        lastTranscriptDiscoveryMissAt = nil
+                        suppressTranscriptDiscoveryUntil = nil
+                        forceNextTranscriptDiscovery = false
+                        changed = true
+                        startTranscriptWatcherIfNeeded(path: derived, agentKind: .agy)
+                    }
                 } else if let knownPath = transcriptPath,
                           agentKind != .shell,
                           subagentTracker.watchedAgentKind != agentKind
@@ -658,6 +682,7 @@ public final class TerminalSession: NSObject, TabSessionProviding {
                 let sessionCreated = self.sessionCreatedAt
                 let existingAgentStart = self.activeAgentStartTime
                 let existingIsResuming = self.isResumingSession
+                let existingSessionID = self.sessionID
                 let consumeCommandFinished = self.pendingCommandFinishedReset
 
                 let payload = await Task.detached(priority: .utility) {
@@ -671,7 +696,8 @@ public final class TerminalSession: NSObject, TabSessionProviding {
                         codexHomeDir: codexHomeDir,
                         sessionCreatedAt: sessionCreated,
                         existingAgentStartTime: existingAgentStart,
-                        existingIsResuming: existingIsResuming
+                        existingIsResuming: existingIsResuming,
+                        existingSessionID: existingSessionID
                     )
                 }.value
 
@@ -729,7 +755,8 @@ public final class TerminalSession: NSObject, TabSessionProviding {
             codexHomeDir: settingsValues.codexHomeDir,
             sessionCreatedAt: sessionCreatedAt,
             existingAgentStartTime: activeAgentStartTime,
-            existingIsResuming: isResumingSession
+            existingIsResuming: isResumingSession,
+            existingSessionID: sessionID
         )
         applyForegroundInspection(payload, triggeredByCommandFinished: effectiveCommandFinished)
     }
@@ -757,7 +784,8 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         codexHomeDir: String,
         sessionCreatedAt: Date,
         existingAgentStartTime: Date?,
-        existingIsResuming: Bool
+        existingIsResuming: Bool,
+        existingSessionID: String? = nil
     ) -> BackgroundInspectionPayload {
         let inspection = ProcessInspector.inspectForeground(pgidOrPID: foregroundPID)
         let isWatchedAlive: Bool
@@ -805,6 +833,7 @@ public final class TerminalSession: NSObject, TabSessionProviding {
             let minDate: Date? = resuming ? nil : startReference.addingTimeInterval(-3.0)
             let context = TranscriptDiscoveryContext(
                 workingDirectory: effectiveCwd,
+                sessionID: inspection.resumedSessionID ?? existingSessionID,
                 claudeConfigDir: claudeConfigDir,
                 codexHomeDir: codexHomeDir,
                 excludedTranscriptPaths: excludedTranscriptPaths,
@@ -1144,6 +1173,9 @@ public final class TerminalSession: NSObject, TabSessionProviding {
 
             let isExitInput = submitted.map(AgentStatusTelemetry.isExitCommand) ?? false
             if !isExitInput {
+                if let submitted, Self.isInteractiveResumeCommand(submitted) {
+                    isResumingSession = true
+                }
                 suppressTranscriptDiscoveryUntil = nil
                 if settings.values.autoDiscoverTranscriptPrompts
                     && subagentTracker.watchedMainTranscriptPath == nil
@@ -1505,6 +1537,14 @@ public final class TerminalSession: NSObject, TabSessionProviding {
               !trimmed.isEmpty
         else { return nil }
         return trimmed
+    }
+
+    private static func isInteractiveResumeCommand(_ raw: String) -> Bool {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "/resume"
+            || lower.hasPrefix("/resume ")
+            || lower == "/continue"
+            || lower.hasPrefix("/continue ")
     }
 
     // MARK: - Launch Configuration Forwarding Helpers

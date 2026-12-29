@@ -24,6 +24,7 @@ public struct ForegroundInspection: Equatable, Sendable {
     public let agentPID: pid_t?
     public let agentStartTime: Date?
     public let isResumingSession: Bool
+    public let resumedSessionID: String?
     public let foregroundProcess: ProcessDescriptor?
 
     public init(
@@ -33,6 +34,7 @@ public struct ForegroundInspection: Equatable, Sendable {
         agentPID: pid_t?,
         agentStartTime: Date? = nil,
         isResumingSession: Bool = false,
+        resumedSessionID: String? = nil,
         foregroundProcess: ProcessDescriptor?
     ) {
         self.foregroundPID = foregroundPID
@@ -41,6 +43,7 @@ public struct ForegroundInspection: Equatable, Sendable {
         self.agentPID = agentPID
         self.agentStartTime = agentStartTime
         self.isResumingSession = isResumingSession
+        self.resumedSessionID = resumedSessionID
         self.foregroundProcess = foregroundProcess
     }
 }
@@ -176,6 +179,7 @@ public enum ProcessInspector {
         let primaryCwd = workingDirectory(pid: rawPrimary.pid)
         let agentCwd: String?
         let isResumingSession: Bool
+        let resumedSessionID: String?
         var primaryArgs = rawPrimary.arguments
         if let matched = matchedAgent {
             let agentPID = matched.process.pid
@@ -190,9 +194,14 @@ public enum ProcessInspector {
                 arguments: agentArgs,
                 agentKind: matched.kind
             )
+            resumedSessionID = AgentClassifier.resumedSessionID(
+                arguments: agentArgs,
+                agentKind: matched.kind
+            )
         } else {
             agentCwd = nil
             isResumingSession = false
+            resumedSessionID = nil
         }
 
         var preferredCwd = agentCwd ?? primaryCwd
@@ -226,6 +235,7 @@ public enum ProcessInspector {
             agentPID: matchedAgent?.process.pid,
             agentStartTime: matchedAgent?.process.startTime,
             isResumingSession: isResumingSession,
+            resumedSessionID: resumedSessionID,
             foregroundProcess: primaryProcess
         )
     }

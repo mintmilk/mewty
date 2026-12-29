@@ -260,9 +260,11 @@ private final class TabCloseButton: HoverTrackingView {
 
 /// Minimal conversation tab row rendered inside `TabRailView`:
 /// - Standard mode: optional Adobe Illustrator-style leading vertical tag/layer bar + 3-state status dot
-///   + project/agent label (inline-renameable) + optional subagent disclosure + trailing 1–9 shortcut hint
-///   that swaps in-place to a hover-revealed `×` close button with zero layout shift.
-/// - Inbox mode: 2-line attention card with live status or notification subtitle + leading tag/layer bar
+///   + Line 1 working-directory / project label (inline-renameable) + optional Line 2 agent-returned title
+///   + optional subagent disclosure + trailing 1–9 shortcut hint that swaps in-place to a hover-revealed `×`
+///   close button with zero layout shift.
+/// - Inbox mode: 2-line attention/activity card with Line 1 working-directory label and Line 2 semantic
+///   status/notification/title subtitle (red waiting, green completed, yellow running) + leading tag/layer bar
 ///   + top-right hover-revealed `×` close button aligned with the title line.
 /// - Hover `×` click and middle-click both close the tab (inheriting close confirmation);
 ///   right-click / Control+Click opens the full tab actions menu.
@@ -273,6 +275,7 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
         let themeID: String
         let displayTitle: String
         let customTitle: String?
+        let agentTitle: String?
         let projectName: String
         let workingDirectory: String
         let agentKind: AgentKind
@@ -336,6 +339,7 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
     private var titleCenterYConstraint: NSLayoutConstraint?
     private var titleTopConstraint: NSLayoutConstraint?
     private var indicatorWidthConstraint: NSLayoutConstraint?
+    private var indicatorHeightConstraint: NSLayoutConstraint?
     private var tagStripeLeadingConstraint: NSLayoutConstraint?
     private var tagStripeHeightConstraint: NSLayoutConstraint?
     private var dotLeadingConstraint: NSLayoutConstraint?
@@ -346,6 +350,7 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
     private var currentSnapshot: TabSnapshot?
     private var lastRenderSignature: RenderSignature?
     private var isInboxMode = false
+    private var showsTwoLines = false
     private var isActive = false
     private var isLastInGroup = false
     private var hasVisibleSubagents = false
@@ -534,6 +539,7 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
         let titleTop = titleField.topAnchor.constraint(equalTo: topAnchor, constant: 6)
         titleTop.isActive = false
         let barWidth = indicatorBar.widthAnchor.constraint(equalToConstant: max(2, theme.tabIndicatorSize))
+        let barHeight = indicatorBar.heightAnchor.constraint(equalToConstant: 14)
         let tagLeading = tagStripeView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2)
         let tagHeight = tagStripeView.heightAnchor.constraint(equalToConstant: 16)
         let dotLeading = dotView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10)
@@ -550,6 +556,7 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
         titleCenterYConstraint = titleCenterY
         titleTopConstraint = titleTop
         indicatorWidthConstraint = barWidth
+        indicatorHeightConstraint = barHeight
         tagStripeLeadingConstraint = tagLeading
         tagStripeHeightConstraint = tagHeight
         dotLeadingConstraint = dotLeading
@@ -567,7 +574,7 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
 
             indicatorBar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
             indicatorBar.centerYAnchor.constraint(equalTo: centerYAnchor),
-            indicatorBar.heightAnchor.constraint(equalToConstant: 14),
+            barHeight,
             barWidth,
 
             groupRailView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
@@ -644,6 +651,7 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
         return ""
     }
 
+    @discardableResult
     func configure(
         snapshot: TabSnapshot,
         index oneBasedIndex: Int,
@@ -652,7 +660,7 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
         isLastInGroup: Bool = false,
         hasVisibleSubagents: Bool = false,
         displayPreferences: ChromeDisplayPreferences
-    ) {
+    ) -> Bool {
         let activeSubagentCount = snapshot.subagents.reduce(into: 0) { count, node in
             if node.isActive { count += 1 }
         }
@@ -668,6 +676,7 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
             themeID: theme.id,
             displayTitle: snapshot.displayTitle,
             customTitle: snapshot.customTitle,
+            agentTitle: snapshot.agentTitle,
             projectName: snapshot.projectName,
             workingDirectory: snapshot.workingDirectory,
             agentKind: snapshot.agentKind,
@@ -690,7 +699,7 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
             statusIndicatorStyle: displayPreferences.statusIndicatorStyle,
             showTabShortcutNumbers: displayPreferences.showTabShortcutNumbers
         )
-        guard signature != lastRenderSignature else { return }
+        guard signature != lastRenderSignature else { return false }
         lastRenderSignature = signature
 
         currentSnapshot = snapshot
@@ -700,8 +709,13 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
         self.isLastInGroup = isLastInGroup
         self.hasVisibleSubagents = hasVisibleSubagents
 
+        let agentSubtitle = Self.resolvedAgentSubtitle(for: snapshot)
+        let nextShowsTwoLines = isInboxMode || (agentSubtitle != nil)
+        let heightChanged = (showsTwoLines != nextShowsTwoLines)
+        showsTwoLines = nextShowsTwoLines
+
         indexField.stringValue = badge
-        closeButton.setTabTitle(snapshot.displayTitle)
+        closeButton.setTabTitle(Self.primaryLineText(for: snapshot))
 
         let hasSubagents = !snapshot.subagents.isEmpty
         subagentToggle.isHidden = !hasSubagents || isEditingTitle
@@ -737,18 +751,24 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
             titleLeadingConstraint?.constant = 8
         }
 
-        tagStripeHeightConstraint?.constant = isInboxMode ? 28 : 16
-        heightConstraint?.constant = isInboxMode ? 44 : 28
-        titleCenterYConstraint?.isActive = !isInboxMode
-        titleTopConstraint?.isActive = isInboxMode
-        subtitleField.isHidden = !isInboxMode || isEditingTitle
+        tagStripeHeightConstraint?.constant = showsTwoLines ? 28 : 16
+        indicatorHeightConstraint?.constant = showsTwoLines ? 24 : 14
+        heightConstraint?.constant = showsTwoLines ? 44 : 28
+        titleCenterYConstraint?.isActive = !showsTwoLines
+        titleTopConstraint?.isActive = showsTwoLines
+        subtitleField.isHidden = !showsTwoLines || isEditingTitle
         if isInboxMode {
             subtitleField.stringValue = Self.inboxSubtitle(for: snapshot)
+        } else if let agentSubtitle {
+            subtitleField.stringValue = agentSubtitle
+        } else {
+            subtitleField.stringValue = ""
         }
 
         toolTip = Self.tooltipText(for: snapshot)
         setAccessibilityLabel(Self.accessibilityDescription(for: snapshot))
         performAppearanceUpdate()
+        return heightChanged
     }
 
     private var canCloseTab: Bool {
@@ -892,14 +912,22 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
         indicatorBar.isHidden = !showBar
         indicatorBar.layer?.backgroundColor = barColor
 
-        if snapshot.status == .waitingInput {
-            subtitleField.textColor = theme.danger.withAlpha(0.94).nsColor
-        } else if snapshot.status == .running {
-            subtitleField.textColor = theme.warning.withAlpha(0.92).nsColor
+        if isInboxMode {
+            if snapshot.isWaitingForIntervention {
+                subtitleField.textColor = theme.danger.withAlpha(0.94).nsColor
+            } else if snapshot.isRunningOrActive {
+                subtitleField.textColor = theme.warning.withAlpha(0.92).nsColor
+            } else if snapshot.isCompletedAgent {
+                subtitleField.textColor = theme.success.withAlpha(theme.isDark ? 0.88 : 0.90).nsColor
+            } else if isActive {
+                subtitleField.textColor = theme.tabActiveForeground.withAlpha(0.68).nsColor
+            } else {
+                subtitleField.textColor = theme.secondary.withAlpha(0.80).nsColor
+            }
         } else if isActive {
             subtitleField.textColor = theme.tabActiveForeground.withAlpha(0.68).nsColor
         } else {
-            subtitleField.textColor = theme.secondary.withAlpha(0.80).nsColor
+            subtitleField.textColor = theme.secondary.withAlpha(0.82).nsColor
         }
 
         titleField.attributedStringValue = Self.attributedLabel(
@@ -917,7 +945,7 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
         setPressedState(false)
         closeButton.setPressedState(false)
         subagentToggle.setPressedState(false)
-        initialRenameText = snapshot.customTitle ?? snapshot.displayTitle
+        initialRenameText = Self.primaryLineText(for: snapshot)
         renameField.stringValue = initialRenameText
 
         titleField.isHidden = true
@@ -949,7 +977,7 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
         renameField.isHidden = true
         titleField.isHidden = false
         if let snapshot = currentSnapshot {
-            subtitleField.isHidden = !isInboxMode
+            subtitleField.isHidden = !showsTwoLines
             subagentToggle.isHidden = snapshot.subagents.isEmpty
         }
 
@@ -1345,18 +1373,74 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
 
     // MARK: - Formatting Helpers
 
+    private static func primaryLineText(for snapshot: TabSnapshot) -> String {
+        if let customTitle = snapshot.customTitle, !customTitle.isEmpty {
+            return customTitle
+        }
+        if snapshot.agentKind != .shell {
+            return "\(snapshot.projectName) · \(snapshot.agentKind.displayName)"
+        }
+        return snapshot.displayTitle
+    }
+
+    private static func resolvedAgentSubtitle(for snapshot: TabSnapshot) -> String? {
+        guard snapshot.agentKind != .shell,
+              let raw = snapshot.agentTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty
+        else { return nil }
+
+        if let customTitle = snapshot.customTitle, !customTitle.isEmpty {
+            if raw.caseInsensitiveCompare(customTitle) == .orderedSame {
+                return nil
+            }
+            return raw
+        }
+
+        let defaultLine = "\(snapshot.projectName) · \(snapshot.agentKind.displayName)"
+        if raw.caseInsensitiveCompare(snapshot.projectName) == .orderedSame
+            || raw.caseInsensitiveCompare(defaultLine) == .orderedSame
+        {
+            return nil
+        }
+        return raw
+    }
+
     private static func inboxSubtitle(for snapshot: TabSnapshot) -> String {
+        let agentSubtitle = resolvedAgentSubtitle(for: snapshot)
         if let msg = snapshot.latestNotification, !msg.isEmpty {
             return msg
         }
-        switch snapshot.status {
-        case .waitingInput:
+        if snapshot.status == .waitingInput {
+            if let agentSubtitle {
+                return "Waiting for input · \(agentSubtitle)"
+            }
             return "Waiting for input"
-        case .running:
-            return snapshot.agentKind == .shell ? "Running" : "Running · \(snapshot.agentKind.displayName)"
-        case .idle:
-            return snapshot.workingDirectory
         }
+        if snapshot.subagents.contains(where: \.isWaitingInput) {
+            if let agentSubtitle {
+                return "Subagent waiting · \(agentSubtitle)"
+            }
+            return "Subagent waiting for input"
+        }
+        if snapshot.status == .running {
+            if let agentSubtitle {
+                return "Running · \(agentSubtitle)"
+            }
+            return snapshot.agentKind == .shell ? "Running" : "Running · \(snapshot.agentKind.displayName)"
+        }
+        if snapshot.subagents.contains(where: \.isActive) {
+            if let agentSubtitle {
+                return "Subagent running · \(agentSubtitle)"
+            }
+            return "Subagent running"
+        }
+        if snapshot.agentKind != .shell {
+            if let agentSubtitle {
+                return "Done · \(agentSubtitle)"
+            }
+            return "Done"
+        }
+        return PathUtils.abbreviateHome(snapshot.workingDirectory)
     }
 
     private static func attributedLabel(
@@ -1379,16 +1463,26 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byTruncatingTail
 
-        let result = NSMutableAttributedString(
-            string: snapshot.projectName,
-            attributes: [
-                .font: primaryFont,
-                .foregroundColor: primaryColor,
-                .paragraphStyle: paragraph,
-            ]
-        )
+        if let customTitle = snapshot.customTitle, !customTitle.isEmpty {
+            return NSAttributedString(
+                string: customTitle,
+                attributes: [
+                    .font: primaryFont,
+                    .foregroundColor: primaryColor,
+                    .paragraphStyle: paragraph,
+                ]
+            )
+        }
 
-        if snapshot.agentKind != .shell, snapshot.displayTitle == "\(snapshot.projectName) · \(snapshot.agentKind.displayName)" {
+        if snapshot.agentKind != .shell {
+            let result = NSMutableAttributedString(
+                string: snapshot.projectName,
+                attributes: [
+                    .font: primaryFont,
+                    .foregroundColor: primaryColor,
+                    .paragraphStyle: paragraph,
+                ]
+            )
             let suffixColor = isActive
                 ? theme.tabActiveForeground.withAlpha(0.58).nsColor
                 : theme.tertiary.nsColor
@@ -1402,18 +1496,17 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
                     ]
                 )
             )
-        } else if snapshot.displayTitle != snapshot.projectName {
-            return NSAttributedString(
-                string: snapshot.displayTitle,
-                attributes: [
-                    .font: primaryFont,
-                    .foregroundColor: primaryColor,
-                    .paragraphStyle: paragraph,
-                ]
-            )
+            return result
         }
 
-        return result
+        return NSAttributedString(
+            string: snapshot.displayTitle,
+            attributes: [
+                .font: primaryFont,
+                .foregroundColor: primaryColor,
+                .paragraphStyle: paragraph,
+            ]
+        )
     }
 
     private static func statusLabel(for status: AgentStatus) -> String {
@@ -1425,7 +1518,11 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
     }
 
     private static func accessibilityDescription(for snapshot: TabSnapshot) -> String {
-        var parts = [snapshot.displayTitle, statusLabel(for: snapshot.status)]
+        var parts = [primaryLineText(for: snapshot)]
+        if let agentSubtitle = resolvedAgentSubtitle(for: snapshot) {
+            parts.append(agentSubtitle)
+        }
+        parts.append(statusLabel(for: snapshot.status))
         if let tag = snapshot.tag {
             parts.append("tag \(tag.displayName)")
         }
@@ -1446,11 +1543,11 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
                 ? snapshot.workingDirectory
                 : "\(snapshot.displayTitle) — \(snapshot.workingDirectory)"
         } else {
-            let defaultTitle = "\(snapshot.projectName) · \(snapshot.agentKind.displayName)"
-            if snapshot.displayTitle != defaultTitle {
-                base = "\(snapshot.displayTitle) · \(snapshot.agentKind.displayName) (\(statusText)) — \(snapshot.workingDirectory)"
+            let primary = primaryLineText(for: snapshot)
+            if let agentSubtitle = resolvedAgentSubtitle(for: snapshot) {
+                base = "\(primary)\n\(agentSubtitle) (\(statusText)) — \(snapshot.workingDirectory)"
             } else {
-                base = "\(snapshot.agentKind.displayName) (\(statusText)) — \(snapshot.workingDirectory)"
+                base = "\(primary) (\(statusText)) — \(snapshot.workingDirectory)"
             }
         }
         var meta: [String] = []

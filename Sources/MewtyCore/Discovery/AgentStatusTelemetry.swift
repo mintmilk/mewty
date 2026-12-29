@@ -189,19 +189,51 @@ public enum AgentStatusTelemetry {
         }
         cleaned = String(scalars).trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Pi formats window titles as `π - <sessionName> - <cwd>` or `π - <cwd>`.
-        if agentKind == .pi, cleaned.hasPrefix("π - ") {
-            let afterPi = String(cleaned.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !afterPi.isEmpty {
-                cleaned = afterPi
-            }
-        }
+        // Strip redundant leading agent-name prefixes (e.g. `π - <title>`, `agy · <title>`,
+        // `Antigravity - <title>`, `Claude Code - <title>`) since line 1 already identifies the agent.
+        cleaned = stripAgentTitlePrefix(cleaned, agentKind: agentKind)
 
         guard !cleaned.isEmpty else { return nil }
         if genericAgentTitles.contains(cleaned.lowercased()) {
             return nil
         }
         return cleaned
+    }
+
+    private static func stripAgentTitlePrefix(_ title: String, agentKind: AgentKind) -> String {
+        let prefixes: [String]
+        switch agentKind {
+        case .pi:
+            prefixes = ["π - ", "π · ", "π — ", "pi - ", "pi · ", "pi — "]
+        case .agy:
+            prefixes = [
+                "antigravity cli - ", "antigravity cli · ", "antigravity cli — ", "antigravity cli: ",
+                "antigravity - ", "antigravity · ", "antigravity — ", "antigravity: ",
+                "agy - ", "agy · ", "agy — ", "agy: ",
+            ]
+        case .claude:
+            prefixes = [
+                "claude code - ", "claude code · ", "claude code — ", "claude code: ",
+                "claude - ", "claude · ", "claude — ", "claude: ",
+            ]
+        case .codex:
+            prefixes = [
+                "codex cli - ", "codex cli · ", "codex cli — ", "codex cli: ",
+                "codex - ", "codex · ", "codex — ", "codex: ",
+            ]
+        case .shell:
+            return title
+        }
+
+        let lower = title.lowercased()
+        for prefix in prefixes where lower.hasPrefix(prefix) {
+            let start = title.index(title.startIndex, offsetBy: prefix.count)
+            let remainder = String(title[start...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !remainder.isEmpty {
+                return remainder
+            }
+        }
+        return title
     }
 
     // MARK: - 1. OSC 9;4 Progress Report

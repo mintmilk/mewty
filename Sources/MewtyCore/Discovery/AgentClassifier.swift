@@ -201,6 +201,106 @@ public enum AgentClassifier {
         return false
     }
 
+    private static let resumeIDValueFlags: Set<String> = [
+        "--resume", "-r",
+        "--conversation", "--conversation-id",
+        "--session-id", "--session",
+        "--thread-id", "--thread",
+    ]
+
+    private static let resumeIDEqualsPrefixes: [String] = [
+        "--resume=",
+        "--conversation=", "--conversation-id=",
+        "--session-id=", "--session=",
+        "--thread-id=", "--thread=",
+    ]
+
+    /// Extracts an explicitly resumed conversation/session/thread ID from agent CLI arguments
+    /// (e.g. `agy -r <cid>`, `agy --conversation=<cid>`, `claude --resume <sid>`, `codex resume <tid>`).
+    public static func resumedSessionID(
+        arguments: [String],
+        agentKind: AgentKind? = nil
+    ) -> String? {
+        guard !arguments.isEmpty else { return nil }
+
+        let effectiveKind: AgentKind?
+        let agentArgs: [String]
+        let first = arguments[0]
+        if first.hasPrefix("-") || first.lowercased() == "resume" {
+            effectiveKind = agentKind
+            agentArgs = arguments
+        } else if let base = normalizedBasename(first),
+                  let unwrapped = unwrapLauncher(
+                      launcher: base,
+                      arguments: Array(arguments.dropFirst()),
+                      depth: 0
+                  )
+        {
+            effectiveKind = agentKind ?? unwrapped.inferredKind
+            agentArgs = unwrapped.agentArguments
+        } else {
+            effectiveKind = agentKind ?? matchCommandToken(first)
+            agentArgs = Array(arguments.dropFirst())
+        }
+
+        func validSessionID(_ raw: String) -> String? {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  !trimmed.hasPrefix("-"),
+                  !trimmed.contains("/"),
+                  !trimmed.contains("..")
+            else { return nil }
+            return trimmed
+        }
+
+        var idx = 0
+        var sawPositional = false
+        while idx < agentArgs.count {
+            let arg = agentArgs[idx]
+            if arg == "--" {
+                break
+            }
+            let lower = arg.lowercased()
+            if lower == "-c", effectiveKind == .codex {
+                idx += 2
+                continue
+            }
+            if resumeIDValueFlags.contains(lower) {
+                if idx + 1 < agentArgs.count, let id = validSessionID(agentArgs[idx + 1]) {
+                    return id
+                }
+                idx += 1
+                continue
+            }
+            if let prefix = resumeIDEqualsPrefixes.first(where: { lower.hasPrefix($0) }) {
+                let rawValue = String(arg.dropFirst(prefix.count))
+                if let id = validSessionID(rawValue) {
+                    return id
+                }
+                idx += 1
+                continue
+            }
+            if nonResumeFlagsTakingValue.contains(lower) {
+                idx += 2
+                continue
+            }
+            if arg.hasPrefix("-") {
+                idx += 1
+                continue
+            }
+            if !sawPositional {
+                sawPositional = true
+                if lower == "resume", idx + 1 < agentArgs.count,
+                   let id = validSessionID(agentArgs[idx + 1])
+                {
+                    return id
+                }
+            }
+            idx += 1
+        }
+        return nil
+    }
+
     /// Returns `true` if the executable/comm refers to Mewty's own binaries or hook helper.
     internal static func isIgnoredHelper(executablePath: String?, processName: String?) -> Bool {
         if let execBase = normalizedBasename(executablePath), ignoredHelpers.contains(execBase) {
