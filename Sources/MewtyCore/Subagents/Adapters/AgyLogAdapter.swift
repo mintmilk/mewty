@@ -611,14 +611,13 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
     ]
 
     private static let maxPendingInvocations = 64
-    private static let maxKnownSubagentIDs = 512
 
     let agentKind: AgentKind = .agy
     let mainTranscriptPath: String
 
     private var pendingInvocations: [PendingInvocation] = []
     private var swarmGroups: [String: [String]] = [:]
-    private var knownSubagentIDs: Set<String> = []
+    private var knownSubagentIDs = RecentSet<String>(capacity: 512)
     private var sequence: Int = 0
 
     init(mainTranscriptPath: String) {
@@ -745,13 +744,6 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
         pendingInvocations.append(invocation)
     }
 
-    private func recordKnownSubagentID(_ id: String) {
-        if knownSubagentIDs.count >= Self.maxKnownSubagentIDs && !knownSubagentIDs.contains(id) {
-            knownSubagentIDs.removeAll(keepingCapacity: true)
-        }
-        knownSubagentIDs.insert(id)
-    }
-
     private func recordInvokeSubagent(
         explicitCallID: String?,
         args: [String: Any],
@@ -771,7 +763,7 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
                 task: prompt
             )
         )
-        recordKnownSubagentID(tempID)
+        knownSubagentIDs.insert(tempID)
 
         return .subagentUpsert(.started(
             id: tempID,
@@ -796,7 +788,7 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
                     let workerName = "\(baseName)-\(idx + 1)"
                     let resolvedTask = AdapterJSON.compactSummary(slice) ?? brief
                     spawnedIDs.append(workerName)
-                    recordKnownSubagentID(workerName)
+                    knownSubagentIDs.insert(workerName)
                     appendPendingInvocation(PendingInvocation(
                         tempID: workerName,
                         role: workerName,
@@ -820,7 +812,7 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
                 let updates: [LogStreamEvent] = (1 ... capped).map { idx in
                     let workerName = "\(baseName)-\(idx)"
                     spawnedIDs.append(workerName)
-                    recordKnownSubagentID(workerName)
+                    knownSubagentIDs.insert(workerName)
                     appendPendingInvocation(PendingInvocation(
                         tempID: workerName,
                         role: workerName,
@@ -838,7 +830,7 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
                 return updates
             }
 
-            recordKnownSubagentID(baseName)
+            knownSubagentIDs.insert(baseName)
             appendPendingInvocation(PendingInvocation(
                 tempID: baseName,
                 role: baseName,
@@ -916,7 +908,7 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
             let matchedPending = popMatchingPending(role: role, typeName: typeName)
             let aliases = matchedPending.map { [$0.tempID] } ?? []
             let childTranscript = siblingTranscriptPath(forConversationID: cid)
-            recordKnownSubagentID(cid)
+            knownSubagentIDs.insert(cid)
             events.append(.subagentUpsert(.started(
                 id: cid,
                 aliasIDs: aliases,
@@ -939,7 +931,7 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
                     let role = AdapterJSON.firstString(in: item, keys: ["role", "type"])
                     let rawState = AdapterJSON.string(item["state"])?.lowercased()
                     let transcriptPath = siblingTranscriptPath(forConversationID: cid)
-                    recordKnownSubagentID(cid)
+                    knownSubagentIDs.insert(cid)
 
                     switch rawState {
                     case "waiting", "blocked", "waiting_input", "needs_input":
