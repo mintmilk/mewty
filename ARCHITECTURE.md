@@ -88,7 +88,7 @@ mewty/
 │                                       # TerminalStageView, DetailsPanelView, QuickSwitcherPanel,
 │                                       # ChromeDisplayPreferences, Details/, DesignSystem/, Settings/, Themes/
 └── Tests/
-    └── MewtyTests/                     # 18 个 Swift Testing 测试套件
+    └── MewtyTests/                     # 19 个 Swift Testing 测试套件
 ```
 
 ---
@@ -159,6 +159,7 @@ flowchart LR
      - 持续读屏只在回合进行中运行，间隔 1.2–5 秒，超过 3 分钟的回合降到 8 秒；回合结束即停止。此外只在识别进程、响铃和用户按键时各读一两次。
   - 桌面通知（OSC 9 / 777）是 Agent 的明确表态，不参与上述排序，始终生效。
   - Agent 进程退出由 `kqueue NOTE_EXIT` 触发归位。
+- **Subagent 状态 (`SubagentState`)**：运行中、等待输入、完成、失败（未读 / 已读）是同一个枚举的取值；日志记录用 `SubagentChange` 描述发生了什么，只有“开始”和“等待输入”能重开已结束的节点，迟到的进度记录不能。
 - **一次 Agent 运行 (`AgentRun`)**：`TerminalSession` 把 PID、启动时间、会话 ID、日志路径、日志查找节奏与已发通知集中放在一个值里；Agent 退出或被另一个进程替换时整体换新，上一个 Agent 的状态不会带到下一个。跨运行的状态（如已停用的日志路径、终端标题）仍由 `TerminalSession` 与状态机持有。
 
 ### 4.2 主题系统（纯色极简）

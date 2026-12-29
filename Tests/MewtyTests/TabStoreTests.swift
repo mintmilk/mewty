@@ -239,12 +239,12 @@ struct TabStoreTests {
 
         // Idle agent with an active subagent always prompts regardless of ignoreIdleAgents
         agentTab.status = .idle
-        agentTab.subagents = [SubagentNode(id: "sub-1", name: "Explore", status: .running)]
+        agentTab.subagents = [SubagentNode(id: "sub-1", name: "Explore", state: .running)]
         #expect(store.shouldConfirmClosing(session: agentTab, ignoreIdleAgents: true) == true)
         #expect(store.shouldConfirmClosing(session: agentTab, ignoreIdleAgents: false) == true)
 
         // Idle agent with only finished subagents prompts only when ignoreIdleAgents is false
-        agentTab.subagents = [SubagentNode(id: "sub-1", name: "Explore", status: .idle, isFinished: true)]
+        agentTab.subagents = [SubagentNode(id: "sub-1", name: "Explore", state: .done)]
         #expect(store.shouldConfirmClosing(session: agentTab, ignoreIdleAgents: true) == false)
         #expect(store.shouldConfirmClosing(session: agentTab, ignoreIdleAgents: false) == true)
         #expect(store.hasActiveRunningSessions(ignoreIdleAgents: true) == false)

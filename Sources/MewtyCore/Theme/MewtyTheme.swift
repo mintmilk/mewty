@@ -513,22 +513,12 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
 
     /// Unified subagent status dot color shared across the left rail, details inspector,
     /// and command palette.
-    public func subagentDotColor(
-        isFinished: Bool,
-        isError: Bool,
-        status: AgentStatus
-    ) -> MewtyColor {
-        if isError {
-            return danger.withAlpha(0.96)
+    public func subagentDotColor(for state: SubagentState) -> MewtyColor {
+        switch state {
+        case .running: dotColor(for: .running)
+        case .waitingInput: dotColor(for: .waitingInput)
+        case .done: success.withAlpha(isDark ? 0.88 : 0.90)
+        case .failed: danger.withAlpha(0.96)
         }
-        if isFinished {
-            return success.withAlpha(isDark ? 0.88 : 0.90)
-        }
-        return dotColor(for: status)
-    }
-
-    /// Convenience overload computing the subagent dot color directly from a `SubagentNode`.
-    public func subagentDotColor(for node: SubagentNode) -> MewtyColor {
-        subagentDotColor(isFinished: node.isFinished, isError: node.isError, status: node.status)
     }
 }

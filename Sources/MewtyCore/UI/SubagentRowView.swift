@@ -12,9 +12,7 @@ final class SubagentRowView: HoverTrackingView {
         let name: String
         let task: String?
         let activity: String?
-        let status: AgentStatus
-        let isFinished: Bool
-        let isError: Bool
+        let state: SubagentState
         let transcriptPath: String?
         let depth: Int
         let isLastSibling: Bool
@@ -180,9 +178,7 @@ final class SubagentRowView: HoverTrackingView {
             name: node.name,
             task: node.task,
             activity: node.activity,
-            status: node.status,
-            isFinished: node.isFinished,
-            isError: node.isError,
+            state: node.state,
             transcriptPath: node.transcriptPath,
             depth: item.depth,
             isLastSibling: item.isLastSibling,
@@ -237,7 +233,7 @@ final class SubagentRowView: HoverTrackingView {
         guard let node = currentItem?.node else { return }
 
         dotView.configure(
-            subagent: node,
+            subagentState: node.state,
             theme: theme,
             indicatorStyle: displayPreferences.statusIndicatorStyle
         )
@@ -259,7 +255,7 @@ final class SubagentRowView: HoverTrackingView {
 
         let nameWeight: NSFont.Weight
         let nameColor: NSColor
-        if !node.isFinished && node.status == .waitingInput {
+        if node.isWaitingInput {
             nameWeight = .medium
             nameColor = theme.danger.withAlpha(0.96).nsColor
         } else if node.isError {
@@ -313,16 +309,11 @@ final class SubagentRowView: HoverTrackingView {
     }
 
     private static func stateText(for node: SubagentNode) -> String {
-        if node.isError {
-            return "error"
-        }
-        if node.isFinished {
-            return "done"
-        }
-        switch node.status {
-        case .running: return "running"
-        case .waitingInput: return "waiting for input"
-        case .idle: return "idle"
+        switch node.state {
+        case .running: "running"
+        case .waitingInput: "waiting for input"
+        case .done: "done"
+        case .failed: "error"
         }
     }
 

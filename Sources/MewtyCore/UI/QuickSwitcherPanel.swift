@@ -183,7 +183,7 @@ private final class QuickSwitcherRowView: HoverTrackingView {
     }
 
     override func updateAppearance() {
-        let isFinished = currentItem?.isFinished ?? false
+        let isFinished = currentItem?.isFinishedSubagent ?? false
 
         if isSelected || isPressed {
             layer?.backgroundColor = theme.tabActiveBackground.cgColor
@@ -205,48 +205,25 @@ private final class QuickSwitcherRowView: HoverTrackingView {
             iconView.contentTintColor = theme.secondary.withAlpha(0.82).nsColor
         }
 
-        if let item = currentItem, let status = item.status {
-            let isBreathing: Bool
-            let dotColor: NSColor
-            let glowOpacity: Float
-            let glowRadius: CGFloat
-            if item.category == .tab, let agentKind = item.agentKind {
-                dotColor = theme.statusColor(for: status, agentKind: agentKind)
-                isBreathing = (status == .running)
-                if indicatorStyle == .glowDot {
-                    switch status {
-                    case .waitingInput: (glowOpacity, glowRadius) = (0.80, 3.2)
-                    case .running: (glowOpacity, glowRadius) = (0.65, 2.8)
-                    case .idle: (glowOpacity, glowRadius) = (agentKind == .shell ? 0 : 0.25, agentKind == .shell ? 0 : 1.8)
-                    }
-                } else {
-                    (glowOpacity, glowRadius) = (0, 0)
-                }
-            } else {
-                dotColor = theme.subagentDotColor(
-                    isFinished: item.isFinished,
-                    isError: item.isError,
-                    status: status
-                ).nsColor
-                isBreathing = !item.isFinished && !item.isError && status == .running
-                if indicatorStyle == .glowDot {
-                    if item.isError || (!item.isFinished && status == .waitingInput) {
-                        (glowOpacity, glowRadius) = (0.80, 3.2)
-                    } else if isBreathing {
-                        (glowOpacity, glowRadius) = (0.65, 2.8)
-                    } else {
-                        (glowOpacity, glowRadius) = (0, 0)
-                    }
-                } else {
-                    (glowOpacity, glowRadius) = (0, 0)
-                }
+        switch currentItem?.indicator {
+        case let .tab(status):
+            let agentKind = currentItem?.agentKind ?? .shell
+            let (glowOpacity, glowRadius): (Float, CGFloat) = switch status {
+            case _ where indicatorStyle != .glowDot: (0, 0)
+            case .waitingInput: (0.80, 3.2)
+            case .running: (0.65, 2.8)
+            case .idle: agentKind == .shell ? (0, 0) : (0.25, 1.8)
             }
             dotView.configure(
-                color: dotColor,
+                color: theme.statusColor(for: status, agentKind: agentKind),
                 glowOpacity: glowOpacity,
                 glowRadius: glowRadius,
-                breathing: isBreathing
+                breathing: status == .running
             )
+        case let .subagent(state):
+            dotView.configure(subagentState: state, theme: theme, indicatorStyle: indicatorStyle)
+        case nil:
+            break
         }
     }
 }

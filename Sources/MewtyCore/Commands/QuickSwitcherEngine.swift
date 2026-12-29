@@ -129,14 +129,18 @@ public struct QuickSwitcherItem: Identifiable, Equatable, Sendable {
         case command = 3
     }
 
+    /// The status dot shown beside a tab or subagent; launchers and commands have none.
+    public enum Indicator: Equatable, Sendable {
+        case tab(AgentStatus)
+        case subagent(SubagentState)
+    }
+
     public let id: String
     public let title: String
     public let subtitle: String?
     public let category: Category
     public let agentKind: AgentKind?
-    public let status: AgentStatus?
-    public let isFinished: Bool
-    public let isError: Bool
+    public let indicator: Indicator?
     /// Whether this row itself asks for the user. A tab whose subagent needs attention is
     /// represented by that subagent's own row.
     public let needsAttention: Bool
@@ -151,9 +155,7 @@ public struct QuickSwitcherItem: Identifiable, Equatable, Sendable {
         subtitle: String? = nil,
         category: Category,
         agentKind: AgentKind? = nil,
-        status: AgentStatus? = nil,
-        isFinished: Bool = false,
-        isError: Bool = false,
+        indicator: Indicator? = nil,
         needsAttention: Bool = false,
         symbolName: String? = nil,
         shortcutHint: String? = nil,
@@ -165,14 +167,16 @@ public struct QuickSwitcherItem: Identifiable, Equatable, Sendable {
         self.subtitle = subtitle
         self.category = category
         self.agentKind = agentKind
-        self.status = status
-        self.isFinished = isFinished
-        self.isError = isError
+        self.indicator = indicator
         self.needsAttention = needsAttention
         self.symbolName = symbolName
         self.shortcutHint = shortcutHint
         self.keywords = keywords
         self.action = action
+    }
+
+    public var isFinishedSubagent: Bool {
+        if case let .subagent(state) = indicator { state.isFinished } else { false }
     }
 }
 
@@ -216,9 +220,7 @@ public enum QuickSwitcherSearchEngine {
                 subtitle: subParts.joined(separator: " · "),
                 category: .tab,
                 agentKind: snapshot.agentKind,
-                status: snapshot.status,
-                isFinished: false,
-                isError: false,
+                indicator: .tab(snapshot.status),
                 needsAttention: TabAttention.isNeededByTabItself(
                     status: snapshot.status,
                     hasUnreadNotification: snapshot.hasUnreadNotification
@@ -230,17 +232,11 @@ public enum QuickSwitcherSearchEngine {
 
             for treeItem in snapshot.subagents.flattenedTreeItems() {
                 let sub = treeItem.node
-                let subStatusTag: String
-                if sub.isError {
-                    subStatusTag = "error failed attention"
-                } else if sub.isFinished {
-                    subStatusTag = "done idle finished"
-                } else {
-                    switch sub.status {
-                    case .waitingInput: subStatusTag = "waiting attention input"
-                    case .running: subStatusTag = "running working active"
-                    case .idle: subStatusTag = "idle"
-                    }
+                let subStatusTag = switch sub.state {
+                case .running: "running working active"
+                case .waitingInput: "waiting attention input"
+                case .done: "done idle finished"
+                case .failed: "error failed attention"
                 }
                 let subDetail = [snapshot.displayTitle, sub.displayDetail]
                     .compactMap { $0 }
@@ -253,9 +249,7 @@ public enum QuickSwitcherSearchEngine {
                     subtitle: subDetail,
                     category: .subagent,
                     agentKind: snapshot.agentKind,
-                    status: sub.status,
-                    isFinished: sub.isFinished,
-                    isError: sub.isError,
+                    indicator: .subagent(sub.state),
                     needsAttention: sub.needsAttention,
                     shortcutHint: nil,
                     keywords: "subagent \(sub.name) \(sub.task ?? "") \(sub.activity ?? "") \(snapshot.displayTitle) \(snapshot.projectName) \(snapshot.agentKind.displayName) \(snapshot.agentKind.displayTitle) \(subStatusTag)",
@@ -414,12 +408,12 @@ public enum QuickSwitcherSearchEngine {
 
         if item.needsAttention {
             total += 45
-        } else if !item.isFinished && item.status == .running {
+        } else if item.indicator == .tab(.running) || item.indicator == .subagent(.running) {
             total += 20
         }
         switch item.category {
         case .tab: total += 24
-        case .subagent: total += item.isFinished ? 4 : 18
+        case .subagent: total += item.isFinishedSubagent ? 4 : 18
         case .launch: total += 12
         case .command: total += 8
         }

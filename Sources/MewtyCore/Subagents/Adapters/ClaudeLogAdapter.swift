@@ -143,15 +143,14 @@ public struct ClaudeLogAdapter: SubagentDirectoryAdapter {
             .path
 
         let aliases = toolUseID.map { [$0] } ?? []
-        let status: AgentStatus? = finished.map { $0 ? .idle : .running }
+        let change: SubagentChange? = finished.map { $0 ? .finished(isError: false) : .started }
 
         return [.subagentUpsert(SubagentUpdate(
             id: subagentID,
             aliasIDs: aliases,
             name: name,
             task: task,
-            status: status,
-            isFinished: finished,
+            change: change,
             transcriptPath: jsonlPath,
             timestamp: mtime
         ))]

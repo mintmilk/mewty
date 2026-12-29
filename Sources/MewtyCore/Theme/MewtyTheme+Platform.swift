@@ -38,8 +38,8 @@ public extension MewtyTheme {
     }
 
     /// Subagent status dot `NSColor` matching `subagentDotColor(for:)`.
-    func subagentStatusColor(for node: SubagentNode) -> NSColor {
-        subagentDotColor(for: node).nsColor
+    func subagentStatusColor(for state: SubagentState) -> NSColor {
+        subagentDotColor(for: state).nsColor
     }
 
     /// Builds a solid Ghostty `TerminalConfiguration` applying this theme's terminal colors,

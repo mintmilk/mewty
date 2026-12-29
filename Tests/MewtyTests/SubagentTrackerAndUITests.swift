@@ -43,8 +43,7 @@ struct SubagentTrackerAndUITests {
         #expect(spawnUpsert?.id == "toolu_01bg")
         #expect(spawnUpsert?.name == "Explore")
         #expect(spawnUpsert?.task == "Analyze libghostty API")
-        #expect(spawnUpsert?.status == .running)
-        #expect(spawnUpsert?.isFinished == false)
+        #expect(spawnUpsert?.change == .started)
 
         // 2. Async launch tool_result binds real agentId & keeps running!
         let asyncResultLine = #"{"type":"user","timestamp":"2026-12-28T13:00:01Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01bg","content":"launched"}]},"toolUseResult":{"isAsync":true,"status":"async_launched","agentId":"adad2916","description":"Analyze libghostty API"}}"#
@@ -52,21 +51,20 @@ struct SubagentTrackerAndUITests {
         let asyncUpsert = asyncEvents.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }.first
         #expect(asyncUpsert?.id == "adad2916")
         #expect(asyncUpsert?.aliasIDs == ["toolu_01bg"])
-        #expect(asyncUpsert?.status == .running)
-        #expect(asyncUpsert?.isFinished == false)
+        #expect(asyncUpsert?.change == .started)
         #expect(asyncUpsert?.transcriptPath == "/tmp/claude-proj/sess-1/subagents/agent-adad2916.jsonl")
 
         // 3. Child JSONL tool activity & AskUserQuestion -> waitingInput
         let childReadLine = #"{"type":"assistant","agentId":"adad2916","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/repo/Sources/GhosttyRuntime.swift"}}]}}"#
         let childRead = adapter.parseSubagentTranscriptLine(childReadLine, subagentID: "adad2916", transcriptPath: "/tmp/sub.jsonl")
         let childReadUpdate = childRead.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }.first
-        #expect(childReadUpdate?.status == .running)
+        #expect(childReadUpdate?.change == .progressed)
         #expect(childReadUpdate?.activity == "Read GhosttyRuntime.swift")
 
         let childAskLine = #"{"type":"assistant","agentId":"adad2916","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t2","name":"AskUserQuestion","input":{}}]}}"#
         let childAsk = adapter.parseSubagentTranscriptLine(childAskLine, subagentID: "adad2916", transcriptPath: "/tmp/sub.jsonl")
         let childAskUpdate = childAsk.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }.first
-        #expect(childAskUpdate?.status == .waitingInput)
+        #expect(childAskUpdate?.change == .waitingInput)
 
         // 4. `<task-notification>` queue-operation finishes background subagent
         let notifLine = #"{"type":"queue-operation","operation":"enqueue","content":"<task-notification>\n<task-id>adad2916</task-id>\n<tool-use-id>toolu_01bg</tool-use-id>\n<status>completed</status>\n<summary>Found all APIs</summary>\n</task-notification>"}"#
@@ -74,9 +72,7 @@ struct SubagentTrackerAndUITests {
         let notifUpdate = notifEvents.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }.first
         #expect(notifUpdate?.id == "adad2916")
         #expect(notifUpdate?.aliasIDs == ["toolu_01bg"])
-        #expect(notifUpdate?.status == .idle)
-        #expect(notifUpdate?.isFinished == true)
-        #expect(notifUpdate?.isError == false)
+        #expect(notifUpdate?.change == .finished(isError: false))
 
         // 5. Synchronous Task tool completes on tool_result with error flag
         let syncSpawn = #"{"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_sync","name":"Task","input":{"subagent_type":"Plan","description":"Draft migration plan"}}]}}"#
@@ -85,8 +81,7 @@ struct SubagentTrackerAndUITests {
         let syncEvents = parser.parseMainTranscriptLine(syncDone)
         let syncUpdate = syncEvents.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }.first
         #expect(syncUpdate?.id == "toolu_sync")
-        #expect(syncUpdate?.isFinished == true)
-        #expect(syncUpdate?.isError == true)
+        #expect(syncUpdate?.change == .finished(isError: true))
     }
 
     @Test("AgyLogAdapter parses real invoke_subagent, conversationId binding, swarm, and manage_subagents kill")
@@ -101,7 +96,7 @@ struct SubagentTrackerAndUITests {
         let pending = invokeEvents.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }.first
         #expect(pending?.name == "Codebase Researcher")
         #expect(pending?.task == "Audit GhosttyRuntime.swift")
-        #expect(pending?.status == .running)
+        #expect(pending?.change == .started)
 
         // 2. GENERIC "Created the following subagent:" binds real conversationId & sibling transcript path
         let createdLine = #"{"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-28\nCreated the following subagent:\n{\n  \"conversationId\": \"sub-conv-99\",\n  \"role\": \"Codebase Researcher\",\n  \"type\": \"research\"\n}"}"#
@@ -115,7 +110,7 @@ struct SubagentTrackerAndUITests {
         let childAsk = #"{"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"ask_question","args":{}}]}"#
         let askEvents = adapter.parseSubagentTranscriptLine(childAsk, subagentID: "sub-conv-99", transcriptPath: "/tmp/t.jsonl")
         let askUpdate = askEvents.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }.first
-        #expect(askUpdate?.status == .waitingInput)
+        #expect(askUpdate?.change == .waitingInput)
 
         // 4. Swarm sharded workers + kill
         let swarmLine = #"{"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"swarm","args":{"action":"\"add\"","name":"\"audit\"","brief":"\"Review files\"","tasks":"[\"UI\",\"Hooks\"]"}}]}"#
@@ -150,13 +145,13 @@ struct SubagentTrackerAndUITests {
         let bound = codexOutEvents.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }.first
         #expect(bound?.id == "thread_9")
         #expect(bound?.aliasIDs == ["call_1"])
-        #expect(bound?.isFinished == false)
+        #expect(bound?.change == .started)
 
         let codexClose = #"{"type":"event_msg","payload":{"type":"collab_close_end","receiver_thread_id":"thread_9"}}"#
         let closedEvents = codexParser.parseMainTranscriptLine(codexClose)
         let closed = closedEvents.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }.first
         #expect(closed?.id == "thread_9")
-        #expect(closed?.isFinished == true)
+        #expect(closed?.change == .finished(isError: false))
 
         // Codex discovery in temporary CODEX_HOME
         let tempHome = FileManager.default.temporaryDirectory
@@ -190,14 +185,13 @@ struct SubagentTrackerAndUITests {
         #expect(piSub?.id == "pi_1")
         #expect(piSub?.name == "reviewer")
         #expect(piSub?.task == "Check Phase 3 diff")
-        #expect(piSub?.status == .running)
+        #expect(piSub?.change == .started)
 
         let piResult = #"{"type":"message","message":{"role":"toolResult","toolCallId":"pi_1","isError":false,"content":[{"type":"text","text":"ok"}]}}"#
         let piResEvents = piParser.parseMainTranscriptLine(piResult)
         let piDone = piResEvents.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }.first
         #expect(piDone?.id == "pi_1")
-        #expect(piDone?.isFinished == true)
-        #expect(piDone?.isError == false)
+        #expect(piDone?.change == .finished(isError: false))
     }
 
     // MARK: - 2. SubagentTracker Integration Tests (kqueue JSONL + Auto-Collapse + FD Hygiene)
@@ -242,7 +236,7 @@ struct SubagentTrackerAndUITests {
         #expect(tracker.nodes.count == 1)
         #expect(tracker.nodes[0].id == "toolu_77")
         #expect(tracker.nodes[0].name == "Explore")
-        #expect(tracker.nodes[0].status == .running)
+        #expect(tracker.nodes[0].state == .running)
         #expect(tracker.isExpanded == true)
 
         // 2. Dynamic `subagents/` directory created with `agent-a99.meta.json` (`toolUseId: "toolu_77"`)
@@ -275,10 +269,10 @@ struct SubagentTrackerAndUITests {
         try childFH.synchronize()
 
         for _ in 0 ..< 60 {
-            if tracker.nodes.first?.status == .waitingInput { break }
+            if tracker.nodes.first?.state == .waitingInput { break }
             try await Task.sleep(nanoseconds: 15_000_000)
         }
-        #expect(tracker.nodes[0].status == .waitingInput)
+        #expect(tracker.nodes[0].state == .waitingInput)
         #expect(tracker.hasWaitingSubagent == true)
 
         // 4. Child JSONL emits end_turn -> marks `a99` done, detaches child watcher AND auto-collapses!
@@ -290,8 +284,7 @@ struct SubagentTrackerAndUITests {
             if tracker.nodes.first?.isFinished == true { break }
             try await Task.sleep(nanoseconds: 15_000_000)
         }
-        #expect(tracker.nodes[0].status == .idle)
-        #expect(tracker.nodes[0].isFinished == true)
+        #expect(tracker.nodes[0].state == .done)
         #expect(tracker.watchedChildPaths.isEmpty)
         #expect(tracker.isExpanded == false) // auto-collapsed!
 
@@ -342,9 +335,9 @@ struct SubagentTrackerAndUITests {
         let stub = SubagentStubSession()
         let t0 = Date(timeIntervalSince1970: 1000)
         stub.subagents = [
-            SubagentNode(id: "root-1", name: "Explore", task: "Inspect libghostty", status: .running, startedAt: t0, updatedAt: t0),
-            SubagentNode(id: "child-1", parentID: "root-1", name: "Grep", task: "Find C APIs", status: .waitingInput, startedAt: t0 + 1, updatedAt: t0 + 1),
-            SubagentNode(id: "root-2", name: "Reviewer", task: "Check memory footprint", status: .idle, isFinished: true, startedAt: t0 + 2, updatedAt: t0 + 2),
+            SubagentNode(id: "root-1", name: "Explore", task: "Inspect libghostty", state: .running, startedAt: t0, updatedAt: t0),
+            SubagentNode(id: "child-1", parentID: "root-1", name: "Grep", task: "Find C APIs", state: .waitingInput, startedAt: t0 + 1, updatedAt: t0 + 1),
+            SubagentNode(id: "root-2", name: "Reviewer", task: "Check memory footprint", state: .done, startedAt: t0 + 2, updatedAt: t0 + 2),
         ]
 
         // Verify flattened tree ordering & nesting depth.

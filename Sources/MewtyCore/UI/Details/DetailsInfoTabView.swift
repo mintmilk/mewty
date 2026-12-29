@@ -274,7 +274,7 @@ private final class DetailsSubagentRowView: HoverTrackingView {
         }
 
         if let node = currentNode {
-            dotView.configure(subagent: node, theme: theme, indicatorStyle: indicatorStyle)
+            dotView.configure(subagentState: node.state, theme: theme, indicatorStyle: indicatorStyle)
         }
     }
 }

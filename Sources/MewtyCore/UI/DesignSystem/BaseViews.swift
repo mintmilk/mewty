@@ -861,36 +861,21 @@ public final class StatusDotView: NSView {
     }
 
     public func configure(
-        subagent: SubagentNode,
+        subagentState: SubagentState,
         theme: MewtyTheme,
         indicatorStyle: TabStatusIndicatorStyle = .glowDot
     ) {
-        let dotColor = theme.subagentStatusColor(for: subagent)
-        let isActiveRunning = !subagent.isFinished && !subagent.isError && subagent.status == .running
-        let glowOpacity: Float
-        let glowRadius: CGFloat
-
-        if indicatorStyle == .glowDot {
-            if subagent.isError || (!subagent.isFinished && subagent.status == .waitingInput) {
-                glowOpacity = 0.80
-                glowRadius = 3.2
-            } else if isActiveRunning {
-                glowOpacity = 0.65
-                glowRadius = 2.8
-            } else {
-                glowOpacity = 0
-                glowRadius = 0
-            }
-        } else {
-            glowOpacity = 0
-            glowRadius = 0
+        let (glowOpacity, glowRadius): (Float, CGFloat) = switch subagentState {
+        case _ where indicatorStyle != .glowDot: (0, 0)
+        case .waitingInput, .failed: (0.80, 3.2)
+        case .running: (0.65, 2.8)
+        case .done: (0, 0)
         }
-
         configure(
-            color: dotColor,
+            color: theme.subagentStatusColor(for: subagentState),
             glowOpacity: glowOpacity,
             glowRadius: glowRadius,
-            breathing: isActiveRunning
+            breathing: subagentState == .running
         )
     }
 

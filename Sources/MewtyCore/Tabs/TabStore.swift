@@ -376,7 +376,7 @@ public final class TabStore {
             && sessions.contains(where: { session in
                 !session.hasExited
                     && (session.status == .running
-                        || session.subagents.contains(where: { !$0.isFinished && $0.status == .running }))
+                        || session.subagents.contains(where: { $0.state == .running }))
             })
         sleepAssertion.setActive(shouldPrevent, reason: "Mewty coding agent is processing")
     }

@@ -257,7 +257,7 @@ struct TabInteractionsTests {
         let store = TabStore(settings: settings) { LayerTestSession(profile: $0) }
         let tabA = store.createTab(profile: .agent(.claude, workingDirectory: "/Users/dev/frontend")) as! LayerTestSession
         tabA.resolvedWorkingDirectory = "/Users/dev/frontend/packages/web"
-        tabA.subagents = [SubagentNode(id: "sub-1", name: "Explore", status: .running)]
+        tabA.subagents = [SubagentNode(id: "sub-1", name: "Explore", state: .running)]
         let tabB = store.createTab(profile: .shell(workingDirectory: "/Users/dev/backend")) as! LayerTestSession
 
         let controller = MainWindowController(tabStore: store, settings: settings)
@@ -494,7 +494,7 @@ struct TabInteractionsTests {
 
         let store = TabStore(settings: settings) { LayerTestSession(profile: $0) }
         let tabA = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/a")) as! LayerTestSession
-        tabA.subagents = [SubagentNode(id: "sub-1", name: "Explore", status: .running)]
+        tabA.subagents = [SubagentNode(id: "sub-1", name: "Explore", state: .running)]
         let tabB = store.createTab(profile: .shell(workingDirectory: "/tmp/b")) as! LayerTestSession
 
         let controller = MainWindowController(tabStore: store, settings: settings)
@@ -550,7 +550,7 @@ struct TabInteractionsTests {
 
         let store = TabStore(settings: settings) { LayerTestSession(profile: $0) }
         let tabA = store.createTab(profile: .shell(workingDirectory: "/tmp/alpha")) as! LayerTestSession
-        tabA.subagents = [SubagentNode(id: "sub-1", name: "Explore", status: .running)]
+        tabA.subagents = [SubagentNode(id: "sub-1", name: "Explore", state: .running)]
         let tabB = store.createTab(profile: .shell(workingDirectory: "/tmp/beta")) as! LayerTestSession
         let tabC = store.createTab(profile: .shell(workingDirectory: "/tmp/gamma")) as! LayerTestSession
 
@@ -765,7 +765,7 @@ struct TabInteractionsTests {
 
         let store = TabStore(settings: settings) { LayerTestSession(profile: $0) }
         let tabA = store.createTab(profile: .shell(workingDirectory: "/tmp/alpha")) as! LayerTestSession
-        tabA.subagents = [SubagentNode(id: "sub-1", name: "Explore", status: .running)]
+        tabA.subagents = [SubagentNode(id: "sub-1", name: "Explore", state: .running)]
         let tabB = store.createTab(profile: .shell(workingDirectory: "/tmp/beta")) as! LayerTestSession
         let tabC = store.createTab(profile: .shell(workingDirectory: "/tmp/gamma")) as! LayerTestSession
 
@@ -975,7 +975,7 @@ struct TabInteractionsTests {
 
         let store = TabStore(settings: settings) { LayerTestSession(profile: $0) }
         let idleShell = store.createTab(profile: .shell(workingDirectory: "/tmp/super-long-repository-name-alpha")) as! LayerTestSession
-        idleShell.subagents = [SubagentNode(id: "sub-idle", name: "Explore", status: .idle)]
+        idleShell.subagents = [SubagentNode(id: "sub-idle", name: "Explore", state: .done)]
         let runningClaude = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/beta")) as! LayerTestSession
         let idleCodex = store.createTab(profile: .agent(.codex, workingDirectory: "/tmp/gamma")) as! LayerTestSession
         idleCodex.status = .idle
@@ -1189,7 +1189,7 @@ struct TabInteractionsTests {
         let tabA = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/frontend")) as! LayerTestSession
         tabA.status = .waitingInput
         tabA.latestNotification = "Approval needed for deploy script"
-        tabA.subagents = [SubagentNode(id: "sub-1", name: "Explore", status: .running)]
+        tabA.subagents = [SubagentNode(id: "sub-1", name: "Explore", state: .running)]
         let tabB = store.createTab(profile: .shell(workingDirectory: "/tmp/backend")) as! LayerTestSession
         let tabC = store.createTab(profile: .shell(workingDirectory: "/tmp/ops")) as! LayerTestSession
 
@@ -1319,7 +1319,7 @@ struct TabInteractionsTests {
 
         let store = TabStore(settings: settings) { LayerTestSession(profile: $0) }
         let tabA = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/alpha")) as! LayerTestSession
-        tabA.subagents = [SubagentNode(id: "sub-1", name: "Explore", status: .running)]
+        tabA.subagents = [SubagentNode(id: "sub-1", name: "Explore", state: .running)]
         let tabB = store.createTab(profile: .shell(workingDirectory: "/tmp/beta")) as! LayerTestSession
         let tabC = store.createTab(profile: .shell(workingDirectory: "/tmp/gamma")) as! LayerTestSession
 
@@ -1474,7 +1474,7 @@ struct TabInteractionsTests {
         let tab2 = store.createTab(profile: .shell(workingDirectory: "/tmp/two")) as! LayerTestSession
         let tab3 = store.createTab(profile: .shell(workingDirectory: "/tmp/three")) as! LayerTestSession
         let tab4 = store.createTab(profile: .shell(workingDirectory: "/tmp/four")) as! LayerTestSession
-        tab4.subagents = [SubagentNode(id: "sub-4", name: "Explore", status: .idle)]
+        tab4.subagents = [SubagentNode(id: "sub-4", name: "Explore", state: .done)]
 
         let controller = MainWindowController(tabStore: store, settings: settings)
         defer { controller.close() }
@@ -1731,7 +1731,7 @@ struct TabInteractionsTests {
         let store = TabStore(settings: settings) { LayerTestSession(profile: $0) }
         let agyTab = store.createTab(profile: .agent(.agy, workingDirectory: "/Users/dev/mewty")) as! LayerTestSession
         agyTab.agentTitle = "优化左侧tab标题和修复inbox"
-        agyTab.subagents = [SubagentNode(id: "sub-1", name: "Explore", status: .running)]
+        agyTab.subagents = [SubagentNode(id: "sub-1", name: "Explore", state: .running)]
         let shellTab = store.createTab(profile: .shell(workingDirectory: "/Users/dev/docs")) as! LayerTestSession
 
         let controller = MainWindowController(tabStore: store, settings: settings)

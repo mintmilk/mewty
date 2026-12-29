@@ -119,7 +119,7 @@ struct RefactoringRegressionTests {
             var hasUnreadNotification = false
             var isTabSelected = false
             var subagents: [SubagentNode] = [
-                SubagentNode(id: "sub-42", name: "Explore", task: "Audit GhosttyRuntime lifecycle", status: .running),
+                SubagentNode(id: "sub-42", name: "Explore", task: "Audit GhosttyRuntime lifecycle", state: .running),
             ]
             var isSubagentTreeExpanded = true
             var hasExited = false
@@ -154,9 +154,9 @@ struct RefactoringRegressionTests {
         #expect(stubA.jumpedSubagentIDs == ["sub-42"])
 
         // Verify PromptHistoryController searchQuery prioritizes task -> non-generic name -> activity -> id.
-        let withTask = SubagentNode(id: "id-1", name: "Explore", task: "Audit GhosttyRuntime lifecycle", status: .running)
+        let withTask = SubagentNode(id: "id-1", name: "Explore", task: "Audit GhosttyRuntime lifecycle", state: .running)
         #expect(PromptHistoryController.searchQuery(for: withTask) == "Audit GhosttyRuntime lifecycle")
-        let nameOnly = SubagentNode(id: "id-2", name: "Reviewer", status: .running)
+        let nameOnly = SubagentNode(id: "id-2", name: "Reviewer", state: .running)
         #expect(PromptHistoryController.searchQuery(for: nameOnly) == "Reviewer")
 
         // Selecting main tab clears subagent selection highlight.
@@ -256,10 +256,10 @@ struct RefactoringRegressionTests {
     func flattenedTreeItemsDuplicateAndCycleSafety() {
         let t0 = Date(timeIntervalSince1970: 100)
         let nodes = [
-            SubagentNode(id: "dup", name: "First", status: .running, startedAt: t0, updatedAt: t0),
-            SubagentNode(id: "dup", name: "Duplicate", status: .running, startedAt: t0 + 1, updatedAt: t0 + 1),
-            SubagentNode(id: "cyc-a", parentID: "cyc-b", name: "Cycle A", status: .running, startedAt: t0 + 2, updatedAt: t0 + 2),
-            SubagentNode(id: "cyc-b", parentID: "cyc-a", name: "Cycle B", status: .running, startedAt: t0 + 3, updatedAt: t0 + 3),
+            SubagentNode(id: "dup", name: "First", state: .running, startedAt: t0, updatedAt: t0),
+            SubagentNode(id: "dup", name: "Duplicate", state: .running, startedAt: t0 + 1, updatedAt: t0 + 1),
+            SubagentNode(id: "cyc-a", parentID: "cyc-b", name: "Cycle A", state: .running, startedAt: t0 + 2, updatedAt: t0 + 2),
+            SubagentNode(id: "cyc-b", parentID: "cyc-a", name: "Cycle B", state: .running, startedAt: t0 + 3, updatedAt: t0 + 3),
         ]
         let flattened = nodes.flattenedTreeItems()
         let ids = Set(flattened.map(\.node.id))
@@ -398,7 +398,7 @@ struct RefactoringRegressionTests {
             status: .running,
             promptHistory: prompts,
             subagents: [
-                SubagentNode(id: "sub-1", name: "Explore", task: "Inspect UI layout", status: .running),
+                SubagentNode(id: "sub-1", name: "Explore", task: "Inspect UI layout", state: .running),
             ],
             isSubagentTreeExpanded: true,
             isActive: true
@@ -513,14 +513,14 @@ struct RefactoringRegressionTests {
         #expect(theme.dotColor(for: .idle, agentKind: .claude).hexRGB == theme.success.hexRGB)
 
         // Subagent dot colors: working = yellow, completed = green, waiting/error = red.
-        let runningSub = SubagentNode(id: "s1", name: "Explore", status: .running, isFinished: false)
-        let doneSub = SubagentNode(id: "s2", name: "Explore", status: .idle, isFinished: true)
-        let waitingSub = SubagentNode(id: "s3", name: "Explore", status: .waitingInput, isFinished: false)
-        let errorSub = SubagentNode(id: "s4", name: "Explore", status: .idle, isFinished: true, isError: true)
-        #expect(theme.subagentDotColor(for: runningSub).hexRGB == theme.warning.hexRGB)
-        #expect(theme.subagentDotColor(for: doneSub).hexRGB == theme.success.hexRGB)
-        #expect(theme.subagentDotColor(for: waitingSub).hexRGB == theme.danger.hexRGB)
-        #expect(theme.subagentDotColor(for: errorSub).hexRGB == theme.danger.hexRGB)
+        let runningSub = SubagentNode(id: "s1", name: "Explore", state: .running)
+        let doneSub = SubagentNode(id: "s2", name: "Explore", state: .done)
+        let waitingSub = SubagentNode(id: "s3", name: "Explore", state: .waitingInput)
+        let errorSub = SubagentNode(id: "s4", name: "Explore", state: .failed(seen: false))
+        #expect(theme.subagentDotColor(for: runningSub.state).hexRGB == theme.warning.hexRGB)
+        #expect(theme.subagentDotColor(for: doneSub.state).hexRGB == theme.success.hexRGB)
+        #expect(theme.subagentDotColor(for: waitingSub.state).hexRGB == theme.danger.hexRGB)
+        #expect(theme.subagentDotColor(for: errorSub.state).hexRGB == theme.danger.hexRGB)
 
         // 2. StatusDotView slow breathing lifecycle
         let dot = StatusDotView(diameter: 6)
@@ -544,9 +544,9 @@ struct RefactoringRegressionTests {
         #expect(dot.layer?.animation(forKey: StatusDotView.breathingAnimationKey) == nil)
 
         // Subagent active running breathes; finished subagent stops breathing.
-        dot.configure(subagent: runningSub, theme: theme, indicatorStyle: .glowDot)
+        dot.configure(subagentState: runningSub.state, theme: theme, indicatorStyle: .glowDot)
         #expect(dot.isBreathing == true)
-        dot.configure(subagent: doneSub, theme: theme, indicatorStyle: .glowDot)
+        dot.configure(subagentState: doneSub.state, theme: theme, indicatorStyle: .glowDot)
         #expect(dot.isBreathing == false)
         #expect(dot.layer?.animation(forKey: StatusDotView.breathingAnimationKey) == nil)
     }

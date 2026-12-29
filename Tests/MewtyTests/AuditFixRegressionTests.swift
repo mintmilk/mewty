@@ -180,8 +180,7 @@ struct AuditFixRegressionTests {
         }
 
         let orphan = try #require(tracker.nodes.first { $0.id == "orphan99" })
-        #expect(orphan.isFinished == true)
-        #expect(orphan.status == .idle)
+        #expect(orphan.state == .done)
     }
 
     // MARK: - Item 6: ThemeManager Sync, Slot Notification, Disable Follow & Default Dark Theme
@@ -387,11 +386,11 @@ struct AuditFixRegressionTests {
 
         // 1. Sleep prevention stays active when main agent is idle but a background subagent is running!
         tab.status = .idle
-        tab.subagents = [SubagentNode(id: "s1", name: "Worker", status: .running, isFinished: false)]
+        tab.subagents = [SubagentNode(id: "s1", name: "Worker", state: .running)]
         store.syncSleepPrevention()
         #expect(store.isPreventingSleepForTesting == true)
 
-        tab.subagents = [SubagentNode(id: "s1", name: "Worker", status: .idle, isFinished: true)]
+        tab.subagents = [SubagentNode(id: "s1", name: "Worker", state: .done)]
         store.syncSleepPrevention()
         #expect(store.isPreventingSleepForTesting == false)
 
@@ -451,8 +450,7 @@ struct AuditFixRegressionTests {
         let noClarification = #"{"type":"USER_INPUT","content":"[Message] sender=sub-msg-1 content=Unblocked and proceeding, no clarification needed, work is still unfinished"}"#
         let events = parser.parseMainTranscriptLine(noClarification)
         let upsert = events.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }.first
-        #expect(upsert?.status == .running)
-        #expect(upsert?.isFinished != true)
+        #expect(upsert?.change == .progressed)
     }
 
     // MARK: - Item 17b/c & Item 19: Settings reloadFromDisk, Launch Config, Subagent CJK Needles, Codex >8KB, RecipeStore
@@ -944,8 +942,7 @@ struct AuditFixRegressionTests {
             .subagentUpsert(.activity(id: "sub-1", activity: "Read B (late)", timestamp: t0 + 5)),
         ], origin: .liveLog)
         let node = try #require(tracker.nodes.first { $0.id == "sub-1" })
-        #expect(node.isFinished == true)
-        #expect(node.status == .idle)
+        #expect(node.state == .done)
         #expect(node.activity == "Done")
 
         // 2. LogTailWatcher enforces `initialTailMaxBytes` even on delayed file creation.
@@ -992,7 +989,7 @@ struct AuditFixRegressionTests {
         """
         let resultEvents = claudeParser.parseMainTranscriptLine(twoResults)
         let finishedIDs = resultEvents.compactMap { event -> String? in
-            if case let .subagentUpsert(u) = event, u.isFinished == true { return u.id }
+            if case let .subagentUpsert(u) = event, case .finished = u.change { return u.id }
             return nil
         }
         #expect(finishedIDs == ["call_1", "call_2"])
@@ -1004,7 +1001,7 @@ struct AuditFixRegressionTests {
         """
         let progressEvents = claudeParser.parseMainTranscriptLine(progressAsk)
         let askUpdate = progressEvents.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }.first
-        #expect(askUpdate?.status == .waitingInput)
+        #expect(askUpdate?.change == .waitingInput)
 
         let maxTokensTurn = #"{"type":"assistant","timestamp":"2026-12-29T00:00:07Z","message":{"role":"assistant","stop_reason":"max_tokens","content":[{"type":"text","text":"truncated"}]}}"#
         #expect(claudeParser.parseMainTranscriptLine(maxTokensTurn).contains(.sessionStatus(.idle)))
@@ -1016,9 +1013,8 @@ struct AuditFixRegressionTests {
         let upserts = codexEvents.compactMap { if case let .subagentUpsert(u) = $0 { return u }; return nil }
         let u1 = try #require(upserts.first { $0.id == "agent-1" })
         let u2 = try #require(upserts.first { $0.id == "agent-2" })
-        #expect(u1.isFinished != true)
-        #expect(u2.isFinished == true)
-        #expect(u2.isError == false)
+        #expect(u1.change == .progressed)
+        #expect(u2.change == .finished(isError: false))
 
         // 3. PromptTranscriptReader: Claude user message with leading `<system-reminder>` block + real text extracts real prompt!
         let multiBlockClaude = """

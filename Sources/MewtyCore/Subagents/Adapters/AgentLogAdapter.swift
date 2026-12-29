@@ -8,10 +8,9 @@ public struct SubagentUpdate: Equatable, Sendable {
     public let name: String?
     public let task: String?
     public let activity: String?
-    public let status: AgentStatus?
-    public let isFinished: Bool?
-    public let isError: Bool
-    public let transcriptPath: String?
+    /// `nil` when the record only carries details and leaves the state as it was.
+    public let change: SubagentChange?
+    public var transcriptPath: String?
     public let timestamp: Date
 
     public init(
@@ -21,9 +20,7 @@ public struct SubagentUpdate: Equatable, Sendable {
         name: String? = nil,
         task: String? = nil,
         activity: String? = nil,
-        status: AgentStatus? = nil,
-        isFinished: Bool? = nil,
-        isError: Bool = false,
+        change: SubagentChange? = nil,
         transcriptPath: String? = nil,
         timestamp: Date = Date()
     ) {
@@ -33,9 +30,7 @@ public struct SubagentUpdate: Equatable, Sendable {
         self.name = name
         self.task = task
         self.activity = activity
-        self.status = status
-        self.isFinished = isFinished
-        self.isError = isError
+        self.change = change
         self.transcriptPath = transcriptPath
         self.timestamp = timestamp
     }
@@ -57,16 +52,12 @@ public struct SubagentUpdate: Equatable, Sendable {
             name: name,
             task: task,
             activity: activity,
-            status: .running,
-            isFinished: false,
-            isError: false,
+            change: .started,
             transcriptPath: transcriptPath,
             timestamp: timestamp
         )
     }
 
-    /// Intermediate progress/tool activity update. Leaves `isFinished` as `nil` so late
-    /// child-stream activity never resurrects a subagent that has already finished.
     public static func activity(
         id: String,
         aliasIDs: [String] = [],
@@ -84,9 +75,7 @@ public struct SubagentUpdate: Equatable, Sendable {
             name: name,
             task: task,
             activity: activity,
-            status: .running,
-            isFinished: nil,
-            isError: false,
+            change: .progressed,
             transcriptPath: transcriptPath,
             timestamp: timestamp
         )
@@ -109,9 +98,7 @@ public struct SubagentUpdate: Equatable, Sendable {
             name: name,
             task: task,
             activity: activity,
-            status: .waitingInput,
-            isFinished: false,
-            isError: false,
+            change: .waitingInput,
             transcriptPath: transcriptPath,
             timestamp: timestamp
         )
@@ -135,9 +122,7 @@ public struct SubagentUpdate: Equatable, Sendable {
             name: name,
             task: task,
             activity: activity,
-            status: .idle,
-            isFinished: true,
-            isError: isError,
+            change: .finished(isError: isError),
             transcriptPath: transcriptPath,
             timestamp: timestamp
         )

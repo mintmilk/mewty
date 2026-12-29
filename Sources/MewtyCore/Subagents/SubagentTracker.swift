@@ -92,7 +92,7 @@ public final class SubagentTracker {
     }
 
     public var hasWaitingSubagent: Bool {
-        nodes.contains { !$0.isFinished && $0.status == .waitingInput }
+        nodes.contains(where: \.isWaitingInput)
     }
 
     // MARK: - Tree Expansion State
@@ -388,15 +388,10 @@ public final class SubagentTracker {
     public func acknowledgeErrors() -> Bool {
         var changed = false
         for index in nodes.indices where nodes[index].hasUnseenError {
-            nodes[index].isErrorAcknowledged = true
+            nodes[index].state = .failed(seen: true)
             changed = true
         }
         return changed
-    }
-
-    private static func clearError(on node: inout SubagentNode) {
-        node.isError = false
-        node.isErrorAcknowledged = false
     }
 
     /// Marks every tracked subagent finished, releases all file/directory watchers immediately,
@@ -523,7 +518,7 @@ public final class SubagentTracker {
             if let activity = update.activity, !activity.isEmpty {
                 // Do not clobber a finished node's final activity with late pre-finish tool progress.
                 let isLatePreFinishActivity = existing.isFinished
-                    && update.isFinished == nil
+                    && (update.change == nil || update.change == .progressed)
                     && update.timestamp < existing.updatedAt
                 if !isLatePreFinishActivity {
                     existing.activity = activity
@@ -533,37 +528,16 @@ public final class SubagentTracker {
                 existing.transcriptPath = path
             }
 
-            if let isFinished = update.isFinished {
-                // Guard against an older timestamp reopening an already-finished node during replay.
+            if let change = update.change {
+                let nextState = existing.state.applying(change)
+                // An older record replayed from disk must not reopen a subagent that has finished since.
                 let isStaleReopen = existing.isFinished
-                    && !isFinished
+                    && !nextState.isFinished
                     && origin == .initialReplay
                     && update.timestamp < existing.updatedAt
                 if !isStaleReopen {
-                    if existing.isFinished && !isFinished {
-                        Self.clearError(on: &existing)
-                    }
-                    existing.isFinished = isFinished
-                    if isFinished {
-                        existing.status = .idle
-                    }
+                    existing.state = nextState
                 }
-            }
-            if let nextStatus = update.status {
-                if !existing.isFinished || update.isFinished == false {
-                    let isStaleReopen = existing.isFinished
-                        && origin == .initialReplay
-                        && update.timestamp < existing.updatedAt
-                    if !isStaleReopen {
-                        existing.status = nextStatus
-                        if nextStatus != .idle {
-                            existing.isFinished = false
-                        }
-                    }
-                }
-            }
-            if update.isError {
-                existing.isError = true
             }
 
             if existing != nodes[idx] {
@@ -574,16 +548,6 @@ public final class SubagentTracker {
 
             syncChildWatcher(for: existing)
         } else {
-            let resolvedFinished: Bool
-            let resolvedStatus: AgentStatus
-            if let isFinished = update.isFinished {
-                resolvedFinished = isFinished
-                resolvedStatus = isFinished ? .idle : (update.status ?? .running)
-            } else {
-                resolvedStatus = update.status ?? .running
-                resolvedFinished = (resolvedStatus == .idle)
-            }
-
             let resolvedParent = update.parentID.map { resolveAlias($0) }
             let node = SubagentNode(
                 id: canonicalID,
@@ -591,9 +555,7 @@ public final class SubagentTracker {
                 name: update.name ?? canonicalID,
                 task: update.task,
                 activity: update.activity,
-                status: resolvedStatus,
-                isFinished: resolvedFinished,
-                isError: update.isError,
+                state: update.change.map(SubagentState.running.applying) ?? .running,
                 transcriptPath: canonicalTranscript,
                 startedAt: update.timestamp,
                 updatedAt: update.timestamp
@@ -667,17 +629,9 @@ public final class SubagentTracker {
                 if target.transcriptPath == nil { target.transcriptPath = oldNode.transcriptPath }
                 target.startedAt = min(target.startedAt, oldNode.startedAt)
 
-                if oldNode.updatedAt > target.updatedAt {
-                    target.isFinished = oldNode.isFinished
-                    target.status = oldNode.status
-                }
-                if target.isFinished {
-                    let hasUnseenError = target.hasUnseenError || oldNode.hasUnseenError
-                    target.isError = target.isError || oldNode.isError
-                    target.isErrorAcknowledged = target.isError && !hasUnseenError
-                } else {
-                    Self.clearError(on: &target)
-                }
+                target.state = oldNode.updatedAt > target.updatedAt
+                    ? .merging(later: oldNode.state, earlier: target.state)
+                    : .merging(later: target.state, earlier: oldNode.state)
                 target.updatedAt = max(target.updatedAt, oldNode.updatedAt)
 
                 nodes[existingNewIndex] = target
@@ -689,10 +643,7 @@ public final class SubagentTracker {
                     name: oldNode.name,
                     task: oldNode.task,
                     activity: oldNode.activity,
-                    status: oldNode.status,
-                    isFinished: oldNode.isFinished,
-                    isError: oldNode.isError,
-                    isErrorAcknowledged: oldNode.isErrorAcknowledged,
+                    state: oldNode.state,
                     transcriptPath: oldNode.transcriptPath,
                     startedAt: oldNode.startedAt,
                     updatedAt: oldNode.updatedAt
@@ -766,9 +717,7 @@ public final class SubagentTracker {
                nodes[idx].isFinished,
                childWatchers[canonicalTranscriptPath] == nil
             {
-                Self.clearError(on: &nodes[idx])
-                nodes[idx].isFinished = false
-                nodes[idx].status = .running
+                nodes[idx].state = .running
                 nodes[idx].updatedAt = max(nodes[idx].updatedAt, fileModDate ?? Date())
                 changed = true
                 if updateTreeExpansionPolicy(origin: .liveLog) {
@@ -782,9 +731,7 @@ public final class SubagentTracker {
         let isHistoricalOrphan = (origin == .initialReplay && !isLiveWrite)
         let update = SubagentUpdate(
             id: canonicalID,
-            name: nil,
-            status: isHistoricalOrphan ? .idle : .running,
-            isFinished: isHistoricalOrphan,
+            change: isHistoricalOrphan ? .finished(isError: false) : .started,
             transcriptPath: canonicalTranscriptPath,
             timestamp: fileModDate ?? Date()
         )
@@ -862,7 +809,7 @@ public final class SubagentTracker {
     }
 
     nonisolated private static func canonicalizingPathsOffMainActor(_ event: LogStreamEvent) -> LogStreamEvent {
-        guard case let .subagentUpsert(update) = event,
+        guard case var .subagentUpsert(update) = event,
               let rawPath = update.transcriptPath,
               !rawPath.isEmpty
         else {
@@ -871,19 +818,8 @@ public final class SubagentTracker {
         let canonical = PathUtils.canonicalPath(rawPath)
         let normalized = canonical.isEmpty ? nil : canonical
         guard normalized != update.transcriptPath else { return event }
-        return .subagentUpsert(SubagentUpdate(
-            id: update.id,
-            aliasIDs: update.aliasIDs,
-            parentID: update.parentID,
-            name: update.name,
-            task: update.task,
-            activity: update.activity,
-            status: update.status,
-            isFinished: update.isFinished,
-            isError: update.isError,
-            transcriptPath: normalized,
-            timestamp: update.timestamp
-        ))
+        update.transcriptPath = normalized
+        return .subagentUpsert(update)
     }
 
     private func backfillChildWatchersIfNeeded() {
@@ -979,9 +915,8 @@ public final class SubagentTracker {
     private func markAllFinished(at date: Date, origin: EventOrigin) -> Bool {
         var changed = false
         for i in nodes.indices {
-            if !nodes[i].isFinished || nodes[i].status != .idle {
-                nodes[i].status = .idle
-                nodes[i].isFinished = true
+            if !nodes[i].isFinished {
+                nodes[i].state = .done
                 nodes[i].updatedAt = max(nodes[i].updatedAt, date)
                 changed = true
             }

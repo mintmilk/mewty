@@ -115,12 +115,12 @@ struct CommandPaletteAndShortcutsTests {
         // Tab 4 is `.running` itself, but hosts a `.waitingInput` subagent -> `⌘⇧U` jumps right to it!
         created[3].status = .running
         created[3].subagents = [
-            SubagentNode(id: "sub-wait", name: "Explore", task: "Need confirmation", status: .waitingInput),
+            SubagentNode(id: "sub-wait", name: "Explore", task: "Need confirmation", state: .waitingInput),
         ]
         // Tab 6 hosts an errored subagent -> `⌘⇧U` also cycles to it and skips the currently active waiting tab!
         created[5].status = .idle
         created[5].subagents = [
-            SubagentNode(id: "sub-err", name: "Builder", task: "Build failed", status: .idle, isFinished: true, isError: true),
+            SubagentNode(id: "sub-err", name: "Builder", task: "Build failed", state: .failed(seen: false)),
         ]
         store.selectTabShortcut(slot: 1)
         #expect(store.selectNextWaitingTab() == true)
@@ -145,9 +145,9 @@ struct CommandPaletteAndShortcutsTests {
                 agentKind: .claude,
                 status: .running,
                 subagents: [
-                    SubagentNode(id: "s1", name: "Explore", task: "Audit Ghostty shortcuts", status: .waitingInput),
-                    SubagentNode(id: "s2", name: "Tester", task: "Run suite", status: .idle, isFinished: true),
-                    SubagentNode(id: "s3", name: "Builder", task: "Compile error", status: .idle, isFinished: true, isError: true),
+                    SubagentNode(id: "s1", name: "Explore", task: "Audit Ghostty shortcuts", state: .waitingInput),
+                    SubagentNode(id: "s2", name: "Tester", task: "Run suite", state: .done),
+                    SubagentNode(id: "s3", name: "Builder", task: "Compile error", state: .failed(seen: false)),
                 ],
                 isSubagentTreeExpanded: true,
                 isActive: true
@@ -178,7 +178,7 @@ struct CommandPaletteAndShortcutsTests {
         // 2. `!` prefix filters strictly to waiting/errored tabs & subagents.
         let waitingOnly = QuickSwitcherSearchEngine.filter(items: catalog, query: "!")
         #expect(waitingOnly.count == 3)
-        #expect(waitingOnly.allSatisfy { ($0.status == .waitingInput && !$0.isFinished) || $0.isError })
+        #expect(waitingOnly.map(\.indicator) == [.subagent(.waitingInput), .subagent(.failed(seen: false)), .tab(.waitingInput)])
 
         // 3. `>` prefix filters strictly to commands & launchers (Command Palette mode).
         let commandsOnly = QuickSwitcherSearchEngine.filter(items: catalog, query: "> clear")
@@ -252,7 +252,7 @@ struct CommandPaletteAndShortcutsTests {
         defer { controller.close() }
 
         let first = try #require(store.sessions.first as? PaletteStubSession)
-        first.subagents = [SubagentNode(id: "sub-1", name: "Explore", status: .running)]
+        first.subagents = [SubagentNode(id: "sub-1", name: "Explore", state: .running)]
         first.isSubagentTreeExpanded = false
 
         // 1. Toggle Command Palette on & off

@@ -194,13 +194,7 @@ public struct SubagentNode: Identifiable, Equatable, Sendable {
     public var name: String
     public var task: String?
     public var activity: String?
-    public var status: AgentStatus
-    public var isFinished: Bool
-    /// Whether the most recent run failed. Cleared when the subagent starts running again.
-    public var isError: Bool
-    /// Whether the user has already seen the current failure. A seen failure keeps its red dot
-    /// but no longer asks for attention.
-    public var isErrorAcknowledged: Bool
+    public var state: SubagentState
     public var transcriptPath: String?
     public var startedAt: Date
     public var updatedAt: Date
@@ -211,10 +205,7 @@ public struct SubagentNode: Identifiable, Equatable, Sendable {
         name: String,
         task: String? = nil,
         activity: String? = nil,
-        status: AgentStatus = .running,
-        isFinished: Bool? = nil,
-        isError: Bool = false,
-        isErrorAcknowledged: Bool = false,
+        state: SubagentState = .running,
         transcriptPath: String? = nil,
         startedAt: Date = Date(),
         updatedAt: Date = Date()
@@ -224,34 +215,22 @@ public struct SubagentNode: Identifiable, Equatable, Sendable {
         self.name = name
         self.task = task
         self.activity = activity
-        self.status = status
-        self.isFinished = isFinished ?? (status == .idle)
-        self.isError = isError
-        self.isErrorAcknowledged = isErrorAcknowledged
+        self.state = state
         self.transcriptPath = transcriptPath
         self.startedAt = startedAt
         self.updatedAt = updatedAt
     }
 
-    public var isActive: Bool {
-        !isFinished && (status == .running || status == .waitingInput)
-    }
-
-    public var isWaitingInput: Bool {
-        !isFinished && status == .waitingInput
-    }
-
-    public var hasUnseenError: Bool {
-        isError && !isErrorAcknowledged
-    }
-
-    public var needsAttention: Bool {
-        isWaitingInput || hasUnseenError
-    }
+    public var isActive: Bool { !state.isFinished }
+    public var isFinished: Bool { state.isFinished }
+    public var isWaitingInput: Bool { state == .waitingInput }
+    public var isError: Bool { state.isError }
+    public var hasUnseenError: Bool { state.hasUnseenError }
+    public var needsAttention: Bool { state.needsAttention }
 
     /// Concise detail string shown alongside the subagent's name in the compact left rail.
     public var displayDetail: String? {
-        if status == .waitingInput, let activity, !activity.isEmpty {
+        if isWaitingInput, let activity, !activity.isEmpty {
             return activity
         }
         if let task, !task.isEmpty {

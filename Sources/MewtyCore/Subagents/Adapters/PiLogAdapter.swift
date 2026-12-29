@@ -110,16 +110,10 @@ public struct PiLogAdapter: AgentLogAdapter {
         "stop", "end_turn", "length", "error", "aborted",
     ]
 
-    fileprivate struct ParsedSubagentState {
-        let status: AgentStatus
-        let isFinished: Bool
-        let isError: Bool
-    }
-
     /// Parses an explicit subagent `state` field, returning `nil` when omitted or empty so
     /// activity-only `subagent_update` records never regress `.waitingInput` or `.finished`
     /// subagents back to `.running`.
-    fileprivate static func parseSubagentState(_ raw: String?) -> ParsedSubagentState? {
+    fileprivate static func parseSubagentState(_ raw: String?) -> SubagentChange? {
         guard let normalized = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !normalized.isEmpty
         else {
@@ -127,13 +121,13 @@ public struct PiLogAdapter: AgentLogAdapter {
         }
         switch normalized {
         case "done", "completed", "finished", "stopped", "idle":
-            return ParsedSubagentState(status: .idle, isFinished: true, isError: false)
+            return .finished(isError: false)
         case "error", "failed", "aborted", "cancelled", "canceled":
-            return ParsedSubagentState(status: .idle, isFinished: true, isError: true)
+            return .finished(isError: true)
         case "waiting_input", "waiting", "blocked", "needs_input":
-            return ParsedSubagentState(status: .waitingInput, isFinished: false, isError: false)
+            return .waitingInput
         default:
-            return ParsedSubagentState(status: .running, isFinished: false, isError: false)
+            return .started
         }
     }
 }
@@ -263,62 +257,27 @@ private final class PiSessionParser: AgentSessionParser, @unchecked Sendable {
             let activity = AdapterJSON.compactSummary(AdapterJSON.string(data["activity"]), maxLength: 60)
             let explicitError = AdapterJSON.bool(data["isError"]) ?? AdapterJSON.bool(data["is_error"])
 
-            if customType == "subagent_stop" {
-                let parsed = PiLogAdapter.parseSubagentState(AdapterJSON.string(data["state"]))
-                events.append(.subagentUpsert(.finished(
-                    id: id,
-                    name: name,
-                    task: task,
-                    activity: activity,
-                    isError: explicitError ?? parsed?.isError ?? false,
-                    timestamp: timestamp
-                )))
-            } else if customType == "subagent_start" || customType == "subagent_update" {
-                let parsed = PiLogAdapter.parseSubagentState(AdapterJSON.string(data["state"]))
-                let isError = explicitError ?? parsed?.isError ?? false
-                if parsed?.isFinished == true || isError {
-                    events.append(.subagentUpsert(.finished(
-                        id: id,
-                        name: name,
-                        task: task,
-                        activity: activity,
-                        isError: isError,
-                        timestamp: timestamp
-                    )))
-                } else if let parsed {
-                    events.append(.subagentUpsert(SubagentUpdate(
-                        id: id,
-                        name: name,
-                        task: task,
-                        activity: activity,
-                        status: parsed.status,
-                        isFinished: false,
-                        isError: false,
-                        timestamp: timestamp
-                    )))
-                } else if customType == "subagent_start" {
-                    events.append(.subagentUpsert(.started(
-                        id: id,
-                        name: name,
-                        task: task,
-                        activity: activity,
-                        timestamp: timestamp
-                    )))
-                } else {
-                    // Activity-only `subagent_update` without an explicit `state`:
-                    // preserve existing status and finished state.
-                    events.append(.subagentUpsert(SubagentUpdate(
-                        id: id,
-                        name: name,
-                        task: task,
-                        activity: activity,
-                        status: nil,
-                        isFinished: nil,
-                        isError: false,
-                        timestamp: timestamp
-                    )))
-                }
+            guard let customType,
+                  ["subagent_start", "subagent_stop", "subagent_update"].contains(customType)
+            else { break }
+
+            let reported = PiLogAdapter.parseSubagentState(AdapterJSON.string(data["state"]))
+            let isError = explicitError ?? (reported == .finished(isError: true))
+            let change: SubagentChange? = switch reported {
+            case _ where isError || customType == "subagent_stop": .finished(isError: isError)
+            case .finished: .finished(isError: isError)
+            case nil where customType == "subagent_start": .started
+            // Still nil for an update without a `state`, which only carries details.
+            default: reported
             }
+            events.append(.subagentUpsert(SubagentUpdate(
+                id: id,
+                name: name,
+                task: task,
+                activity: activity,
+                change: change,
+                timestamp: timestamp
+            )))
 
         case "session_info":
             if let name = AdapterJSON.compactSummary(
