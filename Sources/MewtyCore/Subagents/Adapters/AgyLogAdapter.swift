@@ -562,10 +562,10 @@ public struct AgyLogAdapter: AgentLogAdapter {
 // MARK: - Stateful Per-Session Parser
 
 private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
-    private struct PendingInvocation {
-        let tempID: String
-        let role: String?
-        let typeName: String?
+    /// A subagent that was asked for and has no conversation yet.
+    private struct RequestedSubagent {
+        let temporaryID: String
+        let name: String
         let task: String?
     }
 
@@ -610,13 +610,18 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
         "status=error",
     ]
 
-    private static let maxPendingInvocations = 64
-
     let agentKind: AgentKind = .agy
     let mainTranscriptPath: String
 
-    private var pendingInvocations: [PendingInvocation] = []
+    /// The `invoke_subagent` calls of the latest response that have no result yet, each with the
+    /// subagents it asked for. Results do not name their call, but they come in the order of the
+    /// calls and before the next response.
+    private var unansweredInvocations: [[RequestedSubagent]] = []
+    /// The names of the workers that were added to the swarm together.
     private var swarmGroups: [String: [String]] = [:]
+    /// The ID of each worker in the swarm by its name, which serves as the ID until the swarm tells
+    /// the worker's conversation.
+    private var swarmWorkerIDs: [String: String] = [:]
     private var knownSubagentIDs: Set<String> = []
     private var sequence: Int = 0
 
@@ -644,6 +649,7 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
         if let type = AdapterJSON.string(obj["type"]) {
             switch type {
             case "PLANNER_RESPONSE":
+                events.append(contentsOf: endUnansweredInvocations(timestamp: timestamp))
                 let parsed = AgyLogAdapter.inspectPlannerResponse(obj)
                 if parsed.toolCalls.isEmpty {
                     if parsed.status == "DONE" {
@@ -653,8 +659,8 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
                     for call in parsed.toolCalls {
                         switch call.name {
                         case "invoke_subagent":
-                            events.append(recordInvokeSubagent(
-                                explicitCallID: nil,
+                            events.append(contentsOf: recordInvocation(
+                                callID: nil,
                                 args: call.args,
                                 timestamp: timestamp
                             ))
@@ -683,6 +689,7 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
                             let action = AdapterJSON.unquoteJSONString(call.args["Action"])?.lowercased()
                             if action == "kill_all" {
                                 swarmGroups.removeAll()
+                                swarmWorkerIDs.removeAll()
                                 events.append(.subagentMarkAllFinished(timestamp))
                             } else if action == "kill" {
                                 for cid in parseStringArrayArg(call.args["ConversationIds"]) {
@@ -699,6 +706,11 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
 
             case "GENERIC", "USER_INPUT", "SYSTEM_MESSAGE":
                 if let content = obj["content"] as? String {
+                    if type == "GENERIC" {
+                        let result = Self.toolResultBody(of: content)
+                        events.append(contentsOf: parseCreatedSubagents(result, timestamp: timestamp))
+                        events.append(contentsOf: parseAddedSwarmWorker(result, timestamp: timestamp))
+                    }
                     events.append(contentsOf: parseGenericContent(content, timestamp: timestamp))
                 }
                 if AgyLogAdapter.opensTurn(obj) {
@@ -717,9 +729,8 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
                    AdapterJSON.string(fc["name"]) == "invoke_subagent"
                 {
                     let args = fc["args"] as? [String: Any] ?? [:]
-                    let explicitID = AdapterJSON.string(fc["id"])
-                    events.append(recordInvokeSubagent(
-                        explicitCallID: explicitID,
+                    events.append(contentsOf: recordInvocation(
+                        callID: AdapterJSON.string(fc["id"]),
                         args: args,
                         timestamp: timestamp
                     ))
@@ -737,41 +748,68 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
         return "\(prefix)-\(sequence)"
     }
 
-    private func appendPendingInvocation(_ invocation: PendingInvocation) {
-        if pendingInvocations.count >= Self.maxPendingInvocations {
-            pendingInvocations.removeFirst(pendingInvocations.count - Self.maxPendingInvocations + 1)
-        }
-        pendingInvocations.append(invocation)
-    }
+    // MARK: - Invoked Subagents
 
-    private func recordInvokeSubagent(
-        explicitCallID: String?,
-        args: [String: Any],
-        timestamp: Date
-    ) -> LogStreamEvent {
-        let role = AdapterJSON.unquoteJSONString(args["Role"])
-        let typeName = AdapterJSON.unquoteJSONString(args["TypeName"])
-        let prompt = AdapterJSON.compactSummary(AdapterJSON.unquoteJSONString(args["Prompt"]))
-        let tempID = explicitCallID ?? nextSequenceID(prefix: "agy-sub")
-        let displayName = role ?? typeName ?? "Subagent"
-
-        appendPendingInvocation(
-            PendingInvocation(
-                tempID: tempID,
-                role: role,
-                typeName: typeName,
-                task: prompt
+    private func recordInvocation(callID: String?, args: [String: Any], timestamp: Date) -> [LogStreamEvent] {
+        let requests = Self.requestedSubagents(in: args).enumerated().map { index, request in
+            let callID = index == 0 ? callID : callID.map { "\($0)-\(index + 1)" }
+            return RequestedSubagent(
+                temporaryID: callID ?? nextSequenceID(prefix: "agy-sub"),
+                name: AdapterJSON.unquoteJSONString(request["Role"])
+                    ?? AdapterJSON.unquoteJSONString(request["TypeName"])
+                    ?? "Subagent",
+                task: AdapterJSON.compactSummary(AdapterJSON.unquoteJSONString(request["Prompt"]))
             )
-        )
-        knownSubagentIDs.insert(tempID)
-
-        return .subagentUpsert(.started(
-            id: tempID,
-            name: displayName,
-            task: prompt,
-            timestamp: timestamp
-        ))
+        }
+        unansweredInvocations.append(requests)
+        return requests.map {
+            .subagentUpsert(.started(id: $0.temporaryID, name: $0.name, task: $0.task, timestamp: timestamp))
+        }
     }
+
+    /// The arguments of each subagent a call asks for: its own ones, or a list of them. The log cuts
+    /// long arguments off, so the end of the list may be missing.
+    private static func requestedSubagents(in args: [String: Any]) -> [[String: Any]] {
+        if let list = args["Subagents"] as? [[String: Any]], !list.isEmpty { return list }
+        guard let list = AdapterJSON.unquoteJSONString(args["Subagents"]) else { return [args] }
+        let requests = jsonObjects(in: list[...])
+        return requests.isEmpty ? [args] : requests
+    }
+
+    /// `Created the following subagent:` and an object with the subagent's conversation, or several
+    /// objects if one call asked for several subagents.
+    private func parseCreatedSubagents(_ result: Substring, timestamp: Date) -> [LogStreamEvent] {
+        guard !unansweredInvocations.isEmpty, result.hasPrefix("Created the following subagent") else { return [] }
+        let ids = Self.jsonObjects(in: result).compactMap { AdapterJSON.string($0["conversationId"]) }
+        guard !ids.isEmpty else { return [] }
+
+        let requests = unansweredInvocations.removeFirst()
+        let created: [LogStreamEvent] = ids.enumerated().map { index, id in
+            let request = index < requests.count ? requests[index] : nil
+            knownSubagentIDs.insert(id)
+            return .subagentUpsert(.started(
+                id: id,
+                aliasIDs: request.map { [$0.temporaryID] } ?? [],
+                name: request?.name ?? "Subagent",
+                task: request?.task,
+                transcriptPath: siblingTranscriptPath(forConversationID: id),
+                timestamp: timestamp
+            ))
+        }
+        return created + Self.end(requests.dropFirst(ids.count), timestamp: timestamp)
+    }
+
+    /// Ends the subagents that were asked for but not created, for instance because the call failed.
+    private func endUnansweredInvocations(timestamp: Date) -> [LogStreamEvent] {
+        defer { unansweredInvocations.removeAll() }
+        return unansweredInvocations.flatMap { Self.end($0[...], timestamp: timestamp) }
+    }
+
+    private static func end(_ requests: ArraySlice<RequestedSubagent>, timestamp: Date) -> [LogStreamEvent] {
+        requests.map { .subagentUpsert(.finished(id: $0.temporaryID, timestamp: timestamp)) }
+    }
+
+    // MARK: - Swarm
 
     private func parseSwarmToolCall(args: [String: Any], timestamp: Date) -> [LogStreamEvent] {
         guard let action = AdapterJSON.unquoteJSONString(args["action"])?.lowercased(),
@@ -782,77 +820,35 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
         case "add":
             let brief = AdapterJSON.compactSummary(AdapterJSON.unquoteJSONString(args["brief"]))
             let tasks = parseStringArrayArg(args["tasks"])
+            let workers: [(name: String, task: String?)]
             if !tasks.isEmpty {
-                var spawnedIDs: [String] = []
-                let updates: [LogStreamEvent] = tasks.enumerated().map { idx, slice in
-                    let workerName = "\(baseName)-\(idx + 1)"
-                    let resolvedTask = AdapterJSON.compactSummary(slice) ?? brief
-                    spawnedIDs.append(workerName)
-                    knownSubagentIDs.insert(workerName)
-                    appendPendingInvocation(PendingInvocation(
-                        tempID: workerName,
-                        role: workerName,
-                        typeName: "swarm",
-                        task: resolvedTask
-                    ))
-                    return .subagentUpsert(.started(
-                        id: workerName,
-                        name: workerName,
-                        task: resolvedTask,
-                        timestamp: timestamp
-                    ))
+                workers = tasks.enumerated().map { index, task in
+                    ("\(baseName)-\(index + 1)", AdapterJSON.compactSummary(task) ?? brief)
                 }
-                registerSwarmGroup(baseName: baseName, workerIDs: spawnedIDs)
-                return updates
+            } else if let count = AdapterJSON.int(args["n"]), count > 1 {
+                workers = (1 ... min(count, 64)).map { ("\(baseName)-\($0)", brief) }
+            } else {
+                workers = [(baseName, brief)]
             }
-
-            if let count = AdapterJSON.int(args["n"]), count > 1 {
-                let capped = min(count, 64)
-                var spawnedIDs: [String] = []
-                let updates: [LogStreamEvent] = (1 ... capped).map { idx in
-                    let workerName = "\(baseName)-\(idx)"
-                    spawnedIDs.append(workerName)
-                    knownSubagentIDs.insert(workerName)
-                    appendPendingInvocation(PendingInvocation(
-                        tempID: workerName,
-                        role: workerName,
-                        typeName: "swarm",
-                        task: brief
-                    ))
-                    return .subagentUpsert(.started(
-                        id: workerName,
-                        name: workerName,
-                        task: brief,
-                        timestamp: timestamp
-                    ))
-                }
-                registerSwarmGroup(baseName: baseName, workerIDs: spawnedIDs)
-                return updates
+            registerSwarmGroup(baseName: baseName, workerNames: workers.map(\.name))
+            return workers.map { worker in
+                .subagentUpsert(.started(
+                    id: addSwarmWorker(named: worker.name),
+                    name: worker.name,
+                    task: worker.task,
+                    timestamp: timestamp
+                ))
             }
-
-            knownSubagentIDs.insert(baseName)
-            appendPendingInvocation(PendingInvocation(
-                tempID: baseName,
-                role: baseName,
-                typeName: "swarm",
-                task: brief
-            ))
-            registerSwarmGroup(baseName: baseName, workerIDs: [baseName])
-            return [.subagentUpsert(.started(
-                id: baseName,
-                name: baseName,
-                task: brief,
-                timestamp: timestamp
-            ))]
 
         case "kill":
             if baseName.lowercased() == "all" {
                 swarmGroups.removeAll()
+                swarmWorkerIDs.removeAll()
                 return [.subagentMarkAllFinished(timestamp)]
             }
-            if let shards = swarmGroups.removeValue(forKey: baseName), !shards.isEmpty {
-                return shards.map { shardID in
-                    .subagentUpsert(.finished(id: shardID, timestamp: timestamp))
+            if let workers = swarmGroups.removeValue(forKey: baseName), !workers.isEmpty {
+                return workers.map { worker in
+                    .subagentUpsert(.finished(id: removeSwarmWorker(named: worker), timestamp: timestamp))
                 }
             }
             // Individual shard kill (e.g. `audit-1`): prune from any tracked group too.
@@ -866,60 +862,60 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
                     }
                 }
             }
-            return [.subagentUpsert(.finished(id: baseName, timestamp: timestamp))]
+            return [.subagentUpsert(.finished(id: removeSwarmWorker(named: baseName), timestamp: timestamp))]
 
         default:
             return []
         }
     }
 
-    private func registerSwarmGroup(baseName: String, workerIDs: [String]) {
+    private func registerSwarmGroup(baseName: String, workerNames: [String]) {
         var existing = swarmGroups[baseName] ?? []
-        for id in workerIDs where !existing.contains(id) {
-            existing.append(id)
+        for name in workerNames where !existing.contains(name) {
+            existing.append(name)
         }
         swarmGroups[baseName] = existing
     }
 
+    private func addSwarmWorker(named name: String) -> String {
+        if let id = swarmWorkerIDs[name] { return id }
+        // The name alone would still mean an earlier worker that had it.
+        let id = knownSubagentIDs.contains(name) ? nextSequenceID(prefix: name) : name
+        knownSubagentIDs.insert(id)
+        swarmWorkerIDs[name] = id
+        return id
+    }
+
+    private func removeSwarmWorker(named name: String) -> String {
+        swarmWorkerIDs.removeValue(forKey: name) ?? name
+    }
+
+    /// `{"conversation_id":...,"name":...,"status":"added",...}`, the result of adding a worker.
+    private func parseAddedSwarmWorker(_ result: Substring, timestamp: Date) -> [LogStreamEvent] {
+        guard !swarmWorkerIDs.isEmpty, result.hasPrefix("{"),
+              let object = AdapterJSON.parseObject(String(result)),
+              let name = AdapterJSON.string(object["name"]),
+              let id = AdapterJSON.string(object["conversation_id"]),
+              let currentID = swarmWorkerIDs[name], currentID != id
+        else { return [] }
+
+        swarmWorkerIDs[name] = id
+        knownSubagentIDs.insert(id)
+        return [.subagentUpsert(.started(
+            id: id,
+            aliasIDs: [currentID],
+            name: name,
+            transcriptPath: siblingTranscriptPath(forConversationID: id),
+            timestamp: timestamp
+        ))]
+    }
+
+    // MARK: - Messages and Lists
+
     private func parseGenericContent(_ content: String, timestamp: Date) -> [LogStreamEvent] {
         var events: [LogStreamEvent] = []
 
-        // 1. Scan ALL `"Created the following subagent:"` occurrences using a string-aware
-        //    balanced-delimiter JSON scanner.
-        let createdMarker = "Created the following subagent:"
-        var searchStart = content.startIndex
-        while let markerRange = content.range(of: createdMarker, range: searchStart ..< content.endIndex) {
-            let tail = content[markerRange.upperBound...]
-            guard let extracted = Self.extractBalancedJSON(in: tail, open: "{", close: "}") else {
-                searchStart = markerRange.upperBound
-                continue
-            }
-            searchStart = extracted.endIndex
-
-            guard let data = extracted.json.data(using: .utf8),
-                  let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let cid = AdapterJSON.string(dict["conversationId"])
-            else {
-                continue
-            }
-
-            let role = AdapterJSON.string(dict["role"])
-            let typeName = AdapterJSON.string(dict["type"])
-            let matchedPending = popMatchingPending(role: role, typeName: typeName)
-            let aliases = matchedPending.map { [$0.tempID] } ?? []
-            let childTranscript = siblingTranscriptPath(forConversationID: cid)
-            knownSubagentIDs.insert(cid)
-            events.append(.subagentUpsert(.started(
-                id: cid,
-                aliasIDs: aliases,
-                name: role ?? matchedPending?.role ?? typeName ?? "Subagent",
-                task: matchedPending?.task,
-                transcriptPath: childTranscript,
-                timestamp: timestamp
-            )))
-        }
-
-        // 2. `You have N active subagent(s):\n[{"role":...,"type":...,"conversationId":...,"state":...}]`
+        // 1. `You have N active subagent(s):\n[{"role":...,"type":...,"conversationId":...,"state":...}]`
         if let marker = content.range(of: "active subagent(s):") {
             let tail = content[marker.upperBound...]
             if let extracted = Self.extractBalancedJSON(in: tail, open: "[", close: "]"),
@@ -970,7 +966,7 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
             }
         }
 
-        // 3. `Message sent to "<conversationId>".` starts another run if the last one was over.
+        // 2. `Message sent to "<conversationId>".` starts another run if the last one was over.
         if let recipient = Self.value(after: "\nMessage sent to \"", upTo: { $0 == "\"" }, in: content),
            knownSubagentIDs.contains(recipient)
         {
@@ -981,7 +977,7 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
             )))
         }
 
-        // 4. Incoming `[Message] timestamp=<date> sender=<conversationId> ... content=<text>` from a
+        // 3. Incoming `[Message] timestamp=<date> sender=<conversationId> ... content=<text>` from a
         //    subagent. It is handed over when this agent has time for it, by which time the subagent
         //    may be doing something else, so what counts is when it was sent.
         if content.contains("[Message]"),
@@ -1046,53 +1042,6 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
         return events
     }
 
-    private func popMatchingPending(role: String?, typeName: String?) -> PendingInvocation? {
-        guard !pendingInvocations.isEmpty else { return nil }
-
-        // 1. Exact match on both role and typeName (when both provided).
-        if let role, let typeName,
-           let idx = pendingInvocations.firstIndex(where: {
-               $0.role?.caseInsensitiveCompare(role) == .orderedSame
-                   && $0.typeName?.caseInsensitiveCompare(typeName) == .orderedSame
-           })
-        {
-            return pendingInvocations.remove(at: idx)
-        }
-
-        // 2. Match on role when provided.
-        if let role,
-           let idx = pendingInvocations.firstIndex(where: {
-               $0.role?.caseInsensitiveCompare(role) == .orderedSame
-           })
-        {
-            return pendingInvocations.remove(at: idx)
-        }
-
-        // 3. Match on typeName only if pending item has no conflicting role.
-        if let typeName,
-           let idx = pendingInvocations.firstIndex(where: { pending in
-               guard pending.typeName?.caseInsensitiveCompare(typeName) == .orderedSame else {
-                   return false
-               }
-               if let role, let pendingRole = pending.role {
-                   return pendingRole.caseInsensitiveCompare(role) == .orderedSame
-               }
-               return true
-           })
-        {
-            return pendingInvocations.remove(at: idx)
-        }
-
-        // 4. Only match an untyped/unnamed pending invocation (never blindly steal a mismatched entry).
-        if let idx = pendingInvocations.firstIndex(where: { $0.role == nil && $0.typeName == nil }) {
-            return pendingInvocations.remove(at: idx)
-        }
-        if role == nil && typeName == nil && pendingInvocations.count == 1 {
-            return pendingInvocations.removeFirst()
-        }
-        return nil
-    }
-
     private func siblingTranscriptPath(forConversationID conversationID: String) -> String? {
         guard let validID = AgyLogAdapter.validatedConversationID(conversationID),
               !mainTranscriptPath.isEmpty
@@ -1112,6 +1061,28 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
             return parsed.compactMap { AdapterJSON.unquoteJSONString($0) }
         }
         return []
+    }
+
+    /// A tool's result without the lines that tell when it was created and completed.
+    private static func toolResultBody(of content: String) -> Substring {
+        var body = content[...]
+        while true {
+            let line = body.prefix { !$0.isNewline }
+            guard line.endIndex < body.endIndex,
+                  line.isEmpty || line.hasPrefix("Created At:") || line.hasPrefix("Completed At:")
+            else { return body }
+            body = body[body.index(after: line.endIndex)...]
+        }
+    }
+
+    private static func jsonObjects(in text: Substring) -> [[String: Any]] {
+        var objects: [[String: Any]] = []
+        var rest = text
+        while let next = extractBalancedJSON(in: rest, open: "{", close: "}") {
+            if let object = AdapterJSON.parseObject(next.json) { objects.append(object) }
+            rest = rest[next.endIndex...]
+        }
+        return objects
     }
 
     /// String-aware balanced-delimiter JSON scanner that correctly handles nested braces/brackets

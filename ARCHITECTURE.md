@@ -162,6 +162,7 @@ flowchart LR
      - Claude 的 `<task-notification>` 以入队时间为准，出队和送达时的重复记录不算又一次结束；后台命令也发这种通知，但没有 Subagent 日志，因此不列入；
      - Claude 在 `~/.claude/sessions/<pid>.json` 里写明每个进程当前是哪个会话，以此认定日志：同一目录里同时开几个也不会认错，`/clear`、`/resume` 换了会话就改为跟踪新的那个，还没有日志时宁可等待也不猜。读不到这份记录（旧版本，或还停在信任目录的提示上）时才按工作目录与时间判断，并排除其他 Claude 进程正在用的日志；
      - 同一目录里同时开着几个 Agy 时，以进程自己打开着的会话目录 (`brain/<id>`) 认定日志，并排除别的 Agy 进程打开着的会话；认不出时才按工作目录与时间判断；
+     - Agy 的创建结果不写明属于哪次调用：同一条 `PLANNER_RESPONSE` 里的 `invoke_subagent` 按顺序与结果配对，到下一条仍没有结果的视为未创建；`swarm` 的 worker 按名字绑定会话 ID；
      - Agy 的 Subagent 由 `[Message]` 开始新的一轮：主会话的 `Message sent to` 或它自己日志里收到的消息都算；它发回的消息以发送时间为准，因为主 Agent 忙时会晚些才收到；
      - `SubagentTracker` 不读文件，只把这些记录合并成每个 Subagent 一个节点，并管理侧栏的展开与自动折叠。每个节点记住上次结束的时间，不晚于它的记录属于已结束的那一轮，既不能重新打开该 Subagent，也不能结束之后被唤起的新一轮；
      - `AgyLogAdapter` 使用 `SQLiteReadOnly`（`SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX`）和 `kqueue` 实时读取会话标题；
