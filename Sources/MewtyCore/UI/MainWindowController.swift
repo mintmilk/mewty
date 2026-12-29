@@ -172,8 +172,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
 
             // `⌘⇧P` toggles Command Palette closed when the palette itself is focused
             // (matches physical `p` keyCode 35 as fallback for non-Latin keyboard layouts).
-            if mods == [.command, .shift],
-               (event.charactersIgnoringModifiers?.lowercased() == "p" || event.keyCode == 35),
+            if mods == Shortcut.commandPalette.keys.modifiers,
+               (event.charactersIgnoringModifiers?.lowercased() == Shortcut.commandPalette.keys.key || event.keyCode == 35),
                self.quickSwitcherPanel?.isVisible == true
             {
                 self.quickSwitcherPanel?.dismiss(restoreParentFocus: true)
@@ -184,12 +184,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             guard event.window === self.window, event.keyCode == KeyCode.tab else {
                 return event
             }
-            if mods == .control {
+            if mods == Shortcut.cycleTabsForward.keys.modifiers {
                 self.window?.commitActiveTextEditor()
                 self.tabStore.selectNextTab()
                 return nil
             }
-            if mods == [.control, .shift] {
+            if mods == Shortcut.cycleTabsBackward.keys.modifiers {
                 self.window?.commitActiveTextEditor()
                 self.tabStore.selectPreviousTab()
                 return nil

@@ -183,7 +183,7 @@ public final class DetailsPanelView: NSView {
         tabStack.translatesAutoresizingMaskIntoConstraints = false
         dragHeader.addSubview(tabStack)
 
-        hideButton.toolTip = "Hide Details Panel (⌘⇧R)"
+        hideButton.toolTip = "Hide Details Panel (\(Shortcut.toggleDetailsPanel))"
         hideButton.alphaValue = 0
         hideButton.onClick = { [weak self] in
             self?.onHidePanel?()

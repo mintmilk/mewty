@@ -35,6 +35,17 @@ struct CommandPaletteAndShortcutsTests {
         #expect(unbinds.contains("super+shift+w=unbind"))
         #expect(unbinds.contains("super+ctrl+f=unbind"))
 
+        #expect(unbinds == [
+            "super+t=unbind", "super+shift+t=unbind", "super+w=unbind", "super+shift+w=unbind", "super+n=unbind",
+            "super+q=unbind", "super+shift+p=unbind", "super+1=unbind", "super+2=unbind", "super+3=unbind",
+            "super+4=unbind", "super+5=unbind", "super+6=unbind", "super+7=unbind", "super+8=unbind",
+            "super+9=unbind", "super+digit_1=unbind", "super+digit_2=unbind", "super+digit_3=unbind", "super+digit_4=unbind",
+            "super+digit_5=unbind", "super+digit_6=unbind", "super+digit_7=unbind", "super+digit_8=unbind", "super+digit_9=unbind",
+            "super+shift+[=unbind", "super+shift+]=unbind", "ctrl+tab=unbind", "ctrl+shift+tab=unbind", "super+shift+e=unbind",
+            "super+shift+r=unbind", "super+shift+i=unbind", "super+backslash=unbind", "super+shift+u=unbind", "super+,=unbind",
+            "super+shift+,=unbind", "super+ctrl+f=unbind",
+        ])
+
         // Validate every generated default + unbind line against real GhosttyKit C API.
         let built = GhosttyConfigLoader.buildMergedConfig(userFiles: [])
         let diagnostics = GhosttyConfigLoader.validateWithGhostty(built.mergedConfig)
@@ -237,5 +248,24 @@ struct CommandPaletteAndShortcutsTests {
         #expect(weakSession == nil)
         #expect(weakView == nil)
         #expect(weakPalette == nil)
+    }
+
+    @Test("Shortcuts are written the way menus show them, and no two are the same")
+    func shortcutSymbols() {
+        #expect(Shortcut.commandPalette.description == "⌘⇧P")
+        #expect(Shortcut.toggleFullScreen.description == "⌘⌃F")
+        #expect(Shortcut.cycleTabsBackward.description == "⌃⇧⇥")
+        #expect(Shortcut.toggleSidebar.description == "⌘\\")
+        #expect(KeyCombination.goToTab(9).description == "⌘9")
+
+        let all = Shortcut.allCases.map(\.keys) + KeyCombination.tabSlots.map(KeyCombination.goToTab)
+        #expect(Set(all.map(\.description)).count == all.count)
+
+        let listed = SettingsShortcutsRegistry.groups(settings: MewtySettingsValues()).flatMap(\.entries).map(\.shortcut)
+        #expect(listed == [
+            "⌘⇧P", "⌘N", "⌘T", "⌘⇧T", "⌘W / ⌘⇧W", "⌘1 – ⌘8", "⌘9", "⌘⇧[ / ⌘⇧]", "⌃⇥ / ⌃⇧⇥", "⌘⇧U",
+            "⌘K", "⌘= / ⌘- / ⌘0", "⌘↑ / ⌘↓", "⌘⇧,", "⌘⌃F",
+            "⌘\\", "⌘⇧E", "⌘⇧I", "⌘⇧R", "⌘,",
+        ])
     }
 }

@@ -327,8 +327,8 @@ private final class SubagentDisclosureButton: TabRowAccessoryButton {
 
         countField.stringValue = activeCount > 0 ? "\(activeCount)" : "\(totalCount)"
         let description = activeCount > 0
-            ? "\(activeCount) active / \(totalCount) subagent\(totalCount == 1 ? "" : "s") · Click or ⌘⇧E to \(expanded ? "collapse" : "expand")"
-            : "\(totalCount) completed subagent\(totalCount == 1 ? "" : "s") · Click or ⌘⇧E to \(expanded ? "collapse" : "expand")"
+            ? "\(activeCount) active / \(totalCount) subagent\(totalCount == 1 ? "" : "s") · Click or \(Shortcut.toggleSubagentTree) to \(expanded ? "collapse" : "expand")"
+            : "\(totalCount) completed subagent\(totalCount == 1 ? "" : "s") · Click or \(Shortcut.toggleSubagentTree) to \(expanded ? "collapse" : "expand")"
         toolTip = description
         setAccessibilityLabel(description)
         performAppearanceUpdate()
@@ -1201,8 +1201,8 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
         if hasDisplayableSubagents {
             menu.addItem(.separator())
             let title = effectiveSubagentExpanded
-                ? "Collapse Subagents (⌘⇧E)"
-                : "Expand Subagents (⌘⇧E)"
+                ? "Collapse Subagents (\(Shortcut.toggleSubagentTree))"
+                : "Expand Subagents (\(Shortcut.toggleSubagentTree))"
             let toggleItem = NSMenuItem(
                 title: title,
                 action: #selector(handleToggleSubagentsMenu),

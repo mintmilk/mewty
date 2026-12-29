@@ -62,22 +62,22 @@ public enum PaletteCommand: String, CaseIterable, Equatable, Sendable {
         }
     }
 
-    public var shortcutHint: String? {
+    public var shortcut: Shortcut? {
         switch self {
-        case .nextWaitingTab: "⌘⇧U"
-        case .toggleSubagentTree: "⌘⇧E"
-        case .toggleSidebar: "⌘\\"
-        case .toggleInbox: "⌘⇧I"
-        case .toggleDetailsPanel: "⌘⇧R"
-        case .clearScreen: "⌘K"
-        case .reloadConfig: "⌘⇧,"
-        case .openSettings: "⌘,"
+        case .nextWaitingTab: .nextWaitingTab
+        case .toggleSubagentTree: .toggleSubagentTree
+        case .toggleSidebar: .toggleSidebar
+        case .toggleInbox: .toggleInbox
+        case .toggleDetailsPanel: .toggleDetailsPanel
+        case .clearScreen: .clearScreen
+        case .reloadConfig: .reloadConfiguration
+        case .openSettings: .openSettings
         case .openThemes, .newGroup, .removeFromGroup: nil
-        case .increaseFontSize: "⌘="
-        case .decreaseFontSize: "⌘-"
-        case .resetFontSize: "⌘0"
-        case .toggleFullScreen: "⌘⌃F"
-        case .closeActiveTab: "⌘W"
+        case .increaseFontSize: .increaseFontSize
+        case .decreaseFontSize: .decreaseFontSize
+        case .resetFontSize: .resetFontSize
+        case .toggleFullScreen: .toggleFullScreen
+        case .closeActiveTab: .closeTab
         }
     }
 
@@ -204,9 +204,9 @@ public enum QuickSwitcherSearchEngine {
         for (index, snapshot) in snapshots.enumerated() {
             let slotHint: String?
             if index < 8 {
-                slotHint = "⌘\(index + 1)"
+                slotHint = KeyCombination.goToTab(index + 1).description
             } else if index == snapshots.count - 1 {
-                slotHint = "⌘9"
+                slotHint = KeyCombination.goToTab(9).description
             } else {
                 slotHint = nil
             }
@@ -280,7 +280,7 @@ public enum QuickSwitcherSearchEngine {
                 subtitle: "Launch \(agent.displayName) coding agent in active directory",
                 category: .launch,
                 symbolName: "sparkles",
-                shortcutHint: isDefault ? "⌘⇧T" : nil,
+                shortcutHint: isDefault ? Shortcut.newDefaultAgentTab.description : nil,
                 keywords: "new launch start open agent \(agent.displayName) \(title)",
                 action: .launchTab(.agent(agent))
             ))
@@ -291,7 +291,7 @@ public enum QuickSwitcherSearchEngine {
             subtitle: "Open a new terminal tab",
             category: .launch,
             symbolName: "terminal",
-            shortcutHint: "⌘T",
+            shortcutHint: Shortcut.newTab.description,
             keywords: "new launch shell terminal zsh bash tab",
             action: .launchTab(.shell())
         ))
@@ -317,7 +317,7 @@ public enum QuickSwitcherSearchEngine {
                 subtitle: cmd.subtitle,
                 category: .command,
                 symbolName: cmd.symbolName,
-                shortcutHint: cmd.shortcutHint,
+                shortcutHint: cmd.shortcut?.description,
                 keywords: "command \(cmd.keywords)",
                 action: .runCommand(cmd)
             ))

@@ -191,9 +191,9 @@ final class AgentsSectionBinder {
         snapshot: AgentIntegrationSnapshot?
     ) -> String {
         if let snapshot, !snapshot.isCLIInstalled {
-            return "Used by Quick Agent Tab (⌘⇧T) · \"\(snapshot.cliName)\" not detected on PATH"
+            return "Used by Quick Agent Tab (\(Shortcut.newDefaultAgentTab)) · \"\(snapshot.cliName)\" not detected on PATH"
         }
-        return "Used by Quick Agent Tab (⌘⇧T) and Starter Recipes"
+        return "Used by Quick Agent Tab (\(Shortcut.newDefaultAgentTab)) and Starter Recipes"
     }
 
     static func presentation(
@@ -265,14 +265,14 @@ extension SettingsWindowController {
                     rows: [
                         formBuilder.makeToggleRow(
                             title: "Show Left Tabs Rail on Launch",
-                            subtitle: "Start new windows with the conversation tabs rail visible (⌘\\)",
+                            subtitle: "Start new windows with the conversation tabs rail visible (\(Shortcut.toggleSidebar))",
                             isOn: v.showSidebarOnLaunch
                         ) { [weak self] on in
                             self?.updateSettings { $0.showSidebarOnLaunch = on }
                         },
                         formBuilder.makeToggleRow(
                             title: "Show Right Details Panel on Launch",
-                            subtitle: "Start new windows with Info & Prompts panel expanded (⌘⇧R)",
+                            subtitle: "Start new windows with Info & Prompts panel expanded (\(Shortcut.toggleDetailsPanel))",
                             isOn: v.showDetailsPanelOnLaunch
                         ) { [weak self] on in
                             self?.updateSettings { $0.showDetailsPanelOnLaunch = on }
@@ -907,7 +907,7 @@ extension SettingsWindowController {
             configRows.append(
                 formBuilder.makeControlRow(
                     title: "Reload Configuration",
-                    subtitle: "Hot-reload Ghostty config, Mewty settings, and user themes (⌘⇧,)",
+                    subtitle: "Hot-reload Ghostty config, Mewty settings, and user themes (\(Shortcut.reloadConfiguration))",
                     control: reloadConfigBtn
                 )
             )

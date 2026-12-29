@@ -123,13 +123,13 @@ public final class TabRailView: NSView {
         }
 
         inboxButton.setAccessibilityIdentifier("tabRail.inboxButton")
-        inboxButton.toolTip = "Notifications & Inbox (⌘⇧I)"
+        inboxButton.toolTip = "Notifications & Inbox (\(Shortcut.toggleInbox))"
         inboxButton.onClick = { [weak self] in
             self?.toggleInboxMode()
         }
 
         hideSidebarButton.setAccessibilityIdentifier("tabRail.hideSidebarButton")
-        hideSidebarButton.toolTip = "Hide Sidebar (⌘\\)"
+        hideSidebarButton.toolTip = "Hide Sidebar (\(Shortcut.toggleSidebar))"
         hideSidebarButton.onClick = { [weak self] in
             self?.onAction?(.hideSidebar)
         }
@@ -338,7 +338,7 @@ public final class TabRailView: NSView {
 
     private func updateAddButtonTooltip() {
         let defaultAgent = displayPreferences.defaultAgent.displayTitle
-        addButton.toolTip = "New Tab (⌘T) · ⌘⇧T \(defaultAgent) · Right-click for Agents"
+        addButton.toolTip = "New Tab (\(Shortcut.newTab)) · \(Shortcut.newDefaultAgentTab) \(defaultAgent) · Right-click for Agents"
     }
 
     // MARK: - Inbox Mode & Snapshot Updates
@@ -682,9 +682,9 @@ public final class TabRailView: NSView {
         let shellItem = NSMenuItem(
             title: "New Shell Tab",
             action: #selector(handleNewTabMenuItem(_:)),
-            keyEquivalent: "t"
+            keyEquivalent: ""
         )
-        shellItem.keyEquivalentModifierMask = [.command]
+        shellItem.setShortcut(Shortcut.newTab.keys)
         shellItem.target = self
         shellItem.representedObject = TabLaunchProfile.shell()
         menu.addItem(shellItem)
@@ -702,10 +702,10 @@ public final class TabRailView: NSView {
             let item = NSMenuItem(
                 title: title,
                 action: #selector(handleNewTabMenuItem(_:)),
-                keyEquivalent: isDefault ? "t" : ""
+                keyEquivalent: ""
             )
             if isDefault {
-                item.keyEquivalentModifierMask = [.command, .shift]
+                item.setShortcut(Shortcut.newDefaultAgentTab.keys)
             }
             item.target = self
             item.representedObject = TabLaunchProfile.agent(agent)

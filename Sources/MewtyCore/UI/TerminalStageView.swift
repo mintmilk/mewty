@@ -107,7 +107,7 @@ public final class StageHeaderView: WindowDragHeaderView {
         setAccessibilityIdentifier("stageHeader.container")
 
         showLeftSidebarButton.setAccessibilityIdentifier("stageHeader.leftSidebarButton")
-        showLeftSidebarButton.toolTip = "Show Sidebar (⌘\\)"
+        showLeftSidebarButton.toolTip = "Show Sidebar (\(Shortcut.toggleSidebar))"
         showLeftSidebarButton.isHidden = true
         showLeftSidebarButton.alphaValue = 0
         showLeftSidebarButton.onClick = { [weak self] in
@@ -116,7 +116,7 @@ public final class StageHeaderView: WindowDragHeaderView {
         addSubview(showLeftSidebarButton)
 
         toggleDetailsButton.setAccessibilityIdentifier("stageHeader.rightSidebarButton")
-        toggleDetailsButton.toolTip = "Show Details Panel (⌘⇧R)"
+        toggleDetailsButton.toolTip = "Show Details Panel (\(Shortcut.toggleDetailsPanel))"
         toggleDetailsButton.alphaValue = 0
         toggleDetailsButton.onClick = { [weak self] in
             self?.onToggleDetailsPanel?()

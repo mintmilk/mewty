@@ -37,48 +37,11 @@ public enum GhosttyConfigLoader {
     /// Follows Ghostty's own macOS shortcut philosophy:
     /// - Keeps Ghostty's terminal-native keys intact (`⌘K` clear_screen, `⌘+`/`⌘-`/`⌘0` font zoom,
     ///   `⌘↑`/`⌘↓` jump_to_prompt, `⌘C`/`⌘V`/`⌘A` clipboard, `⌥←`/`⌥→` word motion).
-    /// - Takes ownership ONLY of app/window/tab/palette shortcuts (`⌘⇧P` Command Palette,
-    ///   `⌘T`/`⌘W`/`⌘⇧W`, `⌘1–8` + `⌘9` last tab, `⌘⇧[`/`⌘⇧]` + `⌃⇥`/`⌃⇧⇥`, `⌘,`/`⌘⇧,`, `⌘⌃F`)
-    ///   plus Mewty's non-conflicting multi-agent navigation (`⌘⇧T`, `⌘⇧E`, `⌘⇧U`, `⌘⇧I`, `⌘⇧R`, `⌘\`).
-    public static let hostUnboundKeybinds: [String] = [
-        "super+t=unbind",
-        "super+shift+t=unbind",
-        "super+w=unbind",
-        "super+shift+w=unbind",
-        "super+n=unbind",
-        "super+q=unbind",
-        "super+shift+p=unbind",
-        "super+1=unbind",
-        "super+2=unbind",
-        "super+3=unbind",
-        "super+4=unbind",
-        "super+5=unbind",
-        "super+6=unbind",
-        "super+7=unbind",
-        "super+8=unbind",
-        "super+9=unbind",
-        "super+digit_1=unbind",
-        "super+digit_2=unbind",
-        "super+digit_3=unbind",
-        "super+digit_4=unbind",
-        "super+digit_5=unbind",
-        "super+digit_6=unbind",
-        "super+digit_7=unbind",
-        "super+digit_8=unbind",
-        "super+digit_9=unbind",
-        "super+shift+[=unbind",
-        "super+shift+]=unbind",
-        "ctrl+tab=unbind",
-        "ctrl+shift+tab=unbind",
-        "super+shift+e=unbind",
-        "super+shift+r=unbind",
-        "super+shift+i=unbind",
-        "super+backslash=unbind",
-        "super+shift+u=unbind",
-        "super+,=unbind",
-        "super+shift+,=unbind",
-        "super+ctrl+f=unbind",
-    ]
+    /// - Takes ownership ONLY of the app, window, tab, and palette shortcuts in `Shortcut`.
+    public static let hostUnboundKeybinds: [String] =
+        (Shortcut.allCases.filter { !$0.isHandledByGhostty }.map(\.keys) + KeyCombination.tabSlots.map(KeyCombination.goToTab))
+            .flatMap(\.ghosttyTriggers)
+            .map { "\($0)=unbind" }
 
     /// Gentle Mewty defaults applied *before* user config so user preferences always win.
     public static let baseDefaults = TerminalConfiguration { builder in
