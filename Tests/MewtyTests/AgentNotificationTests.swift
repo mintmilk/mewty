@@ -501,13 +501,13 @@ struct AgentNotificationTests {
 
         // Subagent entering waitingInput & another reporting error on collapsed unfocused tabA both emit distinct subagent banners.
         tabA.setSubagentTreeExpanded(false, notify: false)
-        tabA.subagentTracker.applyLogEvents([
-            .subagentUpsert(.waitingInput(
+        tabA.subagentTracker.apply([
+            .updated(.waitingInput(
                 id: "sub-9",
                 name: "Researcher",
                 activity: "Approve command"
             )),
-            .subagentUpsert(.finished(
+            .updated(.finished(
                 id: "sub-err",
                 name: "Builder",
                 task: "Compile failed",

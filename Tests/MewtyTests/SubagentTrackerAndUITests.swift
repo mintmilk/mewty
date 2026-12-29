@@ -20,6 +20,14 @@ private func openFDPaths(prefix: String) -> [String] {
     return result
 }
 
+/// Files are closed in the background, so allow a moment before calling one leaked.
+private func expectAllFilesClosed(under prefix: String, sourceLocation: SourceLocation = #_sourceLocation) async throws {
+    for _ in 0 ..< 200 where !openFDPaths(prefix: prefix).isEmpty {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(openFDPaths(prefix: prefix).isEmpty, sourceLocation: sourceLocation)
+}
+
 @Suite("Subagent Adapters, Tracker & Collapsible Tree UI")
 struct SubagentTrackerAndUITests {
     // MARK: - 1. Per-Agent Adapter Tests
@@ -213,9 +221,10 @@ struct SubagentTrackerAndUITests {
             .write(to: mainJSONL, atomically: true, encoding: .utf8)
 
         let tracker = SubagentTracker(autoCollapseDelaySeconds: 0)
+        let follower = AgentLogFollower(subagents: tracker)
         var discoveredPrompts: [PromptHistoryEntry] = []
-        tracker.onPromptsDiscovered = { discoveredPrompts.append(contentsOf: $0) }
-        tracker.watchMainTranscript(path: mainJSONL.path, agentKind: .claude, extractPrompts: true)
+        follower.onPrompts = { discoveredPrompts.append(contentsOf: $0) }
+        follower.follow(transcriptPath: mainJSONL.path, agentKind: .claude)
 
         for _ in 0 ..< 50 {
             if !discoveredPrompts.isEmpty { break }
@@ -260,7 +269,7 @@ struct SubagentTrackerAndUITests {
         #expect(tracker.nodes[0].id == "a99")
         #expect(tracker.nodes[0].task == "Map Subagent UI")
         #expect(tracker.nodes[0].activity == "Grep TabRailView")
-        #expect(tracker.watchedChildPaths.contains(PathUtils.canonicalPath(childURL.path)))
+        #expect(follower.followedSubagentLogPaths.contains(PathUtils.canonicalPath(childURL.path)))
 
         // 3. Child JSONL emits AskUserQuestion -> subagent highlights as `.waitingInput`
         let childFH = try FileHandle(forWritingTo: childURL)
@@ -273,7 +282,6 @@ struct SubagentTrackerAndUITests {
             try await Task.sleep(nanoseconds: 15_000_000)
         }
         #expect(tracker.nodes[0].state == .waitingInput)
-        #expect(tracker.hasWaitingSubagent == true)
 
         // 4. Child JSONL emits end_turn -> marks `a99` done, detaches child watcher AND auto-collapses!
         childFH.write(Data((#"{"type":"assistant","agentId":"a99","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"All mapped."}]}}"# + "\n").utf8))
@@ -285,16 +293,16 @@ struct SubagentTrackerAndUITests {
             try await Task.sleep(nanoseconds: 15_000_000)
         }
         #expect(tracker.nodes[0].state == .done)
-        #expect(tracker.watchedChildPaths.isEmpty)
+        #expect(follower.followedSubagentLogPaths.isEmpty)
         #expect(tracker.isExpanded == false) // auto-collapsed!
 
         // 5. User manually expands (`⌘⇧E`) -> stays pinned open!
-        tracker.toggleExpanded()
+        #expect(tracker.setExpanded(true))
         #expect(tracker.isExpanded == true)
 
         // 6. Stop tracker -> ZERO leaked fds!
-        tracker.stop()
-        #expect(openFDPaths(prefix: tempDir.path).isEmpty)
+        follower.stop()
+        try await expectAllFilesClosed(under: tempDir.path)
     }
 
     // MARK: - 3. Collapsible Tree UI, Keyboard Toggle & Terminal Non-Occlusion Tests
@@ -399,7 +407,7 @@ struct SubagentTrackerAndUITests {
         try "{}\n".write(to: mainLog, atomically: true, encoding: .utf8)
 
         let session = TerminalSession(profile: TabLaunchProfile(agentKind: .claude, command: "/bin/cat"))
-        session.subagentTracker.watchMainTranscript(path: mainLog.path, agentKind: .claude, extractPrompts: true)
+        session.logFollower.follow(transcriptPath: mainLog.path, agentKind: .claude)
 
         for _ in 0 ..< 50 {
             if !openFDPaths(prefix: tempDir.path).isEmpty { break }
@@ -409,11 +417,7 @@ struct SubagentTrackerAndUITests {
 
         // Terminating tab releases all kqueue file & directory descriptors asynchronously without blocking MainActor.
         session.terminate()
-        for _ in 0 ..< 50 {
-            if openFDPaths(prefix: tempDir.path).isEmpty { break }
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        #expect(openFDPaths(prefix: tempDir.path).isEmpty)
+        try await expectAllFilesClosed(under: tempDir.path)
     }
 
     // MARK: - 4. Out-of-Band & Transcript Session Title Extraction (Agy, Codex, Claude, Pi)
@@ -477,11 +481,12 @@ struct SubagentTrackerAndUITests {
 
         // Attach SubagentTracker -> SessionTitleMonitor should emit initial preview "test".
         let tracker = SubagentTracker(autoCollapseDelaySeconds: 0)
-        var receivedTitles: [(title: String, origin: SubagentTracker.EventOrigin)] = []
-        tracker.onSessionTitleFromLog = { title, origin in
+        let follower = AgentLogFollower(subagents: tracker)
+        var receivedTitles: [(title: String, origin: LogEventOrigin)] = []
+        follower.onTitle = { title, origin in
             receivedTitles.append((title, origin))
         }
-        tracker.watchMainTranscript(path: mainTranscript.path, agentKind: .agy, extractPrompts: false)
+        follower.follow(transcriptPath: mainTranscript.path, agentKind: .agy)
 
         for _ in 0 ..< 80 {
             if !receivedTitles.isEmpty { break }
@@ -508,8 +513,8 @@ struct SubagentTrackerAndUITests {
         // Close writer DB and verify stop() releases 100% of kqueue fds.
         sqlite3_close(db)
         db = nil
-        tracker.stop()
-        #expect(openFDPaths(prefix: tempHome.path).isEmpty)
+        follower.stop()
+        try await expectAllFilesClosed(under: tempHome.path)
     }
 
     @Test("CodexLogAdapter reads session_index.jsonl and state_*.sqlite titles, and Claude/Pi parsers emit .sessionTitle")
@@ -575,9 +580,10 @@ struct SubagentTrackerAndUITests {
         #expect(codex.readSessionTitle(forMainTranscriptPath: rolloutURL.path) == "Initial Codex Thread")
 
         let tracker = SubagentTracker(autoCollapseDelaySeconds: 0)
+        let follower = AgentLogFollower(subagents: tracker)
         var titles: [String] = []
-        tracker.onSessionTitleFromLog = { title, _ in titles.append(title) }
-        tracker.watchMainTranscript(path: rolloutURL.path, agentKind: .codex, extractPrompts: false)
+        follower.onTitle = { title, _ in titles.append(title) }
+        follower.follow(transcriptPath: rolloutURL.path, agentKind: .codex)
 
         for _ in 0 ..< 80 {
             if titles.contains("Initial Codex Thread") { break }
@@ -596,7 +602,7 @@ struct SubagentTrackerAndUITests {
         }
         #expect(titles.last == "Renamed Codex Thread")
 
-        tracker.stop()
-        #expect(openFDPaths(prefix: tempHome.path).isEmpty)
+        follower.stop()
+        try await expectAllFilesClosed(under: tempHome.path)
     }
 }

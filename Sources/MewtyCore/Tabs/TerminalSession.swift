@@ -38,7 +38,8 @@ public final class TerminalSession: TabSessionProviding {
 
     public let id: UUID
     public let terminalView: MewtyTerminalView
-    public let subagentTracker = SubagentTracker()
+    public let subagentTracker: SubagentTracker
+    public let logFollower: AgentLogFollower
 
     public private(set) var workingDirectory: String
     public private(set) var projectName: String
@@ -68,7 +69,7 @@ public final class TerminalSession: TabSessionProviding {
 
     public var isSubagentTreeExpanded: Bool {
         get { subagentTracker.isExpanded }
-        set { subagentTracker.setExpanded(newValue, userInitiated: true) }
+        set { setSubagentTreeExpanded(newValue, notify: true) }
     }
 
     public var foregroundPID: pid_t? {
@@ -98,7 +99,6 @@ public final class TerminalSession: TabSessionProviding {
     private var titleOverride: String?
     private var reportedWorkingDirectory: String?
     private var pendingCommandFinishedReset = false
-    private var suppressSubagentChangeNotification = false
     private var retiredTranscriptPaths: Set<String> = []
     private var pendingEarlyProgress: (state: TerminalProgressState, at: ContinuousClock.Instant)?
     private var isTerminating = false
@@ -121,7 +121,7 @@ public final class TerminalSession: TabSessionProviding {
     }
 
     private var isMissingTranscript: Bool {
-        run.transcriptPath == nil && subagentTracker.watchedMainTranscriptPath == nil
+        run.transcriptPath == nil && logFollower.transcriptPath == nil
     }
 
     /// Authoritative CWD for inheriting into new sibling tabs:
@@ -201,6 +201,8 @@ public final class TerminalSession: TabSessionProviding {
         self.projectName = AgentClassifier.projectName(for: launchCwd, gitRoot: "")
         self.gitBranch = nil
         self.launchAgentKind = profile.agentKind
+        self.subagentTracker = SubagentTracker()
+        self.logFollower = AgentLogFollower(subagents: subagentTracker)
         self.stateMachine = AgentSessionStateMachine(agentKind: profile.agentKind, status: .idle)
         self.titleOverride = StringSanitizers.sanitizedSingleLineName(profile.titleOverride)
 
@@ -218,22 +220,16 @@ public final class TerminalSession: TabSessionProviding {
             self?.handlePostKeyDown(event)
         }
 
-        subagentTracker.onSubagentsChanged = { [weak self] in
-            guard let self,
-                  !self.hasExited,
-                  !self.isTerminating,
-                  !self.suppressSubagentChangeNotification
-            else { return }
-            self.notifyForSubagentAttentionChanges()
-            self.onChange?(self)
+        subagentTracker.onChange = { [weak self] in
+            self?.handleSubagentsChanged()
         }
-        subagentTracker.onPromptsDiscovered = { [weak self] entries in
+        logFollower.onPrompts = { [weak self] entries in
             guard let self, !self.hasExited, !self.isTerminating else { return }
             if self.mergePromptEntries(entries) {
                 self.onChange?(self)
             }
         }
-        subagentTracker.onSessionStatusFromLog = { [weak self] inferredStatus in
+        logFollower.onStatus = { [weak self] inferredStatus in
             guard let self, !self.hasExited, !self.isTerminating, self.agentKind != .shell else { return }
             let markUnread = inferredStatus == .waitingInput || (inferredStatus == .idle && self.status == .running)
             self.run.lastLogStatusAt = .now
@@ -243,7 +239,7 @@ public final class TerminalSession: TabSessionProviding {
                 self.startScreenTurnMonitor(initialDelayMs: 900, requireIdleHysteresis: true)
             }
         }
-        subagentTracker.onSessionTitleFromLog = { [weak self] title, origin in
+        logFollower.onTitle = { [weak self] title, origin in
             guard let self, !self.hasExited, !self.isTerminating, self.agentKind != .shell else { return }
             if self.stateMachine.applyLogTitle(title, isInitialReplay: origin == .initialReplay) {
                 self.onChange?(self)
@@ -292,7 +288,7 @@ public final class TerminalSession: TabSessionProviding {
         directoryMetadataTask = nil
         promptController.cancelTasks()
         exitWatcher.stop()
-        subagentTracker.stopAsync()
+        logFollower.stop()
         attachedSurface = nil
         terminalView.onWillSubmitReturnKey = nil
         terminalView.onSubmitReturnKey = nil
@@ -306,9 +302,7 @@ public final class TerminalSession: TabSessionProviding {
         guard !hasExited, !isTerminating else { return }
         if !settings.values.autoDiscoverTranscriptPrompts {
             stateMachine.forgetLoggedTurn()
-            if subagentTracker.watchedMainTranscriptPath != nil {
-                subagentTracker.stopAsync()
-            }
+            logFollower.stop()
             return
         }
 
@@ -354,12 +348,8 @@ public final class TerminalSession: TabSessionProviding {
     }
 
     public func setSubagentTreeExpanded(_ expanded: Bool, notify: Bool) {
-        if notify {
-            subagentTracker.setExpanded(expanded, userInitiated: true)
-        } else {
-            withSubagentNotificationsSuppressed {
-                subagentTracker.setExpanded(expanded, userInitiated: true)
-            }
+        if subagentTracker.setExpanded(expanded), notify {
+            handleSubagentsChanged()
         }
     }
 
@@ -629,9 +619,7 @@ public final class TerminalSession: TabSessionProviding {
                 run.startTime = inspection.agentStartTime ?? Date()
                 run.transcriptSearch.force()
                 _ = promptController.reset(in: terminalView, surface: attachedSurface)
-                withSubagentNotificationsSuppressed {
-                    subagentTracker.reset()
-                }
+                logFollower.reset()
                 changed = true
             } else if transitioningFromShell {
                 stateMachine.resetRunTelemetry()
@@ -688,12 +676,10 @@ public final class TerminalSession: TabSessionProviding {
             // Attach or upgrade transcript watcher (respecting `autoDiscoverTranscriptPrompts`
             // and claimed/retired transcript exclusion).
             if let knownPath = transcriptPath {
-                if subagentTracker.watchedMainTranscriptPath != knownPath
-                    || subagentTracker.watchedAgentKind != detectedAgent
-                {
+                if logFollower.transcriptPath != knownPath || logFollower.agentKind != detectedAgent {
                     startTranscriptWatcherIfNeeded(path: knownPath, agentKind: detectedAgent)
                 }
-            } else if subagentTracker.watchedMainTranscriptPath == nil,
+            } else if logFollower.transcriptPath == nil,
                       settings.values.autoDiscoverTranscriptPrompts
             {
                 if let discoveredPath = payload.discoveredTranscriptPath {
@@ -798,15 +784,15 @@ public final class TerminalSession: TabSessionProviding {
             clearOSCTitle: clearOSCTitle
         )
         if fallbackAgentKind == .shell {
-            let hadNodes = !subagentTracker.nodes.isEmpty
-            withSubagentNotificationsSuppressed {
-                subagentTracker.reset()
-            }
-            if hadNodes {
+            if !subagentTracker.nodes.isEmpty {
                 changed = true
             }
-        } else if subagentTracker.markAllFinishedAndStopWatchers(notify: false) {
-            changed = true
+            logFollower.reset()
+        } else {
+            logFollower.stop()
+            if subagentTracker.finishAll() {
+                changed = true
+            }
         }
         return changed
     }
@@ -875,9 +861,7 @@ public final class TerminalSession: TabSessionProviding {
                         retireCurrentTranscriptPath()
                         run.detachTranscript()
                         _ = promptController.reset(in: terminalView, surface: attachedSurface)
-                        withSubagentNotificationsSuppressed {
-                            subagentTracker.reset()
-                        }
+                        logFollower.reset()
                         stateMachine.forgetLoggedTurn()
                         changed = true
                     }
@@ -1148,6 +1132,12 @@ public final class TerminalSession: TabSessionProviding {
         presenter?.session(self, didEmitNotification: payload)
     }
 
+    private func handleSubagentsChanged() {
+        guard !hasExited, !isTerminating else { return }
+        notifyForSubagentAttentionChanges()
+        onChange?(self)
+    }
+
     private func notifyForSubagentAttentionChanges() {
         let currentlyWaiting = subagentTracker.nodes.filter(\.isWaitingInput)
         let currentlyErrored = subagentTracker.nodes.filter(\.hasUnseenError)
@@ -1197,24 +1187,13 @@ public final class TerminalSession: TabSessionProviding {
         settings.values.autoDiscoverTranscriptPrompts && run.transcriptSearch.canAttempt()
     }
 
-    private func withSubagentNotificationsSuppressed(_ body: () -> Void) {
-        let previous = suppressSubagentChangeNotification
-        suppressSubagentChangeNotification = true
-        defer { suppressSubagentChangeNotification = previous }
-        body()
-    }
-
     private func startTranscriptWatcherIfNeeded(
         path: String,
         agentKind: AgentKind
     ) {
         guard !hasExited, !isTerminating, !path.isEmpty else { return }
         guard settings.values.autoDiscoverTranscriptPrompts else { return }
-        subagentTracker.watchMainTranscript(
-            path: path,
-            agentKind: agentKind,
-            extractPrompts: true
-        )
+        logFollower.follow(transcriptPath: path, agentKind: agentKind)
     }
 
     private func activeViewportStartRow() -> Int {
@@ -1325,7 +1304,7 @@ extension TerminalSession: TerminalSurfaceLifecycleDelegate {
         cancelPendingInspections()
         promptController.cancelTasks()
         exitWatcher.stop()
-        subagentTracker.stopAsync()
+        logFollower.stop()
         stateMachine.forgetLoggedTurn()
     }
 }

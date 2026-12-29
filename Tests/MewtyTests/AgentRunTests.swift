@@ -109,7 +109,7 @@ final class AgentRunTests {
     /// Leaves the tab blocked on a prompt with history, a waiting subagent, and unread alerts.
     private func makeBusy(_ session: TerminalSession) {
         session.mergePromptEntries([PromptHistoryEntry(id: "p1", text: "Refactor the parser")])
-        session.subagentTracker.applyLogEvents([.subagentUpsert(.waitingInput(id: "sub"))], origin: .liveLog)
+        session.subagentTracker.apply([.updated(.waitingInput(id: "sub"))], origin: .liveLog)
         session.terminalDidRequestDesktopNotification(title: "Claude", body: "Approve rm -rf?")
         #expect(session.status == .waitingInput)
         #expect(session.hasUnreadNotification)
@@ -126,7 +126,7 @@ final class AgentRunTests {
         #expect(session.trackedAgentPID == firstPID)
         #expect(session.transcriptPath == transcript)
         #expect(session.sessionID == "sess-1")
-        #expect(session.subagentTracker.watchedMainTranscriptPath == transcript)
+        #expect(session.logFollower.transcriptPath == transcript)
         makeBusy(session)
 
         let clearsBefore = presenter.clearCount
@@ -140,7 +140,7 @@ final class AgentRunTests {
         #expect(!session.hasUnreadNotification)
         #expect(session.latestNotification == nil)
         #expect(session.subagents.isEmpty)
-        #expect(session.subagentTracker.watchedMainTranscriptPath == nil)
+        #expect(session.logFollower.transcriptPath == nil)
         #expect(presenter.clearCount == clearsBefore + 1)
 
         inspect(session, finds: .claude, pid: firstPID, transcript: transcript)
@@ -208,7 +208,7 @@ final class AgentRunTests {
         let session = makeSession(launching: .claude)
         defer { session.terminate() }
         func blockSubagent() {
-            session.subagentTracker.applyLogEvents([.subagentUpsert(.waitingInput(id: "sub"))], origin: .liveLog)
+            session.subagentTracker.apply([.updated(.waitingInput(id: "sub"))], origin: .liveLog)
         }
 
         inspect(session, finds: .claude, pid: firstPID)

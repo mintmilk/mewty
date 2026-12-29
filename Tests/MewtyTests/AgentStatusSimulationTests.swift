@@ -638,7 +638,7 @@ struct AgentStatusSimulationTests {
         )
         defer { agySession.terminate() }
         agySession.isTabSelected = false
-        agySession.subagentTracker.applyLogEvents([.sessionStatus(.running)], origin: .liveLog)
+        agySession.logFollower.receive(AgentLogBatch([.sessionStatus(.running)], origin: .liveLog))
         #expect(agySession.status == .running)
         #expect(agySession.hasUnreadNotification == false)
 
@@ -771,7 +771,7 @@ struct AgentStatusSimulationTests {
 
         let store = TabStore { _ in session }
         _ = store.createTab(profile: TabLaunchProfile(agentKind: .agy, command: "/bin/cat", workingDirectory: "/tmp/openwrt"))
-        session.subagentTracker.applyLogEvents([.sessionTitle("agy · test")], origin: .initialReplay)
+        session.logFollower.receive(AgentLogBatch([.sessionTitle("agy · test")], origin: .initialReplay))
         #expect(session.agentTitle == "test")
         #expect(store.snapshots.first?.agentTitle == "test")
 
@@ -787,7 +787,7 @@ struct AgentStatusSimulationTests {
         #expect(row.subtitleTextField.stringValue == "test")
 
         // Live title upgrade refreshes Line 2 seamlessly while keeping Line 1 working directory intact.
-        session.subagentTracker.applyLogEvents([.sessionTitle("Configure OpenWrt firewall")], origin: .liveLog)
+        session.logFollower.receive(AgentLogBatch([.sessionTitle("Configure OpenWrt firewall")], origin: .liveLog))
         row.configure(
             snapshot: store.snapshots[0],
             index: 1,

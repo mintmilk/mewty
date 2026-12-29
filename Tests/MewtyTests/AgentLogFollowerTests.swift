@@ -1,0 +1,221 @@
+import Foundation
+import Testing
+@testable import MewtyCore
+
+/// Covers what `AgentLogFollower` reads from an agent's files and what `SubagentTracker` makes of it.
+@Suite("Agent Log Follower & Subagent Tracker")
+@MainActor
+struct AgentLogFollowerTests {
+    private let start = Date(timeIntervalSince1970: 1_700_000_000)
+
+    /// A Claude session on disk that tests write to like the agent would.
+    private final class SessionFiles {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mewty-follower-\(UUID().uuidString)", isDirectory: true)
+        var transcript: URL { directory.appendingPathComponent("s.jsonl") }
+
+        init() throws {
+            try FileManager.default.createDirectory(
+                at: directory.appendingPathComponent("s/subagents"),
+                withIntermediateDirectories: true
+            )
+        }
+
+        deinit {
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        func subagentLog(_ id: String) -> URL {
+            directory.appendingPathComponent("s/subagents/agent-\(id).jsonl")
+        }
+
+        func append(_ lines: String..., to url: URL) throws {
+            if !FileManager.default.fileExists(atPath: url.path) {
+                try Data().write(to: url)
+            }
+            let handle = try FileHandle(forWritingTo: url)
+            try handle.seekToEnd()
+            try handle.write(contentsOf: Data(lines.map { $0 + "\n" }.joined().utf8))
+            try handle.close()
+        }
+
+        static func launched(_ id: String) -> String {
+            #"{"type":"user","timestamp":"2026-12-29T01:00:00Z","toolUseResult":{"isAsync":true,"status":"async_launched","agentId":"\#(id)"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-\#(id)","content":"ok"}]}}"#
+        }
+
+        static func prompt(_ text: String) -> String {
+            #"{"type":"user","uuid":"\#(text)","message":{"role":"user","content":"\#(text)"}}"#
+        }
+
+        static func subagentTurnEnded(at time: String) -> String {
+            #"{"type":"assistant","timestamp":"\#(time)","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"done"}]}}"#
+        }
+
+        static func subagentAsks(at time: String) -> String {
+            #"{"type":"assistant","timestamp":"\#(time)","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t","name":"AskUserQuestion","input":{}}]}}"#
+        }
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        for _ in 0 ..< 300 where !condition() {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(condition())
+    }
+
+    // MARK: - Reading Files
+
+    @Test("A subagent that finished once and now asks something is read once, not over and over")
+    func resumedSubagentIsReadOnce() async throws {
+        let files = try SessionFiles()
+        try files.append(SessionFiles.launched("a"), to: files.transcript)
+        try files.append(
+            SessionFiles.subagentTurnEnded(at: "2026-12-29T01:01:00Z"),
+            SessionFiles.subagentAsks(at: "2026-12-29T01:02:00Z"),
+            to: files.subagentLog("a")
+        )
+
+        let tracker = SubagentTracker(autoCollapseDelaySeconds: 0)
+        let follower = AgentLogFollower(subagents: tracker)
+        defer { follower.stop() }
+        var changes = 0
+        tracker.onChange = { changes += 1 }
+        follower.follow(transcriptPath: files.transcript.path, agentKind: .claude)
+        try await waitUntil { tracker.nodes.first?.state == .waitingInput }
+
+        try await Task.sleep(for: .milliseconds(100))
+        let settled = changes
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(changes == settled)
+        #expect(tracker.nodes.map(\.state) == [.waitingInput])
+    }
+
+    @Test("Only so many subagent logs are open at once, and a finished subagent makes room for the next")
+    func subagentLogLimit() async throws {
+        let files = try SessionFiles()
+        try files.append(SessionFiles.launched("a"), SessionFiles.launched("b"), SessionFiles.launched("c"), to: files.transcript)
+
+        let tracker = SubagentTracker(autoCollapseDelaySeconds: 0)
+        let follower = AgentLogFollower(subagents: tracker, maxSubagentLogs: 2)
+        defer { follower.stop() }
+        func followed() -> [String] {
+            follower.followedSubagentLogPaths.map { ($0 as NSString).lastPathComponent }.sorted()
+        }
+        follower.follow(transcriptPath: files.transcript.path, agentKind: .claude)
+        try await waitUntil { tracker.nodes.count == 3 }
+        #expect(followed() == ["agent-a.jsonl", "agent-b.jsonl"])
+
+        follower.receive(AgentLogBatch([.subagentUpsert(.finished(id: "a"))], origin: .liveLog))
+        #expect(followed() == ["agent-b.jsonl", "agent-c.jsonl"])
+
+        follower.stop()
+        #expect(followed().isEmpty)
+        #expect(tracker.nodes.count == 3)
+    }
+
+    @Test("Stopping drops what was read but not delivered yet, and the same session keeps its subagents when followed again")
+    func stopAndFollowAgain() async throws {
+        let files = try SessionFiles()
+        try files.append(SessionFiles.launched("a"), SessionFiles.prompt("first"), to: files.transcript)
+
+        let tracker = SubagentTracker(autoCollapseDelaySeconds: 0)
+        let follower = AgentLogFollower(subagents: tracker)
+        defer { follower.stop() }
+        var prompts: [String] = []
+        follower.onPrompts = { prompts += $0.map(\.text) }
+
+        follower.follow(transcriptPath: files.transcript.path, agentKind: .claude)
+        // Blocks the main actor, so the background read finishes but cannot be delivered.
+        usleep(100_000)
+        follower.stop()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(prompts.isEmpty)
+        #expect(tracker.nodes.isEmpty)
+
+        follower.follow(transcriptPath: files.transcript.path, agentKind: .claude)
+        try await waitUntil { prompts == ["first"] && tracker.nodes.count == 1 }
+        follower.stop()
+        follower.follow(transcriptPath: files.transcript.path, agentKind: .claude)
+        #expect(tracker.nodes.map(\.id) == ["a"])
+
+        let other = files.directory.appendingPathComponent("other.jsonl")
+        try files.append("{}", to: other)
+        follower.follow(transcriptPath: other.path, agentKind: .claude)
+        #expect(tracker.nodes.isEmpty)
+    }
+
+    @Test("A batch keeps the latest status and title, and ignores statuses from before following began")
+    func batchSorting() {
+        let events: [LogStreamEvent] = [
+            .sessionStatus(.running), .sessionTitle("Old"), .subagentMarkAllFinished(start), .sessionStatus(.idle), .sessionTitle("New"),
+        ]
+        let live = AgentLogBatch(events, origin: .liveLog)
+        #expect(live.status == .idle)
+        #expect(live.title == "New")
+        #expect(live.subagentEvents == [.allFinished(start)])
+        #expect(AgentLogBatch(events, origin: .initialReplay).status == nil)
+        #expect(AgentLogBatch([.sessionStatus(.idle)], origin: .initialReplay).isEmpty)
+    }
+
+    // MARK: - Tracking Subagents
+
+    @Test("Observers hear about every real change once per batch, including two records turning out to be one subagent")
+    func changeNotifications() {
+        let tracker = SubagentTracker(autoCollapseDelaySeconds: 0)
+        var changes = 0
+        tracker.onChange = { changes += 1 }
+
+        tracker.apply([.updated(.started(id: "call", timestamp: start)), .updated(.started(id: "b", timestamp: start))], origin: .liveLog)
+        #expect(changes == 1)
+        tracker.apply([.updated(.started(id: "b", timestamp: start))], origin: .liveLog)
+        #expect(changes == 1)
+
+        // Nothing but the ID changes, yet rows still showing the old one would no longer work.
+        tracker.apply([.updated(SubagentUpdate(id: "agent", aliasIDs: ["call"], timestamp: start))], origin: .liveLog)
+        #expect(tracker.nodes.map(\.id) == ["agent", "b"])
+        #expect(changes == 2)
+
+        #expect(tracker.finishAll())
+        #expect(!tracker.finishAll())
+        #expect(tracker.reset())
+        #expect(changes == 2)
+    }
+
+    @Test("The tree collapses shortly after the last subagent finishes, unless one starts again or the user opened it")
+    func automaticCollapse() async throws {
+        let tracker = SubagentTracker(autoCollapseDelaySeconds: 0.05)
+        var changes = 0
+        tracker.onChange = { changes += 1 }
+
+        tracker.apply([.updated(.finished(id: "a"))], origin: .liveLog)
+        tracker.apply([.updated(.started(id: "a"))], origin: .liveLog)
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(tracker.isExpanded)
+
+        tracker.apply([.updated(.finished(id: "a"))], origin: .liveLog)
+        #expect(tracker.isExpanded)
+        let beforeCollapse = changes
+        try await waitUntil { !tracker.isExpanded }
+        #expect(changes == beforeCollapse + 1)
+
+        #expect(tracker.setExpanded(true))
+        tracker.apply([.updated(.started(id: "a")), .updated(.finished(id: "a"))], origin: .liveLog)
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(tracker.isExpanded)
+
+        #expect(tracker.setExpanded(false))
+        tracker.apply([.updated(.started(id: "a"))], origin: .liveLog)
+        #expect(!tracker.isExpanded)
+    }
+
+    @Test("Only the oldest finished subagents are dropped")
+    func pruning() {
+        let tracker = SubagentTracker(autoCollapseDelaySeconds: 0, maxFinishedNodes: 2)
+        tracker.apply([.updated(.started(id: "active", timestamp: start))], origin: .liveLog)
+        for (offset, id) in ["third", "first", "second"].enumerated() {
+            let age = [3.0, 1.0, 2.0][offset]
+            tracker.apply([.updated(.finished(id: id, timestamp: start + age))], origin: .liveLog)
+        }
+        #expect(tracker.nodes.map(\.id) == ["active", "third", "second"])
+    }
+}

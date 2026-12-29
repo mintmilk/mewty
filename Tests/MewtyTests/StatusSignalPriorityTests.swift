@@ -20,7 +20,7 @@ struct StatusSignalPriorityTests {
     }
 
     private func log(_ status: AgentStatus, in session: TerminalSession) {
-        session.subagentTracker.applyLogEvents([.sessionStatus(status)], origin: .liveLog)
+        session.logFollower.receive(AgentLogBatch([.sessionStatus(status)], origin: .liveLog))
     }
 
     private func press(_ keyCode: UInt16, characters: String, in session: TerminalSession) throws {

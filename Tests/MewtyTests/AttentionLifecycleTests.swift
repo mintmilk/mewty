@@ -40,7 +40,7 @@ struct AttentionLifecycleTests {
     }
 
     private func apply(_ updates: SubagentUpdate..., to tracker: SubagentTracker) {
-        tracker.applyLogEvents(updates.map { .subagentUpsert($0) }, origin: .liveLog)
+        tracker.apply(updates.map { .updated($0) }, origin: .liveLog)
     }
 
     // MARK: - Subagent failures
@@ -84,8 +84,9 @@ struct AttentionLifecycleTests {
         try "{}\n".write(to: failedLog, atomically: true, encoding: .utf8)
 
         let tracker = SubagentTracker(autoCollapseDelaySeconds: 0)
-        defer { tracker.stop() }
-        tracker.watchMainTranscript(path: mainLog.path, agentKind: .claude, extractPrompts: false)
+        let follower = AgentLogFollower(subagents: tracker)
+        defer { follower.stop() }
+        follower.follow(transcriptPath: mainLog.path, agentKind: .claude)
         try await waitUntil { tracker.nodes.contains { $0.id == "failed" } }
 
         func write(_ text: String, to url: URL, modifiedAt date: Date) throws {

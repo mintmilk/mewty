@@ -141,6 +141,12 @@ public struct SessionTitleLookup: Equatable, Sendable {
     }
 }
 
+/// Whether a record was already there when following began or was written since.
+public enum LogEventOrigin: Equatable, Sendable {
+    case liveLog
+    case initialReplay
+}
+
 /// Agent-agnostic incremental stream event produced from a single JSONL line or metadata file.
 public enum LogStreamEvent: Equatable, Sendable {
     case sessionStatus(AgentStatus)
@@ -194,7 +200,7 @@ public struct TranscriptDiscoveryContext: Equatable, Sendable {
 }
 
 /// Stateful per-session parser owning private correlation state for one main session transcript.
-/// Instances are confined to the caller's serial parsing queue (e.g. `SubagentTracker`'s `ioQueue`).
+/// Instances are confined to the caller's serial parsing queue (e.g. `AgentLogFollower`'s `ioQueue`).
 public protocol AgentSessionParser: AnyObject, Sendable {
     var agentKind: AgentKind { get }
     var mainTranscriptPath: String { get }

@@ -98,12 +98,13 @@ struct PromptHistoryTests {
         defer { try? FileManager.default.removeItem(at: tempURL) }
 
         let tracker = SubagentTracker(autoCollapseDelaySeconds: 0)
+        let follower = AgentLogFollower(subagents: tracker)
         var received: [PromptHistoryEntry] = []
-        tracker.onPromptsDiscovered = { entries in
+        follower.onPrompts = { entries in
             received.append(contentsOf: entries)
         }
-        tracker.watchMainTranscript(path: tempURL.path, agentKind: .claude, extractPrompts: true)
-        defer { tracker.stop() }
+        follower.follow(transcriptPath: tempURL.path, agentKind: .claude)
+        defer { follower.stop() }
 
         for _ in 0 ..< 50 {
             if received.count >= 1 { break }
@@ -437,10 +438,11 @@ struct PromptHistoryTests {
 
         // Verify SubagentTracker extracts `test1` from that exact Agy transcript!
         let tracker = SubagentTracker(autoCollapseDelaySeconds: 0)
-        defer { tracker.stop() }
+        let follower = AgentLogFollower(subagents: tracker)
+        defer { follower.stop() }
         var discoveredPrompts: [PromptHistoryEntry] = []
-        tracker.onPromptsDiscovered = { discoveredPrompts.append(contentsOf: $0) }
-        tracker.watchMainTranscript(path: try #require(discoveredViaHistory?.path), agentKind: .agy, extractPrompts: true)
+        follower.onPrompts = { discoveredPrompts.append(contentsOf: $0) }
+        follower.follow(transcriptPath: try #require(discoveredViaHistory?.path), agentKind: .agy)
         for _ in 0 ..< 50 {
             if !discoveredPrompts.isEmpty { break }
             try await Task.sleep(nanoseconds: 10_000_000)

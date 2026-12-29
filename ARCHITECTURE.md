@@ -72,11 +72,12 @@ mewty/
 │       │                               # AgentStatusTelemetry, PromptTranscriptReader,
 │       │                               # GitInfoReader, CLIBinaryLocator
 │       ├── Ghostty/                    # GhosttyConfigLoader, GhosttyRuntime, MewtyTerminalView
-│       ├── IO/                         # VnodeMonitor, LogTailWatcher, DirectoryFileWatcher
+│       ├── IO/                         # VnodeMonitor, LogTailWatcher, DirectoryFileWatcher, SessionTitleMonitor
 │       ├── Notifications/              # AgentNotificationCenter（UNUserNotificationCenter + Dock 徽标）
 │       ├── Settings/                   # MewtySettings, MewtySettings+AppKit, RecipeStore,
 │       │                               # AgentIntegrationDescriptor
-│       ├── Subagents/                  # SubagentTracker + Adapters/{AgentLog,Claude,Codex,Pi,Agy}LogAdapter
+│       ├── Subagents/                  # AgentLogFollower, SubagentTracker, SubagentState,
+│       │                               # Adapters/{AgentLog,Claude,Codex,Pi,Agy}LogAdapter
 │       ├── Support/                    # PathUtils, DateParsing, KeyCode, POSIXFileReader,
 │       │                               # SQLiteReadOnly, StringSanitizers
 │       ├── Tabs/                       # TabModels, TabStore, TerminalSession, TerminalSessionPresenter,
@@ -88,7 +89,7 @@ mewty/
 │                                       # TerminalStageView, DetailsPanelView, QuickSwitcherPanel,
 │                                       # ChromeDisplayPreferences, Details/, DesignSystem/, Settings/, Themes/
 └── Tests/
-    └── MewtyTests/                     # 19 个 Swift Testing 测试套件
+    └── MewtyTests/                     # 20 个 Swift Testing 测试套件
 ```
 
 ---
@@ -111,7 +112,7 @@ flowchart LR
 
     subgraph Core["@MainActor 状态中心"]
         SM["AgentSessionStateMachine\n(OSC 9;4 > Title Spinner > Log > Screen)"]
-        Tracker["SubagentTracker + PromptHistoryController"]
+        Tracker["AgentLogFollower → SubagentTracker\n+ PromptHistoryController"]
         Store["TabStore"]
         Notify["AgentNotificationCenter"]
     end
@@ -151,7 +152,8 @@ flowchart LR
   1. **OSC 9;4 Progress Report**（最高优先级）：直接驱动 `.running` / `.waitingInput` / `.idle`，`.remove` 时自动释放所有权，避免单次工具进度条锁死后续信号；未持有所有权时收到的 `.remove` 会被忽略。
   2. **OSC 0/2 窗口标题 Spinner**（次优先级）：识别盲文/旋转字符、`✳` 就绪标记与注意力标题，同时提取净化后的两行 Tab 会话标题（Line 1 固定工作目录/项目名，Line 2 展示实时任务标题）。
   3. **会话日志**（JSONL 增量流 + 侧边标题库）：决定一个回合何时开始、何时结束。
-     - `SubagentTracker` 通过 `LogTailWatcher` 单次 `JSONSerialization` 解析主会话 `.jsonl`，同时产出 `PromptHistoryEntry`、主会话状态与 `SubagentNode` 树，并在需要时按上限 (`maxChildWatchers`) 监听子 Subagent 日志；
+     - `AgentLogFollower` 跟踪一个会话的全部日志文件：主会话 `.jsonl` 每行只解析一次，同时得到提示词、会话状态、标题与 Subagent 记录；仍在运行的 Subagent 的日志按上限 (`maxSubagentLogs`) 跟踪，每批记录处理完后再决定开关哪些文件；
+     - `SubagentTracker` 不读文件，只把这些记录合并成每个 Subagent 一个节点，并管理侧栏的展开与自动折叠；
      - `AgyLogAdapter` / `CodexLogAdapter` 复用 `SQLiteReadOnly`（`SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX`）和 `kqueue` 实时读取会话标题；
   4. **屏幕推断**（可见屏幕底部 6 行、响铃、用户提交）：没有日志时独立判断；有日志时只在回合内区分 `.running` 与 `.waitingInput`，因为审批弹窗不会写进日志。
      - 屏幕不能结束日志认为仍在进行的回合，也不能重新打开日志认为已结束的回合；用户提交或按 Esc / Ctrl+C 后，日志的旧结论作废，直到它再次更新。

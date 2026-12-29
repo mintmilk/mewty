@@ -72,12 +72,12 @@ struct AuditFixRegressionTests {
         )
         defer { session.terminate() }
 
-        session.subagentTracker.watchMainTranscript(path: log1.path, agentKind: .claude, extractPrompts: true)
-        #expect(session.subagentTracker.watchedMainTranscriptPath == PathUtils.canonicalPath(log1.path))
+        session.logFollower.follow(transcriptPath: log1.path, agentKind: .claude)
+        #expect(session.logFollower.transcriptPath == PathUtils.canonicalPath(log1.path))
 
         settings.update { $0.autoDiscoverTranscriptPrompts = false }
         session.syncTranscriptDiscoverySetting()
-        #expect(session.subagentTracker.watchedMainTranscriptPath == nil)
+        #expect(session.logFollower.transcriptPath == nil)
     }
 
     // MARK: - Item 3 & Item 10: Recipes Reentrancy & Theme Swatch Zero-Rebuild
@@ -171,8 +171,9 @@ struct AuditFixRegressionTests {
         try "{}\n".write(to: orphanChild, atomically: true, encoding: .utf8)
 
         let tracker = SubagentTracker(autoCollapseDelaySeconds: 0)
-        defer { tracker.stop() }
-        tracker.watchMainTranscript(path: mainJSONL.path, agentKind: .claude, extractPrompts: false)
+        let follower = AgentLogFollower(subagents: tracker)
+        defer { follower.stop() }
+        follower.follow(transcriptPath: mainJSONL.path, agentKind: .claude)
 
         for _ in 0 ..< 60 {
             if !tracker.nodes.isEmpty { break }
@@ -936,10 +937,10 @@ struct AuditFixRegressionTests {
         // 1. Late `.activity(...)` update must NEVER resurrect an already-finished subagent.
         let tracker = SubagentTracker(autoCollapseDelaySeconds: 0)
         let t0 = Date(timeIntervalSince1970: 1_700_000_000)
-        tracker.applyLogEvents([
-            .subagentUpsert(.started(id: "sub-1", name: "Researcher", activity: "Read A", timestamp: t0)),
-            .subagentUpsert(.finished(id: "sub-1", activity: "Done", timestamp: t0 + 10)),
-            .subagentUpsert(.activity(id: "sub-1", activity: "Read B (late)", timestamp: t0 + 5)),
+        tracker.apply([
+            .updated(.started(id: "sub-1", name: "Researcher", activity: "Read A", timestamp: t0)),
+            .updated(.finished(id: "sub-1", activity: "Done", timestamp: t0 + 10)),
+            .updated(.activity(id: "sub-1", activity: "Read B (late)", timestamp: t0 + 5)),
         ], origin: .liveLog)
         let node = try #require(tracker.nodes.first { $0.id == "sub-1" })
         #expect(node.state == .done)

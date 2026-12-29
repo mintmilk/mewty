@@ -25,9 +25,10 @@ struct RefactoringRegressionTests {
             .write(to: logB, atomically: true, encoding: .utf8)
 
         let tracker = SubagentTracker(autoCollapseDelaySeconds: 0)
-        defer { tracker.stop() }
+        let follower = AgentLogFollower(subagents: tracker)
+        defer { follower.stop() }
 
-        tracker.watchMainTranscript(path: logA.path, agentKind: .claude, extractPrompts: false)
+        follower.follow(transcriptPath: logA.path, agentKind: .claude)
         for _ in 0 ..< 50 {
             if tracker.nodes.contains(where: { $0.id == "toolu_A" }) { break }
             try await Task.sleep(nanoseconds: 10_000_000)
@@ -35,7 +36,7 @@ struct RefactoringRegressionTests {
         #expect(tracker.nodes.map(\.id) == ["toolu_A"])
 
         // Switching to session B must clear session A's subagents cleanly!
-        tracker.watchMainTranscript(path: logB.path, agentKind: .claude, extractPrompts: false)
+        follower.follow(transcriptPath: logB.path, agentKind: .claude)
         for _ in 0 ..< 50 {
             if tracker.nodes.contains(where: { $0.id == "toolu_B" }) { break }
             try await Task.sleep(nanoseconds: 10_000_000)
