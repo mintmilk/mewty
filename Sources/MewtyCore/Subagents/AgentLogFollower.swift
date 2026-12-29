@@ -112,7 +112,10 @@ public final class AgentLogFollower {
     // MARK: - Starting & Stopping
 
     /// Follows the session recorded at `path`. Subagents of a different, earlier session are forgotten.
-    public func follow(transcriptPath path: String, agentKind: AgentKind) {
+    ///
+    /// - Parameter agentStartedAt: When the agent's process started, if known. Subagents whose log
+    ///   was last written before that ended with the process that ran them.
+    public func follow(transcriptPath path: String, agentKind: AgentKind, agentStartedAt: Date? = nil) {
         let path = PathUtils.canonicalPath(path)
         guard !path.isEmpty, transcriptPath != path || self.agentKind != agentKind,
               let adapter = AgentLogAdapterRegistry.adapter(for: agentKind)
@@ -149,7 +152,12 @@ public final class AgentLogFollower {
         if let adapter = adapter as? any SubagentDirectoryAdapter,
            let directory = adapter.subagentsDirectory(forMainTranscriptPath: path)
         {
-            let watcher = makeDirectoryWatcher(adapter: adapter, directory: directory, deliver: deliver)
+            let watcher = makeDirectoryWatcher(
+                adapter: adapter,
+                directory: directory,
+                agentStartedAt: agentStartedAt,
+                deliver: deliver
+            )
             subagentDirectoryWatcher = watcher
             watcher.start()
         }
@@ -192,6 +200,9 @@ public final class AgentLogFollower {
         if !batch.subagentEvents.isEmpty {
             subagents.apply(batch.subagentEvents.filter(isNews), origin: batch.origin)
             syncSubagentLogs()
+            if batch.origin == .initialReplay {
+                readLogsWrittenSinceFinishing(batch.subagentEvents)
+            }
         }
         if let status = batch.status {
             onStatus?(status)
@@ -244,18 +255,36 @@ public final class AgentLogFollower {
                 guard let oldest = finished.min(by: { $0.value.source < $1.value.source }) else { return }
                 closeSubagentLog(at: oldest.key)
             }
-            let (source, deliver) = openSource()
-            // The file may not exist yet; the watcher waits for it to appear.
-            let watcher = LogTailWatcher(path: path, queue: ioQueue) { [id = node.id] lines in
-                var batch = AgentLogBatch(origin: lines.origin)
-                for line in lines.lines {
-                    batch.add(adapter.parseSubagentTranscriptLine(line, subagentID: id, transcriptPath: path))
-                }
-                deliver(batch)
-            }
-            subagentLogs[path] = SubagentLog(watcher: watcher, source: source)
-            watcher.start()
+            openSubagentLog(at: path, of: node, adapter: adapter)
         }
+    }
+
+    /// Following may begin while a finished subagent is on a later run, which only its log tells.
+    /// Merely reading it changes nothing, so a log written to for another reason does no harm.
+    private func readLogsWrittenSinceFinishing(_ events: [SubagentEvent]) {
+        guard let adapter else { return }
+        for case let .logFile(_, path, modifiedAt?) in events where subagentLogs[path] == nil {
+            guard subagentLogs.count < maxSubagentLogs else { return }
+            if let node = subagents.nodes.first(where: { $0.transcriptPath == path }),
+               node.isFinished, let finishedAt = node.finishedAt, modifiedAt > finishedAt
+            {
+                openSubagentLog(at: path, of: node, adapter: adapter)
+            }
+        }
+    }
+
+    private func openSubagentLog(at path: String, of node: SubagentNode, adapter: any AgentLogAdapter) {
+        let (source, deliver) = openSource()
+        // The file may not exist yet; the watcher waits for it to appear.
+        let watcher = LogTailWatcher(path: path, queue: ioQueue) { [id = node.id] lines in
+            var batch = AgentLogBatch(origin: lines.origin)
+            for line in lines.lines {
+                batch.add(adapter.parseSubagentTranscriptLine(line, subagentID: id, transcriptPath: path))
+            }
+            deliver(batch)
+        }
+        subagentLogs[path] = SubagentLog(watcher: watcher, source: source)
+        watcher.start()
     }
 
     private func closeSubagentLog(at path: String) {
@@ -267,6 +296,7 @@ public final class AgentLogFollower {
     private func makeDirectoryWatcher(
         adapter: any SubagentDirectoryAdapter,
         directory: String,
+        agentStartedAt: Date?,
         deliver: @escaping @Sendable (AgentLogBatch) -> Void
     ) -> DirectoryFileWatcher {
         DirectoryFileWatcher(
@@ -284,7 +314,12 @@ public final class AgentLogFollower {
                 } else {
                     let path = PathUtils.canonicalPath(url.path)
                     guard !path.isEmpty else { continue }
-                    logFiles.append(.logFile(id: id, path: path, modifiedAt: Self.modificationDate(of: url)))
+                    let modifiedAt = Self.modificationDate(of: url)
+                    if changes.isInitial, let modifiedAt, let agentStartedAt, modifiedAt < agentStartedAt {
+                        logFiles.append(.updated(.finished(id: id, transcriptPath: path, timestamp: modifiedAt)))
+                    } else {
+                        logFiles.append(.logFile(id: id, path: path, modifiedAt: modifiedAt))
+                    }
                 }
             }
             // Metadata says which subagent a log belongs to, so it goes first.

@@ -1193,7 +1193,7 @@ public final class TerminalSession: TabSessionProviding {
     ) {
         guard !hasExited, !isTerminating, !path.isEmpty else { return }
         guard settings.values.autoDiscoverTranscriptPrompts else { return }
-        logFollower.follow(transcriptPath: path, agentKind: agentKind)
+        logFollower.follow(transcriptPath: path, agentKind: agentKind, agentStartedAt: run.startTime)
     }
 
     private func activeViewportStartRow() -> Int {

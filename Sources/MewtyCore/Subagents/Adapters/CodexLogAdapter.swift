@@ -8,8 +8,8 @@ import SQLite3
 ///   `exec_approval_request`, `apply_patch_approval_request`, `user_message`,
 ///   and `collab_agent_*` / `collab_waiting_end` events.
 /// - `response_item`: `function_call` (`spawn_agent` / `subagent` / `agent` / `task` /
-///   `send_input` / `close_agent`), `function_call_output` correlation (including spawn failures),
-///   and single-pass user prompt extraction.
+///   `send_input` / `wait_agent` / `close_agent`), `function_call_output` correlation (including
+///   spawn failures and refused input), and single-pass user prompt extraction.
 public struct CodexLogAdapter: AgentLogAdapter {
     public let agentKind: AgentKind = .codex
 
@@ -390,12 +390,22 @@ public struct CodexLogAdapter: AgentLogAdapter {
 // MARK: - Stateful Per-Session Parser
 
 private final class CodexSessionParser: AgentSessionParser, @unchecked Sendable {
-    private struct TrackedCall {
+    private struct SpawnCall {
         let id: String
-        var name: String?
-        var task: String?
-        var isAsync: Bool
+        let name: String
+        let task: String?
+        let isAsync: Bool
     }
+
+    /// A tool call about subagents whose result is still to come.
+    private enum TrackedCall {
+        case spawn(SpawnCall)
+        case sendInput(agentID: String, message: String?)
+        case wait
+    }
+
+    /// Newer versions of Codex say `target`.
+    private static let agentIDArguments = ["target", "id", "agent_id", "thread_id", "receiver_thread_id"]
 
     let agentKind: AgentKind = .codex
     let mainTranscriptPath: String
@@ -495,33 +505,7 @@ private final class CodexSessionParser: AgentSessionParser, @unchecked Sendable 
 
             case "collab_waiting_end":
                 if let statuses = payload["statuses"] as? [String: Any] {
-                    for agentID in statuses.keys.sorted() {
-                        guard let rawState = statuses[agentID],
-                              let statusStr = Self.extractCollabStatusString(from: rawState)
-                        else { continue }
-
-                        // Match exact/word-delimited status tokens so e.g. `"incomplete"` never
-                        // matches `"complete"` via raw substring search.
-                        let tokens = Set(statusStr.split { !$0.isLetter && !$0.isNumber }.map(String.init))
-                        let isError = !tokens.isDisjoint(with: Self.collabErrorTokens)
-                            || statusStr.contains("timed_out")
-                            || statusStr.contains("timed out")
-                        let isCompleted = isError
-                            || !tokens.isDisjoint(with: Self.collabCompletedTokens)
-
-                        if isCompleted {
-                            events.append(.subagentUpsert(.finished(
-                                id: agentID,
-                                isError: isError,
-                                timestamp: timestamp
-                            )))
-                        } else {
-                            events.append(.subagentUpsert(.activity(
-                                id: agentID,
-                                timestamp: timestamp
-                            )))
-                        }
-                    }
+                    events += Self.events(forStatuses: statuses, timestamp: timestamp)
                 }
 
             default:
@@ -542,12 +526,12 @@ private final class CodexSessionParser: AgentSessionParser, @unchecked Sendable 
                     let task = AdapterJSON.compactSummary(
                         AdapterJSON.firstString(in: args, keys: ["message", "task", "prompt", "description"])
                     )
-                    trackedCalls[callID] = TrackedCall(
+                    trackedCalls[callID] = .spawn(SpawnCall(
                         id: callID,
                         name: role,
                         task: task,
                         isAsync: name == "spawn_agent"
-                    )
+                    ))
                     events.append(.subagentUpsert(.started(
                         id: callID,
                         name: role,
@@ -555,18 +539,16 @@ private final class CodexSessionParser: AgentSessionParser, @unchecked Sendable 
                         timestamp: timestamp
                     )))
                 } else if name == "close_agent" {
-                    if let targetID = AdapterJSON.firstString(in: args, keys: ["id", "agent_id", "thread_id", "receiver_thread_id"]) {
+                    if let targetID = AdapterJSON.firstString(in: args, keys: Self.agentIDArguments) {
                         events.append(.subagentUpsert(.finished(id: targetID, timestamp: timestamp)))
                     }
                 } else if name == "send_input" {
-                    if let targetID = AdapterJSON.firstString(in: args, keys: ["id", "agent_id", "thread_id", "receiver_thread_id"]) {
-                        let msg = AdapterJSON.compactSummary(AdapterJSON.string(args["message"]), maxLength: 60)
-                        events.append(.subagentUpsert(.activity(
-                            id: targetID,
-                            activity: msg,
-                            timestamp: timestamp
-                        )))
+                    if let targetID = AdapterJSON.firstString(in: args, keys: Self.agentIDArguments) {
+                        let message = AdapterJSON.compactSummary(AdapterJSON.string(args["message"]), maxLength: 60)
+                        trackedCalls[callID] = .sendInput(agentID: targetID, message: message)
                     }
+                } else if name == "wait_agent" || name == "wait" {
+                    trackedCalls[callID] = .wait
                 }
 
             case "function_call_output":
@@ -574,43 +556,21 @@ private final class CodexSessionParser: AgentSessionParser, @unchecked Sendable 
                       let tracked = trackedCalls.removeValue(forKey: callID)
                 else { return events }
 
-                let rawOutput = payload["output"]
-                let outDict = AdapterJSON.parseEmbeddedJSON(rawOutput) as? [String: Any]
-                let outputIsError = Self.outputIndicatesError(payload: payload, outDict: outDict, rawOutput: rawOutput)
-
-                if let outDict,
-                   let spawnedID = AdapterJSON.firstString(in: outDict, keys: ["agent_id", "thread_id", "id"])
-                {
-                    let aliases = spawnedID == callID ? [] : [callID]
-                    let nickname = AdapterJSON.string(outDict["nickname"]) ?? tracked.name
-                    if tracked.isAsync && !outputIsError {
-                        events.append(.subagentUpsert(.started(
-                            id: spawnedID,
-                            aliasIDs: aliases,
-                            name: nickname,
-                            task: tracked.task,
-                            timestamp: timestamp
-                        )))
-                    } else {
-                        events.append(.subagentUpsert(.finished(
-                            id: spawnedID,
-                            aliasIDs: aliases,
-                            name: nickname,
-                            task: tracked.task,
-                            isError: outputIsError,
-                            timestamp: timestamp
-                        )))
+                let output = AdapterJSON.parseEmbeddedJSON(payload["output"]) as? [String: Any]
+                switch tracked {
+                case let .spawn(call):
+                    if let update = Self.result(of: call, payload: payload, output: output, timestamp: timestamp) {
+                        events.append(.subagentUpsert(update))
                     }
-                } else if !tracked.isAsync || outputIsError {
-                    // Either a synchronous call completed, or an async `spawn_agent` failed without
-                    // returning an agent/thread ID — never leave a failed spawn stuck `.running`.
-                    events.append(.subagentUpsert(.finished(
-                        id: callID,
-                        name: tracked.name,
-                        task: tracked.task,
-                        isError: outputIsError,
-                        timestamp: timestamp
-                    )))
+                case let .sendInput(agentID, message):
+                    // A refused message, to a closed subagent for example, comes back as plain text.
+                    if output?["submission_id"] != nil {
+                        events.append(.subagentUpsert(.started(id: agentID, activity: message, timestamp: timestamp)))
+                    }
+                case .wait:
+                    if let statuses = output?["status"] as? [String: Any] {
+                        events += Self.events(forStatuses: statuses, timestamp: timestamp)
+                    }
                 }
 
             default:
@@ -622,6 +582,63 @@ private final class CodexSessionParser: AgentSessionParser, @unchecked Sendable 
         }
 
         return events
+    }
+
+    private static func result(
+        of call: SpawnCall,
+        payload: [String: Any],
+        output: [String: Any]?,
+        timestamp: Date
+    ) -> SubagentUpdate? {
+        let isError = outputIndicatesError(payload: payload, outDict: output, rawOutput: payload["output"])
+
+        if let output,
+           let spawnedID = AdapterJSON.firstString(in: output, keys: ["agent_id", "thread_id", "id"])
+        {
+            let aliases = spawnedID == call.id ? [] : [call.id]
+            let nickname = AdapterJSON.string(output["nickname"]) ?? call.name
+            if call.isAsync && !isError {
+                return .started(
+                    id: spawnedID,
+                    aliasIDs: aliases,
+                    name: nickname,
+                    task: call.task,
+                    timestamp: timestamp
+                )
+            }
+            return .finished(
+                id: spawnedID,
+                aliasIDs: aliases,
+                name: nickname,
+                task: call.task,
+                isError: isError,
+                timestamp: timestamp
+            )
+        }
+        // Either a synchronous call completed, or an async `spawn_agent` failed without
+        // returning an agent/thread ID — never leave a failed spawn stuck `.running`.
+        guard !call.isAsync || isError else { return nil }
+        return .finished(id: call.id, name: call.name, task: call.task, isError: isError, timestamp: timestamp)
+    }
+
+    /// Reads the statuses that waiting for subagents reports, keyed by their IDs.
+    private static func events(forStatuses statuses: [String: Any], timestamp: Date) -> [LogStreamEvent] {
+        statuses.keys.sorted().compactMap { agentID in
+            guard let rawState = statuses[agentID],
+                  let status = extractCollabStatusString(from: rawState)
+            else { return nil }
+
+            // Match exact/word-delimited status tokens so e.g. `"incomplete"` never
+            // matches `"complete"` via raw substring search.
+            let tokens = Set(status.split { !$0.isLetter && !$0.isNumber }.map(String.init))
+            let isError = !tokens.isDisjoint(with: collabErrorTokens)
+                || status.contains("timed_out")
+                || status.contains("timed out")
+            if isError || !tokens.isDisjoint(with: collabCompletedTokens) {
+                return .subagentUpsert(.finished(id: agentID, isError: isError, timestamp: timestamp))
+            }
+            return .subagentUpsert(.activity(id: agentID, timestamp: timestamp))
+        }
     }
 
     private func nextSequenceID(prefix: String) -> String {

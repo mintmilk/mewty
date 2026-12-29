@@ -65,6 +65,7 @@ final class AgentRunTests {
         _ session: TerminalSession,
         finds agentKind: AgentKind?,
         pid: pid_t? = nil,
+        startedAt: Date? = nil,
         transcript: String? = nil,
         resumedSessionID: String? = nil,
         afterCommandFinished: Bool = false
@@ -76,6 +77,7 @@ final class AgentRunTests {
                     workingDirectory: nil,
                     detectedAgent: agentKind,
                     agentPID: pid,
+                    agentStartTime: startedAt,
                     isResumingSession: resumedSessionID != nil,
                     resumedSessionID: resumedSessionID,
                     foregroundProcess: nil
@@ -172,6 +174,29 @@ final class AgentRunTests {
         #expect(session.status == .idle)
         #expect(!session.hasUnreadNotification)
         #expect(session.latestNotification == nil)
+    }
+
+    @Test("A resumed conversation lists a subagent as running only if this agent process can be running it")
+    func subagentsOfAnEarlierProcess() async throws {
+        let launched = Date(timeIntervalSinceNow: -3600)
+        let transcript = directory.appendingPathComponent("s.jsonl")
+        let log = directory.appendingPathComponent("s/subagents/agent-a.jsonl")
+        try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let stamp = ISO8601DateFormatter().string(from: launched)
+        try Data((#"{"type":"user","timestamp":"\#(stamp)","toolUseResult":{"isAsync":true,"status":"async_launched","agentId":"a"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-a","content":"ok"}]}}"# + "\n").utf8).write(to: transcript)
+        try Data((#"{"type":"user","timestamp":"\#(stamp)","message":{"role":"user","content":"Look"}}"# + "\n").utf8).write(to: log)
+        try FileManager.default.setAttributes([.modificationDate: launched + 60], ofItemAtPath: log.path)
+
+        for (startedAt, expected) in [(launched - 60, SubagentState.running), (launched + 600, .done)] {
+            let session = makeSession(launching: .claude)
+            defer { session.terminate() }
+            inspect(session, finds: .claude, pid: firstPID, startedAt: startedAt, transcript: transcript.path)
+            for _ in 0 ..< 300 where session.subagents.map(\.state) != [expected] {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(session.subagents.map(\.state) == [expected])
+        }
     }
 
     @Test("A replacement agent that is already working is still shown as running")

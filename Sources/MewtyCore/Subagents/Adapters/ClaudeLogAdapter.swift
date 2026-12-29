@@ -316,6 +316,8 @@ private final class ClaudeSessionParser: AgentSessionParser, @unchecked Sendable
     let mainTranscriptPath: String
 
     private var trackedCalls: [String: TrackedCall] = [:]
+    /// Notices that a task ended which the agent has yet to be handed.
+    private var queuedNotices: Set<String> = []
 
     init(mainTranscriptPath: String) {
         self.mainTranscriptPath = mainTranscriptPath
@@ -388,9 +390,12 @@ private final class ClaudeSessionParser: AgentSessionParser, @unchecked Sendable
             let message = obj["message"] as? [String: Any]
             let content = message?["content"]
 
-            // 1. Background subagent `<task-notification>` delivered as user message.
+            // 1. Background subagent `<task-notification>` delivered as user message. One that was
+            // queued has been dealt with, and the subagent may have been resumed in the meantime.
             if let text = content as? String, text.contains("<task-notification>") {
-                if let update = parseTaskNotification(text, timestamp: timestamp) {
+                let alreadyQueued = queuedNotices.filter { text.contains($0) }
+                queuedNotices.subtract(alreadyQueued)
+                if alreadyQueued.isEmpty, let update = parseTaskNotification(text, timestamp: timestamp) {
                     events.append(.subagentUpsert(update))
                 }
                 return events
@@ -482,11 +487,18 @@ private final class ClaudeSessionParser: AgentSessionParser, @unchecked Sendable
             }
 
         case "queue-operation":
-            if let content = AdapterJSON.string(obj["content"]),
-               content.contains("<task-notification>"),
-               let update = parseTaskNotification(content, timestamp: timestamp)
-            {
-                events.append(.subagentUpsert(update))
+            guard let content = AdapterJSON.string(obj["content"]),
+                  content.contains("<task-notification>")
+            else { break }
+            // Queued the moment the task ends. Other operations repeat the notice when it leaves the
+            // queue, however much later that is.
+            if AdapterJSON.string(obj["operation"]) == "enqueue" {
+                queuedNotices.insert(content)
+                if let update = parseTaskNotification(content, timestamp: timestamp) {
+                    events.append(.subagentUpsert(update))
+                }
+            } else {
+                queuedNotices.remove(content)
             }
 
         case "progress":
@@ -567,13 +579,17 @@ private final class ClaudeSessionParser: AgentSessionParser, @unchecked Sendable
 
         let aliases = (taskID != nil && toolUseID != nil && taskID != toolUseID) ? [toolUseID!] : []
         let tracked = toolUseID.flatMap { trackedCalls[$0] }
-        if !isRunning, let toolUseID {
-            trackedCalls.removeValue(forKey: toolUseID)
-        }
         let transcriptPath = ClaudeLogAdapter.derivedSubagentTranscriptPath(
             agentID: taskID,
             mainTranscriptPath: mainTranscriptPath
         )
+        // Background commands end with the same kind of notice, but only subagents keep a log.
+        guard tracked != nil || transcriptPath.map(FileManager.default.fileExists(atPath:)) == true else {
+            return nil
+        }
+        if !isRunning, let toolUseID {
+            trackedCalls.removeValue(forKey: toolUseID)
+        }
 
         if isRunning {
             return .started(

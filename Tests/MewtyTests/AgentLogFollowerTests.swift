@@ -66,6 +66,20 @@ struct AgentLogFollowerTests {
             #"{"type":"user","timestamp":"2026-12-29T01:00:00Z","toolUseResult":{"isAsync":true,"status":"async_launched","agentId":"\#(id)"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-\#(id)","content":"ok"}]}}"#
         }
 
+        /// How a background task ended, as Claude Code words it.
+        static func notice(_ id: String, _ status: String = "completed", result: String = "first") -> String {
+            #"<task-notification>\n<task-id>\#(id)</task-id>\n<tool-use-id>call-\#(id)</tool-use-id>\n<status>\#(status)</status>\n<summary>\#(result)</summary>\n</task-notification>"#
+        }
+
+        /// A notice is queued when the task ends, and may leave the queue much later.
+        static func queue(_ operation: String, _ notice: String, at date: Date) -> String {
+            #"{"type":"queue-operation","operation":"\#(operation)","timestamp":"\#(stamp(date))","content":"\#(notice)"}"#
+        }
+
+        static func delivered(_ notices: String, at date: Date) -> String {
+            #"{"type":"user","timestamp":"\#(stamp(date))","message":{"role":"user","content":"\#(notices)"}}"#
+        }
+
         static func prompt(_ text: String) -> String {
             #"{"type":"user","uuid":"\#(text)","message":{"role":"user","content":"\#(text)"}}"#
         }
@@ -202,6 +216,111 @@ struct AgentLogFollowerTests {
 
         try files.append(SessionFiles.subagentTurnEnded(at: SessionFiles.stamp(began + 320)), to: files.subagentLog("a"))
         try await waitUntil { state(of: "a") == .done }
+    }
+
+    @Test("A subagent resumed before the agent is handed the notice about its last run keeps running")
+    func noticeHandedOverLate() async throws {
+        let files = try SessionFiles()
+        let began = Date(timeIntervalSinceNow: -600)
+        let (tracker, follower) = try await followFinishedSubagent(in: files, began: began)
+        defer { follower.stop() }
+        let first = SessionFiles.notice("a"), second = SessionFiles.notice("a", result: "second")
+
+        // Handed over while the agent is busy, which only takes it off the queue.
+        try files.append(SessionFiles.queue("enqueue", first, at: began + 61), to: files.transcript)
+        try files.append(SessionFiles.subagentIsTold("Go on", at: began + 100), to: files.subagentLog("a"))
+        try await waitUntil { tracker.nodes.map(\.state) == [.running] }
+        try files.append(SessionFiles.queue("remove", first, at: began + 110), to: files.transcript)
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(tracker.nodes.map(\.state) == [.running])
+
+        // Handed over as a message, together with one about something else.
+        try files.append(SessionFiles.queue("enqueue", second, at: began + 120), to: files.transcript)
+        try await waitUntil { tracker.nodes.map(\.state) == [.done] }
+        try files.append(SessionFiles.subagentIsTold("Go on", at: began + 130), to: files.subagentLog("a"))
+        try await waitUntil { tracker.nodes.map(\.state) == [.running] }
+        try files.append(SessionFiles.delivered(second + SessionFiles.notice("b1"), at: began + 140), to: files.transcript)
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(tracker.nodes.map(\.state) == [.running])
+
+        // A message is all there is when the notice was never queued.
+        try files.append(SessionFiles.delivered(SessionFiles.notice("a", "failed"), at: began + 150), to: files.transcript)
+        try await waitUntil { tracker.nodes.map(\.state) == [.failed(seen: false)] }
+    }
+
+    @Test("A background command is not a subagent, though it ends with the same kind of notice")
+    func backgroundCommandNotice() throws {
+        let files = try SessionFiles()
+        let parser = ClaudeLogAdapter().makeSessionParser(mainTranscriptPath: files.transcript.path)
+        #expect(parser.parseMainTranscriptLine(SessionFiles.queue("enqueue", SessionFiles.notice("b1"), at: start)).isEmpty)
+        #expect(parser.parseMainTranscriptLine(SessionFiles.delivered(SessionFiles.notice("b2"), at: start)).isEmpty)
+
+        // The launch may be further back than was read, but a subagent also has a log.
+        try files.append("{}", to: files.subagentLog("a"))
+        let events = parser.parseMainTranscriptLine(SessionFiles.queue("enqueue", SessionFiles.notice("a"), at: start))
+        #expect(AgentLogBatch(events, origin: .liveLog).subagentEvents.count == 1)
+    }
+
+    @Test("Following a session while a subagent is on a later run shows it running, whatever its first run came to")
+    func followedDuringLaterRun() async throws {
+        let files = try SessionFiles()
+        let began = Date(timeIntervalSinceNow: -600)
+        try files.append(
+            SessionFiles.launched("a"), SessionFiles.launched("b"),
+            SessionFiles.queue("enqueue", SessionFiles.notice("a"), at: began + 61),
+            SessionFiles.queue("enqueue", SessionFiles.notice("b"), at: began + 61),
+            to: files.transcript
+        )
+        for id in ["a", "b"] {
+            try files.append(
+                SessionFiles.subagentTurnEnded(at: SessionFiles.stamp(began + 60)),
+                SessionFiles.subagentIsTold("Go on", at: began + 300),
+                to: files.subagentLog(id)
+            )
+        }
+        try files.append(SessionFiles.subagentTurnEnded(at: SessionFiles.stamp(began + 310)), to: files.subagentLog("b"))
+
+        let tracker = SubagentTracker(autoCollapseDelaySeconds: 0)
+        let follower = AgentLogFollower(subagents: tracker)
+        defer { follower.stop() }
+        func state(of id: String) -> SubagentState? { tracker.nodes.first { $0.id == id }?.state }
+        follower.follow(transcriptPath: files.transcript.path, agentKind: .claude, agentStartedAt: began - 10)
+        try await waitUntil { state(of: "a") == .running }
+        #expect(state(of: "b") == .done)
+
+        try files.append(SessionFiles.subagentTurnEnded(at: SessionFiles.stamp(began + 320)), to: files.subagentLog("a"))
+        try await waitUntil { state(of: "a") == .done }
+    }
+
+    @Test("A subagent cut off when the agent quit is over once the session is resumed, until it is told to go on")
+    func cutOffByEarlierExit() async throws {
+        let files = try SessionFiles()
+        let began = Date(timeIntervalSinceNow: -600)
+        let quit = began + 100
+        // One was on its first run, the other on its second.
+        try files.append(
+            SessionFiles.launched("a"), SessionFiles.launched("b"),
+            SessionFiles.queue("enqueue", SessionFiles.notice("b"), at: began + 61),
+            to: files.transcript
+        )
+        try files.append(SessionFiles.subagentTurnEnded(at: SessionFiles.stamp(began + 60)), to: files.subagentLog("b"))
+        for id in ["a", "b"] {
+            try files.append(SessionFiles.subagentIsTold("Go on", at: quit - 1), to: files.subagentLog(id))
+            try FileManager.default.setAttributes([.modificationDate: quit], ofItemAtPath: files.subagentLog(id).path)
+        }
+
+        let tracker = SubagentTracker(autoCollapseDelaySeconds: 0)
+        let follower = AgentLogFollower(subagents: tracker)
+        defer { follower.stop() }
+        follower.follow(transcriptPath: files.transcript.path, agentKind: .claude, agentStartedAt: quit + 60)
+        try await waitUntil { tracker.nodes.map(\.state) == [.done, .done] }
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(tracker.nodes.map(\.state) == [.done, .done])
+
+        try files.append(SessionFiles.subagentIsTold("Go on", at: quit + 90), to: files.subagentLog("a"))
+        try await waitUntil { tracker.nodes.map(\.state) == [.running, .done] }
+        try files.writeMetadata("b", finished: false, at: quit + 90)
+        try await waitUntil { tracker.nodes.map(\.state) == [.running, .running] }
     }
 
     @Test("Files written while a subagent wraps up or is stopped do not bring it back")
