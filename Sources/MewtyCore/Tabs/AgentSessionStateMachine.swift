@@ -208,19 +208,18 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
     }
 
     /// Updates `agentTitle` from a transcript or sidecar metadata store (e.g. Agy
-    /// `conversation_summaries.db`, Claude `custom-title`, Pi `session_info`). Authoritative live updates always take effect; during initial replay,
-    /// preserves a non-nil OSC title only when `allowOverrideExisting` is false.
+    /// `conversation_summaries.db`, Claude `custom-title`, Pi `session_info`). A replayed title never
+    /// replaces one the terminal has already set.
     @discardableResult
     public mutating func applyLogTitle(
         _ rawTitle: String,
-        isInitialReplay: Bool,
-        allowOverrideExisting: Bool = false
+        isInitialReplay: Bool
     ) -> Bool {
         guard agentKind != .shell else { return false }
         guard let cleaned = AgentStatusTelemetry.sanitizedAgentTitle(rawTitle, agentKind: agentKind) else {
             return false
         }
-        if isInitialReplay && !allowOverrideExisting && agentTitle != nil {
+        if isInitialReplay && agentTitle != nil {
             return false
         }
         guard agentTitle != cleaned else { return false }

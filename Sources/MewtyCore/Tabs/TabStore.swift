@@ -323,7 +323,7 @@ public final class TabStore {
             self.emitChange(.tabMetadata)
         }
         session.onExited = { [weak self] exitedSession in
-            self?.removeSessions(ids: [exitedSession.id], terminate: false)
+            self?.removeSession(id: exitedSession.id, terminate: false)
         }
 
         if let gid = joiningGroupID,
@@ -533,7 +533,7 @@ public final class TabStore {
     }
 
     public func closeTab(id: UUID) {
-        removeSessions(ids: [id], terminate: true)
+        removeSession(id: id, terminate: true)
     }
 
     /// Sets or clears a custom user-defined title for a tab.
@@ -690,59 +690,30 @@ public final class TabStore {
 
     // MARK: - Internal Helpers
 
-    private func removeSessions(ids: [UUID], terminate: Bool) {
-        let targetIDs = Set(ids)
-        guard !targetIDs.isEmpty else { return }
-        guard sessions.contains(where: { targetIDs.contains($0.id) }) else { return }
-
-        let activeIndexBeforeRemoval = activeTabID.flatMap { activeID in
-            sessions.firstIndex(where: { $0.id == activeID })
+    private func removeSession(id: UUID, terminate: Bool) {
+        guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
+        let removed = sessions.remove(at: index)
+        if selectedSubagent?.tabID == id {
+            selectedSubagent = nil
         }
-        let activeWasRemoved = activeTabID.map { targetIDs.contains($0) } ?? false
-
-        // Count how many removed tabs preceded the active tab so fallback lands on its direct neighbor.
-        let removedBeforeActive: Int = if let activeIndexBeforeRemoval {
-            sessions.prefix(activeIndexBeforeRemoval).reduce(into: 0) { count, session in
-                if targetIDs.contains(session.id) { count += 1 }
-            }
-        } else {
-            0
-        }
-
-        var removedSessions: [any TabSessionProviding] = []
-        removedSessions.reserveCapacity(targetIDs.count)
-
-        sessions.removeAll { session in
-            guard targetIDs.contains(session.id) else { return false }
-            removedSessions.append(session)
-            return true
-        }
-
-        for removed in removedSessions {
-            if selectedSubagent?.tabID == removed.id {
-                selectedSubagent = nil
-            }
-            groupIDByTab.removeValue(forKey: removed.id)
-            removed.onChange = nil
-            removed.onExited = nil
-            if terminate {
-                removed.terminate()
-            }
+        groupIDByTab.removeValue(forKey: id)
+        removed.onChange = nil
+        removed.onExited = nil
+        if terminate {
+            removed.terminate()
         }
 
         reconcileGroupOrderingAndPrune()
 
-        if activeWasRemoved {
+        if activeTabID == id {
             selectedSubagent = nil
-            if sessions.isEmpty {
-                activeTabID = nil
-            } else {
-                let targetIndex = max(0, (activeIndexBeforeRemoval ?? 0) - removedBeforeActive)
-                let nextActive = sessions[min(targetIndex, sessions.count - 1)]
-                activeTabID = nextActive.id
-                _ = expandGroupContaining(tabID: nextActive.id)
+            // The tab that took the closed one's place, or the last one.
+            let neighbor = sessions.isEmpty ? nil : sessions[min(index, sessions.count - 1)]
+            activeTabID = neighbor?.id
+            if let neighbor {
+                _ = expandGroupContaining(tabID: neighbor.id)
                 if NSApp?.isActive ?? false {
-                    nextActive.markNotificationsRead(notify: false)
+                    neighbor.markNotificationsRead(notify: false)
                 }
             }
         }

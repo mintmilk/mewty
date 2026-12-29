@@ -183,12 +183,6 @@ public actor DirectoryListingService {
         }
     }
 
-    public func invalidate(directory rawPath: String) {
-        let normalized = PathUtils.normalize(PathUtils.expandTilde(rawPath))
-        guard !normalized.isEmpty else { return }
-        cache.removeValue(forKey: normalized)
-    }
-
     private func evictIfNeeded(excluding incomingKey: String) {
         guard cache[incomingKey] == nil, cache.count >= maxCachedDirectories else { return }
         if let oldest = cache.min(by: { $0.value.lastAccessCounter < $1.value.lastAccessCounter })?.key {

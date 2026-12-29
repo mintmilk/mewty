@@ -409,7 +409,7 @@ private final class ClaudeSessionParser: AgentSessionParser, @unchecked Sendable
         self.mainTranscriptPath = mainTranscriptPath
     }
 
-    func parseMainTranscriptLine(_ line: String, extractPrompts: Bool) -> [LogStreamEvent] {
+    func parseMainTranscriptLine(_ line: String) -> [LogStreamEvent] {
         // Fast pre-filter for high-throughput >10MB JSONL scanning:
         // skip bulky api-request/file-history/snapshot lines without full JSON parsing.
         if !line.contains("\"assistant\"")
@@ -467,9 +467,8 @@ private final class ClaudeSessionParser: AgentSessionParser, @unchecked Sendable
         case "user":
             guard AdapterJSON.bool(obj["isSidechain"]) != true else { return [] }
 
-            // Single-pass user prompt extraction on the already-parsed JSON dict.
             let extractedPrompt = ClaudeLogAdapter.prompt(in: obj)
-            if extractPrompts, let prompt = extractedPrompt {
+            if let prompt = extractedPrompt {
                 events.append(.userPrompt(prompt))
             }
 

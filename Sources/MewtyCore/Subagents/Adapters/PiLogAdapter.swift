@@ -174,7 +174,7 @@ private final class PiSessionParser: AgentSessionParser, @unchecked Sendable {
         self.mainTranscriptPath = mainTranscriptPath
     }
 
-    func parseMainTranscriptLine(_ line: String, extractPrompts: Bool) -> [LogStreamEvent] {
+    func parseMainTranscriptLine(_ line: String) -> [LogStreamEvent] {
         if !line.contains("\"message\"")
             && !line.contains("subagent")
             && !line.contains("\"session_info\"")
@@ -201,9 +201,7 @@ private final class PiSessionParser: AgentSessionParser, @unchecked Sendable {
 
             switch role {
             case "user":
-                if extractPrompts,
-                   let prompt = PiLogAdapter.prompt(in: obj)
-                {
+                if let prompt = PiLogAdapter.prompt(in: obj) {
                     events.append(.userPrompt(prompt))
                 }
 

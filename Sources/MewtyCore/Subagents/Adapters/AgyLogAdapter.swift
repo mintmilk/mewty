@@ -625,24 +625,20 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
         self.mainTranscriptPath = mainTranscriptPath
     }
 
-    func parseMainTranscriptLine(_ line: String, extractPrompts: Bool) -> [LogStreamEvent] {
+    func parseMainTranscriptLine(_ line: String) -> [LogStreamEvent] {
         let mayContainSubagent = line.contains("PLANNER_RESPONSE")
             || line.contains("GENERIC")
             || line.contains("USER_INPUT")
             || line.contains("SYSTEM_MESSAGE")
             || line.contains("functionCall")
-        let mayContainPrompt = extractPrompts
-            && (line.contains("\"role\"") || line.contains("USER_INPUT") || line.contains("USER_REQUEST"))
+        let mayContainPrompt = line.contains("\"role\"") || line.contains("USER_REQUEST")
         guard mayContainSubagent || mayContainPrompt else { return [] }
 
         guard let obj = AdapterJSON.parseObject(line) else { return [] }
         let timestamp = AdapterJSON.parseTimestamp(obj["created_at"] ?? obj["timestamp"]) ?? Date()
         var events: [LogStreamEvent] = []
 
-        // Single-pass user prompt extraction on the already-parsed JSON dict.
-        if extractPrompts,
-           let prompt = AgyLogAdapter.prompt(in: obj)
-        {
+        if let prompt = AgyLogAdapter.prompt(in: obj) {
             events.append(.userPrompt(prompt))
         }
 

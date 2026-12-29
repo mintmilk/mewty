@@ -139,7 +139,7 @@ public final class AgentLogFollower {
         let mainWatcher = LogTailWatcher(path: path, queue: ioQueue) { lines in
             var batch = AgentLogBatch(origin: lines.origin)
             for line in lines.lines {
-                batch.add(parser.parseMainTranscriptLine(line, extractPrompts: true))
+                batch.add(parser.parseMainTranscriptLine(line))
             }
             if !lines.isInitial, !lines.lines.isEmpty {
                 titleMonitor.scheduleRefreshFromMainStream()

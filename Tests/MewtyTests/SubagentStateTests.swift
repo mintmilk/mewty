@@ -78,7 +78,7 @@ struct SubagentStateTests {
         /// Returns whether the main agent's turn is going on, if the record tells.
         @discardableResult
         func main(_ line: String) -> AgentStatus? {
-            let batch = AgentLogBatch(parser.parseMainTranscriptLine(line, extractPrompts: true), origin: .liveLog)
+            let batch = AgentLogBatch(parser.parseMainTranscriptLine(line), origin: .liveLog)
             tracker.apply(batch.subagentEvents, origin: .liveLog)
             return batch.status
         }

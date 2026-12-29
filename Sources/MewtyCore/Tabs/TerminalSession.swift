@@ -972,7 +972,7 @@ public final class TerminalSession: TabSessionProviding {
     }
 
     @discardableResult
-    private func updateWorkingDirectoryAsync(
+    private func updateWorkingDirectory(
         _ path: String,
         refreshMetadataIfUnchanged: Bool
     ) -> Bool {
@@ -1130,7 +1130,7 @@ extension TerminalSession: TerminalSurfacePwdDelegate {
         guard !hasExited else { return }
         guard TerminalLaunchConfiguration.isUsableDirectory(path) else { return }
         reportedWorkingDirectory = path
-        if updateWorkingDirectoryAsync(path, refreshMetadataIfUnchanged: true) {
+        if updateWorkingDirectory(path, refreshMetadataIfUnchanged: true) {
             onChange?(self)
         }
         if trackedAgentPID == nil {

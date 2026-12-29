@@ -21,11 +21,6 @@ enum TOMLValue: Equatable, Sendable {
         if case let .stringArray(v) = self { return v }
         return nil
     }
-
-    var numberArrayValue: [Double]? {
-        if case let .numberArray(v) = self { return v }
-        return nil
-    }
 }
 
 /// Zero-dependency, quote/escape-aware TOML subset scanner used for `.mewtytheme`

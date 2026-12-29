@@ -9,7 +9,7 @@ func prompts(in log: String, of agentKind: AgentKind) -> [PromptHistoryEntry] {
     guard let parser = AgentLogAdapterRegistry.adapter(for: agentKind)?.makeSessionParser(mainTranscriptPath: "/logs/session.jsonl")
     else { return [] }
     return log.split(separator: "\n").flatMap { line in
-        parser.parseMainTranscriptLine(String(line), extractPrompts: true).compactMap { event in
+        parser.parseMainTranscriptLine(String(line)).compactMap { event in
             if case let .userPrompt(prompt) = event { prompt } else { nil }
         }
     }

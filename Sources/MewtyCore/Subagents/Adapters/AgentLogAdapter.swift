@@ -213,15 +213,7 @@ public protocol AgentSessionParser: AnyObject, Sendable {
     var mainTranscriptPath: String { get }
 
     /// Parses one complete JSONL line from the main agent session transcript in a single pass.
-    /// When `extractPrompts` is `true`, user prompt events (`.userPrompt`) are emitted from the
-    /// same parsed JSON object without double `JSONSerialization`.
-    func parseMainTranscriptLine(_ line: String, extractPrompts: Bool) -> [LogStreamEvent]
-}
-
-public extension AgentSessionParser {
-    func parseMainTranscriptLine(_ line: String) -> [LogStreamEvent] {
-        parseMainTranscriptLine(line, extractPrompts: false)
-    }
+    func parseMainTranscriptLine(_ line: String) -> [LogStreamEvent]
 }
 
 /// Pluggable JSONL log adapter protocol for Coding Agents (`claude`, `agy`, `pi`).
