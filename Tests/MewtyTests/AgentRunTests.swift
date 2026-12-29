@@ -114,7 +114,7 @@ final class AgentRunTests {
         beginTurn()
         #expect(session.inspections.isPending)
         // A single look in between does not end the search.
-        session.scheduleForegroundInspection(delaysMs: [0], preserveLongerSchedule: true)
+        session.scheduleForegroundInspection(InspectionPolicy([0], yieldsToLonger: true))
         try await Task.sleep(for: .milliseconds(50))
         #expect(session.inspections.isPending)
 

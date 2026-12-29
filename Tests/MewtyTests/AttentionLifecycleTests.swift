@@ -193,10 +193,7 @@ struct AttentionLifecycleTests {
             status,
             notification: note,
             markUnreadWhenUnfocused: true,
-            isTabSelected: false,
-            isAppActive: false,
-            notifyWhenWaitingInput: true,
-            notifyWhenCompleted: true
+            context: .init(isTabSelected: false, isAppActive: false, notifyWhenWaitingInput: true, notifyWhenCompleted: true)
         )
     }
 
@@ -208,10 +205,7 @@ struct AttentionLifecycleTests {
             body: "Task complete",
             summary: "Claude — Task complete",
             hasTrackedAgent: true,
-            isTabSelected: false,
-            isAppActive: false,
-            notifyWhenWaitingInput: true,
-            notifyWhenCompleted: true
+            context: .init(isTabSelected: false, isAppActive: false, notifyWhenWaitingInput: true, notifyWhenCompleted: true)
         )
         #expect(machine.status == .idle)
         #expect(report(.waitingInput, to: &machine).notificationTrigger == .waitingInput(message: "Waiting for input"))
@@ -229,10 +223,7 @@ struct AttentionLifecycleTests {
         func progress(_ state: TerminalProgressState) -> AgentStatusTransitionOutcome {
             machine.applyProgressReport(
                 state: state,
-                isTabSelected: false,
-                isAppActive: false,
-                notifyWhenWaitingInput: true,
-                notifyWhenCompleted: true
+                context: .init(isTabSelected: false, isAppActive: false, notifyWhenWaitingInput: true, notifyWhenCompleted: true)
             )
         }
 

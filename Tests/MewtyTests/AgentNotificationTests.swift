@@ -263,10 +263,7 @@ struct AgentNotificationTests {
             .running,
             notification: nil,
             markUnreadWhenUnfocused: false,
-            isTabSelected: true,
-            isAppActive: true,
-            notifyWhenWaitingInput: true,
-            notifyWhenCompleted: true
+            context: .init(isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: true, notifyWhenCompleted: true)
         )
         #expect(focusedRunning.shouldClearDeliveredNotification == true)
         #expect(focusedRunning.notificationTrigger == nil)
@@ -275,10 +272,7 @@ struct AgentNotificationTests {
             .waitingInput,
             notification: "Approve?",
             markUnreadWhenUnfocused: true,
-            isTabSelected: true,
-            isAppActive: true,
-            notifyWhenWaitingInput: true,
-            notifyWhenCompleted: true
+            context: .init(isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: true, notifyWhenCompleted: true)
         )
         #expect(focusedWaiting.notificationTrigger == nil)
         #expect(focusedWaiting.shouldRequestUserAttention == false)
@@ -288,19 +282,13 @@ struct AgentNotificationTests {
             .running,
             notification: nil,
             markUnreadWhenUnfocused: false,
-            isTabSelected: false,
-            isAppActive: true,
-            notifyWhenWaitingInput: true,
-            notifyWhenCompleted: true
+            context: .init(isTabSelected: false, isAppActive: true, notifyWhenWaitingInput: true, notifyWhenCompleted: true)
         )
         let bgTabWaiting = sm.applyTelemetryStatus(
             .waitingInput,
             notification: "Allow write?",
             markUnreadWhenUnfocused: true,
-            isTabSelected: false,
-            isAppActive: true,
-            notifyWhenWaitingInput: true,
-            notifyWhenCompleted: true
+            context: .init(isTabSelected: false, isAppActive: true, notifyWhenWaitingInput: true, notifyWhenCompleted: true)
         )
         #expect(bgTabWaiting.notificationTrigger == .waitingInput(message: "Allow write?"))
         #expect(bgTabWaiting.shouldRequestUserAttention == false)
@@ -310,19 +298,13 @@ struct AgentNotificationTests {
             .running,
             notification: nil,
             markUnreadWhenUnfocused: false,
-            isTabSelected: false,
-            isAppActive: false,
-            notifyWhenWaitingInput: true,
-            notifyWhenCompleted: true
+            context: .init(isTabSelected: false, isAppActive: false, notifyWhenWaitingInput: true, notifyWhenCompleted: true)
         )
         let bgCompleted = sm.applyTelemetryStatus(
             .idle,
             notification: nil,
             markUnreadWhenUnfocused: true,
-            isTabSelected: false,
-            isAppActive: false,
-            notifyWhenWaitingInput: true,
-            notifyWhenCompleted: true
+            context: .init(isTabSelected: false, isAppActive: false, notifyWhenWaitingInput: true, notifyWhenCompleted: true)
         )
         #expect(bgCompleted.notificationTrigger == .completed(message: nil))
         #expect(bgCompleted.shouldRequestUserAttention == false)
@@ -333,10 +315,7 @@ struct AgentNotificationTests {
             .idle,
             notification: nil,
             markUnreadWhenUnfocused: true,
-            isTabSelected: false,
-            isAppActive: false,
-            notifyWhenWaitingInput: true,
-            notifyWhenCompleted: true
+            context: .init(isTabSelected: false, isAppActive: false, notifyWhenWaitingInput: true, notifyWhenCompleted: true)
         )
         #expect(idleAgain.notificationTrigger == nil)
 
@@ -345,10 +324,7 @@ struct AgentNotificationTests {
             body: "Task completed",
             summary: "Claude — Task completed",
             hasTrackedAgent: true,
-            isTabSelected: false,
-            isAppActive: false,
-            notifyWhenWaitingInput: true,
-            notifyWhenCompleted: true
+            context: .init(isTabSelected: false, isAppActive: false, notifyWhenWaitingInput: true, notifyWhenCompleted: true)
         )
         #expect(dupOSC.notificationTrigger == nil)
 
@@ -357,19 +333,13 @@ struct AgentNotificationTests {
             .running,
             notification: nil,
             markUnreadWhenUnfocused: false,
-            isTabSelected: false,
-            isAppActive: false,
-            notifyWhenWaitingInput: true,
-            notifyWhenCompleted: false
+            context: .init(isTabSelected: false, isAppActive: false, notifyWhenWaitingInput: true, notifyWhenCompleted: false)
         )
         let mutedCompleted = sm.applyTelemetryStatus(
             .idle,
             notification: nil,
             markUnreadWhenUnfocused: true,
-            isTabSelected: false,
-            isAppActive: false,
-            notifyWhenWaitingInput: true,
-            notifyWhenCompleted: false
+            context: .init(isTabSelected: false, isAppActive: false, notifyWhenWaitingInput: true, notifyWhenCompleted: false)
         )
         #expect(mutedCompleted.notificationTrigger == nil)
         #expect(sm.hasUnreadNotification == false)

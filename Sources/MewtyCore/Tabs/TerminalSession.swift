@@ -8,8 +8,6 @@ import GhosttyTerminal
 @MainActor
 public final class TerminalSession: TabSessionProviding {
     private static let exitDiscoverySuppressionSeconds: TimeInterval = 3.0
-    private static let logSearchDuringTurnMs: [UInt64] = [1_000, 2_000, 4_000, 8_000, 15_000]
-    private static let conversationCheckMs: [UInt64] = [150, 600, 2_000]
     private static let earlyProgressPromotionWindow: Duration = .seconds(2)
     private static let maxRetiredTranscriptPaths = 32
 
@@ -83,8 +81,13 @@ public final class TerminalSession: TabSessionProviding {
         isAppActiveProvider()
     }
 
-    private var isViewedByUser: Bool {
-        isTabSelected && isApplicationActive
+    private var attention: AttentionContext {
+        AttentionContext(
+            isTabSelected: isTabSelected,
+            isAppActive: isApplicationActive,
+            notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput,
+            notifyWhenCompleted: settings.values.notifyWhenCompleted
+        )
     }
 
     private var isMissingTranscript: Bool {
@@ -199,9 +202,12 @@ public final class TerminalSession: TabSessionProviding {
         }
         logFollower.onStatus = { [weak self] inferredStatus in
             guard let self, !self.hasExited, self.agentKind != .shell else { return }
-            let markUnread = inferredStatus == .waitingInput || (inferredStatus == .idle && self.status == .running)
             self.run.lastLogStatusAt = .now
-            self.applyTelemetry(inferredStatus, from: .log, markUnreadWhenUnfocused: markUnread)
+            self.applyTelemetry(
+                inferredStatus,
+                from: .log,
+                markUnreadWhenUnfocused: self.stateMachine.deservesAttention(inferredStatus)
+            )
             // Approval prompts never reach the log, so watch the screen for the rest of the turn.
             if self.status == .running {
                 self.screenMonitor.start(afterMs: 900, isQuickProbe: false)
@@ -274,7 +280,7 @@ public final class TerminalSession: TabSessionProviding {
             startTranscriptWatcherIfNeeded(path: knownPath, agentKind: agentKind)
         } else if isMissingTranscript {
             run.transcriptSearch = .forced
-            scheduleForegroundInspection(delaysMs: [100])
+            scheduleForegroundInspection(.logDiscoveryEnabled)
         }
     }
 
@@ -362,17 +368,20 @@ public final class TerminalSession: TabSessionProviding {
 
     // MARK: - Event-Driven Off-MainActor Foreground Process Inspection
 
-    /// Schedules bounded foreground inspection probes. When `preserveLongerSchedule` is `true`,
-    /// an existing longer cold-start/retry sequence is preserved rather than cancelled by a
-    /// shorter incidental OSC probe.
-    public func scheduleForegroundInspection(
-        delaysMs: [UInt64],
-        preserveLongerSchedule: Bool = false
-    ) {
+    func scheduleForegroundInspection(_ policy: InspectionPolicy) {
         guard !hasExited else { return }
-        inspections.start(delaysMs: delaysMs, keepingLonger: preserveLongerSchedule) { [weak self] isLast in
+        inspections.start(delaysMs: policy.delaysMs, keepingLonger: policy.yieldsToLonger) { [weak self] isLast in
             guard let self, !self.hasExited else { return true }
             return await self.inspectForeground(isLastAttempt: isLast)
+        }
+    }
+
+    /// A signal from the terminal may be the first sign of an agent, or come just after it created its log.
+    private func inspectForegroundAfterSignal(_ policy: InspectionPolicy) {
+        if trackedAgentPID == nil {
+            scheduleForegroundInspection(policy)
+        } else if agentKind != .shell, isMissingTranscript, !inspections.isPending, canAttemptTranscriptDiscoveryNow() {
+            scheduleForegroundInspection(.agentActive)
         }
     }
 
@@ -443,161 +452,160 @@ public final class TerminalSession: TabSessionProviding {
         }
 
         var changed = false
-
-        if let directory = result.workingDirectory, let project = result.project,
-           applyProject(project, at: directory)
-        {
-            changed = true
+        if let directory = result.workingDirectory, let project = result.project {
+            changed = applyProject(project, at: directory)
         }
 
         if let detectedAgent = inspection.detectedAgent {
-            let previousKind = agentKind
-            let newPID = inspection.agentPID
-            let previousPID = trackedAgentPID
-            let transitioningFromShell = (previousKind == .shell)
-            let replacedPreviousAgent = (previousPID != nil && newPID != nil && previousPID != newPID)
-
-            if replacedPreviousAgent {
-                endCurrentRun()
-                stateMachine.replaceAgent()
-                run.startTime = inspection.agentStartTime ?? Date()
-                run.transcriptSearch.force()
-                _ = promptController.reset(in: terminalView, surface: attachedSurface)
-                logFollower.reset()
-                changed = true
-            } else if transitioningFromShell {
-                stateMachine.resetRunTelemetry()
-                run.startTime = inspection.agentStartTime ?? Date()
-                if promptController.reset(in: terminalView, surface: attachedSurface) {
-                    changed = true
-                }
-            } else if run.startTime == nil {
-                run.startTime = inspection.agentStartTime ?? sessionCreatedAt
-            }
-
-            run.wasLaunchedToResume = inspection.isResumingSession
-            if run.adoptSessionID(inspection.resumedSessionID) {
-                changed = true
-            }
-
-            if stateMachine.setAgentKind(detectedAgent) {
-                changed = true
-            }
-
-            // Promote any recent OSC 9;4 progress signal emitted right before `libproc` attached.
-            if let early = pendingEarlyProgress {
-                pendingEarlyProgress = nil
-                if early.at.duration(to: ContinuousClock.now) <= Self.earlyProgressPromotionWindow {
-                    let progressOutcome = stateMachine.applyProgressReport(
-                        state: early.state,
-                        isTabSelected: isTabSelected,
-                        isAppActive: isApplicationActive,
-                        notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput,
-                        notifyWhenCompleted: settings.values.notifyWhenCompleted
-                    )
-                    handleTransitionOutcome(progressOutcome, notifyChange: false)
-                    if progressOutcome.changed { changed = true }
-                }
-            }
-
-            let titleOutcome = stateMachine.promoteInitialOSCTitleIfNeeded(
-                for: detectedAgent,
-                isTabSelected: isTabSelected,
-                isAppActive: isApplicationActive,
-                notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput,
-                notifyWhenCompleted: settings.values.notifyWhenCompleted
-            )
-            handleTransitionOutcome(titleOutcome, notifyChange: false)
-            if titleOutcome.changed { changed = true }
-
-            if let newPID {
-                run.pid = newPID
-                exitWatcher.watch(pid: newPID) { [weak self] exitedPID in
-                    self?.handleWatchedAgentExit(pid: exitedPID)
-                }
-            }
-
-            if case let .at(path) = result.currentTranscript,
-               followRecordedTranscript(at: path, agentKind: detectedAgent)
-            {
-                changed = true
-            }
-
-            // Attach or upgrade transcript watcher (respecting `autoDiscoverTranscriptPrompts`
-            // and claimed/retired transcript exclusion).
-            if let knownPath = transcriptPath {
-                if logFollower.transcriptPath != knownPath || logFollower.agentKind != detectedAgent {
-                    startTranscriptWatcherIfNeeded(path: knownPath, agentKind: detectedAgent)
-                }
-            } else if logFollower.transcriptPath == nil,
-                      settings.values.autoDiscoverTranscriptPrompts
-            {
-                if let discoveredPath = result.discoveredTranscriptPath {
-                    let canonicalDiscovered = PathUtils.canonicalPath(discoveredPath)
-                    let claimed = claimedTranscriptPathsProvider?(id) ?? []
-                    if !canonicalDiscovered.isEmpty
-                        && !claimed.contains(canonicalDiscovered)
-                        && !retiredTranscriptPaths.contains(canonicalDiscovered)
-                    {
-                        run.attachTranscript(path: canonicalDiscovered, agentKind: detectedAgent)
-                        startTranscriptWatcherIfNeeded(
-                            path: canonicalDiscovered,
-                            agentKind: detectedAgent
-                        )
-                        changed = true
-                    } else if isFinalDiscoveryAttempt {
-                        run.transcriptSearch.recordMiss()
-                    }
-                } else if result.didAttemptTranscriptDiscovery, isFinalDiscoveryAttempt {
-                    run.transcriptSearch.recordMiss()
-                }
-            }
-
-            if replacedPreviousAgent
-                && settings.values.autoDiscoverTranscriptPrompts
-                && isMissingTranscript
-            {
-                scheduleForegroundInspection(delaysMs: [150, 500, 1200, 2500])
-            }
-
-            if stateMachine.authority == .none {
-                if let inferred = inferStatusFromScreen() {
-                    if applyTelemetry(
-                        inferred,
-                        from: .inferred,
-                        markUnreadWhenUnfocused: inferred == .waitingInput,
-                        notifyChange: false
-                    ) {
-                        changed = true
-                    }
-                    if status == .running {
-                        screenMonitor.start(afterMs: 900, isQuickProbe: false)
-                    }
-                }
-            }
-        } else if let watchedPID = trackedAgentPID, !result.isWatchedAgentAlive {
-            pendingEarlyProgress = nil
-            handleWatchedAgentExit(pid: watchedPID)
-            return
-        } else if triggeredByCommandFinished && launchAgentKind == .shell && (agentKind != .shell || trackedAgentPID != nil) {
-            pendingEarlyProgress = nil
-            if resetActiveAgentRun(fallbackAgentKind: .shell, clearOSCTitle: true) {
-                changed = true
-            }
-        } else if trackedAgentPID == nil && launchAgentKind == .shell && agentKind != .shell {
-            // Only reset when transitioning OUT of an agent run back to plain shell — never wipe
-            // shell OSC titles, shell notifications, or in-flight agent startup retries!
-            pendingEarlyProgress = nil
-            if resetActiveAgentRun(fallbackAgentKind: .shell, clearOSCTitle: true) {
+            if trackAgent(detectedAgent, found: inspection, result: result, isFinalDiscoveryAttempt: isFinalDiscoveryAttempt) {
                 changed = true
             }
         } else {
             pendingEarlyProgress = nil
+            if let watchedPID = trackedAgentPID, !result.isWatchedAgentAlive {
+                handleWatchedAgentExit(pid: watchedPID)
+                return
+            }
+            // Only when an agent has been here, so as not to wipe the title and notifications of a
+            // shell, and not while one may still be starting unless its command has finished.
+            let showsAgent = agentKind != .shell
+            let hasLeftAgent = triggeredByCommandFinished
+                ? showsAgent || trackedAgentPID != nil
+                : showsAgent && trackedAgentPID == nil
+            if launchAgentKind == .shell, hasLeftAgent,
+               resetActiveAgentRun(fallbackAgentKind: .shell, clearOSCTitle: true)
+            {
+                changed = true
+            }
         }
 
         if changed {
             onChange?(self)
         }
+    }
+
+    // MARK: - Tracking an Agent
+
+    /// Brings the tab up to date with an agent found in the foreground. Returns whether anything
+    /// that the tab shows has changed.
+    private func trackAgent(
+        _ detectedAgent: AgentKind,
+        found inspection: ForegroundInspection,
+        result: ForegroundProbe.Result,
+        isFinalDiscoveryAttempt: Bool
+    ) -> Bool {
+        let hasReplacedAgent = trackedAgentPID != nil
+            && inspection.agentPID != nil
+            && trackedAgentPID != inspection.agentPID
+
+        var changed = beginRunIfNeeded(for: inspection, hasReplacedAgent: hasReplacedAgent)
+        run.wasLaunchedToResume = inspection.isResumingSession
+        changed = run.adoptSessionID(inspection.resumedSessionID) || changed
+        changed = stateMachine.setAgentKind(detectedAgent) || changed
+        changed = applySignalsFromBeforeDetection(of: detectedAgent) || changed
+
+        if let pid = inspection.agentPID {
+            run.pid = pid
+            exitWatcher.watch(pid: pid) { [weak self] exitedPID in
+                self?.handleWatchedAgentExit(pid: exitedPID)
+            }
+        }
+
+        changed = followTranscript(in: result, of: detectedAgent, isFinalAttempt: isFinalDiscoveryAttempt) || changed
+        if hasReplacedAgent, settings.values.autoDiscoverTranscriptPrompts, isMissingTranscript {
+            scheduleForegroundInspection(.agentStarting)
+        }
+        return readScreenStatus() || changed
+    }
+
+    /// Starts a run for an agent that has just appeared, clearing what the shell or another agent left.
+    private func beginRunIfNeeded(for inspection: ForegroundInspection, hasReplacedAgent: Bool) -> Bool {
+        if hasReplacedAgent {
+            endCurrentRun()
+            stateMachine.replaceAgent()
+            run.startTime = inspection.agentStartTime ?? Date()
+            run.transcriptSearch.force()
+            _ = promptController.reset(in: terminalView, surface: attachedSurface)
+            logFollower.reset()
+            return true
+        }
+        if agentKind == .shell {
+            stateMachine.resetRunTelemetry()
+            run.startTime = inspection.agentStartTime ?? Date()
+            return promptController.reset(in: terminalView, surface: attachedSurface)
+        }
+        if run.startTime == nil {
+            run.startTime = inspection.agentStartTime ?? sessionCreatedAt
+        }
+        return false
+    }
+
+    /// An agent may report progress and set the title before its process has been identified.
+    private func applySignalsFromBeforeDetection(of detectedAgent: AgentKind) -> Bool {
+        var changed = false
+        if let early = pendingEarlyProgress {
+            pendingEarlyProgress = nil
+            if early.at.duration(to: ContinuousClock.now) <= Self.earlyProgressPromotionWindow {
+                let outcome = stateMachine.applyProgressReport(state: early.state, context: attention)
+                handleTransitionOutcome(outcome, notifyChange: false)
+                changed = outcome.changed
+            }
+        }
+        let outcome = stateMachine.promoteInitialOSCTitleIfNeeded(for: detectedAgent, context: attention)
+        handleTransitionOutcome(outcome, notifyChange: false)
+        return outcome.changed || changed
+    }
+
+    /// Follows the log the agent is on, if it is known by now and prompts are to be read from it.
+    private func followTranscript(
+        in result: ForegroundProbe.Result,
+        of detectedAgent: AgentKind,
+        isFinalAttempt: Bool
+    ) -> Bool {
+        var changed = false
+        if case let .at(path) = result.currentTranscript {
+            changed = followRecordedTranscript(at: path, agentKind: detectedAgent)
+        }
+
+        if let knownPath = transcriptPath {
+            if logFollower.transcriptPath != knownPath || logFollower.agentKind != detectedAgent {
+                startTranscriptWatcherIfNeeded(path: knownPath, agentKind: detectedAgent)
+            }
+            return changed
+        }
+
+        guard isMissingTranscript, settings.values.autoDiscoverTranscriptPrompts else { return changed }
+        if let path = result.discoveredTranscriptPath.map({ PathUtils.canonicalPath($0) }), isAvailableTranscript(path) {
+            run.attachTranscript(path: path, agentKind: detectedAgent)
+            startTranscriptWatcherIfNeeded(path: path, agentKind: detectedAgent)
+            return true
+        }
+        if isFinalAttempt, result.didAttemptTranscriptDiscovery || result.discoveredTranscriptPath != nil {
+            run.transcriptSearch.recordMiss()
+        }
+        return changed
+    }
+
+    /// Whether a log is neither another tab's nor one this tab has moved on from.
+    private func isAvailableTranscript(_ path: String) -> Bool {
+        !path.isEmpty
+            && claimedTranscriptPathsProvider?(id).contains(path) != true
+            && !retiredTranscriptPaths.contains(path)
+    }
+
+    /// Reads the status off the screen when no signal of the terminal speaks for the agent.
+    private func readScreenStatus() -> Bool {
+        guard stateMachine.authority == .none, let inferred = inferStatusFromScreen() else { return false }
+        let changed = applyTelemetry(
+            inferred,
+            from: .inferred,
+            markUnreadWhenUnfocused: inferred == .waitingInput,
+            notifyChange: false
+        )
+        if status == .running {
+            screenMonitor.start(afterMs: 900, isQuickProbe: false)
+        }
+        return changed
     }
 
     // MARK: - Ending an Agent Run
@@ -685,7 +693,7 @@ public final class TerminalSession: TabSessionProviding {
         }
 
         // Refresh shell CWD once after the foreground agent exits.
-        scheduleForegroundInspection(delaysMs: [80])
+        scheduleForegroundInspection(.agentExited)
     }
 
     // MARK: - Keyboard Submission & Post-Key Feedback
@@ -752,18 +760,15 @@ public final class TerminalSession: TabSessionProviding {
         let isExitingAgent = agentKind != .shell && (submitted.map(AgentStatusTelemetry.isExitCommand) ?? false)
         if isExitingAgent {
             run.transcriptSearch.suppress(until: Date().addingTimeInterval(Self.exitDiscoverySuppressionSeconds))
-            scheduleForegroundInspection(delaysMs: [200])
+            scheduleForegroundInspection(.exitRequested)
         } else if trackedAgentPID == nil {
             pendingEarlyProgress = nil
-            scheduleForegroundInspection(delaysMs: [150, 500, 1200, 2500])
+            scheduleForegroundInspection(.agentStarting)
         } else if run.transcriptSearch.isForced {
-            scheduleForegroundInspection(delaysMs: [250, 800, 1800, 3500])
+            scheduleForegroundInspection(.logExpected)
         } else {
             // Any key press may have moved the agent to another conversation, as in a list of them.
-            scheduleForegroundInspection(
-                delaysMs: run.isTranscriptRecorded ? Self.conversationCheckMs : [150],
-                preserveLongerSchedule: true
-            )
+            scheduleForegroundInspection(run.isTranscriptRecorded ? .recordedLogMayChange : .agentActive)
         }
     }
 
@@ -817,10 +822,7 @@ public final class TerminalSession: TabSessionProviding {
             from: source,
             notification: notification,
             markUnreadWhenUnfocused: markUnreadWhenUnfocused,
-            isTabSelected: isTabSelected,
-            isAppActive: isApplicationActive,
-            notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput,
-            notifyWhenCompleted: settings.values.notifyWhenCompleted
+            context: attention
         )
         handleTransitionOutcome(outcome, notifyChange: notifyChange)
         return outcome.changed
@@ -836,9 +838,7 @@ public final class TerminalSession: TabSessionProviding {
         if outcome.changed, status == .running,
            isMissingTranscript, settings.values.autoDiscoverTranscriptPrompts
         {
-            // An agent that was given its first prompt on the command line creates its log some time
-            // into the turn, when no key press or title announces it.
-            scheduleForegroundInspection(delaysMs: Self.logSearchDuringTurnMs, preserveLongerSchedule: true)
+            scheduleForegroundInspection(.turnWithoutLog)
         }
         dispatchNotificationSideEffects(for: outcome)
         if outcome.changed && notifyChange {
@@ -911,7 +911,7 @@ public final class TerminalSession: TabSessionProviding {
             presenter?.session(self, didClearSubagentNotification: settledID)
         }
 
-        guard !isViewedByUser else {
+        guard !attention.isViewedByUser else {
             _ = markSubagentAttentionSeen()
             return
         }
@@ -1044,7 +1044,7 @@ extension TerminalSession: ScreenTurnMonitorHost {
 extension TerminalSession: TerminalSurfaceLifecycleDelegate {
     public func terminalDidAttachSurface(_ surface: TerminalSurface) {
         attachedSurface = surface
-        scheduleForegroundInspection(delaysMs: [200, 700, 1500, 2800])
+        scheduleForegroundInspection(.terminalOpened)
     }
 
     public func terminalDidDetachSurface() {
@@ -1075,30 +1075,13 @@ extension TerminalSession: TerminalSurfaceScrollbarDelegate {
 extension TerminalSession: TerminalSurfaceProgressReportDelegate {
     public func terminalDidReportProgress(state: TerminalProgressState, percent _: Int?) {
         guard !hasExited else { return }
+        inspectForegroundAfterSignal(.progressReported)
         guard agentKind != .shell else {
             pendingEarlyProgress = (state, ContinuousClock.now)
-            if trackedAgentPID == nil {
-                scheduleForegroundInspection(delaysMs: [80, 400], preserveLongerSchedule: true)
-            }
             return
         }
 
-        if trackedAgentPID == nil {
-            scheduleForegroundInspection(delaysMs: [80, 400], preserveLongerSchedule: true)
-        } else if isMissingTranscript,
-                  !inspections.isPending,
-                  canAttemptTranscriptDiscoveryNow()
-        {
-            scheduleForegroundInspection(delaysMs: [150], preserveLongerSchedule: true)
-        }
-
-        let outcome = stateMachine.applyProgressReport(
-            state: state,
-            isTabSelected: isTabSelected,
-            isAppActive: isApplicationActive,
-            notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput,
-            notifyWhenCompleted: settings.values.notifyWhenCompleted
-        )
+        let outcome = stateMachine.applyProgressReport(state: state, context: attention)
         handleTransitionOutcome(outcome, notifyChange: true)
     }
 }
@@ -1131,24 +1114,12 @@ extension TerminalSession: TerminalSurfaceTitleDelegate {
         guard !trimmed.isEmpty else { return }
         guard oscTitle != trimmed || (agentKind != .shell && agentTitle == nil) else { return }
 
-        if trackedAgentPID == nil {
-            scheduleForegroundInspection(delaysMs: [120, 600], preserveLongerSchedule: true)
-        } else if agentKind != .shell,
-                  isMissingTranscript,
-                  !inspections.isPending,
-                  canAttemptTranscriptDiscoveryNow()
-        {
-            scheduleForegroundInspection(delaysMs: [150], preserveLongerSchedule: true)
-        }
-
+        inspectForegroundAfterSignal(.titleChanged)
         let outcome = stateMachine.applyTitle(
             trimmed,
             allowShellProgramsToSetTitle: settings.values.allowProgramsToSetTitle,
             hasTrackedAgent: trackedAgentPID != nil,
-            isTabSelected: isTabSelected,
-            isAppActive: isApplicationActive,
-            notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput,
-            notifyWhenCompleted: settings.values.notifyWhenCompleted
+            context: attention
         )
         handleTransitionOutcome(outcome, notifyChange: true)
     }
@@ -1163,7 +1134,7 @@ extension TerminalSession: TerminalSurfacePwdDelegate {
             onChange?(self)
         }
         if trackedAgentPID == nil {
-            scheduleForegroundInspection(delaysMs: [100], preserveLongerSchedule: true)
+            scheduleForegroundInspection(.directoryChanged)
         }
     }
 }
@@ -1172,7 +1143,7 @@ extension TerminalSession: TerminalSurfaceCommandFinishedDelegate {
     public func terminalDidFinishCommand(exitCode _: Int?, durationNanos _: UInt64) {
         pendingEarlyProgress = nil
         pendingCommandFinishedReset = true
-        scheduleForegroundInspection(delaysMs: [40])
+        scheduleForegroundInspection(.commandFinished)
     }
 }
 
@@ -1221,7 +1192,7 @@ extension TerminalSession: TerminalSurfaceBellDelegate {
             }
         }
 
-        if !isViewedByUser, settings.values.notifyWhenWaitingInput {
+        if !attention.isViewedByUser, settings.values.notifyWhenWaitingInput {
             emitNotification(trigger: .bell, bounceDock: !isApplicationActive)
         }
     }
@@ -1237,7 +1208,7 @@ extension TerminalSession: TerminalSurfaceDesktopNotificationDelegate {
         guard !summary.isEmpty else { return }
 
         if trackedAgentPID == nil {
-            scheduleForegroundInspection(delaysMs: [80], preserveLongerSchedule: true)
+            scheduleForegroundInspection(.notificationReceived)
         }
 
         let outcome = stateMachine.applyDesktopNotification(
@@ -1245,10 +1216,7 @@ extension TerminalSession: TerminalSurfaceDesktopNotificationDelegate {
             body: body,
             summary: summary,
             hasTrackedAgent: trackedAgentPID != nil,
-            isTabSelected: isTabSelected,
-            isAppActive: isApplicationActive,
-            notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput,
-            notifyWhenCompleted: settings.values.notifyWhenCompleted
+            context: attention
         )
         handleTransitionOutcome(outcome, notifyChange: true)
     }

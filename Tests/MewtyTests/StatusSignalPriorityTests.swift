@@ -255,13 +255,13 @@ struct StatusSignalPriorityTests {
         func title(_ text: String) {
             _ = machine.applyTitle(
                 text, allowShellProgramsToSetTitle: false, hasTrackedAgent: true,
-                isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false
+                context: .init(isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false)
             )
         }
         func report(_ status: AgentStatus, from source: TelemetrySource) {
             _ = machine.applyTelemetryStatus(
                 status, from: source, notification: nil, markUnreadWhenUnfocused: false,
-                isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false
+                context: .init(isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false)
             )
         }
 
@@ -282,12 +282,12 @@ struct StatusSignalPriorityTests {
         func title(_ text: String) {
             _ = machine.applyTitle(
                 text, allowShellProgramsToSetTitle: false, hasTrackedAgent: true,
-                isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false
+                context: .init(isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false)
             )
         }
         func progress(_ state: TerminalProgressState) {
             _ = machine.applyProgressReport(
-                state: state, isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false
+                state: state, context: .init(isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false)
             )
         }
 
@@ -301,7 +301,7 @@ struct StatusSignalPriorityTests {
         // A plain title ends a turn only if it replaces a spinner, and there has been none since.
         _ = machine.applyTelemetryStatus(
             .running, from: .log, notification: nil, markUnreadWhenUnfocused: false,
-            isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false
+            context: .init(isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false)
         )
         title("Fix parser")
         #expect(machine.status == .running)

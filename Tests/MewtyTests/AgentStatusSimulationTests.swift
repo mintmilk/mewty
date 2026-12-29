@@ -540,19 +540,13 @@ struct AgentStatusSimulationTests {
             .running,
             notification: nil,
             markUnreadWhenUnfocused: false,
-            isTabSelected: true,
-            isAppActive: true,
-            notifyWhenWaitingInput: false,
-            notifyWhenCompleted: true
+            context: .init(isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false, notifyWhenCompleted: true)
         )
         _ = focusedSM.applyTelemetryStatus(
             .idle,
             notification: nil,
             markUnreadWhenUnfocused: true,
-            isTabSelected: true,
-            isAppActive: true,
-            notifyWhenWaitingInput: false,
-            notifyWhenCompleted: true
+            context: .init(isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false, notifyWhenCompleted: true)
         )
         #expect(focusedSM.status == .idle)
         #expect(focusedSM.hasUnreadNotification == false)
@@ -562,26 +556,17 @@ struct AgentStatusSimulationTests {
         var progressSM = AgentSessionStateMachine(agentKind: .pi, status: .idle)
         _ = progressSM.applyProgressReport(
             state: .remove,
-            isTabSelected: false,
-            isAppActive: true,
-            notifyWhenWaitingInput: false,
-            notifyWhenCompleted: true
+            context: .init(isTabSelected: false, isAppActive: true, notifyWhenWaitingInput: false, notifyWhenCompleted: true)
         )
         #expect(progressSM.hasUnreadNotification == false)
 
         _ = progressSM.applyProgressReport(
             state: .indeterminate,
-            isTabSelected: false,
-            isAppActive: true,
-            notifyWhenWaitingInput: false,
-            notifyWhenCompleted: true
+            context: .init(isTabSelected: false, isAppActive: true, notifyWhenWaitingInput: false, notifyWhenCompleted: true)
         )
         _ = progressSM.applyProgressReport(
             state: .remove,
-            isTabSelected: false,
-            isAppActive: true,
-            notifyWhenWaitingInput: false,
-            notifyWhenCompleted: true
+            context: .init(isTabSelected: false, isAppActive: true, notifyWhenWaitingInput: false, notifyWhenCompleted: true)
         )
         #expect(progressSM.status == .idle)
         #expect(progressSM.hasUnreadNotification == true)
@@ -592,10 +577,7 @@ struct AgentStatusSimulationTests {
             "✳ Claude Code",
             allowShellProgramsToSetTitle: false,
             hasTrackedAgent: true,
-            isTabSelected: false,
-            isAppActive: true,
-            notifyWhenWaitingInput: false,
-            notifyWhenCompleted: true
+            context: .init(isTabSelected: false, isAppActive: true, notifyWhenWaitingInput: false, notifyWhenCompleted: true)
         )
         #expect(titleSM.hasUnreadNotification == false)
 
@@ -603,10 +585,7 @@ struct AgentStatusSimulationTests {
             "⠋ Refactor inbox",
             allowShellProgramsToSetTitle: false,
             hasTrackedAgent: true,
-            isTabSelected: false,
-            isAppActive: true,
-            notifyWhenWaitingInput: false,
-            notifyWhenCompleted: true
+            context: .init(isTabSelected: false, isAppActive: true, notifyWhenWaitingInput: false, notifyWhenCompleted: true)
         )
         #expect(titleSM.status == .running)
         #expect(titleSM.agentTitle == "Refactor inbox")
@@ -615,10 +594,7 @@ struct AgentStatusSimulationTests {
             "✳ Refactor inbox",
             allowShellProgramsToSetTitle: false,
             hasTrackedAgent: true,
-            isTabSelected: false,
-            isAppActive: true,
-            notifyWhenWaitingInput: false,
-            notifyWhenCompleted: true
+            context: .init(isTabSelected: false, isAppActive: true, notifyWhenWaitingInput: false, notifyWhenCompleted: true)
         )
         #expect(titleSM.status == .idle)
         #expect(titleSM.hasUnreadNotification == true)
@@ -648,19 +624,13 @@ struct AgentStatusSimulationTests {
             .running,
             notification: nil,
             markUnreadWhenUnfocused: false,
-            isTabSelected: false,
-            isAppActive: true,
-            notifyWhenWaitingInput: true,
-            notifyWhenCompleted: true
+            context: .init(isTabSelected: false, isAppActive: true, notifyWhenWaitingInput: true, notifyWhenCompleted: true)
         )
         let cancelOutcome = cancelledSM.applyTelemetryStatus(
             .idle,
             notification: nil,
             markUnreadWhenUnfocused: false,
-            isTabSelected: false,
-            isAppActive: true,
-            notifyWhenWaitingInput: true,
-            notifyWhenCompleted: true
+            context: .init(isTabSelected: false, isAppActive: true, notifyWhenWaitingInput: true, notifyWhenCompleted: true)
         )
         #expect(cancelOutcome.notificationTrigger == nil)
         #expect(cancelledSM.hasUnreadNotification == false)
@@ -670,18 +640,12 @@ struct AgentStatusSimulationTests {
         var authoritySM = AgentSessionStateMachine(agentKind: .pi, status: .idle)
         _ = authoritySM.applyProgressReport(
             state: .indeterminate,
-            isTabSelected: true,
-            isAppActive: true,
-            notifyWhenWaitingInput: false,
-            notifyWhenCompleted: false
+            context: .init(isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false, notifyWhenCompleted: false)
         )
         #expect(authoritySM.hasProgressOwnership == true)
         _ = authoritySM.applyProgressReport(
             state: .remove,
-            isTabSelected: true,
-            isAppActive: true,
-            notifyWhenWaitingInput: false,
-            notifyWhenCompleted: false
+            context: .init(isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false, notifyWhenCompleted: false)
         )
         #expect(authoritySM.hasProgressOwnership == false)
         #expect(authoritySM.hasCompletedTurn == true)
@@ -689,10 +653,7 @@ struct AgentStatusSimulationTests {
             .running,
             notification: nil,
             markUnreadWhenUnfocused: false,
-            isTabSelected: true,
-            isAppActive: true,
-            notifyWhenWaitingInput: false,
-            notifyWhenCompleted: false
+            context: .init(isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false, notifyWhenCompleted: false)
         )
         #expect(authoritySM.status == .running)
     }
@@ -733,9 +694,7 @@ struct AgentStatusSimulationTests {
             "⠋ Live OSC title",
             allowShellProgramsToSetTitle: false,
             hasTrackedAgent: true,
-            isTabSelected: true,
-            isAppActive: true,
-            notifyWhenWaitingInput: false
+            context: .init(isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false)
         )
         #expect(sm.agentTitle == "Live OSC title")
         #expect(sm.applyLogTitle("Stale replay title", isInitialReplay: true) == false)
