@@ -174,6 +174,22 @@ struct PromptHistoryTests {
         #expect(controller.entries[0].source == .transcript)
     }
 
+    @Test("Prompts dropped from a full history do not come back when the log is read again")
+    @MainActor
+    func droppedPromptsStayAway() {
+        let controller = PromptHistoryController()
+        let prompts = (0 ..< 1500).map {
+            PromptHistoryEntry(id: "p-\($0)", text: "Prompt \($0)", source: .transcript, agentKind: .claude)
+        }
+        for start in stride(from: 0, to: prompts.count, by: 50) {
+            controller.merge(Array(prompts[start ..< start + 50]))
+        }
+        let kept = controller.entries.map(\.id)
+        #expect(kept == prompts.suffix(200).map(\.id))
+        #expect(!controller.merge(prompts))
+        #expect(controller.entries.map(\.id) == kept)
+    }
+
     @Test("Shell commands never pollute PromptHistory and live Ghostty jumpToPrompt scrolls & highlights CJK, wrapped, and repeated prompts")
     @MainActor
     func liveGhosttyPromptJumpAndHighlightTest() async throws {

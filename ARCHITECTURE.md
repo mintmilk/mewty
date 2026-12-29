@@ -80,7 +80,7 @@ mewty/
 │       │                               # Adapters/{AgentLog,Claude,Pi,Agy}LogAdapter,
 │       │                               # Adapters/ClaudeProcessRecords
 │       ├── Support/                    # PathUtils, DateParsing, KeyCode, POSIXFileReader,
-│       │                               # RecentSet, SQLiteReadOnly, StringSanitizers
+│       │                               # SQLiteReadOnly, StringSanitizers
 │       ├── Tabs/                       # TabModels, TabStore, TerminalSession, TerminalSession+Surface,
 │       │                               # TerminalSessionPresenter, TabLocation, TabAlerts,
 │       │                               # AgentRun, AgentSessionStateMachine, InspectionPolicy, RetrySchedule,

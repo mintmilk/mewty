@@ -25,7 +25,6 @@ public final class PromptHistoryController {
     }
 
     private static let maxPromptHistoryCount = 200
-    private static let maxEvictedIDs = 500
     private static let maxLiveSubmissionHints = 8
     private static let anchorHintMatchWindowSeconds: TimeInterval = 20.0
 
@@ -166,9 +165,6 @@ public final class PromptHistoryController {
             for evicted in entries.prefix(overflow) {
                 evictedPromptIDs.insert(evicted.id)
                 primaryNeedleCacheByID.removeValue(forKey: evicted.id)
-            }
-            if evictedPromptIDs.count > Self.maxEvictedIDs {
-                evictedPromptIDs.removeAll(keepingCapacity: true)
             }
             entries.removeFirst(overflow)
         }

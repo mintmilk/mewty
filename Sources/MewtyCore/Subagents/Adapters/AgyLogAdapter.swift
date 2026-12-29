@@ -617,7 +617,7 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
 
     private var pendingInvocations: [PendingInvocation] = []
     private var swarmGroups: [String: [String]] = [:]
-    private var knownSubagentIDs = RecentSet<String>(capacity: 512)
+    private var knownSubagentIDs: Set<String> = []
     private var sequence: Int = 0
 
     init(mainTranscriptPath: String) {

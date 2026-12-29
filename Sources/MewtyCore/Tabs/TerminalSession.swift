@@ -72,7 +72,7 @@ public final class TerminalSession: TabSessionProviding {
     private var titleOverride: String?
     private var pendingCommandFinishedReset = false
     /// Logs this tab has moved on from.
-    private var retiredTranscriptPaths = RecentSet<String>(capacity: 32)
+    private var retiredTranscriptPaths: Set<String> = []
     private var pendingEarlyProgress: (state: TerminalProgressState, at: ContinuousClock.Instant)?
 
     let inspections = RetrySchedule()
@@ -387,7 +387,7 @@ public final class TerminalSession: TabSessionProviding {
     private func makeForegroundProbe(foregroundPID: pid_t) -> ForegroundProbe {
         let findsTranscript = isMissingTranscript && canAttemptTranscriptDiscoveryNow()
         let excludedPaths = findsTranscript
-            ? retiredTranscriptPaths.elements.union(claimedTranscriptPathsProvider?(id) ?? [])
+            ? retiredTranscriptPaths.union(claimedTranscriptPathsProvider?(id) ?? [])
             : []
         return ForegroundProbe(
             foregroundPID: foregroundPID,

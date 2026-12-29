@@ -30,14 +30,4 @@ struct SupportTests {
         let beforeCreation = PathUtils.canonicalPath("/tmp/\(uniqueName)/sub/log.jsonl")
         #expect(beforeCreation.hasPrefix("/private/tmp/\(uniqueName)/sub/log.jsonl"))
     }
-
-    @Test("A full set drops what was added the longest ago")
-    func recentSet() {
-        var set = RecentSet<Int>(capacity: 3)
-        for element in [1, 2, 3, 1, 4] {
-            set.insert(element)
-        }
-        #expect(set.elements == [1, 3, 4])
-        #expect(!set.contains(2))
-    }
 }
