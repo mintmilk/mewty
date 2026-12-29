@@ -203,6 +203,16 @@ public struct ClaudeLogAdapter: SubagentDirectoryAdapter {
         "end_turn", "max_tokens", "stop_sequence", "refusal",
     ]
 
+    /// Matches `[Request interrupted by user]` and `[Request interrupted by user for tool use]`.
+    fileprivate static func isInterruptionMarker(_ content: Any?) -> Bool {
+        let marker = "[Request interrupted by user"
+        if let text = content as? String {
+            return text.hasPrefix(marker)
+        }
+        guard let blocks = content as? [[String: Any]] else { return false }
+        return blocks.contains { ($0["text"] as? String)?.hasPrefix(marker) == true }
+    }
+
     fileprivate static func derivedSubagentTranscriptPath(
         agentID: String?,
         mainTranscriptPath: String
@@ -456,7 +466,11 @@ private final class ClaudeSessionParser: AgentSessionParser, @unchecked Sendable
                 }
             }
 
-            if sawAnyToolResult || extractedPrompt != nil {
+            // Rejecting a tool logs its result first and this marker right after, with no further
+            // assistant message to end the turn.
+            if ClaudeLogAdapter.isInterruptionMarker(content) {
+                events.append(.sessionStatus(.idle))
+            } else if sawAnyToolResult || extractedPrompt != nil {
                 events.append(.sessionStatus(.running))
             }
 

@@ -1,0 +1,278 @@
+import AppKit
+import Foundation
+import GhosttyTerminal
+import Testing
+@testable import MewtyCore
+
+/// Covers which signal wins when the agent's log and its visible screen disagree.
+@Suite("Status Signal Priority")
+@MainActor
+struct StatusSignalPriorityTests {
+    // The input box stays on screen while an agent works, so it reads as idle whenever the
+    // working footer is pushed out of view.
+    private static let idleScreen = "Edited 3 files\n❯ \n? for shortcuts"
+    private static let workingScreen = "✻ Crafting… (12s · esc to interrupt)"
+    private static let approvalScreen = "Do you want to proceed?\n❯ 1. Yes\n  2. No"
+    private static let questionScreen = "Which database?\n❯ 1. Postgres\n  2. SQLite"
+
+    private func makeSession(_ agentKind: AgentKind = .claude) -> TerminalSession {
+        TerminalSession(profile: TabLaunchProfile(agentKind: agentKind, command: "/bin/cat"))
+    }
+
+    private func log(_ status: AgentStatus, in session: TerminalSession) {
+        session.subagentTracker.applyLogEvents([.sessionStatus(status)], origin: .liveLog)
+    }
+
+    private func press(_ keyCode: UInt16, characters: String, in session: TerminalSession) throws {
+        let event = try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+            characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: keyCode
+        ))
+        session.terminalView.onPostKeyDown?(event)
+    }
+
+    @Test("A screen that looks idle cannot end a turn the log says is still going")
+    func screenCannotEndLoggedTurn() {
+        let session = makeSession()
+        defer { session.terminate() }
+        log(.running, in: session)
+        session.applySimulatedScreenTail(Self.idleScreen)
+        #expect(session.status == .running)
+
+        log(.idle, in: session)
+        #expect(session.status == .idle)
+    }
+
+    @Test("Leftover working text cannot restart a turn the log says is finished")
+    func screenCannotReopenFinishedTurn() {
+        let session = makeSession()
+        defer { session.terminate() }
+        log(.running, in: session)
+        log(.idle, in: session)
+        session.applySimulatedScreenTail(Self.workingScreen)
+        #expect(session.status == .idle)
+    }
+
+    @Test("Approval prompts, which the log never records, are picked up from the screen and cleared once answered")
+    func screenReportsApprovalWithinLoggedTurn() {
+        let session = makeSession()
+        defer { session.terminate() }
+        log(.running, in: session)
+        session.applySimulatedScreenTail(Self.approvalScreen)
+        #expect(session.status == .waitingInput)
+        session.applySimulatedScreenTail(Self.workingScreen)
+        #expect(session.status == .running)
+    }
+
+    @Test("A prompt that appears after the logged turn ended can still be answered")
+    func answeringLatePromptResumesWork() {
+        let session = makeSession()
+        defer { session.terminate() }
+        log(.running, in: session)
+        log(.idle, in: session)
+        session.applySimulatedScreenTail(Self.approvalScreen)
+        #expect(session.status == .waitingInput)
+        session.applySimulatedScreenTail(Self.workingScreen)
+        #expect(session.status == .running)
+    }
+
+    @Test("Browsing the options of a logged question does not make the tab look idle")
+    func questionMenuStaysWaiting() throws {
+        let session = makeSession()
+        defer { session.terminate() }
+        log(.running, in: session)
+        log(.waitingInput, in: session)
+        try press(125, characters: "\u{F701}", in: session)
+        session.applySimulatedScreenTail(Self.questionScreen)
+        #expect(session.status == .waitingInput)
+    }
+
+    @Test("After the user submits again, the screen may report a new turn before the log catches up")
+    func submittingReleasesFinishedTurn() {
+        let session = makeSession()
+        defer { session.terminate() }
+        log(.running, in: session)
+        log(.idle, in: session)
+        session.terminalView.onSubmitReturnKey?()
+        session.applySimulatedScreenTail(Self.workingScreen)
+        #expect(session.status == .running)
+    }
+
+    @Test("After the user interrupts, the screen may end the turn even if the log never does")
+    func interruptingReleasesOpenTurn() throws {
+        let session = makeSession(.agy)
+        defer { session.terminate() }
+        log(.running, in: session)
+        try press(KeyCode.escape, characters: "\u{1B}", in: session)
+        session.applySimulatedScreenTail(Self.idleScreen)
+        #expect(session.status == .idle)
+    }
+
+    @Test("Without a log, the screen decides on its own")
+    func screenDecidesWithoutLog() {
+        let session = makeSession(.agy)
+        defer { session.terminate() }
+        for (screen, status) in [
+            (Self.workingScreen, AgentStatus.running),
+            (Self.approvalScreen, .waitingInput),
+            (Self.workingScreen, .running),
+            (Self.idleScreen, .idle),
+            (Self.workingScreen, .running),
+        ] {
+            session.applySimulatedScreenTail(screen)
+            #expect(session.status == status)
+        }
+    }
+
+    @Test("Turning the log off hands the status back to the screen")
+    func disablingLogReleasesTurn() {
+        let settings = MewtySettings(configFileURL: FileManager.default.temporaryDirectory
+            .appendingPathComponent("mewty-signal-\(UUID().uuidString)/settings.json"))
+        let session = TerminalSession(
+            profile: TabLaunchProfile(agentKind: .claude, command: "/bin/cat"),
+            settings: settings
+        )
+        defer { session.terminate() }
+        log(.running, in: session)
+        settings.update { $0.autoDiscoverTranscriptPrompts = false }
+        session.syncTranscriptDiscoverySetting()
+        session.applySimulatedScreenTail(Self.idleScreen)
+        #expect(session.status == .idle)
+    }
+
+    @Test("Claude's record of a rejected tool ends the turn instead of leaving it running")
+    func claudeInterruptionEndsTurn() {
+        let parser = ClaudeLogAdapter().makeSessionParser(mainTranscriptPath: "/logs/s.jsonl")
+        func lastStatus(_ lines: String...) -> AgentStatus? {
+            lines.flatMap { parser.parseMainTranscriptLine($0) }.reduce(nil) { latest, event in
+                if case let .sessionStatus(status) = event { status } else { latest }
+            }
+        }
+        let rejection = #"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"The user doesn't want to proceed with this tool use."}]}}"#
+        let marker = #"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}}"#
+        let plainMarker = #"{"type":"user","message":{"role":"user","content":"[Request interrupted by user]"}}"#
+        #expect(lastStatus(rejection) == .running)
+        #expect(lastStatus(rejection, marker) == .idle)
+        #expect(lastStatus(plainMarker) == .idle)
+    }
+
+    // MARK: - Screen monitor
+
+    private func waitUntil(_ limit: Duration, _ condition: () -> Bool) async throws -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: limit)
+        while ContinuousClock.now < deadline {
+            if condition() { return true }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        return condition()
+    }
+
+    @MainActor
+    private final class FakeScreen {
+        var text: String
+        init(_ text: String) { self.text = text }
+    }
+
+    private func makeSession(_ agentKind: AgentKind = .claude, showing screen: FakeScreen) -> TerminalSession {
+        TerminalSession(
+            profile: TabLaunchProfile(agentKind: agentKind, command: "/bin/cat"),
+            screenTextProvider: { screen.text }
+        )
+    }
+
+    @Test("A turn started by the log is watched for approval prompts")
+    func loggedTurnIsWatchedForApprovals() async throws {
+        let screen = FakeScreen(Self.workingScreen)
+        let session = makeSession(showing: screen)
+        defer { session.terminate() }
+        log(.running, in: session)
+        screen.text = Self.approvalScreen
+        #expect(try await waitUntil(.seconds(5)) { session.status == .waitingInput })
+    }
+
+    @Test("Interrupting ends the turn once the screen shows it, without counting as finished work")
+    func interruptionIsNotACompletion() async throws {
+        let screen = FakeScreen(Self.idleScreen)
+        let session = makeSession(.agy, showing: screen)
+        defer { session.terminate() }
+        log(.running, in: session)
+        try press(KeyCode.escape, characters: "\u{1B}", in: session)
+        #expect(try await waitUntil(.seconds(8)) { session.status == .idle })
+        #expect(!session.hasCompletedTurn)
+        #expect(!session.hasUnreadNotification)
+    }
+
+    @Test("An idle-looking screen ends an unlogged turn after two readings, but not one the log has open")
+    func monitorDefersToOpenLoggedTurn() async throws {
+        let screen = FakeScreen(Self.idleScreen)
+        let logged = makeSession(showing: screen)
+        let unlogged = makeSession(.agy, showing: screen)
+        defer {
+            logged.terminate()
+            unlogged.terminate()
+        }
+        log(.running, in: logged)
+        unlogged.applySimulatedScreenTail(Self.workingScreen)
+        // Output growing the scrollback is what starts the monitor when there is no log.
+        unlogged.terminalDidUpdateScrollbar(TerminalScrollbar(total: 100, offset: 60, len: 40))
+
+        #expect(try await waitUntil(.seconds(8)) { unlogged.status == .idle })
+        #expect(unlogged.hasCompletedTurn)
+        #expect(logged.status == .running)
+    }
+
+    @Test("A log that stays silent while the screen looks idle is overruled only after a long wait")
+    func silentLogIsEventuallyOverruled() {
+        let start = ContinuousClock.now
+        func at(_ seconds: Int) -> ContinuousClock.Instant { start.advanced(by: .seconds(seconds)) }
+
+        var unlogged = ScreenIdleConfirmation()
+        let unloggedReadings = [0, 2].map {
+            unlogged.confirm(isTurnOpenInLog: false, lastLogStatusAt: nil, at: at($0))
+        }
+        #expect(unloggedReadings == [false, true])
+
+        var logged = ScreenIdleConfirmation()
+        let loggedReadings = [0, 20, 29, 30].map {
+            logged.confirm(isTurnOpenInLog: true, lastLogStatusAt: nil, at: at($0))
+        }
+        #expect(loggedReadings == [false, false, false, true])
+
+        var recentlyLogged = ScreenIdleConfirmation()
+        let recentReadings = [0, 30, 49, 50].map {
+            recentlyLogged.confirm(isTurnOpenInLog: true, lastLogStatusAt: at(20), at: at($0))
+        }
+        #expect(recentReadings == [false, false, false, true])
+
+        logged.reset()
+        let afterReset = logged.confirm(isTurnOpenInLog: true, lastLogStatusAt: nil, at: at(90))
+        #expect(!afterReset)
+    }
+
+    @Test("A stronger signal still wins, and the screen cannot contradict what the log said meanwhile")
+    func logIsRememberedWhileOutranked() {
+        var machine = AgentSessionStateMachine(agentKind: .claude, status: .idle)
+        func title(_ text: String) {
+            _ = machine.applyTitle(
+                text, allowShellProgramsToSetTitle: false, hasTrackedAgent: true,
+                isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false
+            )
+        }
+        func report(_ status: AgentStatus, from source: TelemetrySource) {
+            _ = machine.applyTelemetryStatus(
+                status, from: source, notification: nil, markUnreadWhenUnfocused: false,
+                isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false
+            )
+        }
+
+        title("⠋ Fix parser")
+        report(.idle, from: .log)
+        #expect(machine.status == .running)
+        title("✳ Fix parser")
+        #expect(machine.status == .idle)
+        report(.running, from: .inferred)
+        #expect(machine.status == .idle)
+        report(.running, from: .log)
+        #expect(machine.status == .running)
+    }
+}

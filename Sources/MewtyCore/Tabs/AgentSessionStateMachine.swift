@@ -1,16 +1,29 @@
 import Foundation
 import GhosttyTerminal
 
-/// Explicit priority hierarchy for status signal sources.
+/// The terminal signal currently speaking for the agent, strongest last.
 public enum SignalAuthority: Int, Comparable, Equatable, Sendable {
     case none = 0
-    case screenOrLog = 1
-    case titleSpinner = 2
-    case progressOSC94 = 3
+    case titleSpinner = 1
+    case progressOSC94 = 2
 
     public static func < (lhs: SignalAuthority, rhs: SignalAuthority) -> Bool {
         lhs.rawValue < rhs.rawValue
     }
+}
+
+/// Where a status passed to `applyTelemetryStatus` came from.
+public enum TelemetrySource: Equatable, Sendable {
+    /// The agent's session log, which records when turns start and end but not approval prompts.
+    case log
+    /// Screen text, the bell, or a prompt the user just submitted: timely, but easily misread.
+    case inferred
+}
+
+/// Whether the agent's log last described a turn in progress or a finished one.
+public enum LoggedTurn: Equatable, Sendable {
+    case open
+    case finished
 }
 
 /// Side-effect directives emitted by `AgentSessionStateMachine` transitions so `TerminalSession`
@@ -56,6 +69,8 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
     public private(set) var agentKind: AgentKind
     public private(set) var status: AgentStatus
     public private(set) var authority: SignalAuthority
+    /// `nil` when there is no log, or when the user has since done something it may not reflect yet.
+    public private(set) var loggedTurn: LoggedTurn?
     public private(set) var titleHadActiveSpinner: Bool
     public private(set) var oscTitle: String?
     public private(set) var agentTitle: String?
@@ -68,6 +83,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         self.agentKind = agentKind
         self.status = status
         self.authority = .none
+        self.loggedTurn = nil
         self.titleHadActiveSpinner = false
         self.oscTitle = nil
         self.agentTitle = nil
@@ -79,6 +95,35 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
 
     public var hasProgressOwnership: Bool {
         authority >= .progressOSC94
+    }
+
+    /// Whether something other than the log may currently declare the turn over.
+    public var canInferTurnEnd: Bool {
+        accepts(.idle, from: .inferred)
+    }
+
+    /// The log decides when a turn starts and ends. Within a turn, inferred signals may only tell
+    /// working from waiting, because approval prompts never reach the log. A title spinner rules
+    /// out `.idle` from either source, and an OSC 9;4 report overrides both.
+    private func accepts(_ nextStatus: AgentStatus, from source: TelemetrySource) -> Bool {
+        switch authority {
+        case .progressOSC94:
+            return false
+        case .titleSpinner where nextStatus == .idle:
+            return false
+        case .titleSpinner, .none:
+            break
+        }
+        guard source == .inferred else { return true }
+        switch (loggedTurn, nextStatus) {
+        case (.open, .idle):
+            return false
+        case (.finished, .running):
+            // Working text left on screen, unless a prompt that appeared since was just answered.
+            return status == .waitingInput
+        default:
+            return true
+        }
     }
 
     // MARK: - Basic Mutators
@@ -94,14 +139,45 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         titleBeforeLastCommand = oscTitle
     }
 
-    /// Resets per-run telemetry authority and spinner tracking whenever a fresh agent run
-    /// starts in a tab (`.shell -> agent` transition or replacing an active agent PID).
-    public mutating func resetTelemetryFlagsForNewAgentRun(clearAgentTitle: Bool) {
+    /// A submitted prompt may start a turn before the log mentions it.
+    public mutating func noteUserSubmission() {
+        if loggedTurn == .finished {
+            loggedTurn = nil
+        }
+    }
+
+    /// Esc or Ctrl+C may end a turn without the log ever saying so.
+    public mutating func noteUserInterruption() {
+        if loggedTurn == .open {
+            loggedTurn = nil
+        }
+    }
+
+    /// Stops trusting what the log last said, because it is no longer being read or went silent.
+    public mutating func forgetLoggedTurn() {
+        loggedTurn = nil
+    }
+
+    /// Clears signal ownership and turn history, so an agent that was just identified starts fresh.
+    public mutating func resetRunTelemetry() {
         authority = .none
+        loggedTurn = nil
         titleHadActiveSpinner = false
         hasCompletedTurn = false
-        if clearAgentTitle {
-            agentTitle = nil
+    }
+
+    /// Drops what the previous agent left behind when another process takes its place.
+    ///
+    /// `.running` is kept because the new agent may have reported it before its process was
+    /// identified. A pending request is not: it belonged to the agent that is gone, and a prompt
+    /// that is still on screen is picked up again by the next screen read.
+    public mutating func replaceAgent() {
+        resetRunTelemetry()
+        agentTitle = nil
+        latestNotification = nil
+        hasUnreadNotification = false
+        if status == .waitingInput {
+            status = .idle
         }
     }
 
@@ -138,10 +214,8 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
     @discardableResult
     public mutating func resetRun(fallbackAgentKind: AgentKind, clearOSCTitle: Bool) -> Bool {
         var changed = false
-        authority = .none
-        titleHadActiveSpinner = false
+        resetRunTelemetry()
         titleBeforeLastCommand = nil
-        hasCompletedTurn = false
 
         if agentTitle != nil {
             agentTitle = nil
@@ -437,12 +511,11 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         )
     }
 
-    /// Fuses lower-priority telemetry (JSONL log status, visible screen tail, bell fallback,
-    /// or user prompt submission) when OSC 9;4 does not own the session.
-    /// Respects `.titleSpinner` ownership for `.idle` transitions while still allowing
-    /// `.waitingInput` escalation (e.g. permission prompt appearing mid-spinner).
+    /// Fuses a status from the session log or inferred from the screen, bell, or keyboard.
+    /// `accepts(_:from:)` holds the rule for which of them wins.
     public mutating func applyTelemetryStatus(
         _ nextStatus: AgentStatus,
+        from source: TelemetrySource = .inferred,
         notification: String?,
         markUnreadWhenUnfocused: Bool,
         isTabSelected: Bool,
@@ -450,13 +523,11 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         notifyWhenWaitingInput: Bool,
         notifyWhenCompleted: Bool = false
     ) -> AgentStatusTransitionOutcome {
-        guard !hasProgressOwnership else { return .noChange }
-        if authority == .titleSpinner && nextStatus == .idle {
-            return .noChange
+        // Remembered even when a stronger signal wins, so the screen cannot contradict it later.
+        if source == .log {
+            loggedTurn = (nextStatus == .idle) ? .finished : .open
         }
-        if authority < .screenOrLog {
-            authority = .screenOrLog
-        }
+        guard accepts(nextStatus, from: source) else { return .noChange }
         return transitionStatus(
             to: nextStatus,
             notification: notification,
