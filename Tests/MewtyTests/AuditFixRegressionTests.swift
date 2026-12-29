@@ -8,21 +8,6 @@ import Testing
 
 @Suite("Comprehensive Audit Fixes Regression Suite")
 struct AuditFixRegressionTests {
-    // MARK: - Item 1: TabSessionProviding Default Properties
-
-    @Test("TabSessionProviding default hasCompletedTurn distinguishes completed agents from idle shells")
-    @MainActor
-    func tabSessionProvidingDefaultsAndForegroundPID() {
-        let session = StubSession()
-        session.foregroundPID = 4242
-        #expect(session.foregroundPID == 4242)
-        #expect(session.hasCompletedTurn == false)
-        session.agentKind = .claude
-        #expect(session.hasCompletedTurn == true)
-        session.foregroundPID = nil
-        #expect(session.foregroundPID == nil)
-    }
-
     // MARK: - Item 2: TerminalSession Read-Only Transcript Toggle
 
     @Test("TerminalSession honors autoDiscoverTranscriptPrompts toggling live without modifying external agents")

@@ -495,14 +495,9 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
         status == .running || subagents.contains(where: \.isActive)
     }
 
-    /// Whether this tab is a completed coding agent session (has completed a turn or has prompt history,
-    /// is not a plain idle shell, and is neither waiting for intervention nor actively running).
+    /// Whether this tab holds an agent that has done some work and now rests, as do all its subagents.
     public var isCompletedAgent: Bool {
-        agentKind != .shell
-            && status == .idle
-            && (hasCompletedTurn || !promptHistory.isEmpty)
-            && !isRunningOrActive
-            && !isWaitingForIntervention
+        agentKind != .shell && hasCompletedTurn && !isRunningOrActive && !isWaitingForIntervention
     }
 
     public init(
@@ -523,7 +518,7 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
         promptHistory: [PromptHistoryEntry] = [],
         latestNotification: String? = nil,
         hasUnreadNotification: Bool = false,
-        hasCompletedTurn: Bool? = nil,
+        hasCompletedTurn: Bool = false,
         subagents: [SubagentNode],
         isSubagentTreeExpanded: Bool,
         selectedSubagentID: String? = nil,
@@ -547,7 +542,7 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
         self.promptHistory = promptHistory
         self.latestNotification = latestNotification
         self.hasUnreadNotification = hasUnreadNotification
-        self.hasCompletedTurn = hasCompletedTurn ?? (agentKind != .shell && status == .idle)
+        self.hasCompletedTurn = hasCompletedTurn
         self.subagents = subagents
         self.isSubagentTreeExpanded = isSubagentTreeExpanded
         self.selectedSubagentID = selectedSubagentID
@@ -577,6 +572,7 @@ public protocol TabSessionProviding: AnyObject, Identifiable where ID == UUID {
     var promptHistory: [PromptHistoryEntry] { get }
     var latestNotification: String? { get }
     var hasUnreadNotification: Bool { get }
+    /// Whether the agent has finished a turn, or been given prompts in an earlier run of its session.
     var hasCompletedTurn: Bool { get }
     var isTabSelected: Bool { get set }
     var subagents: [SubagentNode] { get }
@@ -598,8 +594,6 @@ public protocol TabSessionProviding: AnyObject, Identifiable where ID == UUID {
 }
 
 public extension TabSessionProviding {
-    var hasCompletedTurn: Bool { agentKind != .shell && status == .idle }
-
     func markNotificationsRead(notify _: Bool) {
         markNotificationsRead()
     }

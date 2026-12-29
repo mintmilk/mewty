@@ -1745,13 +1745,18 @@ struct TabInteractionsTests {
 
         let completedReadAgy = store.createTab(profile: .agent(.agy, workingDirectory: "/tmp/agy-done")) as! StubSession
         completedReadAgy.status = .idle
+        completedReadAgy.hasCompletedTurn = true
         completedReadAgy.hasUnreadNotification = false
         completedReadAgy.agentTitle = "Finished refactor"
 
         let completedUnreadClaude = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/claude-done")) as! StubSession
         completedUnreadClaude.status = .idle
+        completedUnreadClaude.hasCompletedTurn = true
         completedUnreadClaude.hasUnreadNotification = true
         completedUnreadClaude.agentTitle = "Tests passing"
+
+        let untouchedClaude = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/claude-new")) as! StubSession
+        untouchedClaude.status = .idle
 
         let waitingPi = store.createTab(profile: .agent(.pi, workingDirectory: "/tmp/pi-wait")) as! StubSession
         waitingPi.status = .waitingInput
@@ -1772,7 +1777,8 @@ struct TabInteractionsTests {
         #expect(controller.railView.inboxButton.showsBadgeDot == true)
         #expect(controller.railView.inboxButton.badgeColor?.hexRGB == theme.danger.hexRGB)
 
-        // 2. Inbox mode surfaces waiting -> unread completed -> read completed -> running, excluding plain idle shell!
+        // 2. Inbox mode surfaces waiting -> unread completed -> read completed -> running, excluding the plain
+        //    idle shell and the agent that has not been given anything to do yet.
         controller.railView.setInboxMode(true)
         window.contentView?.layoutSubtreeIfNeeded()
 
@@ -1801,6 +1807,7 @@ struct TabInteractionsTests {
         waitingPi.status = .idle
         waitingPi.latestNotification = nil
         waitingPi.hasUnreadNotification = true
+        waitingPi.hasCompletedTurn = true
         waitingPi.onChange?(waitingPi)
         window.contentView?.layoutSubtreeIfNeeded()
         #expect(controller.railView.inboxButton.showsBadgeDot == true)
@@ -1809,6 +1816,7 @@ struct TabInteractionsTests {
         // 5. When ONLY read completed agents exist (0 waiting, 0 running, 0 unread), Inbox STILL shows them!
         waitingPi.hasUnreadNotification = false
         runningPi.status = .idle
+        runningPi.hasCompletedTurn = true
         runningPi.onChange?(runningPi)
         controller.railView.setInboxMode(true)
         window.contentView?.layoutSubtreeIfNeeded()

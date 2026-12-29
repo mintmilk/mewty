@@ -36,6 +36,7 @@ final class StubSession: TabSessionProviding {
     var promptHistory: [PromptHistoryEntry] = []
     var latestNotification: String?
     var hasUnreadNotification = false
+    var hasCompletedTurn = false
     var isTabSelected = false
     var subagents: [SubagentNode] = []
     var isSubagentTreeExpanded = true
