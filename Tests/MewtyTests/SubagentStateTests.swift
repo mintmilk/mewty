@@ -14,6 +14,7 @@ struct SubagentStateTests {
         #expect(after(.started) == Array(repeating: .running, count: 5))
         #expect(after(.waitingInput) == Array(repeating: .waitingInput, count: 5))
         #expect(after(.progressed) == [.running, .running, .done, .failed(seen: false), .failed(seen: true)])
+        #expect(after(.unfinished) == [.running, .waitingInput, .running, .running, .running])
         #expect(after(.finished(isError: false)) == [.done, .done, .done, .failed(seen: false), .failed(seen: true)])
         #expect(after(.finished(isError: true)) == [
             .failed(seen: false), .failed(seen: false), .failed(seen: false), .failed(seen: false), .failed(seen: true),

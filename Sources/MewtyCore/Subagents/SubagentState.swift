@@ -36,6 +36,8 @@ public enum SubagentState: Equatable, Sendable {
             return .waitingInput
         case .progressed:
             return isFinished ? self : .running
+        case .unfinished:
+            return isFinished ? .running : self
         case let .finished(isError):
             // The parent often repeats a completion without repeating that it failed.
             if self.isError { return self }
@@ -67,5 +69,12 @@ public enum SubagentChange: Equatable, Sendable {
     /// Work seen in a run already under way. Never reopens a finished subagent, because records
     /// from its log can arrive after the parent has reported the result.
     case progressed
+    /// Its files do not call it finished. Reopens a finished subagent if they were written since,
+    /// and says nothing new about any other.
+    case unfinished
     case finished(isError: Bool)
+
+    var isFinish: Bool {
+        if case .finished = self { true } else { false }
+    }
 }

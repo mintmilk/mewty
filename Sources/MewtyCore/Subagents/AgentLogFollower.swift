@@ -48,7 +48,7 @@ struct AgentLogBatch: Sendable {
 }
 
 /// Follows the files an agent keeps about one session and passes on what they say: the main
-/// transcript, the logs of its running subagents, and any separate store of session titles.
+/// transcript, the logs of its subagents, and any separate store of session titles.
 ///
 /// Files are watched with `kqueue`, never polled, and read and parsed on a background queue.
 /// Batches arrive on the main actor in order; those from a file that is no longer followed are dropped.
@@ -190,7 +190,7 @@ public final class AgentLogFollower {
             onPrompts?(batch.prompts)
         }
         if !batch.subagentEvents.isEmpty {
-            subagents.apply(batch.subagentEvents, origin: batch.origin)
+            subagents.apply(batch.subagentEvents.filter(isNews), origin: batch.origin)
             syncSubagentLogs()
         }
         if let status = batch.status {
@@ -199,6 +199,12 @@ public final class AgentLogFollower {
         if let title = batch.title {
             onTitle?(title, batch.origin)
         }
+    }
+
+    /// When a log was written says something only while it is closed. An open one speaks for itself.
+    private func isNews(_ event: SubagentEvent) -> Bool {
+        guard case let .logFile(_, path, _) = event else { return true }
+        return subagentLogs[path] == nil
     }
 
     /// Registers a new source and returns the function its batches must go through.
@@ -219,19 +225,25 @@ public final class AgentLogFollower {
 
     // MARK: - Subagent Logs
 
-    /// Follows the logs of the subagents that are still active, as many as the limit allows.
+    /// Follows the logs of active subagents, as many as the limit allows. A log stays open after its
+    /// subagent finishes, because that is where it first shows when the subagent goes on, and closes
+    /// once an active one needs the place.
     private func syncSubagentLogs() {
         guard transcriptPath != nil, let adapter else { return }
-        let active = subagents.nodes.filter { !$0.isFinished }
-        let activePaths = Set(active.compactMap(\.transcriptPath))
-
-        for (path, log) in subagentLogs where !activePaths.contains(path) {
-            openSources.remove(log.source)
-            log.watcher.stopAsync()
-            subagentLogs[path] = nil
+        let knownPaths = Set(subagents.nodes.compactMap(\.transcriptPath))
+        for path in subagentLogs.keys where !knownPaths.contains(path) {
+            closeSubagentLog(at: path)
         }
-        for node in active where subagentLogs.count < maxSubagentLogs {
+
+        let active = subagents.nodes.filter(\.isActive)
+        let activePaths = Set(active.compactMap(\.transcriptPath))
+        for node in active {
             guard let path = node.transcriptPath, subagentLogs[path] == nil else { continue }
+            if subagentLogs.count >= maxSubagentLogs {
+                let finished = subagentLogs.filter { !activePaths.contains($0.key) }
+                guard let oldest = finished.min(by: { $0.value.source < $1.value.source }) else { return }
+                closeSubagentLog(at: oldest.key)
+            }
             let (source, deliver) = openSource()
             // The file may not exist yet; the watcher waits for it to appear.
             let watcher = LogTailWatcher(path: path, queue: ioQueue) { [id = node.id] lines in
@@ -244,6 +256,12 @@ public final class AgentLogFollower {
             subagentLogs[path] = SubagentLog(watcher: watcher, source: source)
             watcher.start()
         }
+    }
+
+    private func closeSubagentLog(at path: String) {
+        guard let log = subagentLogs.removeValue(forKey: path) else { return }
+        openSources.remove(log.source)
+        log.watcher.stopAsync()
     }
 
     private func makeDirectoryWatcher(

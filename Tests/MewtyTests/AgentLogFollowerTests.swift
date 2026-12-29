@@ -39,6 +39,29 @@ struct AgentLogFollowerTests {
             try handle.close()
         }
 
+        /// Claude Code replaces this file when a subagent starts, finishes, or is resumed, and only
+        /// a finished one says so. A log written to does not change its directory; this does.
+        func writeMetadata(_ id: String, finished: Bool, at date: Date) throws {
+            let staged = directory.appendingPathComponent("staged")
+            try Data((finished ? #"{"agentType":"Explore","finished":true}"# : #"{"agentType":"Explore"}"#).utf8).write(to: staged)
+            try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: staged.path)
+            let target = directory.appendingPathComponent("s/subagents/agent-\(id).meta.json")
+            #expect(rename(staged.path, target.path) == 0)
+        }
+
+        static func stamp(_ date: Date) -> String {
+            ISO8601DateFormatter().string(from: date)
+        }
+
+        static func subagentReads(_ file: String, at date: Date) -> String {
+            #"{"type":"assistant","timestamp":"\#(stamp(date))","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t","name":"Read","input":{"file_path":"/x/\#(file)"}}]}}"#
+        }
+
+        /// The message that opens a run, also one that resumes the subagent.
+        static func subagentIsTold(_ text: String, at date: Date) -> String {
+            #"{"type":"user","isMeta":true,"timestamp":"\#(stamp(date))","message":{"role":"user","content":"\#(text)"}}"#
+        }
+
         static func launched(_ id: String) -> String {
             #"{"type":"user","timestamp":"2026-12-29T01:00:00Z","toolUseResult":{"isAsync":true,"status":"async_launched","agentId":"\#(id)"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-\#(id)","content":"ok"}]}}"#
         }
@@ -88,6 +111,117 @@ struct AgentLogFollowerTests {
         try await Task.sleep(for: .milliseconds(200))
         #expect(changes == settled)
         #expect(tracker.nodes.map(\.state) == [.waitingInput])
+    }
+
+    /// A subagent that ran from `began` to a minute later and was reported finished.
+    private func followFinishedSubagent(
+        in files: SessionFiles,
+        began: Date
+    ) async throws -> (tracker: SubagentTracker, follower: AgentLogFollower) {
+        try files.append(SessionFiles.launched("a"), to: files.transcript)
+        try files.append(
+            SessionFiles.subagentReads("One.swift", at: began),
+            SessionFiles.subagentTurnEnded(at: SessionFiles.stamp(began + 60)),
+            to: files.subagentLog("a")
+        )
+        try files.writeMetadata("a", finished: true, at: began + 60)
+        let tracker = SubagentTracker(autoCollapseDelaySeconds: 0)
+        let follower = AgentLogFollower(subagents: tracker)
+        follower.follow(transcriptPath: files.transcript.path, agentKind: .claude)
+        try await waitUntil { tracker.nodes.map(\.state) == [.done] }
+        try await Task.sleep(for: .milliseconds(100))
+        return (tracker, follower)
+    }
+
+    @Test("A resumed subagent shows as running from the moment it is resumed until it finishes again")
+    func resumedSubagent() async throws {
+        let files = try SessionFiles()
+        let began = Date(timeIntervalSinceNow: -600)
+        let (tracker, follower) = try await followFinishedSubagent(in: files, began: began)
+        defer { follower.stop() }
+
+        let resumed = began + 300
+        try files.writeMetadata("a", finished: false, at: resumed)
+        try await waitUntil { tracker.nodes.map(\.state) == [.running] }
+
+        try files.append(SessionFiles.subagentReads("Two.swift", at: resumed + 10), to: files.subagentLog("a"))
+        try await waitUntil { tracker.nodes.first?.activity == "Read Two.swift" }
+        #expect(tracker.nodes.map(\.state) == [.running])
+
+        try files.append(SessionFiles.subagentTurnEnded(at: SessionFiles.stamp(resumed + 20)), to: files.subagentLog("a"))
+        try await waitUntil { tracker.nodes.map(\.state) == [.done] }
+        try files.writeMetadata("a", finished: true, at: resumed + 20)
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(tracker.nodes.map(\.state) == [.done])
+    }
+
+    @Test("A subagent told to go on right after its turn ended is running, though only its log shows it")
+    func continuedSubagent() async throws {
+        let files = try SessionFiles()
+        let began = Date(timeIntervalSinceNow: -600)
+        let (tracker, follower) = try await followFinishedSubagent(in: files, began: began)
+        defer { follower.stop() }
+
+        try files.append(SessionFiles.subagentIsTold("Go on", at: began + 61), to: files.subagentLog("a"))
+        try await waitUntil { tracker.nodes.map(\.state) == [.running] }
+        try files.append(SessionFiles.subagentReads("Two.swift", at: began + 65), to: files.subagentLog("a"))
+        try await waitUntil { tracker.nodes.first?.activity == "Read Two.swift" }
+
+        // Stopping it leaves a message too, but not one that starts a run.
+        try files.append(SessionFiles.subagentTurnEnded(at: SessionFiles.stamp(began + 70)), to: files.subagentLog("a"))
+        try await waitUntil { tracker.nodes.map(\.state) == [.done] }
+        try files.append(SessionFiles.subagentIsTold("[Request interrupted by user]", at: began + 71), to: files.subagentLog("a"))
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(tracker.nodes.map(\.state) == [.done])
+    }
+
+    @Test("Reading a resumed subagent's log from the top does not finish it a second time")
+    func resumedSubagentIsReplayed() async throws {
+        let files = try SessionFiles()
+        let began = Date(timeIntervalSinceNow: -600)
+        try files.append(SessionFiles.launched("a"), to: files.transcript)
+        try files.append(SessionFiles.subagentTurnEnded(at: SessionFiles.stamp(began + 60)), to: files.subagentLog("a"))
+        let tracker = SubagentTracker(autoCollapseDelaySeconds: 0)
+        let follower = AgentLogFollower(subagents: tracker, maxSubagentLogs: 1)
+        defer { follower.stop() }
+        follower.follow(transcriptPath: files.transcript.path, agentKind: .claude)
+        func state(of id: String) -> SubagentState? { tracker.nodes.first { $0.id == id }?.state }
+        func followed() -> [String] { follower.followedSubagentLogPaths.map { ($0 as NSString).lastPathComponent } }
+        try await waitUntil { state(of: "a") == .done }
+
+        // The only place goes to another subagent, so the first is resumed unseen by its log.
+        try files.append(SessionFiles.launched("b"), to: files.transcript)
+        try await waitUntil { followed() == ["agent-b.jsonl"] }
+        try files.writeMetadata("a", finished: false, at: began + 300)
+        try await waitUntil { state(of: "a") == .running }
+
+        try files.append(SessionFiles.subagentTurnEnded(at: SessionFiles.stamp(began + 310)), to: files.subagentLog("b"))
+        try await waitUntil { followed() == ["agent-a.jsonl"] }
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(state(of: "a") == .running)
+
+        try files.append(SessionFiles.subagentTurnEnded(at: SessionFiles.stamp(began + 320)), to: files.subagentLog("a"))
+        try await waitUntil { state(of: "a") == .done }
+    }
+
+    @Test("Files written while a subagent wraps up or is stopped do not bring it back")
+    func wrappingUpIsNotResuming() async throws {
+        let files = try SessionFiles()
+        let began = Date(timeIntervalSinceNow: -600)
+        let (tracker, follower) = try await followFinishedSubagent(in: files, began: began)
+        defer { follower.stop() }
+
+        try files.writeMetadata("a", finished: false, at: began + 61)
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(tracker.nodes.map(\.state) == [.done])
+
+        // Finishing a second time, later, moves the point after which writing counts as resuming.
+        try files.writeMetadata("a", finished: true, at: began + 100)
+        try await Task.sleep(for: .milliseconds(150))
+        try FileManager.default.setAttributes([.modificationDate: began + 99], ofItemAtPath: files.subagentLog("a").path)
+        try files.append("{}", to: files.subagentLog("b"))
+        try await waitUntil { tracker.nodes.contains { $0.id == "b" } }
+        #expect(tracker.nodes.first { $0.id == "a" }?.state == .done)
     }
 
     @Test("Only so many subagent logs are open at once, and a finished subagent makes room for the next")

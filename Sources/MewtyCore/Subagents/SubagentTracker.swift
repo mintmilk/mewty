@@ -140,28 +140,25 @@ public final class SubagentTracker {
             if let task = update.task, !task.isEmpty {
                 existing.task = task
             }
-            if let activity = update.activity, !activity.isEmpty {
-                // Do not clobber a finished node's final activity with late pre-finish tool progress.
-                let isLatePreFinishActivity = existing.isFinished
-                    && (update.change == nil || update.change == .progressed)
-                    && update.timestamp < existing.updatedAt
-                if !isLatePreFinishActivity {
-                    existing.activity = activity
-                }
-            }
             if let path = update.transcriptPath {
                 existing.transcriptPath = path
             }
 
-            if let change = update.change {
-                let nextState = existing.state.applying(change)
-                // An older record replayed from disk must not reopen a subagent that has finished since.
-                let isStaleReopen = existing.isFinished
-                    && !nextState.isFinished
-                    && origin == .initialReplay
-                    && update.timestamp < existing.updatedAt
-                if !isStaleReopen {
-                    existing.state = nextState
+            // A record no newer than the last finish is about a run that is over. All it can still
+            // add is how that run ended, and only while no other has begun.
+            let endsRun = update.change?.isFinish == true
+            let isFromEndedRun = existing.finishedAt.map { update.timestamp <= $0 } ?? false
+            if !isFromEndedRun || (existing.isFinished && endsRun) {
+                if let activity = update.activity, !activity.isEmpty {
+                    existing.activity = activity
+                }
+                if let change = update.change,
+                   change != .unfinished || isResumed(existing, fileWrittenAt: update.timestamp, origin: origin)
+                {
+                    existing.state = existing.state.applying(change)
+                }
+                if endsRun {
+                    existing.finishedAt = max(existing.finishedAt ?? update.timestamp, update.timestamp)
                 }
             }
 
@@ -171,16 +168,18 @@ public final class SubagentTracker {
             }
         } else {
             let resolvedParent = update.parentID.map { resolveAlias($0) }
+            let state = update.change.map(SubagentState.running.applying) ?? .running
             nodes.append(SubagentNode(
                 id: canonicalID,
                 parentID: resolvedParent == canonicalID ? nil : resolvedParent,
                 name: update.name ?? canonicalID,
                 task: update.task,
                 activity: update.activity,
-                state: update.change.map(SubagentState.running.applying) ?? .running,
+                state: state,
                 transcriptPath: update.transcriptPath,
                 startedAt: update.timestamp,
-                updatedAt: update.timestamp
+                updatedAt: update.timestamp,
+                finishedAt: state.isFinished ? update.timestamp : nil
             ))
         }
     }
@@ -199,21 +198,24 @@ public final class SubagentTracker {
         }
 
         nodes[idx].transcriptPath = path
-        // Writing to a finished subagent's log means it was resumed. Directory scans also report
-        // writes from before it finished; those must not revive it.
-        let isWrittenAfterFinish = modifiedAt.map {
-            $0.timeIntervalSince(nodes[idx].updatedAt) > Self.finishedWriteGraceSeconds
-        } ?? true
-        if origin == .liveLog, nodes[idx].isFinished, isWrittenAfterFinish {
+        if isResumed(nodes[idx], fileWrittenAt: modifiedAt ?? Date(), origin: origin) {
             nodes[idx].state = .running
             nodes[idx].updatedAt = max(nodes[idx].updatedAt, modifiedAt ?? Date())
         }
+    }
+
+    /// Whether one of a finished subagent's files was written because it was resumed. Directory
+    /// scans also report writes from before it finished and from when it wrapped up.
+    private func isResumed(_ node: SubagentNode, fileWrittenAt date: Date, origin: LogEventOrigin) -> Bool {
+        guard origin == .liveLog, node.isFinished else { return false }
+        return date.timeIntervalSince(node.updatedAt) > Self.finishedWriteGraceSeconds
     }
 
     private func markAllFinished(at date: Date) {
         for index in nodes.indices where !nodes[index].isFinished {
             nodes[index].state = .done
             nodes[index].updatedAt = max(nodes[index].updatedAt, date)
+            nodes[index].finishedAt = max(nodes[index].finishedAt ?? date, date)
         }
     }
 
@@ -272,6 +274,7 @@ public final class SubagentTracker {
                     ? .merging(later: oldNode.state, earlier: target.state)
                     : .merging(later: target.state, earlier: oldNode.state)
                 target.updatedAt = max(target.updatedAt, oldNode.updatedAt)
+                target.finishedAt = [target.finishedAt, oldNode.finishedAt].compactMap(\.self).max()
 
                 nodes[existingNewIndex] = target
                 nodes.remove(at: oldIndex)
@@ -285,7 +288,8 @@ public final class SubagentTracker {
                     state: oldNode.state,
                     transcriptPath: oldNode.transcriptPath,
                     startedAt: oldNode.startedAt,
-                    updatedAt: oldNode.updatedAt
+                    updatedAt: oldNode.updatedAt,
+                    finishedAt: oldNode.finishedAt
                 )
             }
         }

@@ -152,8 +152,8 @@ flowchart LR
   1. **OSC 9;4 Progress Report**（最高优先级）：直接驱动 `.running` / `.waitingInput` / `.idle`，`.remove` 时自动释放所有权，避免单次工具进度条锁死后续信号；未持有所有权时收到的 `.remove` 会被忽略。
   2. **OSC 0/2 窗口标题 Spinner**（次优先级）：识别盲文/旋转字符、`✳` 就绪标记与注意力标题，同时提取净化后的两行 Tab 会话标题（Line 1 固定工作目录/项目名，Line 2 展示实时任务标题）。
   3. **会话日志**（JSONL 增量流 + 侧边标题库）：决定一个回合何时开始、何时结束。
-     - `AgentLogFollower` 跟踪一个会话的全部日志文件：主会话 `.jsonl` 每行只解析一次，同时得到提示词、会话状态、标题与 Subagent 记录；仍在运行的 Subagent 的日志按上限 (`maxSubagentLogs`) 跟踪，每批记录处理完后再决定开关哪些文件；
-     - `SubagentTracker` 不读文件，只把这些记录合并成每个 Subagent 一个节点，并管理侧栏的展开与自动折叠；
+     - `AgentLogFollower` 跟踪一个会话的全部日志文件：主会话 `.jsonl` 每行只解析一次，同时得到提示词、会话状态、标题与 Subagent 记录；Subagent 的日志按上限 (`maxSubagentLogs`) 跟踪，每批记录处理完后再决定开关哪些文件：优先跟踪仍在运行的，已结束的保持打开，直到名额要让给别人，这样被唤起时能立即看到；
+     - `SubagentTracker` 不读文件，只把这些记录合并成每个 Subagent 一个节点，并管理侧栏的展开与自动折叠。每个节点记住上次结束的时间，不晚于它的记录属于已结束的那一轮，既不能重新打开该 Subagent，也不能结束之后被唤起的新一轮；
      - `AgyLogAdapter` / `CodexLogAdapter` 复用 `SQLiteReadOnly`（`SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX`）和 `kqueue` 实时读取会话标题；
   4. **屏幕推断**（可见屏幕底部 6 行、响铃、用户提交）：没有日志时独立判断；有日志时只在回合内区分 `.running` 与 `.waitingInput`，因为审批弹窗不会写进日志。
      - 屏幕不能结束日志认为仍在进行的回合，也不能重新打开日志认为已结束的回合；用户提交或按 Esc / Ctrl+C 后，日志的旧结论作废，直到它再次更新。

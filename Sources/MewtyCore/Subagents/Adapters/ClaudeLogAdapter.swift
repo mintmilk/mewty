@@ -109,16 +109,24 @@ public struct ClaudeLogAdapter: SubagentDirectoryAdapter {
             }
 
         case "user":
-            guard let message = obj["message"] as? [String: Any] else { return [] }
-            if let blocks = message["content"] as? [[String: Any]],
-               blocks.contains(where: { ($0["type"] as? String) == "tool_result" })
-            {
+            guard let content = (obj["message"] as? [String: Any])?["content"],
+                  !Self.isInterruptionMarker(content)
+            else { return [] }
+            let isToolResult = (content as? [[String: Any]])?
+                .contains { ($0["type"] as? String) == "tool_result" } == true
+            if isToolResult {
                 return [.subagentUpsert(.activity(
                     id: resolvedID,
                     transcriptPath: transcriptPath,
                     timestamp: timestamp
                 ))]
             }
+            // Every run opens with a message to the subagent, also one that resumes it.
+            return [.subagentUpsert(.started(
+                id: resolvedID,
+                transcriptPath: transcriptPath,
+                timestamp: timestamp
+            ))]
 
         default:
             break
@@ -135,7 +143,8 @@ public struct ClaudeLogAdapter: SubagentDirectoryAdapter {
         let name = AdapterJSON.firstString(in: obj, keys: ["agentType", "name"])
         let task = AdapterJSON.compactSummary(AdapterJSON.string(obj["description"]))
         let toolUseID = AdapterJSON.firstString(in: obj, keys: ["toolUseId", "tool_use_id"])
-        let finished = AdapterJSON.bool(obj["finished"])
+        // Claude Code rewrites this file, without `finished`, when it resumes the subagent.
+        let isFinished = AdapterJSON.bool(obj["finished"]) == true
 
         let jsonlPath = URL(fileURLWithPath: path)
             .deletingLastPathComponent()
@@ -143,14 +152,13 @@ public struct ClaudeLogAdapter: SubagentDirectoryAdapter {
             .path
 
         let aliases = toolUseID.map { [$0] } ?? []
-        let change: SubagentChange? = finished.map { $0 ? .finished(isError: false) : .started }
 
         return [.subagentUpsert(SubagentUpdate(
             id: subagentID,
             aliasIDs: aliases,
             name: name,
             task: task,
-            change: change,
+            change: isFinished ? .finished(isError: false) : .unfinished,
             transcriptPath: jsonlPath,
             timestamp: mtime
         ))]

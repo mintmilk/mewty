@@ -198,6 +198,8 @@ public struct SubagentNode: Identifiable, Equatable, Sendable {
     public var transcriptPath: String?
     public var startedAt: Date
     public var updatedAt: Date
+    /// When it last finished. Kept once it is resumed, to tell records of the two runs apart.
+    public var finishedAt: Date?
 
     public init(
         id: String,
@@ -208,7 +210,8 @@ public struct SubagentNode: Identifiable, Equatable, Sendable {
         state: SubagentState = .running,
         transcriptPath: String? = nil,
         startedAt: Date = Date(),
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        finishedAt: Date? = nil
     ) {
         self.id = id
         self.parentID = parentID
@@ -219,6 +222,7 @@ public struct SubagentNode: Identifiable, Equatable, Sendable {
         self.transcriptPath = transcriptPath
         self.startedAt = startedAt
         self.updatedAt = updatedAt
+        self.finishedAt = finishedAt
     }
 
     public var isActive: Bool { !state.isFinished }

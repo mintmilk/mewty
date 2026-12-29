@@ -283,7 +283,7 @@ struct SubagentTrackerAndUITests {
         }
         #expect(tracker.nodes[0].state == .waitingInput)
 
-        // 4. Child JSONL emits end_turn -> marks `a99` done, detaches child watcher AND auto-collapses!
+        // 4. Child JSONL emits end_turn -> marks `a99` done AND auto-collapses!
         childFH.write(Data((#"{"type":"assistant","agentId":"a99","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"All mapped."}]}}"# + "\n").utf8))
         try childFH.close()
         try fh.close()
@@ -293,7 +293,6 @@ struct SubagentTrackerAndUITests {
             try await Task.sleep(nanoseconds: 15_000_000)
         }
         #expect(tracker.nodes[0].state == .done)
-        #expect(follower.followedSubagentLogPaths.isEmpty)
         #expect(tracker.isExpanded == false) // auto-collapsed!
 
         // 5. User manually expands (`⌘⇧E`) -> stays pinned open!
