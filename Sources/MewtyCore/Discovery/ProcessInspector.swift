@@ -186,15 +186,28 @@ public enum ProcessInspector {
             if agentPID == rawPrimary.pid && primaryArgs.isEmpty {
                 primaryArgs = agentArgs
             }
-            isResumingSession = AgentClassifier.isResumingSession(arguments: agentArgs)
+            isResumingSession = AgentClassifier.isResumingSession(
+                arguments: agentArgs,
+                agentKind: matched.kind
+            )
         } else {
             agentCwd = nil
             isResumingSession = false
         }
 
-        let preferredCwd = agentCwd
-            ?? primaryCwd
-            ?? foregroundDescriptors.dropFirst().lazy.compactMap { workingDirectory(pid: $0.pid) }.first
+        var preferredCwd = agentCwd ?? primaryCwd
+        if preferredCwd == nil {
+            // Avoid `.lazy.compactMap` over an impure Darwin syscall: Swift's
+            // `LazyFilterSequence` evaluates the transform twice (for filtering
+            // and subscripting) and force-unwraps on the second call, crashing
+            // if the process exits between the two `proc_pidinfo` calls.
+            for descriptor in foregroundDescriptors.dropFirst() {
+                if let cwd = workingDirectory(pid: descriptor.pid) {
+                    preferredCwd = cwd
+                    break
+                }
+            }
+        }
 
         let primaryProcess = ProcessDescriptor(
             pid: rawPrimary.pid,
@@ -215,6 +228,38 @@ public enum ProcessInspector {
             isResumingSession: isResumingSession,
             foregroundProcess: primaryProcess
         )
+    }
+
+    /// Collects a deduplicated bounded process tree snapshot for the foreground & tracked agent PIDs.
+    /// Shared by `TerminalSession.currentProcessTree()` and `MainWindowController` async refresh.
+    public static func collectProcessTree(
+        foregroundPID: pid_t?,
+        trackedAgentPID: pid_t?,
+        maxChildrenPerNode: Int = 8
+    ) -> [ProcessDescriptor] {
+        guard let fg = foregroundPID ?? trackedAgentPID else { return [] }
+
+        var result: [ProcessDescriptor] = []
+        var visited = Set<pid_t>()
+
+        func appendIfPresent(_ pid: pid_t) {
+            guard pid > 1, visited.insert(pid).inserted else { return }
+            if let desc = inspect(pid: pid) {
+                result.append(desc)
+            }
+        }
+
+        if let tracked = trackedAgentPID {
+            appendIfPresent(tracked)
+            for child in childPIDs(of: tracked).prefix(maxChildrenPerNode) {
+                appendIfPresent(child)
+            }
+        }
+        appendIfPresent(fg)
+        for child in childPIDs(of: fg).prefix(maxChildrenPerNode) {
+            appendIfPresent(child)
+        }
+        return result
     }
 
     /// Lightweight inspection reading only BSD name/ppid/startTime and executable path

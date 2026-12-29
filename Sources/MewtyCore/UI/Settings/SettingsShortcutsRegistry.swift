@@ -39,6 +39,11 @@ public enum SettingsShortcutsRegistry {
                         shortcut: "⌘⇧P"
                     ),
                     ShortcutEntry(
+                        title: "New Window / Reopen Terminal",
+                        subtitle: "Open or focus the terminal window and create a new tab",
+                        shortcut: "⌘N"
+                    ),
+                    ShortcutEntry(
                         title: "New Tab",
                         subtitle: "Open a new shell tab",
                         shortcut: "⌘T"

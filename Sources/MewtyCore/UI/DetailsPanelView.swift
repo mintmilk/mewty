@@ -2,9 +2,6 @@ import AppKit
 import Foundation
 import QuartzCore
 
-public typealias DetailsTab = DetailsPanelTab
-public typealias ProcessInfoSnapshot = ProcessDescriptor
-
 // MARK: - Minimal Segmented Tab Pill Button
 
 @MainActor
@@ -122,6 +119,7 @@ public final class DetailsPanelView: NSView {
     private var currentProcesses: [ProcessDescriptor] = []
     private var isPanelVisible: Bool = true
     private var needsRefreshWhenVisible: Bool = false
+    private var contentFlushGeneration: UInt64 = 0
 
     private var dragHeaderHeightConstraint: NSLayoutConstraint?
     private var tabStackCenterYConstraint: NSLayoutConstraint?
@@ -275,13 +273,18 @@ public final class DetailsPanelView: NSView {
         if tab != .info {
             infoTabView.cancelPendingWork()
         }
+
+        let flushBeforeCallback = contentFlushGeneration
         onSelectTabChanged?(tab)
 
         guard isPanelVisible && !isHidden else {
             needsRefreshWhenVisible = true
             return
         }
-        flushContentUpdate()
+        // Avoid double-flushing when `onSelectTabChanged` already called `update(snapshot:processTree:)`.
+        if contentFlushGeneration == flushBeforeCallback {
+            flushContentUpdate()
+        }
     }
 
     public func update(snapshot: TabSnapshot?, processTree: [ProcessDescriptor] = []) {
@@ -295,10 +298,6 @@ public final class DetailsPanelView: NSView {
 
         needsRefreshWhenVisible = false
         flushContentUpdate()
-    }
-
-    public func update(snapshot: TabSnapshot?, processes: [ProcessDescriptor]) {
-        update(snapshot: snapshot, processTree: processes)
     }
 
     // MARK: - Visibility & Content Flush
@@ -318,6 +317,7 @@ public final class DetailsPanelView: NSView {
     }
 
     private func flushContentUpdate() {
+        contentFlushGeneration &+= 1
         let count = currentSnapshot?.promptHistory.count ?? 0
         promptsTabButton.setTitle(count > 0 ? "Prompts \(count)" : "Prompts")
 
@@ -335,9 +335,24 @@ public final class DetailsPanelView: NSView {
         if let trackingArea {
             removeTrackingArea(trackingArea)
         }
+
+        let inside = isCursorCurrentlyInside()
+        if isPanelHovered != inside {
+            isPanelHovered = inside
+            hideButton.alphaValue = inside ? 1.0 : 0.0
+        }
+
+        var options: NSTrackingArea.Options = [
+            .mouseEnteredAndExited,
+            .activeAlways,
+            .inVisibleRect,
+        ]
+        if inside {
+            options.insert(.assumeInside)
+        }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            options: options,
             owner: self,
             userInfo: nil
         )
@@ -345,10 +360,16 @@ public final class DetailsPanelView: NSView {
         trackingArea = area
     }
 
-    public func syncHoverStateFromCursor() {
-        guard let window else { return }
+    private func isCursorCurrentlyInside() -> Bool {
+        guard let window, !isHiddenOrHasHiddenAncestor, bounds.width > 0, bounds.height > 0 else {
+            return false
+        }
         let local = convert(window.mouseLocationOutsideOfEventStream, from: nil)
-        let inside = bounds.contains(local)
+        return bounds.contains(local)
+    }
+
+    public func syncHoverStateFromCursor() {
+        let inside = isCursorCurrentlyInside()
         isPanelHovered = inside
         hideButton.alphaValue = inside ? 1.0 : 0.0
     }

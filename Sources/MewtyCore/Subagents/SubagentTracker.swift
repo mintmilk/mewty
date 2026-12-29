@@ -63,6 +63,7 @@ public final class SubagentTracker {
     private var autoCollapseTask: Task<Void, Never>?
     private var watchGeneration: UInt64 = 0
     private var lastWatchedMainTranscriptPath: String?
+    private var watchedExtractPrompts: Bool = true
 
     public init(
         autoCollapseDelaySeconds: TimeInterval = 2.5,
@@ -72,11 +73,12 @@ public final class SubagentTracker {
         self.autoCollapseDelaySeconds = autoCollapseDelaySeconds
         self.maxChildWatchers = max(1, maxChildWatchers)
         self.maxFinishedNodes = max(1, maxFinishedNodes)
+        QueueDispatch.mark(ioQueue)
     }
 
     deinit {
         autoCollapseTask?.cancel()
-        Self.stopWatchersInParallel(
+        Self.stopWatchersAsync(
             main: mainWatcher,
             dir: subagentsDirWatcher,
             children: Array(childWatchers.values)
@@ -153,7 +155,11 @@ public final class SubagentTracker {
         guard !path.isEmpty else { return }
         let normalizedPath = PathUtils.canonicalPath(path)
         guard !normalizedPath.isEmpty else { return }
-        if watchedMainTranscriptPath == normalizedPath, watchedAgentKind == agentKind, mainWatcher != nil {
+        if watchedMainTranscriptPath == normalizedPath,
+           watchedAgentKind == agentKind,
+           watchedExtractPrompts == extractPrompts,
+           mainWatcher != nil
+        {
             return
         }
 
@@ -164,13 +170,14 @@ public final class SubagentTracker {
         if switchingTranscript {
             clearedOldNodes = clearSessionState(stopWatchers: true)
         } else {
-            stopWatchersOnly()
+            stopWatchersOnly(synchronous: false)
         }
 
         let generation = watchGeneration
         watchedMainTranscriptPath = normalizedPath
         lastWatchedMainTranscriptPath = normalizedPath
         watchedAgentKind = agentKind
+        watchedExtractPrompts = extractPrompts
         let adapter = AgentLogAdapterRegistry.adapter(for: agentKind)
         activeAdapter = adapter
         let sessionParser = adapter?.makeSessionParser(mainTranscriptPath: normalizedPath)
@@ -209,13 +216,15 @@ public final class SubagentTracker {
             let origin: EventOrigin = batch.isInitial ? .initialReplay : .liveLog
             guard !promptsSnapshot.isEmpty || !eventsSnapshot.isEmpty else { return }
 
-            Task { @MainActor [weak self] in
-                guard let self, self.watchGeneration == generation else { return }
-                if !promptsSnapshot.isEmpty {
-                    self.onPromptsDiscovered?(promptsSnapshot)
-                }
-                if !eventsSnapshot.isEmpty {
-                    self.applyLogEvents(eventsSnapshot, origin: origin)
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.watchGeneration == generation else { return }
+                    if !promptsSnapshot.isEmpty {
+                        self.onPromptsDiscovered?(promptsSnapshot)
+                    }
+                    if !eventsSnapshot.isEmpty {
+                        self.applyLogEvents(eventsSnapshot, origin: origin)
+                    }
                 }
             }
         }
@@ -256,32 +265,34 @@ public final class SubagentTracker {
                 let origin: EventOrigin = changeSet.isInitial ? .initialReplay : .liveLog
                 guard !eventsSnapshot.isEmpty || !filesSnapshot.isEmpty else { return }
 
-                Task { @MainActor [weak self] in
-                    guard let self, self.watchGeneration == generation else { return }
-                    var batchChanged = false
-                    var latestSessionStatus: AgentStatus?
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.watchGeneration == generation else { return }
+                        var batchChanged = false
+                        var latestSessionStatus: AgentStatus?
 
-                    if !eventsSnapshot.isEmpty {
-                        let result = self.applyLogEventsWithoutNotifying(eventsSnapshot, origin: origin)
-                        if result.changed { batchChanged = true }
-                        if let status = result.latestSessionStatus { latestSessionStatus = status }
-                    }
-
-                    for item in filesSnapshot {
-                        if self.ensureSubagentEntryAndWatch(
-                            id: item.id,
-                            transcriptPath: item.path,
-                            origin: origin
-                        ) {
-                            batchChanged = true
+                        if !eventsSnapshot.isEmpty {
+                            let result = self.applyLogEventsWithoutNotifying(eventsSnapshot, origin: origin)
+                            if result.changed { batchChanged = true }
+                            if let status = result.latestSessionStatus { latestSessionStatus = status }
                         }
-                    }
 
-                    if batchChanged {
-                        self.onSubagentsChanged?()
-                    }
-                    if let latestSessionStatus {
-                        self.onSessionStatusFromLog?(latestSessionStatus)
+                        for item in filesSnapshot {
+                            if self.ensureSubagentEntryAndWatch(
+                                id: item.id,
+                                transcriptPath: item.path,
+                                origin: origin
+                            ) {
+                                batchChanged = true
+                            }
+                        }
+
+                        if batchChanged {
+                            self.onSubagentsChanged?()
+                        }
+                        if let latestSessionStatus {
+                            self.onSessionStatusFromLog?(latestSessionStatus)
+                        }
                     }
                 }
             }
@@ -396,7 +407,7 @@ public final class SubagentTracker {
     /// and collapses completed items if the user didn't pin the tree open.
     @discardableResult
     public func markAllFinishedAndStopWatchers(notify: Bool = true) -> Bool {
-        stopWatchersOnly()
+        stopWatchersOnly(synchronous: false)
         let changed = markAllFinished(at: Date(), origin: .liveLog)
         if changed && notify {
             onSubagentsChanged?()
@@ -404,11 +415,20 @@ public final class SubagentTracker {
         return changed
     }
 
-    /// Stops all `kqueue` watchers in parallel and cancels pending auto-collapse tasks (zero leaked fds).
+    /// Stops all `kqueue` watchers and waits deterministically for underlying fds to close
+    /// without deadlocking if invoked from `ioQueue`.
     public func stop() {
         autoCollapseTask?.cancel()
         autoCollapseTask = nil
-        stopWatchersOnly()
+        stopWatchersOnly(synchronous: true)
+    }
+
+    /// Stops all `kqueue` watchers asynchronously without blocking `@MainActor` (used for live
+    /// settings toggles and runtime pause paths).
+    public func stopAsync() {
+        autoCollapseTask?.cancel()
+        autoCollapseTask = nil
+        stopWatchersOnly(synchronous: false)
     }
 
     /// Clears all subagent nodes and stops all watchers (used when resetting a tab to a fresh run).
@@ -426,7 +446,7 @@ public final class SubagentTracker {
         autoCollapseTask?.cancel()
         autoCollapseTask = nil
         if stopWatchers {
-            stopWatchersOnly()
+            stopWatchersOnly(synchronous: false)
         }
         lastWatchedMainTranscriptPath = nil
         let hadNodes = !nodes.isEmpty
@@ -758,11 +778,12 @@ public final class SubagentTracker {
             return changed
         }
 
+        let isHistoricalOrphan = (origin == .initialReplay)
         let update = SubagentUpdate(
             id: canonicalID,
             name: nil,
-            status: origin == .initialReplay ? nil : .running,
-            isFinished: origin == .initialReplay ? nil : false,
+            status: isHistoricalOrphan ? .idle : .running,
+            isFinished: isHistoricalOrphan,
             transcriptPath: normalizedPath,
             isProvisional: false,
             timestamp: Date()
@@ -799,9 +820,11 @@ public final class SubagentTracker {
             let origin: EventOrigin = batch.isInitial ? .initialReplay : .liveLog
             guard !eventsSnapshot.isEmpty else { return }
 
-            Task { @MainActor [weak self] in
-                guard let self, self.watchGeneration == generation else { return }
-                self.applyLogEvents(eventsSnapshot, origin: origin)
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.watchGeneration == generation else { return }
+                    self.applyLogEvents(eventsSnapshot, origin: origin)
+                }
             }
         }
         childWatchers[path] = watcher
@@ -824,7 +847,7 @@ public final class SubagentTracker {
         var detachedAny = false
         for candidate in candidatePaths {
             if let watcher = childWatchers.removeValue(forKey: candidate) {
-                watcher.stop()
+                watcher.stopAsync()
                 detachedAny = true
             }
         }
@@ -937,7 +960,7 @@ public final class SubagentTracker {
         let activeChildren = Array(childWatchers.values)
         childWatchers.removeAll()
         childWatcherPathsByID.removeAll()
-        Self.stopWatchersInParallel(main: nil, dir: nil, children: activeChildren)
+        Self.stopWatchersAsync(main: nil, dir: nil, children: activeChildren)
 
         if pruneFinishedNodesIfNeeded() {
             changed = true
@@ -948,7 +971,7 @@ public final class SubagentTracker {
         return changed
     }
 
-    private func stopWatchersOnly() {
+    private func stopWatchersOnly(synchronous: Bool) {
         watchGeneration &+= 1
         watchedMainTranscriptPath = nil
 
@@ -960,29 +983,67 @@ public final class SubagentTracker {
         childWatchers.removeAll()
         childWatcherPathsByID.removeAll()
 
-        Self.stopWatchersInParallel(main: main, dir: dir, children: children)
+        if synchronous {
+            Self.stopWatchersSynchronously(
+                ioQueue: ioQueue,
+                main: main,
+                dir: dir,
+                children: children
+            )
+        } else {
+            Self.stopWatchersAsync(main: main, dir: dir, children: children)
+        }
     }
 
-    nonisolated private static func stopWatchersInParallel(
+    nonisolated private static func stopWatchersAsync(
+        main: LogTailWatcher?,
+        dir: DirectoryFileWatcher?,
+        children: [LogTailWatcher]
+    ) {
+        main?.stopAsync()
+        dir?.stopAsync()
+        for child in children {
+            child.stopAsync()
+        }
+    }
+
+    nonisolated private static func stopWatchersSynchronously(
+        ioQueue: DispatchQueue,
         main: LogTailWatcher?,
         dir: DirectoryFileWatcher?,
         children: [LogTailWatcher]
     ) {
         guard main != nil || dir != nil || !children.isEmpty else { return }
 
+        // Guard against deadlock when teardown is already executing on `ioQueue`.
+        if QueueDispatch.isCurrent(ioQueue) {
+            stopWatchersAsync(main: main, dir: dir, children: children)
+            return
+        }
+
         let group = DispatchGroup()
-        if let main {
-            group.enter()
-            main.stopAsync { group.leave() }
+        // Run all stopAsync registrations inline inside ONE QoS-boosted `ioQueue.sync`
+        // barrier so libdispatch donates caller QoS (avoiding utility priority inversion).
+        let cancelWork = DispatchWorkItem(qos: .userInitiated, flags: .enforceQoS) {
+            if let main {
+                group.enter()
+                main.stopAsync { group.leave() }
+            }
+            if let dir {
+                group.enter()
+                dir.stopAsync { group.leave() }
+            }
+            for child in children {
+                group.enter()
+                child.stopAsync { group.leave() }
+            }
         }
-        if let dir {
-            group.enter()
-            dir.stopAsync { group.leave() }
-        }
-        for child in children {
-            group.enter()
-            child.stopAsync { group.leave() }
-        }
+        ioQueue.sync(execute: cancelWork)
+
+        // Donate QoS to drain any queued DispatchSource cancel handlers on `ioQueue`.
+        let drainBarrier = DispatchWorkItem(qos: .userInitiated, flags: .enforceQoS) {}
+        ioQueue.async(execute: drainBarrier)
+
         _ = group.wait(timeout: .now() + .milliseconds(250))
     }
 }

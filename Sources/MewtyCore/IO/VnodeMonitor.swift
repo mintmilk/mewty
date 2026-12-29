@@ -43,7 +43,7 @@ internal struct VnodeIdentity: Equatable, Sendable {
 /// - `DispatchSourceFileSystemObject` event delivery on a caller-provided serial `DispatchQueue`,
 /// - deterministic `Darwin.close(fd)` tracked via `DispatchGroup` so teardown leaks zero descriptors.
 internal final class VnodeMonitor: @unchecked Sendable {
-    private static let logger = Logger(subsystem: "dev.mewty", category: "VnodeMonitor")
+    private static let logger = Logger(subsystem: "dev.mewty.terminal", category: "VnodeMonitor")
 
     let path: String
     let identity: VnodeIdentity
@@ -135,5 +135,23 @@ internal final class VnodeMonitor: @unchecked Sendable {
         var st = stat()
         guard Darwin.fstatat(AT_FDCWD, path, &st, 0) == 0 else { return false }
         return (st.st_mode & S_IFMT) == S_IFDIR
+    }
+
+    /// Walks up to `maxDepth` parent directories above `path`, returning `(dirPath, nextChildPath)`
+    /// pairs ordered closest-parent first so kqueue watchers can promote dynamically as directories appear.
+    static func ancestorCandidates(
+        for path: String,
+        maxDepth: Int
+    ) -> [(dirPath: String, nextChildPath: String)] {
+        var result: [(dirPath: String, nextChildPath: String)] = []
+        var childPath = path
+
+        for _ in 0 ..< maxDepth {
+            let parent = PathUtils.normalize((childPath as NSString).deletingLastPathComponent)
+            guard !parent.isEmpty, parent != "/", parent != childPath else { break }
+            result.append((dirPath: parent, nextChildPath: childPath))
+            childPath = parent
+        }
+        return result
     }
 }

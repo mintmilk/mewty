@@ -132,24 +132,18 @@ public struct CodexLogAdapter: AgentLogAdapter {
         return nil
     }
 
-    /// Reads up to 8KB, slices up to the first `0x0A` newline BEFORE UTF-8 decoding (preventing
-    /// multi-byte split failures at the 8KB mark), and matches canonicalized CWD paths.
+    /// Streams the first JSONL line up to `0x0A` (capped at 256KB) before UTF-8 decoding so
+    /// large `session_meta` headers (> 8KB) are never truncated mid-JSON, and matches canonical CWD.
     private static func sessionMetaMatches(
         url: URL,
         canonicalCwd: String,
         normalizedCwd: String
     ) -> Bool {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
-        defer { try? handle.close() }
-        guard let prefix = try? handle.read(upToCount: 8192), !prefix.isEmpty else {
+        guard let firstLineData = POSIXFileReader.readFirstLine(
+            atPath: url.path,
+            maxBytes: 256 * 1024
+        ) else {
             return false
-        }
-
-        let firstLineData: Data
-        if let nlIndex = prefix.firstIndex(of: 0x0A) {
-            firstLineData = prefix[prefix.startIndex ..< nlIndex]
-        } else {
-            firstLineData = prefix
         }
 
         let firstLine = String(decoding: firstLineData, as: UTF8.self)

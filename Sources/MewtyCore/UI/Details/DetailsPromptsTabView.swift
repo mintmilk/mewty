@@ -135,6 +135,7 @@ private final class PromptHistoryRowView: HoverTrackingView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        setPressedState(false)
         guard currentEntry != nil else {
             super.rightMouseDown(with: event)
             return

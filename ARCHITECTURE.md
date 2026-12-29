@@ -13,7 +13,7 @@
 | 维度 | 事实 / 约束 | 架构决策 |
 | --- | --- | --- |
 | 编译工具链 | Apple Swift 6.4.2 + CommandLineTools（无 `Xcode.app`，无 `zig`） | **纯 SwiftPM (`Package.swift`)** 构建 + 轻量 `scripts/bundle-app.sh` 组装 `Mewty.app`，零 Xcode 工程与 Zig 依赖 |
-| UI 栈 | 纯原生，AppKit 优先 | 窗口、Chrome、标签栏、快捷键、`⌘K` 面板、终端宿主**全 AppKit**（不引入 WebView，也不为每个 Tab 套 SwiftUI `NSViewRepresentable`） |
+| UI 栈 | 纯原生，AppKit 优先 | 窗口、Chrome、标签栏、快捷键、`⌘⇧P` 命令面板、终端宿主**全 AppKit**（不引入 WebView，也不为每个 Tab 套 SwiftUI `NSViewRepresentable`） |
 | 权限模式 | 非沙盒（Sandbox Off） | `.exec` 真实登录 Shell/Agent PTY + `libproc` 跨子进程读取路径/CWD + Unix Socket 必需 |
 | 性能红线 | 常驻内存 `< 60MB`，空闲 CPU `≈ 0%` | 单例共享 `TerminalController`；隐藏 Tab 停止 `DisplayLink`；全链路事件驱动（`kqueue` / OSC / Socket），禁止 `ps` 与高频轮询 |
 | 目标 Agent | `claude`、`codex`、`pi`、`agy` 等 CLI | 支持普通 Shell 与直启 Agent Tab；统一事件协议 + 可插拔 JSONL 适配器 |
@@ -77,22 +77,30 @@
    - 按序合并 `~/.config/ghostty/config(.ghostty)` 与 `~/Library/Application Support/com.mitchellh.ghostty/config(.ghostty)`（均支持可选存在）。
 2. **坑点 1：`TerminalTheme.default` 会静默覆盖用户配色**
    - `TerminalController` 默认参数 `theme: .default` 会追加 Alabaster/Afterglow 调色板，覆盖用户配置中的 `foreground`/`background`/`palette`。
-   - **解法**：当检测到用户配置时，传入空主题 `TerminalTheme()`（`light: .init(), dark: .init()`），完整保留用户配色与字体设置（含 `adjust-cell-height` 等）。
-3. **坑点 2：单条诊断错误会导致整份配置被拒绝**
-   - `TerminalController.prepareConfig` 在 `ghostty_config_diagnostics_count(cfg) > 0` 时会直接抛错回退到 `.none`。例如本机配置中的 `keybind = global:cmd+ctrl+t=new_window` 或特定 Ghostty.app 专有键可能产生诊断警告。
-   - **解法**：`GhosttyConfigLoader` 先用 `GhosttyKit` C API（`ghostty_config_new` / `ghostty_config_load_file` / `ghostty_config_finalize`）预检合并后的配置；若存在诊断，逐条剔除不兼容行（仅丢弃报错行并记日志），再以 `.generated(mergedConfig)` 交给 `TerminalController`。
+   - **解法**：`GhosttyRuntime` 通过 `ThemeManager.activeTheme.makeGhosttyConfiguration(...)` 与 `MewtySettingsValues.makeGhosttyOverrides(respectingUserConfig:)` 精确叠加当前 Mewty 主题与用户显式修改的键，未修改项无损继承用户本机 Ghostty 配置（含字体与 `adjust-cell-height` 等）。
+3. **坑点 2：单条诊断错误或跨行冲突会导致整份配置被拒绝**
+   - `TerminalController.prepareConfig` 在 `ghostty_config_diagnostics_count(cfg) > 0` 时会直接抛错回退到 `.none`。例如本机配置中的 `keybind = global:cmd+ctrl+t=new_window` 或跨行冲突可能产生诊断警告。
+   - **解法**：`GhosttyConfigLoader` 先用 `GhosttyKit` C API（`ghostty_config_new` / `ghostty_config_load_file` / `ghostty_config_finalize`）预检合并后的配置；若存在诊断，采用分治 + 跨行冲突收敛循环剔除报错行（仅丢弃报错行并记日志），再以 `.generated(mergedConfig)` 交给 `TerminalController`。
 4. **坑点 3：`AppTerminalView.performKeyEquivalent` 会先于菜单拦截 Ghostty 绑定键**
-   - `AppTerminalView` 收到 `⌘T` / `⌘W` / `⌘K` / `⌘1–9` 时，若 `keyIsBinding` 为真就会吃掉事件。
-   - **解法**：**不做** `keybind = clear`（以免清空用户习惯的 Ghostty 快捷键如 `⌘C`/`⌘V`/`⌘+`/`⌘-`/`⌘F`/自定义键），仅在配置尾部精准追加主机接管键的解除绑定：
+   - `AppTerminalView` 收到主机管理的窗口/标签快捷键时，若 `keyIsBinding` 为真就会吃掉事件。
+   - **解法**：**不做** `keybind = clear`（保留原版 Ghostty 的 `⌘K` 清屏、`⌘=`/`⌘+`/`⌘-`/`⌘0` 缩放、`⌘↑`/`⌘↓` 跳提示符、`⌘C`/`⌘V`/`⌘A` 等终端快捷键），仅在配置尾部精准追加主机接管键的解除绑定：
      ```ini
      keybind = super+t=unbind
+     keybind = super+shift+t=unbind
      keybind = super+w=unbind
-     keybind = super+k=unbind
+     keybind = super+shift+w=unbind
+     keybind = super+n=unbind
+     keybind = super+shift+p=unbind
      keybind = super+1=unbind
      ...
      keybind = super+9=unbind
      keybind = super+shift+e=unbind
+     keybind = super+shift+r=unbind
+     keybind = super+shift+i=unbind
+     keybind = super+shift+u=unbind
      keybind = super+backslash=unbind
+     keybind = super+,=unbind
+     keybind = super+shift+,=unbind
      ```
      同时保留 Ghostty 内置 Shell Integration（`shell-integration = detect`），以获得零轮询的 `OSC 7`（CWD）与 `OSC 133`（命令完成）回调。
 
@@ -162,7 +170,7 @@ flowchart LR
     subgraph UI["纯 AppKit 极简视图层"]
         Rail["TabRailView\n(项目名 + 3态点 + 折叠树)"]
         Stage["TerminalStageView\n(仅激活 Tab 开启渲染)"]
-        Palette["QuickSwitcherPanel (⌘K)"]
+        Palette["QuickSwitcherPanel (⌘⇧P)"]
     end
 
     Shell -->|"mewty-hook NDJSON"| Sock
@@ -227,7 +235,7 @@ flowchart LR
 | 进程退出监听 | `DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit)` | 内核 `kqueue EVFILT_PROC / NOTE_EXIT` 推送，进程运行期间 0 轮询 |
 | 本地 IPC | POSIX `socket(AF_UNIX, SOCK_STREAM)` + `DispatchSource.makeReadSource` | 零第三方网络库，非阻塞事件唤醒，空闲 0% CPU |
 | JSONL 增量监听 | `open(..., O_EVTONLY)` + `DispatchSource.makeFileSystemObjectSource(eventMask: [.extend, .write, .delete, .rename])` | 内核 `kqueue EVFILT_VNODE` 推送；仅维护字节偏移 `offset` 增量读取，绝不全量重读大日志 |
-| 全局快捷键与 `⌘K` | `NSApp.mainMenu` + `NSEvent` 本地窗口路由 + 非激活抢占式浮动 `NSPanel` | 与 `libghostty` 定向 `unbind` 配合，保证 `⌘T`/`⌘W`/`⌘1–9`/`⌘K`/`⌘⇧E` 零延迟、不与终端冲突 |
+| 全局快捷键与 `⌘⇧P` | `NSApp.mainMenu` + `NSEvent` 本地窗口路由 + 非激活抢占式浮动 `NSPanel` | 与 `libghostty` 定向 `unbind` 配合，保证 `⌘T`/`⌘N`/`⌘W`/`⌘1–9`/`⌘⇧P`/`⌘⇧E` 零延迟、不与终端原生 `⌘K` 清屏冲突 |
 
 ---
 
@@ -249,7 +257,7 @@ flowchart LR
 
 - **目标**：成型 Otty 风格对话标签栏（项目名 + 3 态点），自动感知每个 Tab 的 Agent 与项目目录，并打通本地 Unix Socket 实时状态推送。
 - **核心交付**：
-  1. `TabRailView` / `TabRowView`：极窄可折叠左侧对话标签栏（默认宽度 `176px`，`⌘\` 收起/展开），仅展示「项目/任务名 + 3 态指示点」，无多余按钮和装饰线。
+  1. `TabRailView` / `TabRowView`：极窄可折叠左侧对话标签栏（默认宽度 `188pt`，`⌘\` 收起/展开；右侧可选 `DetailsPanelView` 默认 `220pt`，`⌘⇧R` 切换），仅展示「项目/任务名 + 3 态指示点」，无多余按钮和装饰线。
   2. `ProcessInspector` + `AgentClassifier` + `ProcessExitWatcher`：
      - 响应 `OSC 7` / `OSC 133` / `OSC 2` / Enter 防抖一次性触发 `libproc` + `KERN_PROCARGS2`；
      - 识别 `claude` / `codex` / `pi` / `agy`，提取 Git 仓库根目录名或目录 basename；
@@ -277,24 +285,26 @@ flowchart LR
   - 在 Mewty 内运行 Claude 派生 Subagent（或通过集成测试向模拟 `.jsonl` 追加事件），折叠树实时出现并更新状态，完成后自动标记完成/收起。
   - 验证大 `.jsonl`（> 10MB）增量追加时单次解析 `< 2ms`、内存无增长、关闭 Tab 后 `lsof` 无泄漏 fd。
 
-### Phase 4：全键盘交互（`⌘1–9`、`⌘K` 面板）与内存/CPU 极致优化
+### Phase 4：全键盘交互（`⌘1–9`、`⌘⇧P` 命令面板）与内存/CPU 极致优化
 
 - **目标**：打磨全键盘零鼠标工作流与直启 Agent 入口，完成严格的内存（`< 60MB`）与 CPU（空闲 `≈ 0%`）基准实测与调优。
 - **核心交付**：
-  1. 完整键盘映射：
+  1. 完整键盘映射（与原版 Ghostty 对齐）：
+     - `⌘N`：新建/重开主窗口（或新建 Tab）
      - `⌘T`：新建普通终端 Tab（继承当前 Tab 的 CWD）
-     - `⌘⇧T`（或 `⌘K` 内直启）：快速新建指定 Agent Tab（`claude` / `codex` / `pi` / `agy`）
-     - `⌘1–9`：秒切第 1–9 个对话 Tab
-     - `⌘K`：`QuickSwitcherPanel`（极简无边框浮动 `NSPanel`，支持模糊匹配已有 Tab、Subagent、状态过滤如仅看 `waiting_input`，以及直启新 Agent 会话）
-     - `⌘⇧E`：展开/折叠当前 Tab 的 Subagent 树；`⌘\`：收起/展开极窄标签栏进入纯全屏终端模式
-     - `⌘⇧[` / `⌘⇧]`：上/下一个 Tab；`⌘⇧U`：一键跳到下一个 `waiting_input`（等待确认）的 Tab
+     - `⌘⇧T`（或 `⌘⇧P` 内直启）：快速新建默认 Agent Tab（`claude` / `codex` / `pi` / `agy`）
+     - `⌘1–8` / `⌘9`：秒切第 1–8 个对话 Tab，`⌘9` 跳至最后一个 Tab（Ghostty `last_tab`）
+     - `⌘⇧P`：`QuickSwitcherPanel`（极简无边框浮动 `NSPanel`，支持模糊匹配已有 Tab、Subagent、`!` 等待过滤、`>` 命令模式，以及直启新 Agent 会话）
+     - `⌘K`：保留原版 Ghostty `clear_screen` 清屏；`⌘=`/`⌘+`/`⌘-`/`⌘0` 字体缩放；`⌘,` 设置；`⌘⇧,` 热重载配置
+     - `⌘⇧E`：展开/折叠当前 Tab 的 Subagent 树；`⌘\`：收起/展开左侧标签栏；`⌘⇧R`：展开/收起右侧 Details 面板；`⌘⇧I`：切换 Inbox 过滤
+     - `⌘⇧[` / `⌘⇧]` 与 `⌃⇥` / `⌃⇧⇥`：上/下一个 Tab；`⌘⇧U`：一键跳到下一个 `waiting_input`（等待确认）的 Tab
   2. 性能 Profiling 与收敛：
      - 使用 `vmmap` / `footprint` / `sample` 实测 1 / 3 / 5 Tab 下的真实物理内存（Physical Footprint）；
      - 控制默认未显式配置时的 `scrollback-limit`（避免单 Tab 占用过高）；
      - 确保窗口最小化/切到后台（`NSApplication.didResignActiveNotification` / `occlusionState`）时所有次级观察者休眠；
      - 校验无循环引用（`TabStore` / `TerminalSession` / `AppTerminalView` 关闭后完整 `deinit`）。
 - **验证标准**：
-  - 全流程脱离鼠标可完成：新建 Agent Tab → 跑任务 → 查看/折叠 Subagent → `⌘K` / `⌘1–9` / `⌘⇧U` 秒切响应。
+  - 全流程脱离鼠标可完成：新建 Agent Tab → 跑任务 → 查看/折叠 Subagent → `⌘⇧P` / `⌘1–9` / `⌘⇧U` 秒切响应。
   - Release 构建（3–5 个并发 Tab）：物理内存 `< 60MB`，空闲 30 秒平均 CPU `< 0.2%`（趋近 `0%`）。
 
 ---

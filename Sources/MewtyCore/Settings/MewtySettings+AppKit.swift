@@ -18,43 +18,61 @@ public extension ExternalEditorApp {
 
 public extension MewtySettingsValues {
     /// Single source of truth for resolving the active terminal `NSFont` across overlays
-    /// and settings previews. Honors explicit `fontFamily` overrides, falls back to
-    /// JetBrains Mono when available, and finally falls back to the system monospaced font.
-    func resolveTerminalFont(clampedTo range: ClosedRange<CGFloat> = 9 ... 28) -> NSFont {
+    /// and settings previews. Honors explicit `fontFamily` overrides, then an optional
+    /// Ghostty user-config `fallbackFontFamily`, then JetBrains Mono, and finally the
+    /// system monospaced font.
+    func resolveTerminalFont(
+        clampedTo range: ClosedRange<CGFloat> = 9 ... 28,
+        fallbackFontFamily: String? = nil
+    ) -> NSFont {
         let clampedSize = min(max(CGFloat(fontSize), range.lowerBound), range.upperBound)
         let weight: NSFont.Weight = fontThicken ? .medium : .regular
-        let family = fontFamily.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if !family.isEmpty {
-            if let custom = NSFont(name: family, size: clampedSize) {
-                return custom
-            }
-            let weightedDescriptor = NSFontDescriptor(fontAttributes: [
-                .family: family,
-                .traits: [NSFontDescriptor.TraitKey.weight: weight],
-            ])
-            if let matched = NSFont(descriptor: weightedDescriptor, size: clampedSize),
-               matched.familyName?.caseInsensitiveCompare(family) == .orderedSame
-            {
+        let explicitFamily = fontFamily.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ghosttyFamily = fallbackFontFamily?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let requestedFamily = !explicitFamily.isEmpty ? explicitFamily : ghosttyFamily
+
+        if !requestedFamily.isEmpty {
+            if let matched = Self.matchFont(familyOrName: requestedFamily, size: clampedSize, weight: weight) {
                 return matched
             }
-            let familyDescriptor = NSFontDescriptor(fontAttributes: [.family: family])
-            if let matched = NSFont(descriptor: familyDescriptor, size: clampedSize),
-               matched.familyName?.caseInsensitiveCompare(family) == .orderedSame
-            {
-                return matched
-            }
-        } else {
-            let preferred = fontThicken
-                ? ["JetBrainsMono-Medium", "JetBrains Mono Medium", "JetBrainsMono-Regular", "JetBrains Mono"]
-                : ["JetBrainsMono-Regular", "JetBrains Mono"]
-            for name in preferred {
-                if let jb = NSFont(name: name, size: clampedSize) {
-                    return jb
-                }
+        }
+
+        let preferred = fontThicken
+            ? ["JetBrainsMono-Medium", "JetBrains Mono Medium", "JetBrainsMono-Regular", "JetBrains Mono"]
+            : ["JetBrainsMono-Regular", "JetBrains Mono"]
+        for name in preferred {
+            if let jb = NSFont(name: name, size: clampedSize) {
+                return jb
             }
         }
 
         return NSFont.monospacedSystemFont(ofSize: clampedSize, weight: weight)
+    }
+
+    private static func matchFont(
+        familyOrName family: String,
+        size: CGFloat,
+        weight: NSFont.Weight
+    ) -> NSFont? {
+        if let custom = NSFont(name: family, size: size) {
+            return custom
+        }
+        let weightedDescriptor = NSFontDescriptor(fontAttributes: [
+            .family: family,
+            .traits: [NSFontDescriptor.TraitKey.weight: weight],
+        ])
+        if let matched = NSFont(descriptor: weightedDescriptor, size: size),
+           matched.familyName?.caseInsensitiveCompare(family) == .orderedSame
+        {
+            return matched
+        }
+        let familyDescriptor = NSFontDescriptor(fontAttributes: [.family: family])
+        if let matched = NSFont(descriptor: familyDescriptor, size: size),
+           matched.familyName?.caseInsensitiveCompare(family) == .orderedSame
+        {
+            return matched
+        }
+        return nil
     }
 }

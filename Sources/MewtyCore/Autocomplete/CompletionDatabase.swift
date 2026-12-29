@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import os
 
@@ -35,7 +36,7 @@ public struct CompletionDatabaseSnapshot: Codable, Equatable, Sendable {
 
 /// Serialized off-MainActor JSON persistence store for `CompletionDatabase`.
 private actor CompletionPersistenceStore {
-    private let logger = Logger(subsystem: "dev.mewty", category: "CompletionDatabase")
+    private let logger = Logger(subsystem: "dev.mewty.terminal", category: "CompletionDatabase")
 
     func load(from url: URL) -> CompletionDatabaseSnapshot? {
         Self.loadSync(from: url, logger: logger)
@@ -62,7 +63,7 @@ private actor CompletionPersistenceStore {
             decoder.dateDecodingStrategy = .iso8601
             return try decoder.decode(CompletionDatabaseSnapshot.self, from: data)
         } catch {
-            let log = logger ?? Logger(subsystem: "dev.mewty", category: "CompletionDatabase")
+            let log = logger ?? Logger(subsystem: "dev.mewty.terminal", category: "CompletionDatabase")
             log.error("Failed to load completion database from \(url.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
             return nil
         }
@@ -624,7 +625,7 @@ public final class CompletionDatabase {
     private nonisolated static func isExecutableCommand(
         named name: String,
         inDirectory dir: String,
-        fileManager fm: FileManager
+        fileManager _: FileManager
     ) -> Bool {
         // Reject known non-executable extensions (including `.dylib` which often has +x on macOS).
         if let dotIdx = name.lastIndex(of: "."), dotIdx > name.startIndex {
@@ -635,22 +636,13 @@ public final class CompletionDatabase {
         }
 
         let fullPath = (dir as NSString).appendingPathComponent(name)
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: fullPath, isDirectory: &isDir), !isDir.boolValue else {
+        var st = stat()
+        guard Darwin.fstatat(AT_FDCWD, fullPath, &st, 0) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG
+        else {
             return false
         }
-
-        if fm.isExecutableFile(atPath: fullPath) {
-            return true
-        }
-
-        // Fallback for scripts with a valid `#!` shebang that lack the execute permission bit.
-        guard let handle = FileHandle(forReadingAtPath: fullPath) else { return false }
-        defer { try? handle.close() }
-        if let header = try? handle.read(upToCount: 2), header.count == 2 {
-            return header.first == 0x23 && header.last == 0x21 // "#!"
-        }
-        return false
+        return Darwin.access(fullPath, X_OK) == 0
     }
 
     /// Parses shell alias names from rc files, stripping option flags (`-g`, `-s`, `--`) at
@@ -735,23 +727,13 @@ public final class CompletionDatabase {
         var lineOrdinal: Double = 0
 
         for candidate in candidates {
-            guard let data = try? Data(contentsOf: candidate.url), !data.isEmpty else { continue }
-
-            // Tail the last 512KB; if truncated, skip past the first newline byte (`0x0A`) so we
-            // never parse a bisected UTF-8 sequence or strip a secret's prefix.
-            var slice: Data
-            if data.count > Policy.maxHistoryReadBytes {
-                let tail = data.suffix(Policy.maxHistoryReadBytes)
-                if let newlineIdx = tail.firstIndex(of: 0x0A) {
-                    let afterNewline = tail.index(after: newlineIdx)
-                    slice = afterNewline < tail.endIndex ? Data(tail[afterNewline...]) : Data()
-                } else {
-                    slice = Data()
-                }
-            } else {
-                slice = data
-            }
-            guard !slice.isEmpty else { continue }
+            // Bounded POSIX tail read (last 512KB) so multi-megabyte shell histories never
+            // blow past Mewty's < 60MB memory budget; automatically drops partial leading line.
+            guard var slice = POSIXFileReader.readTail(
+                atPath: candidate.url.path,
+                maxBytes: Policy.maxHistoryReadBytes,
+                dropLeadingPartialLine: true
+            ), !slice.isEmpty else { continue }
 
             // Un-metafy zsh history bytes (`0x83` followed by `byte ^ 0x20`) before UTF-8 decoding.
             if candidate.isZshFormat {

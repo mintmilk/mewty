@@ -131,7 +131,7 @@ public enum AgentIntegrationDescriptor {
             let hooksInstalled: Bool
             if kind == .claude {
                 let url = ClaudeHookInstaller.settingsURL(claudeConfigDir: settings.claudeConfigDir)
-                hooksInstalled = ClaudeHookInstaller.isInstalled(settingsURL: url)
+                hooksInstalled = ClaudeHookInstaller.isInstalled(settingsURL: url, verifyExecutable: true)
             } else {
                 hooksInstalled = false
             }

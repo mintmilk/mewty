@@ -205,7 +205,7 @@ struct HookEventTests {
             var status: AgentStatus = .idle
             var displayTitle: String { agentKind == .shell ? projectName : "\(projectName) · \(agentKind.displayName)" }
             var ttyName: String?
-            var foregroundPid: pid_t?
+            var foregroundPID: pid_t?
             var trackedAgentPID: pid_t?
             var sessionID: String?
             var transcriptPath: String?
@@ -247,6 +247,12 @@ struct HookEventTests {
         }
         try server.start()
         defer { server.stop() }
+
+        // Let the initial burst of parallel `@MainActor` test setups drain before
+        // starting the end-to-end socket-to-TabStore latency stopwatch.
+        for _ in 0 ..< 3 {
+            await Task.yield()
+        }
 
         let start = Date()
         try sendRawUnixMessage(

@@ -25,7 +25,7 @@ final class SettingsActionCoordinator {
 
     func toggleClaudeHooks(in window: NSWindow?, onComplete: @escaping () -> Void) {
         let targetURL = ClaudeHookInstaller.settingsURL(claudeConfigDir: settings.values.claudeConfigDir)
-        let isInstalled = ClaudeHookInstaller.isInstalled(settingsURL: targetURL)
+        let isInstalled = ClaudeHookInstaller.isInstalled(settingsURL: targetURL, verifyExecutable: true)
 
         if isInstalled {
             switch ClaudeHookInstaller.uninstallDetailed(settingsURL: targetURL) {
@@ -118,7 +118,14 @@ final class SettingsActionCoordinator {
         defaultName: String,
         onSaved: @escaping () -> Void
     ) {
-        guard !snapshots.isEmpty else { return }
+        guard !snapshots.isEmpty else {
+            presentErrorSheet(
+                title: "No Open Terminal Tabs",
+                message: "Open a Mewty terminal window with one or more tabs before saving a workspace snapshot.",
+                in: window
+            )
+            return
+        }
 
         let alert = NSAlert()
         alert.messageText = "Save Workspace Recipe"

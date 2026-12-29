@@ -20,6 +20,8 @@ final class SubagentRowView: HoverTrackingView {
         let depth: Int
         let isLastSibling: Bool
         let isSelected: Bool
+        let groupColor: TabTagColor?
+        let isLastInGroup: Bool
         let statusIndicatorStyle: TabStatusIndicatorStyle
     }
 
@@ -36,11 +38,17 @@ final class SubagentRowView: HoverTrackingView {
     private var theme: MewtyTheme
     private var displayPreferences: ChromeDisplayPreferences
 
+    private let pillBackgroundView = NSView()
+    private let groupRailView = NSView()
     private let verticalGuide = NSView()
     private let horizontalTick = NSView()
     private let dotView = StatusDotView(diameter: 5)
     private let labelField = NSTextField(labelWithString: "")
 
+    private var pillLeadingConstraint: NSLayoutConstraint?
+    private var pillTopConstraint: NSLayoutConstraint?
+    private var pillBottomConstraint: NSLayoutConstraint?
+    private var groupRailBottomConstraint: NSLayoutConstraint?
     private var guideLeadingConstraint: NSLayoutConstraint?
     private var guideBottomToCenterConstraint: NSLayoutConstraint?
     private var guideBottomToEdgeConstraint: NSLayoutConstraint?
@@ -48,9 +56,14 @@ final class SubagentRowView: HoverTrackingView {
     private var currentItem: SubagentTreeItem?
     private var lastRenderSignature: RenderSignature?
     private var isSelectedRow = false
+    private var groupColor: TabTagColor?
+    private var isLastInGroup = false
 
     // Clean internal test accessors.
+    var contextMenuPresenterForTesting: ((NSMenu) -> Void)?
     var isSelectedForTesting: Bool { isSelectedRow }
+    var pillBackgroundViewForTesting: NSView { pillBackgroundView }
+    var groupRailBarView: NSView { groupRailView }
     var statusDotView: StatusDotView { dotView }
     var labelTextField: NSTextField { labelField }
 
@@ -88,7 +101,6 @@ final class SubagentRowView: HoverTrackingView {
     }
 
     private func setupViews() {
-        layer?.cornerRadius = min(theme.tabCornerRadius, 5)
         translatesAutoresizingMaskIntoConstraints = false
         setAccessibilityIdentifier("subagentRow.container")
 
@@ -96,6 +108,16 @@ final class SubagentRowView: HoverTrackingView {
             guard let self else { return }
             self.onSelectSubagent(self.parentTabID, self.subagentID)
         }
+
+        pillBackgroundView.wantsLayer = true
+        pillBackgroundView.layer?.cornerRadius = min(theme.tabCornerRadius, 5)
+        pillBackgroundView.translatesAutoresizingMaskIntoConstraints = false
+        pillBackgroundView.setAccessibilityIdentifier("subagentRow.pillBackground")
+
+        groupRailView.wantsLayer = true
+        groupRailView.isHidden = true
+        groupRailView.translatesAutoresizingMaskIntoConstraints = false
+        groupRailView.setAccessibilityIdentifier("subagentRow.groupRail")
 
         verticalGuide.wantsLayer = true
         verticalGuide.translatesAutoresizingMaskIntoConstraints = false
@@ -113,14 +135,24 @@ final class SubagentRowView: HoverTrackingView {
         labelField.translatesAutoresizingMaskIntoConstraints = false
         labelField.setAccessibilityIdentifier("subagentRow.labelField")
 
+        addSubview(pillBackgroundView)
+        addSubview(groupRailView)
         addSubview(verticalGuide)
         addSubview(horizontalTick)
         addSubview(dotView)
         addSubview(labelField)
 
+        let pillLeading = pillBackgroundView.leadingAnchor.constraint(equalTo: leadingAnchor)
+        let pillTop = pillBackgroundView.topAnchor.constraint(equalTo: topAnchor)
+        let pillBottom = pillBackgroundView.bottomAnchor.constraint(equalTo: bottomAnchor)
+        let groupRailBottom = groupRailView.bottomAnchor.constraint(equalTo: bottomAnchor)
         let guideLeading = verticalGuide.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12.5)
         let guideToCenter = verticalGuide.bottomAnchor.constraint(equalTo: centerYAnchor, constant: 0.5)
         let guideToEdge = verticalGuide.bottomAnchor.constraint(equalTo: bottomAnchor)
+        pillLeadingConstraint = pillLeading
+        pillTopConstraint = pillTop
+        pillBottomConstraint = pillBottom
+        groupRailBottomConstraint = groupRailBottom
         guideLeadingConstraint = guideLeading
         guideBottomToCenterConstraint = guideToCenter
         guideBottomToEdgeConstraint = guideToEdge
@@ -129,6 +161,16 @@ final class SubagentRowView: HoverTrackingView {
 
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: 22),
+
+            pillLeading,
+            pillTop,
+            pillBackgroundView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            pillBottom,
+
+            groupRailView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
+            groupRailView.topAnchor.constraint(equalTo: topAnchor),
+            groupRailBottom,
+            groupRailView.widthAnchor.constraint(equalToConstant: 3),
 
             guideLeading,
             verticalGuide.topAnchor.constraint(equalTo: topAnchor),
@@ -154,7 +196,7 @@ final class SubagentRowView: HoverTrackingView {
         lastRenderSignature = nil
 
         CATransaction.withoutActions {
-            layer?.cornerRadius = min(theme.tabCornerRadius, 5)
+            pillBackgroundView.layer?.cornerRadius = min(theme.tabCornerRadius, 5)
         }
         performAppearanceUpdate()
     }
@@ -162,6 +204,8 @@ final class SubagentRowView: HoverTrackingView {
     func configure(
         item: SubagentTreeItem,
         isSelected: Bool = false,
+        groupColor: TabTagColor? = nil,
+        isLastInGroup: Bool = false,
         displayPreferences: ChromeDisplayPreferences = .default
     ) {
         let node = item.node
@@ -178,6 +222,8 @@ final class SubagentRowView: HoverTrackingView {
             depth: item.depth,
             isLastSibling: item.isLastSibling,
             isSelected: isSelected,
+            groupColor: groupColor,
+            isLastInGroup: isLastInGroup,
             statusIndicatorStyle: displayPreferences.statusIndicatorStyle
         )
         guard signature != lastRenderSignature else { return }
@@ -185,9 +231,18 @@ final class SubagentRowView: HoverTrackingView {
 
         currentItem = item
         isSelectedRow = isSelected
+        self.groupColor = groupColor
+        self.isLastInGroup = isLastInGroup
         self.displayPreferences = displayPreferences
 
-        let indent = 12.5 + CGFloat(min(max(item.depth, 0), 3)) * 10.0
+        let isGrouped = (groupColor != nil)
+        pillLeadingConstraint?.constant = isGrouped ? 7 : 0
+        pillTopConstraint?.constant = isGrouped ? 0.5 : 0
+        pillBottomConstraint?.constant = isGrouped ? -0.5 : 0
+        groupRailBottomConstraint?.constant = (isGrouped && isLastInGroup) ? -3 : 0
+
+        let baseIndent: CGFloat = isGrouped ? 18.5 : 12.5
+        let indent = baseIndent + CGFloat(min(max(item.depth, 0), 3)) * 10.0
         guideLeadingConstraint?.constant = indent
 
         guideBottomToCenterConstraint?.isActive = item.isLastSibling
@@ -199,24 +254,40 @@ final class SubagentRowView: HoverTrackingView {
     }
 
     override func updateAppearance() {
+        if let groupColor {
+            groupRailView.isHidden = false
+            groupRailView.layer?.backgroundColor = groupColor.color(isDark: theme.isDark)
+                .withAlpha(0.75)
+                .cgColor
+            if isLastInGroup {
+                groupRailView.layer?.cornerRadius = 1.5
+                groupRailView.layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+            } else {
+                groupRailView.layer?.cornerRadius = 0
+                groupRailView.layer?.maskedCorners = []
+            }
+        } else {
+            groupRailView.isHidden = true
+        }
+
         if isSelectedRow {
-            layer?.backgroundColor = theme.accent.withAlpha(theme.isDark ? 0.18 : 0.14).cgColor
-            layer?.borderWidth = 1
-            layer?.borderColor = theme.accent.withAlpha(theme.isDark ? 0.36 : 0.28).cgColor
+            pillBackgroundView.layer?.backgroundColor = theme.accent.withAlpha(theme.isDark ? 0.18 : 0.14).cgColor
+            pillBackgroundView.layer?.borderWidth = 1
+            pillBackgroundView.layer?.borderColor = theme.accent.withAlpha(theme.isDark ? 0.36 : 0.28).cgColor
         } else if isPressed {
-            layer?.backgroundColor = theme.tabActiveBackground
+            pillBackgroundView.layer?.backgroundColor = theme.tabActiveBackground
                 .withAlpha(max(0.08, theme.tabActiveBackground.alpha * 0.72))
                 .cgColor
-            layer?.borderWidth = 0
-            layer?.borderColor = nil
+            pillBackgroundView.layer?.borderWidth = 0
+            pillBackgroundView.layer?.borderColor = nil
         } else if isHovered {
-            layer?.backgroundColor = theme.tabHoverBackground.cgColor
-            layer?.borderWidth = 0
-            layer?.borderColor = nil
+            pillBackgroundView.layer?.backgroundColor = theme.tabHoverBackground.cgColor
+            pillBackgroundView.layer?.borderWidth = 0
+            pillBackgroundView.layer?.borderColor = nil
         } else {
-            layer?.backgroundColor = NSColor.clear.cgColor
-            layer?.borderWidth = 0
-            layer?.borderColor = nil
+            pillBackgroundView.layer?.backgroundColor = NSColor.clear.cgColor
+            pillBackgroundView.layer?.borderWidth = 0
+            pillBackgroundView.layer?.borderColor = nil
         }
 
         let guideColor = (isSelectedRow ? theme.accent.withAlpha(0.55) : theme.tertiary.withAlpha(theme.isDark ? 0.28 : 0.30)).cgColor
@@ -340,7 +411,17 @@ final class SubagentRowView: HoverTrackingView {
         return parts.joined(separator: "\n")
     }
 
+    override func mouseDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.control) {
+            rightMouseDown(with: event)
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
     override func rightMouseDown(with event: NSEvent) {
+        setPressedState(false)
+        window?.commitActiveTextEditor()
         let menu = NSMenu()
 
         let jumpItem = NSMenuItem(
@@ -388,7 +469,12 @@ final class SubagentRowView: HoverTrackingView {
             }
         }
 
-        NSMenu.popUpContextMenu(menu, with: event, for: self)
+        if let testPresenter = contextMenuPresenterForTesting {
+            testPresenter(menu)
+        } else {
+            NSMenu.popUpContextMenu(menu, with: event, for: self)
+        }
+        syncHoverStateFromCursor()
     }
 
     @objc private func handleJumpToSubagent() {

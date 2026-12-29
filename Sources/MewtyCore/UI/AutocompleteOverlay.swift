@@ -72,7 +72,10 @@ public final class InlineSuggestionOverlayView: NSView {
             return
         }
 
-        let baseFont = settings.resolveTerminalFont(clampedTo: 9 ... 28)
+        let baseFont = settings.resolveTerminalFont(
+            clampedTo: 9 ... 28,
+            fallbackFontFamily: GhosttyRuntime.cachedUserConfigFontFamily
+        )
         let baseAdvance = Self.measureSingleCellAdvance(font: baseFont)
         let resolvedCellWidth = cursorRect.width > 3 ? cursorRect.width : baseAdvance
 
@@ -140,7 +143,7 @@ public final class InlineSuggestionOverlayView: NSView {
             if cursorX >= width {
                 break
             }
-            if ch != " " {
+            if ch != " " && cols > 0 {
                 let piece = NSAttributedString(string: String(ch), attributes: attrs)
                 let line = CTLineCreateWithAttributedString(piece)
                 let glyphWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
@@ -199,21 +202,7 @@ public final class InlineSuggestionOverlayView: NSView {
     }
 
     private static func displayCellColumns(for ch: Character) -> Int {
-        guard let scalar = ch.unicodeScalars.first else { return 1 }
-        let v = scalar.value
-        // CJK Unified Ideographs, Hiragana, Katakana, Hangul, Fullwidth forms
-        if (0x1100 ... 0x115F).contains(v)
-            || (0x2E80 ... 0xA4CF).contains(v)
-            || (0xAC00 ... 0xD7A3).contains(v)
-            || (0xF900 ... 0xFAFF).contains(v)
-            || (0xFE10 ... 0xFE6F).contains(v)
-            || (0xFF00 ... 0xFF60).contains(v)
-            || (0xFFE0 ... 0xFFE6).contains(v)
-            || (0x20000 ... 0x3FFFF).contains(v)
-        {
-            return 2
-        }
-        return 1
+        max(0, ShellScreenLineExtractor.displayColumnWidth(of: String(ch)))
     }
 }
 

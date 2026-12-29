@@ -101,14 +101,15 @@ public enum PathResolver {
         token rawToken: String,
         workingDirectory: String,
         allowFuzzyAndPhonetic: Bool = true,
-        limit: Int = 8
+        limit: Int = 8,
+        cacheOnly: Bool = false
     ) -> [ResolvedPathMatch] {
         guard let parsed = parsePathToken(rawToken, workingDirectory: workingDirectory) else {
             return []
         }
 
         let includeHidden = parsed.query.hasPrefix(".")
-        guard let listing = loadDirectoryListing(for: parsed.dirPath) else {
+        guard let listing = loadDirectoryListing(for: parsed.dirPath, cacheOnly: cacheOnly) else {
             return []
         }
 
@@ -132,11 +133,14 @@ public enum PathResolver {
 
     /// Returns the cached set of entry names (including hidden entries) in `directoryPath`,
     /// refreshing via the short-TTL + mtime-validated directory cache when needed.
-    /// Allows `ShellAutocompleteEngine` to validate path existence in O(1) without per-entry syscalls.
-    public static func cachedDirectoryEntryNames(for directoryPath: String) -> Set<String>? {
+    /// Pass `cacheOnly: true` on `@MainActor` to avoid any synchronous `stat()` or directory scan.
+    public static func cachedDirectoryEntryNames(
+        for directoryPath: String,
+        cacheOnly: Bool = false
+    ) -> Set<String>? {
         let normalized = PathUtils.normalize(directoryPath)
         guard !normalized.isEmpty else { return nil }
-        return loadDirectoryListing(for: normalized)?.entryNames
+        return loadDirectoryListing(for: normalized, cacheOnly: cacheOnly)?.entryNames
     }
 
     /// Resolves the target directory on disk that `rawToken` refers to, returning `nil` if
@@ -378,13 +382,27 @@ public enum PathResolver {
 
     // MARK: - Directory Listing Cache
 
-    private static func loadDirectoryListing(for rawDirPath: String) -> CachedDirectoryListing? {
+    private static func loadDirectoryListing(
+        for rawDirPath: String,
+        cacheOnly: Bool = false
+    ) -> CachedDirectoryListing? {
         let key = PathUtils.normalize(rawDirPath)
         guard !key.isEmpty else { return nil }
 
+        let now = Date()
+        if cacheOnly {
+            return directoryCache.withLock { state -> CachedDirectoryListing? in
+                guard var hit = state.listings[key],
+                      now.timeIntervalSince(hit.fetchedAt) <= Policy.directoryCacheTTL
+                else { return nil }
+                hit.lastAccessedAt = now
+                state.listings[key] = hit
+                return hit
+            }
+        }
+
         let dirURL = URL(fileURLWithPath: key, isDirectory: true)
         let currentMtime = (try? dirURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-        let now = Date()
 
         if let cached = directoryCache.withLock({ state -> CachedDirectoryListing? in
             guard var hit = state.listings[key] else { return nil }

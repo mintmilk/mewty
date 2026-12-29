@@ -280,15 +280,21 @@ public enum AgentStatusTelemetry {
     public static func classifyNotification(title: String, body: String) -> AgentStatus {
         let combined = "\(title) \(body)".lowercased()
 
-        if strongWaitingNotificationPhrases.contains(where: { combined.contains($0) }) {
+        if strongWaitingNotificationPhrases.contains(where: {
+            StringSanitizers.containsPhrase($0, inLowercased: combined, rejectNegated: true)
+        }) {
             return .waitingInput
         }
 
-        if idleNotificationPhrases.contains(where: { containsWord($0, in: combined) || ($0.contains(" ") && combined.contains($0)) }) {
+        if idleNotificationPhrases.contains(where: {
+            StringSanitizers.containsPhrase($0, inLowercased: combined, rejectNegated: true)
+        }) {
             return .idle
         }
 
-        if broadWaitingNotificationPhrases.contains(where: { combined.contains($0) }) {
+        if broadWaitingNotificationPhrases.contains(where: {
+            StringSanitizers.containsPhrase($0, inLowercased: combined, rejectNegated: true)
+        }) {
             return .waitingInput
         }
 
@@ -360,13 +366,13 @@ public enum AgentStatusTelemetry {
         for line in bottomZone {
             let trimmed = stripSelectorLead(line).lowercased()
             if trimmed.hasPrefix("1.") || trimmed.hasPrefix("1)") {
-                if yesOptionWords.contains(where: { containsWord($0, in: trimmed) }) {
+                if yesOptionWords.contains(where: { StringSanitizers.containsPhrase($0, inLowercased: trimmed) }) {
                     hasYesOption = true
                 }
             } else if trimmed.hasPrefix("2.") || trimmed.hasPrefix("3.")
                 || trimmed.hasPrefix("2)") || trimmed.hasPrefix("3)")
             {
-                if noOptionWords.contains(where: { containsWord($0, in: trimmed) }) {
+                if noOptionWords.contains(where: { StringSanitizers.containsPhrase($0, inLowercased: trimmed) }) {
                     hasNoOption = true
                 }
             }
@@ -426,32 +432,5 @@ public enum AgentStatusTelemetry {
             stripped = String(stripped.dropFirst()).trimmingCharacters(in: .whitespaces)
         }
         return stripped
-    }
-
-    private static func containsWord(_ word: String, in lowercasedText: String) -> Bool {
-        var searchStart = lowercasedText.startIndex
-        while let range = lowercasedText.range(of: word, range: searchStart ..< lowercasedText.endIndex) {
-            let beforeOK: Bool
-            if range.lowerBound == lowercasedText.startIndex {
-                beforeOK = true
-            } else {
-                let prev = lowercasedText[lowercasedText.index(before: range.lowerBound)]
-                beforeOK = !prev.isLetter && !prev.isNumber && prev != "_"
-            }
-
-            let afterOK: Bool
-            if range.upperBound == lowercasedText.endIndex {
-                afterOK = true
-            } else {
-                let next = lowercasedText[range.upperBound]
-                afterOK = !next.isLetter && !next.isNumber && next != "_"
-            }
-
-            if beforeOK && afterOK {
-                return true
-            }
-            searchStart = range.upperBound
-        }
-        return false
     }
 }

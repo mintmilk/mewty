@@ -287,10 +287,15 @@ private final class DetailsFileRowView: HoverTrackingView {
     private var entry: DirectoryEntry?
     private var theme: MewtyTheme
     private var lastIsDirectory: Bool?
-    private var pendingDoubleClick = false
+    private var lastMouseDownClickCount = 0
+    private nonisolated(unsafe) var pendingSingleClickTask: Task<Void, Never>?
 
     private let iconView = NSImageView()
     private let nameLabel = NSTextField(labelWithString: "")
+
+    deinit {
+        pendingSingleClickTask?.cancel()
+    }
 
     init(theme: MewtyTheme, settings: MewtySettings) {
         self.theme = theme
@@ -325,6 +330,8 @@ private final class DetailsFileRowView: HoverTrackingView {
     }
 
     func configure(entry: DirectoryEntry, theme: MewtyTheme) {
+        pendingSingleClickTask?.cancel()
+        pendingSingleClickTask = nil
         self.entry = entry
         self.theme = theme
 
@@ -374,29 +381,61 @@ private final class DetailsFileRowView: HoverTrackingView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        pendingDoubleClick = (event.clickCount >= 2)
+        lastMouseDownClickCount = event.clickCount
+        if event.clickCount >= 2 {
+            pendingSingleClickTask?.cancel()
+            pendingSingleClickTask = nil
+        }
         super.mouseDown(with: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        defer { lastMouseDownClickCount = 0 }
+        super.mouseUp(with: event)
     }
 
     override func performAction() {
         guard let entry else { return }
-        let isDouble = pendingDoubleClick
-        pendingDoubleClick = false
+        let clickCount = lastMouseDownClickCount
+        lastMouseDownClickCount = 0
+        guard clickCount <= 2 else { return }
 
-        if isDouble {
+        let values = settings.values
+        if clickCount == 2 {
+            pendingSingleClickTask?.cancel()
+            pendingSingleClickTask = nil
+            // If single-click already revealed in Finder, ignore click #2 to avoid duplicate activation.
+            guard values.clickFileBehavior != .revealInFinder else { return }
             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: entry.path)])
             return
         }
 
-        let values = settings.values
-        switch values.clickFileBehavior {
-        case .copyPath:
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(entry.path, forType: .string)
-        case .openInEditor:
-            values.externalEditor.open(path: entry.path)
-        case .revealInFinder:
+        if values.clickFileBehavior == .revealInFinder {
             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: entry.path)])
+            return
+        }
+
+        // Defer single-click behavior briefly so a double-click cancels it and only reveals in Finder.
+        let targetPath = entry.path
+        let behavior = values.clickFileBehavior
+        let editor = values.externalEditor
+        let delaySeconds = min(0.26, max(0.15, NSEvent.doubleClickInterval * 0.5))
+        let delayNs = UInt64(delaySeconds * 1_000_000_000)
+
+        pendingSingleClickTask?.cancel()
+        pendingSingleClickTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard !Task.isCancelled, let self else { return }
+            self.pendingSingleClickTask = nil
+            switch behavior {
+            case .copyPath:
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(targetPath, forType: .string)
+            case .openInEditor:
+                editor.open(path: targetPath)
+            case .revealInFinder:
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: targetPath)])
+            }
         }
     }
 }

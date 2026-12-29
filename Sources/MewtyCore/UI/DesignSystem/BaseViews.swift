@@ -40,12 +40,30 @@ public extension NSWindow {
 // MARK: - Hover & Click Tracking Base View
 
 /// Base class encapsulating `NSTrackingArea` lifecycle, hover/press states, standard macOS
-/// `mouseUp`-inside-bounds click semantics with drag-off cancellation, implicit-action-free
-/// layer updates, and VoiceOver button accessibility.
+/// `mouseUp`/`otherMouseUp`-inside-bounds click semantics with drag-off cancellation,
+/// implicit-action-free layer updates, and VoiceOver button accessibility.
 @MainActor
 open class HoverTrackingView: NSView {
+    private static let middleMouseButtonNumber = 2
+
+    private enum PressKind {
+        case primary
+        case middle
+    }
+
     /// Invoked on `mouseUp` inside bounds (or VoiceOver press) when `isInteractive` is `true`.
     public var onAction: (() -> Void)?
+
+    /// Invoked on middle-button (`buttonNumber == 2`) `otherMouseUp` inside bounds
+    /// when `isInteractive` is `true`.
+    public var onMiddleAction: (() -> Void)?
+
+    /// Whether this view handles middle-button (`buttonNumber == 2`) clicks.
+    /// Defaults to `onMiddleAction != nil`; subclasses overriding `performMiddleAction()`
+    /// without assigning `onMiddleAction` can override this to return `true`.
+    open var handlesMiddleClick: Bool {
+        onMiddleAction != nil
+    }
 
     /// When `true`, hover tracking uses `.activeAlways` (e.g. window chrome buttons);
     /// otherwise uses `.activeInKeyWindow`.
@@ -56,14 +74,58 @@ open class HoverTrackingView: NSView {
         }
     }
 
+    private struct TestCursorOverride {
+        let pointInWindow: NSPoint
+        let isKeyWindow: Bool
+    }
+
+    private static var testCursorOverrides: [ObjectIdentifier: TestCursorOverride] = [:]
+
+    /// Test-only window-coordinate cursor override enabling deterministic verification of
+    /// cursor-based hover transitions, scroll clipping, and `.assumeInside` tracking areas
+    /// without warping the real hardware cursor. Never populated in production.
+    static func setCursorOverrideForTesting(
+        pointInWindow: NSPoint,
+        isKeyWindow: Bool = true,
+        for window: NSWindow
+    ) {
+        testCursorOverrides[ObjectIdentifier(window)] = TestCursorOverride(
+            pointInWindow: pointInWindow,
+            isKeyWindow: isKeyWindow
+        )
+    }
+
+    static func clearCursorOverrideForTesting(for window: NSWindow) {
+        testCursorOverrides.removeValue(forKey: ObjectIdentifier(window))
+    }
+
+    static func cursorOverrideForTesting(in window: NSWindow) -> (pointInWindow: NSPoint, isKeyWindow: Bool)? {
+        guard let override = testCursorOverrides[ObjectIdentifier(window)] else { return nil }
+        return (override.pointInWindow, override.isKeyWindow)
+    }
+
     /// When `false`, this view tracks hover only and forwards mouse press/accessibility
     /// to child controls (ideal for hover-highlighted container rows).
-    public var isInteractive: Bool = true
+    public var isInteractive: Bool = true {
+        didSet {
+            guard isInteractive != oldValue, !isInteractive else { return }
+            cancelTrackingPress(clearHover: false)
+        }
+    }
 
     public private(set) var isHovered: Bool = false
     public private(set) var isPressed: Bool = false
 
+    /// Whether a primary or middle mouse press sequence is currently being tracked
+    /// (remains `true` while dragging outside bounds until `mouseUp`/`otherMouseUp` or cancellation).
+    public var isTrackingPress: Bool {
+        trackingPress != nil
+    }
+
+    private var trackingPress: PressKind?
     private var trackingArea: NSTrackingArea?
+    private weak var pressObservedWindow: NSWindow?
+    private var isObservingAppDeactivation = false
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -73,6 +135,10 @@ open class HoverTrackingView: NSView {
     @available(*, unavailable)
     public required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
     }
 
     /// Override in subclasses to apply layer & subview styling for the current
@@ -91,53 +157,188 @@ open class HoverTrackingView: NSView {
         onAction?()
     }
 
+    /// Overridable action hook triggered on confirmed middle-click (`buttonNumber == 2`).
+    open func performMiddleAction() {
+        onMiddleAction?()
+    }
+
+    /// Overridable hook invoked immediately after a tracked mouse press sequence finishes
+    /// (via mouse release, cancellation, detach, hide, or disabling interaction).
+    open func didEndPressTracking() {}
+
     /// Allows subclasses (e.g. pop-up controls) to synchronize pressed visual state cleanly.
     public func setPressedState(_ pressed: Bool) {
-        guard isPressed != pressed else { return }
-        isPressed = pressed
-        performAppearanceUpdate()
-    }
-
-    /// Synchronizes `isHovered` with the current cursor location in the owning window.
-    public func syncHoverStateFromCursor() {
-        let inside = isCursorCurrentlyInside()
-        guard isHovered != inside else { return }
-        isHovered = inside
-        if !inside {
-            isPressed = false
+        let wasTracking: Bool
+        if !pressed {
+            wasTracking = trackingPress != nil
+            trackingPress = nil
+            detachPressInterruptionObservers()
+        } else {
+            wasTracking = false
         }
-        performAppearanceUpdate()
-    }
-
-    private func isCursorCurrentlyInside() -> Bool {
-        guard let window, !isHiddenOrHasHiddenAncestor, bounds.width > 0, bounds.height > 0 else {
-            return false
-        }
-        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
-        return bounds.contains(point)
-    }
-
-    open override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let trackingArea {
-            removeTrackingArea(trackingArea)
-        }
-
-        let currentlyInside = isCursorCurrentlyInside()
-        if isHovered != currentlyInside {
-            isHovered = currentlyInside
-            if !currentlyInside {
-                isPressed = false
-            }
+        if isPressed != pressed {
+            isPressed = pressed
             performAppearanceUpdate()
         }
+        if wasTracking {
+            didEndPressTracking()
+        }
+    }
+
+    /// Synchronizes `isHovered` with the current cursor location in the owning window,
+    /// cancelling any in-flight press and keeping `NSTrackingArea`'s `.assumeInside` state aligned.
+    open func syncHoverStateFromCursor() {
+        let nextHovered = isCursorCurrentlyInside() && canDisplayHover
+        let wasTracking = trackingPress != nil
+        trackingPress = nil
+        detachPressInterruptionObservers()
+        if isHovered != nextHovered || isPressed || wasTracking {
+            isHovered = nextHovered
+            isPressed = false
+            performAppearanceUpdate()
+        }
+        installTrackingArea(assumeInside: isHovered, force: false)
+        if wasTracking {
+            didEndPressTracking()
+        }
+    }
+
+    /// Non-destructively refreshes `isHovered` and `NSTrackingArea` from the current cursor
+    /// (e.g. after a sibling row closes, a stack shifts under a stationary cursor, or a scroll view scrolls)
+    /// without cancelling an active mouse press.
+    open func refreshHoverStateFromCursor(rebuildTrackingArea: Bool = false) {
+        if trackingPress != nil {
+            if rebuildTrackingArea {
+                installTrackingArea(assumeInside: isHovered, force: true)
+            }
+            return
+        }
+        let nextHovered = isCursorCurrentlyInside() && canDisplayHover
+        if isHovered != nextHovered {
+            isHovered = nextHovered
+            performAppearanceUpdate()
+        }
+        installTrackingArea(assumeInside: isHovered, force: rebuildTrackingArea)
+    }
+
+    private func currentWindowCursorState() -> (pointInWindow: NSPoint, isKeyWindow: Bool)? {
+        guard let window else { return nil }
+        if let override = Self.testCursorOverrides[ObjectIdentifier(window)] {
+            return (override.pointInWindow, override.isKeyWindow)
+        }
+        return (window.mouseLocationOutsideOfEventStream, window.isKeyWindow)
+    }
+
+    private var canDisplayHover: Bool {
+        tracksOutsideKeyWindow || currentWindowCursorState()?.isKeyWindow == true
+    }
+
+    private func resetInteractionState() {
+        let wasTracking = trackingPress != nil
+        trackingPress = nil
+        detachPressInterruptionObservers()
+        if isHovered || isPressed {
+            isHovered = false
+            isPressed = false
+            performAppearanceUpdate()
+        }
+        if wasTracking {
+            didEndPressTracking()
+        }
+    }
+
+    private func cancelTrackingPress(clearHover: Bool) {
+        let wasTracking = trackingPress != nil
+        trackingPress = nil
+        detachPressInterruptionObservers()
+        let nextHovered = clearHover ? false : isHovered
+        if isPressed || isHovered != nextHovered {
+            isPressed = false
+            isHovered = nextHovered
+            performAppearanceUpdate()
+        }
+        installTrackingArea(assumeInside: isHovered, force: false)
+        if wasTracking {
+            didEndPressTracking()
+        }
+    }
+
+    private func attachPressInterruptionObservers() {
+        let nc = NotificationCenter.default
+        if let window, pressObservedWindow !== window {
+            if let previous = pressObservedWindow {
+                nc.removeObserver(self, name: NSWindow.didResignKeyNotification, object: previous)
+            }
+            pressObservedWindow = window
+            nc.addObserver(
+                self,
+                selector: #selector(handlePressInterruptionNotification(_:)),
+                name: NSWindow.didResignKeyNotification,
+                object: window
+            )
+        }
+        if !isObservingAppDeactivation {
+            isObservingAppDeactivation = true
+            nc.addObserver(
+                self,
+                selector: #selector(handlePressInterruptionNotification(_:)),
+                name: NSApplication.didResignActiveNotification,
+                object: nil
+            )
+        }
+    }
+
+    private func detachPressInterruptionObservers() {
+        let nc = NotificationCenter.default
+        if let observed = pressObservedWindow {
+            nc.removeObserver(self, name: NSWindow.didResignKeyNotification, object: observed)
+            pressObservedWindow = nil
+        }
+        if isObservingAppDeactivation {
+            nc.removeObserver(self, name: NSApplication.didResignActiveNotification, object: nil)
+            isObservingAppDeactivation = false
+        }
+    }
+
+    @objc private func handlePressInterruptionNotification(_: Notification) {
+        guard trackingPress != nil else {
+            detachPressInterruptionObservers()
+            return
+        }
+        cancelTrackingPress(clearHover: !tracksOutsideKeyWindow)
+    }
+
+    private func removeInstalledTrackingArea() {
+        if let trackingArea {
+            removeTrackingArea(trackingArea)
+            self.trackingArea = nil
+        }
+    }
+
+    private func installTrackingArea(assumeInside: Bool, force: Bool) {
+        guard window != nil, !isHiddenOrHasHiddenAncestor else {
+            removeInstalledTrackingArea()
+            return
+        }
+
+        let activeOption: NSTrackingArea.Options = tracksOutsideKeyWindow ? .activeAlways : .activeInKeyWindow
+        if !force,
+           let existing = trackingArea,
+           existing.rect == bounds,
+           existing.options.contains(.assumeInside) == assumeInside,
+           existing.options.contains(activeOption)
+        {
+            return
+        }
+
+        removeInstalledTrackingArea()
 
         var options: NSTrackingArea.Options = [
             .mouseEnteredAndExited,
             .inVisibleRect,
-            tracksOutsideKeyWindow ? .activeAlways : .activeInKeyWindow,
+            activeOption,
         ]
-        if currentlyInside {
+        if assumeInside {
             options.insert(.assumeInside)
         }
 
@@ -151,8 +352,129 @@ open class HoverTrackingView: NSView {
         trackingArea = area
     }
 
+    private func isCursorCurrentlyInside() -> Bool {
+        guard let cursor = currentWindowCursorState(),
+              !isHiddenOrHasHiddenAncestor,
+              bounds.width > 0,
+              bounds.height > 0
+        else {
+            return false
+        }
+        let activeRect = bounds.intersection(visibleRect)
+        guard !activeRect.isNull, !activeRect.isEmpty else { return false }
+        let point = convert(cursor.pointInWindow, from: nil)
+        return activeRect.contains(point)
+    }
+
+    private func beginPress(_ kind: PressKind) {
+        if kind == .primary {
+            let hadWindow = (window != nil)
+            window?.commitActiveTextEditor()
+            guard (!hadWindow || window != nil), !isHiddenOrHasHiddenAncestor, isInteractive else { return }
+        }
+        trackingPress = kind
+        isPressed = true
+        attachPressInterruptionObservers()
+        performAppearanceUpdate()
+    }
+
+    private func updatePress(_ kind: PressKind, with event: NSEvent) {
+        guard trackingPress == kind else { return }
+        let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+        if isPressed != inside {
+            isPressed = inside
+            performAppearanceUpdate()
+        }
+    }
+
+    private func endPress(_ kind: PressKind, with event: NSEvent) {
+        guard trackingPress == kind else { return }
+        let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+        let wasPressed = isPressed
+        trackingPress = nil
+        detachPressInterruptionObservers()
+        isPressed = false
+        isHovered = inside && canDisplayHover
+        performAppearanceUpdate()
+        installTrackingArea(assumeInside: isHovered, force: false)
+        didEndPressTracking()
+        guard inside && wasPressed else { return }
+        switch kind {
+        case .primary:
+            performAction()
+        case .middle:
+            performMiddleAction()
+        }
+    }
+
+    open override func viewWillMove(toSuperview newSuperview: NSView?) {
+        if newSuperview == nil {
+            removeInstalledTrackingArea()
+            resetInteractionState()
+        }
+        super.viewWillMove(toSuperview: newSuperview)
+    }
+
+    open override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            removeInstalledTrackingArea()
+            resetInteractionState()
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    open override func viewDidHide() {
+        super.viewDidHide()
+        removeInstalledTrackingArea()
+        resetInteractionState()
+    }
+
+    open override func viewDidUnhide() {
+        super.viewDidUnhide()
+        if window != nil {
+            refreshHoverStateFromCursor(rebuildTrackingArea: true)
+        }
+    }
+
+    open override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        if let event, event.type == .otherMouseDown, event.buttonNumber == Self.middleMouseButtonNumber {
+            if isInteractive && handlesMiddleClick {
+                return true
+            }
+            return superview?.acceptsFirstMouse(for: event) ?? false
+        }
+        return super.acceptsFirstMouse(for: event)
+    }
+
+    open override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+
+        guard window != nil, !isHiddenOrHasHiddenAncestor else {
+            removeInstalledTrackingArea()
+            if isHovered || isPressed {
+                isHovered = false
+                isPressed = false
+                performAppearanceUpdate()
+            }
+            return
+        }
+
+        let currentlyInside = isCursorCurrentlyInside()
+        let nextHovered = currentlyInside && canDisplayHover
+        let clearPress = !currentlyInside && isPressed
+        if isHovered != nextHovered || clearPress {
+            isHovered = nextHovered
+            if !currentlyInside {
+                isPressed = false
+            }
+            performAppearanceUpdate()
+        }
+
+        installTrackingArea(assumeInside: nextHovered, force: true)
+    }
+
     open override func mouseEntered(with _: NSEvent) {
-        guard !isHovered else { return }
+        guard !isHovered, !isHiddenOrHasHiddenAncestor else { return }
         isHovered = true
         performAppearanceUpdate()
     }
@@ -169,9 +491,11 @@ open class HoverTrackingView: NSView {
             super.mouseDown(with: event)
             return
         }
-        window?.commitActiveTextEditor()
-        isPressed = true
-        performAppearanceUpdate()
+        guard trackingPress != .middle else { return }
+        if trackingPress == .primary {
+            cancelTrackingPress(clearHover: false)
+        }
+        beginPress(.primary)
     }
 
     open override func mouseDragged(with event: NSEvent) {
@@ -179,11 +503,7 @@ open class HoverTrackingView: NSView {
             super.mouseDragged(with: event)
             return
         }
-        let inside = bounds.contains(convert(event.locationInWindow, from: nil))
-        if isPressed != inside {
-            isPressed = inside
-            performAppearanceUpdate()
-        }
+        updatePress(.primary, with: event)
     }
 
     open override func mouseUp(with event: NSEvent) {
@@ -191,14 +511,46 @@ open class HoverTrackingView: NSView {
             super.mouseUp(with: event)
             return
         }
-        let inside = bounds.contains(convert(event.locationInWindow, from: nil))
-        let wasPressed = isPressed
-        isPressed = false
-        isHovered = inside
-        performAppearanceUpdate()
-        if inside && wasPressed {
-            performAction()
+        endPress(.primary, with: event)
+    }
+
+    open override func rightMouseDown(with event: NSEvent) {
+        setPressedState(false)
+        super.rightMouseDown(with: event)
+    }
+
+    open override func otherMouseDown(with event: NSEvent) {
+        guard event.buttonNumber == Self.middleMouseButtonNumber else {
+            super.otherMouseDown(with: event)
+            return
         }
+        if isInteractive && trackingPress == .primary {
+            return
+        }
+        guard isInteractive, handlesMiddleClick else {
+            super.otherMouseDown(with: event)
+            return
+        }
+        if trackingPress == .middle {
+            cancelTrackingPress(clearHover: false)
+        }
+        beginPress(.middle)
+    }
+
+    open override func otherMouseDragged(with event: NSEvent) {
+        guard isInteractive, trackingPress == .middle, event.buttonNumber == Self.middleMouseButtonNumber else {
+            super.otherMouseDragged(with: event)
+            return
+        }
+        updatePress(.middle, with: event)
+    }
+
+    open override func otherMouseUp(with event: NSEvent) {
+        guard isInteractive, trackingPress == .middle, event.buttonNumber == Self.middleMouseButtonNumber else {
+            super.otherMouseUp(with: event)
+            return
+        }
+        endPress(.middle, with: event)
     }
 
     // MARK: - VoiceOver Accessibility
@@ -370,6 +722,8 @@ public final class StatusDotView: NSView {
     public private(set) var isBreathing: Bool = false
 
     private var configuredGlowOpacity: Float = 0
+    private var wasDetachedFromWindow = false
+    private weak var observedWindow: NSWindow?
 
     public init(diameter: CGFloat = 6) {
         self.diameter = diameter
@@ -390,8 +744,40 @@ public final class StatusDotView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if let prev = observedWindow, prev !== newWindow {
+            removeWindowObservers(from: prev)
+            observedWindow = nil
+        }
+        if newWindow == nil && window != nil {
+            wasDetachedFromWindow = true
+            layer?.removeAnimation(forKey: Self.breathingAnimationKey)
+        }
+    }
+
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if let window {
+            wasDetachedFromWindow = false
+            attachWindowObservers(to: window)
+        }
+        syncBreathingAnimation(forceRestart: false)
+    }
+
+    public override func viewWillMove(toSuperview newSuperview: NSView?) {
+        super.viewWillMove(toSuperview: newSuperview)
+        if newSuperview == nil {
+            layer?.removeAnimation(forKey: Self.breathingAnimationKey)
+        }
+    }
+
+    public override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
         syncBreathingAnimation(forceRestart: false)
     }
 
@@ -410,6 +796,34 @@ public final class StatusDotView: NSView {
     public override func viewDidUnhide() {
         super.viewDidUnhide()
         syncBreathingAnimation(forceRestart: false)
+    }
+
+    private func attachWindowObservers(to window: NSWindow) {
+        guard observedWindow !== window else { return }
+        observedWindow = window
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(handleWindowVisibilityChanged), name: NSWindow.didChangeOcclusionStateNotification, object: window)
+        nc.addObserver(self, selector: #selector(handleWindowVisibilityChanged), name: NSWindow.didBecomeKeyNotification, object: window)
+        nc.addObserver(self, selector: #selector(handleWindowVisibilityChanged), name: NSWindow.didMiniaturizeNotification, object: window)
+        nc.addObserver(self, selector: #selector(handleWindowVisibilityChanged), name: NSWindow.didDeminiaturizeNotification, object: window)
+        nc.addObserver(self, selector: #selector(handleWindowWillClose), name: NSWindow.willCloseNotification, object: window)
+    }
+
+    private func removeWindowObservers(from window: NSWindow) {
+        let nc = NotificationCenter.default
+        nc.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: window)
+        nc.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: window)
+        nc.removeObserver(self, name: NSWindow.didMiniaturizeNotification, object: window)
+        nc.removeObserver(self, name: NSWindow.didDeminiaturizeNotification, object: window)
+        nc.removeObserver(self, name: NSWindow.willCloseNotification, object: window)
+    }
+
+    @objc private func handleWindowVisibilityChanged() {
+        syncBreathingAnimation(forceRestart: false)
+    }
+
+    @objc private func handleWindowWillClose() {
+        layer?.removeAnimation(forKey: Self.breathingAnimationKey)
     }
 
     public func configure(
@@ -436,9 +850,9 @@ public final class StatusDotView: NSView {
             }
         }
 
-        if breathingChanged || (breathing && glowChanged) {
-            syncBreathingAnimation(forceRestart: glowChanged)
-        } else if !breathing {
+        if breathing || breathingChanged {
+            syncBreathingAnimation(forceRestart: breathing && glowChanged)
+        } else {
             layer?.removeAnimation(forKey: Self.breathingAnimationKey)
         }
     }
@@ -532,8 +946,18 @@ public final class StatusDotView: NSView {
     private func syncBreathingAnimation(forceRestart: Bool) {
         guard let layer else { return }
 
+        let windowAllowsAnimation: Bool
+        if let window {
+            windowAllowsAnimation = window.isVisible
+                && window.occlusionState.contains(.visible)
+                && !window.isMiniaturized
+        } else {
+            windowAllowsAnimation = !wasDetachedFromWindow
+        }
+
         let shouldAnimate = isBreathing
-            && !isHidden
+            && !isHiddenOrHasHiddenAncestor
+            && windowAllowsAnimation
             && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 
         guard shouldAnimate else {

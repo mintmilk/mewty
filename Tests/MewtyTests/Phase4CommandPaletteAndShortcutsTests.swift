@@ -64,7 +64,7 @@ struct Phase4CommandPaletteAndShortcutsTests {
             var status: AgentStatus = .idle
             var displayTitle: String
             var ttyName: String?
-            var foregroundPid: pid_t?
+            var foregroundPID: pid_t?
             var trackedAgentPID: pid_t?
             var sessionID: String?
             var transcriptPath: String?
@@ -204,7 +204,7 @@ struct Phase4CommandPaletteAndShortcutsTests {
             var status: AgentStatus = .idle
             var displayTitle: String
             var ttyName: String?
-            var foregroundPid: pid_t?
+            var foregroundPID: pid_t?
             var trackedAgentPID: pid_t?
             var sessionID: String?
             var transcriptPath: String?

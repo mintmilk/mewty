@@ -25,7 +25,7 @@ final class AgentsSectionBinder {
     var directoryRows: [AgentKind: DirectoryRowRefs] = [:]
 
     func refreshInPlace(settings values: MewtySettingsValues) {
-        socketOfflineBanner?.isHidden = HookSocketServer.isListening()
+        socketOfflineBanner?.isHidden = (HookSocketServer.activeListeningPath() != nil)
 
         let integrations = AgentIntegrationDescriptor.inspectAll(settings: values)
         for item in integrations {
@@ -124,7 +124,7 @@ extension SettingsWindowController {
             message: "Instant lifecycle hooks are currently unavailable. Restart Mewty to re-bind the local IPC socket; kqueue transcript tracking continues automatically.",
             tone: .warning
         )
-        notice.isHidden = HookSocketServer.isListening()
+        notice.isHidden = (HookSocketServer.activeListeningPath() != nil)
         binder.socketOfflineBanner = notice
         detailStack.addArrangedSubview(notice)
         notice.widthAnchor.constraint(equalTo: detailStack.widthAnchor).isActive = true
@@ -469,7 +469,8 @@ extension SettingsWindowController {
 
     // 8. RECIPES
     func buildRecipesSection() {
-        recipeStore.reload()
+        // Reload silently without posting `.mewtyRecipesDidChange` to avoid reentrant section rebuilds.
+        recipeStore.reload(notify: false)
 
         let saveButton = CapsuleButton(title: "Save Snapshot", palette: palette, style: .accent)
         saveButton.onClick = { [weak self] in
@@ -481,7 +482,10 @@ extension SettingsWindowController {
                 snapshots: snapshots,
                 defaultName: defaultName
             ) { [weak self] in
-                self?.rebuildCurrentSection()
+                // `.mewtyRecipesDidChange` already rebuilds when visible; refresh offscreen only.
+                if self?.window?.isVisible != true {
+                    self?.rebuildCurrentSection()
+                }
             }
         }
 
@@ -518,8 +522,11 @@ extension SettingsWindowController {
                 }
                 let deleteBtn = CapsuleButton(title: "Delete", palette: palette, style: .destructive)
                 deleteBtn.onClick = { [weak self] in
-                    self?.recipeStore.deleteRecipe(id: recipe.id)
-                    self?.rebuildCurrentSection()
+                    guard let self else { return }
+                    self.recipeStore.deleteRecipe(id: recipe.id)
+                    if self.window?.isVisible != true {
+                        self.rebuildCurrentSection()
+                    }
                 }
                 actionsStack.addArrangedSubview(launchBtn)
                 actionsStack.addArrangedSubview(deleteBtn)
@@ -604,12 +611,16 @@ extension SettingsWindowController {
         resetBtn.onClick = { [weak self] in
             guard let self else { return }
             self.actionCoordinator.promptResetSettings(in: self.window) { [weak self] in
-                self?.rebuildCurrentSection()
+                // `.mewtySettingsDidChange` already rebuilds when visible; refresh offscreen only.
+                if self?.window?.isVisible != true {
+                    self?.rebuildCurrentSection()
+                }
             }
         }
 
-        let socketPath = HookSocketServer.defaultSocketPath()
-        let socketActive = HookSocketServer.isListening(at: socketPath)
+        let activeSocketPath = HookSocketServer.activeListeningPath()
+        let socketPath = activeSocketPath ?? HookSocketServer.defaultSocketPath()
+        let socketActive = (activeSocketPath != nil)
         let settingsDisplayPath = PathUtils.abbreviateHome(settings.configFileURL.path)
         let themesDirPath = PathUtils.abbreviateHome(themeManager.primaryUserThemesDirectory().path)
 

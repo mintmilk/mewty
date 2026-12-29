@@ -128,164 +128,54 @@ public enum AgentClassifier {
         "--max-turns", "--system-prompt", "--append-system-prompt",
     ]
 
-    /// Returns `true` if a coding agent's CLI `arguments` explicitly resume or continue an older
-    /// session (`--resume`, `-r`, `--continue`, `-c`, `resume`, `--conversation`, `--session-id`).
-    /// Properly unwraps shell (`sh -c "..."`), `env`, and runtime (`node ...`) launchers so a
-    /// wrapper's own `-c` or `-r` flag never causes a false positive.
-    public static func isResumingSession(arguments: [String]) -> Bool {
-        isResumingSession(arguments: arguments, depth: 0)
+    private struct UnwrappedInvocation {
+        let inferredKind: AgentKind?
+        let agentArguments: [String]
     }
 
-    private static func isResumingSession(arguments: [String], depth: Int) -> Bool {
-        guard !arguments.isEmpty, depth < maxRecursionDepth else { return false }
+    /// Returns `true` if a coding agent's CLI `arguments` explicitly resume or continue an older
+    /// session (`--resume`, `-r`, `--continue`, `-c`, `resume`, `--conversation`, `--session-id`).
+    /// Properly unwraps shell (`sh -c "..."`), `env`, package runner, and script runtime launchers
+    /// so wrapper flags never cause false positives, and treats `-c` as `--config` for Codex.
+    public static func isResumingSession(
+        arguments: [String],
+        agentKind: AgentKind? = nil
+    ) -> Bool {
+        guard !arguments.isEmpty else { return false }
 
-        // Unwrap leading shell / env / script runtime wrappers before inspecting agent flags.
-        if let first = arguments.first, !first.hasPrefix("-"), let base = normalizedBasename(first) {
-            if base == "env" {
-                var idx = 1
-                while idx < arguments.count {
-                    let arg = arguments[idx]
-                    if arg == "--" { idx += 1; break }
-                    if arg == "-u" || arg == "--unset" || arg == "-C" || arg == "--chdir" || arg == "-S" {
-                        idx += 2; continue
-                    }
-                    if arg.hasPrefix("-") { idx += 1; continue }
-                    if arg.contains("=") && !arg.hasPrefix("/") && !arg.hasPrefix(".") {
-                        idx += 1; continue
-                    }
-                    break
-                }
-                guard idx < arguments.count else { return false }
-                return isResumingSession(arguments: Array(arguments.dropFirst(idx)), depth: depth + 1)
-            }
-
-            if knownShells.contains(base) {
-                var idx = 1
-                while idx < arguments.count {
-                    let arg = arguments[idx]
-                    if arg == "--" { idx += 1; break }
-                    if arg == "-o" || arg == "+o" || arg == "-O" || arg == "+O" {
-                        idx += 2; continue
-                    }
-                    if arg == "-c" || (arg.hasPrefix("-") && !arg.hasPrefix("--") && arg.contains("c")) {
-                        guard idx + 1 < arguments.count else { return false }
-                        let tokens = tokenizeShellCommand(arguments[idx + 1])
-                        var innerIdx = 0
-                        while innerIdx < tokens.count {
-                            let tok = tokens[innerIdx]
-                            if tok == "exec" || tok == "command" { innerIdx += 1; continue }
-                            if tok.contains("=") && !tok.hasPrefix("/") && !tok.hasPrefix(".") {
-                                innerIdx += 1; continue
-                            }
-                            break
-                        }
-                        guard innerIdx < tokens.count else { return false }
-                        return isResumingSession(
-                            arguments: Array(tokens.dropFirst(innerIdx)),
-                            depth: depth + 1
-                        )
-                    }
-                    if arg.hasPrefix("-") || arg.hasPrefix("+") {
-                        idx += 1; continue
-                    }
-                    // Shell running a script file: inspect arguments passed AFTER the script path.
-                    return isResumingSession(
-                        arguments: Array(arguments.dropFirst(idx + 1)),
-                        depth: depth + 1
-                    )
-                }
-                return false
-            }
-
-            if scriptRuntimes.contains(base) {
-                var idx = 1
-                if (base == "bun" || base == "deno"), idx < arguments.count, arguments[idx] == "run" {
-                    idx += 1
-                }
-                while idx < arguments.count {
-                    let arg = arguments[idx]
-                    if arg == "--" { idx += 1; break }
-                    if arg == "-e" || arg == "--eval" || arg == "-p" || arg == "--print" {
-                        return false
-                    }
-                    if runtimeFlagsTakingValue.contains(arg) { idx += 2; continue }
-                    if arg.hasPrefix("-") { idx += 1; continue }
-                    // Found script entry point; inspect arguments passed to the script.
-                    return isResumingSession(
-                        arguments: Array(arguments.dropFirst(idx + 1)),
-                        depth: depth + 1
-                    )
-                }
-                return false
-            }
-
-            if packageRunners.contains(base) {
-                var idx = 1
-                while idx < arguments.count {
-                    let arg = arguments[idx]
-                    if arg == "--" { idx += 1; break }
-                    if packageSpecFlags.contains(arg) || runnerFlagsTakingNonPackageValue.contains(arg) {
-                        idx += 2; continue
-                    }
-                    if arg.hasPrefix("-") { idx += 1; continue }
-                    // Skip the package/command token itself and inspect its trailing arguments.
-                    return isResumingSession(
-                        arguments: Array(arguments.dropFirst(idx + 1)),
-                        depth: depth + 1
-                    )
-                }
-                guard idx < arguments.count else { return false }
-                return isResumingSession(
-                    arguments: Array(arguments.dropFirst(idx + 1)),
-                    depth: depth + 1
-                )
-            }
-
-            if subcommandRunners.contains(base) {
-                var idx = 1
-                while idx < arguments.count {
-                    let arg = arguments[idx]
-                    if runnerFlagsTakingNonPackageValue.contains(arg) {
-                        idx += 2; continue
-                    }
-                    if arg.hasPrefix("-") { idx += 1; continue }
-                    break
-                }
-                guard idx < arguments.count else { return false }
-                let sub = arguments[idx].lowercased()
-                let nextIdx: Int
-                if sub == "tool", idx + 1 < arguments.count, arguments[idx + 1].lowercased() == "run" {
-                    nextIdx = idx + 2
-                } else if sub == "exec" || sub == "dlx" || sub == "run" {
-                    nextIdx = idx + 1
-                } else {
-                    return false
-                }
-                guard nextIdx < arguments.count else { return false }
-                return isResumingSession(
-                    arguments: ["npx"] + Array(arguments.dropFirst(nextIdx)),
-                    depth: depth + 1
-                )
-            }
-        }
-
-        // Determine where agent CLI arguments begin (skip argv[0] when it's a binary/path rather
-        // than a flag or the literal `resume` subcommand).
-        var idx = 0
-        if let first = arguments.first,
-           !first.hasPrefix("-"),
-           first.lowercased() != "resume"
+        let effectiveKind: AgentKind?
+        let agentArgs: [String]
+        let first = arguments[0]
+        if first.hasPrefix("-") || first.lowercased() == "resume" {
+            effectiveKind = agentKind
+            agentArgs = arguments
+        } else if let base = normalizedBasename(first),
+                  let unwrapped = unwrapLauncher(
+                      launcher: base,
+                      arguments: Array(arguments.dropFirst()),
+                      depth: 0
+                  )
         {
-            idx = 1
+            effectiveKind = agentKind ?? unwrapped.inferredKind
+            agentArgs = unwrapped.agentArguments
+        } else {
+            effectiveKind = agentKind ?? matchCommandToken(first)
+            agentArgs = Array(arguments.dropFirst())
         }
 
+        var idx = 0
         var sawPositional = false
-        while idx < arguments.count {
-            let arg = arguments[idx]
+        while idx < agentArgs.count {
+            let arg = agentArgs[idx]
             if arg == "--" {
                 break
             }
             let lower = arg.lowercased()
+            // In Codex CLI, `-c <key=val>` is `--config`, not `--continue`.
+            if lower == "-c", effectiveKind == .codex {
+                idx += 2
+                continue
+            }
             if resumeFlags.contains(lower) {
                 return true
             }
@@ -363,7 +253,7 @@ public enum AgentClassifier {
         }
 
         let remainingArgs = Array(process.arguments.dropFirst())
-        return classifyLauncherInvocation(launcher: launcher, arguments: remainingArgs, depth: 0)
+        return unwrapLauncher(launcher: launcher, arguments: remainingArgs, depth: 0)?.inferredKind
     }
 
     /// Walks candidate processes in priority order and returns the first recognized agent.
@@ -452,34 +342,34 @@ public enum AgentClassifier {
         return last.isEmpty ? normalizedDir : last
     }
 
-    // MARK: - Launcher Inspection Helpers
+    // MARK: - Unified Launcher Unwrapping Helpers
 
-    private static func classifyLauncherInvocation(
+    private static func unwrapLauncher(
         launcher: String,
         arguments: [String],
         depth: Int
-    ) -> AgentKind? {
+    ) -> UnwrappedInvocation? {
         guard depth < maxRecursionDepth else { return nil }
 
         if launcher == "env" {
-            return classifyEnvArguments(arguments, depth: depth + 1)
+            return unwrapEnvArguments(arguments, depth: depth + 1)
         }
         if scriptRuntimes.contains(launcher) {
-            return classifyRuntimeArguments(launcher: launcher, arguments: arguments)
+            return unwrapRuntimeArguments(launcher: launcher, arguments: arguments)
         }
         if packageRunners.contains(launcher) {
-            return classifyPackageRunnerArguments(arguments)
+            return unwrapPackageRunnerArguments(arguments)
         }
         if subcommandRunners.contains(launcher) {
-            return classifySubcommandRunnerArguments(arguments)
+            return unwrapSubcommandRunnerArguments(arguments)
         }
         if knownShells.contains(launcher) {
-            return classifyShellArguments(arguments, depth: depth + 1)
+            return unwrapShellArguments(arguments, depth: depth + 1)
         }
         return nil
     }
 
-    private static func classifyEnvArguments(_ arguments: [String], depth: Int) -> AgentKind? {
+    private static func unwrapEnvArguments(_ arguments: [String], depth: Int) -> UnwrappedInvocation? {
         guard depth < maxRecursionDepth else { return nil }
 
         var idx = 0
@@ -507,15 +397,17 @@ public enum AgentClassifier {
         let target = arguments[idx]
         let rest = Array(arguments.dropFirst(idx + 1))
         if let match = matchCommandToken(target) {
-            return match
+            return UnwrappedInvocation(inferredKind: match, agentArguments: rest)
         }
-        if let targetBase = normalizedBasename(target) {
-            return classifyLauncherInvocation(launcher: targetBase, arguments: rest, depth: depth + 1)
+        if let targetBase = normalizedBasename(target),
+           let nested = unwrapLauncher(launcher: targetBase, arguments: rest, depth: depth + 1)
+        {
+            return nested
         }
-        return nil
+        return UnwrappedInvocation(inferredKind: nil, agentArguments: rest)
     }
 
-    private static func classifyRuntimeArguments(launcher: String, arguments: [String]) -> AgentKind? {
+    private static func unwrapRuntimeArguments(launcher: String, arguments: [String]) -> UnwrappedInvocation? {
         var idx = 0
         // `bun run <script>` or `deno run <script>`
         if (launcher == "bun" || launcher == "deno"), let first = arguments.first, first == "run" {
@@ -540,18 +432,19 @@ public enum AgentClassifier {
                 idx += 1
                 continue
             }
-            // First positional argument is the script path / module entry point.
-            return matchScriptArgument(arg)
+            break
         }
 
-        if idx < arguments.count {
-            return matchScriptArgument(arguments[idx])
-        }
-        return nil
+        guard idx < arguments.count else { return nil }
+        let script = arguments[idx]
+        let rest = Array(arguments.dropFirst(idx + 1))
+        return UnwrappedInvocation(inferredKind: matchScriptArgument(script), agentArguments: rest)
     }
 
-    private static func classifyPackageRunnerArguments(_ arguments: [String]) -> AgentKind? {
+    private static func unwrapPackageRunnerArguments(_ arguments: [String]) -> UnwrappedInvocation? {
         var idx = 0
+        var matchedFromSpec: AgentKind?
+
         while idx < arguments.count {
             let arg = arguments[idx]
             if arg == "--" {
@@ -559,16 +452,16 @@ public enum AgentClassifier {
                 break
             }
             if packageSpecFlags.contains(arg) {
-                if idx + 1 < arguments.count, let match = matchPackageOrCommand(arguments[idx + 1]) {
-                    return match
+                if idx + 1 < arguments.count, matchedFromSpec == nil {
+                    matchedFromSpec = matchPackageOrCommand(arguments[idx + 1])
                 }
                 idx += 2
                 continue
             }
             if let equalsPrefix = packageSpecEqualsPrefixes.first(where: { arg.hasPrefix($0) }) {
                 let value = String(arg.dropFirst(equalsPrefix.count))
-                if let match = matchPackageOrCommand(value) {
-                    return match
+                if matchedFromSpec == nil {
+                    matchedFromSpec = matchPackageOrCommand(value)
                 }
                 idx += 1
                 continue
@@ -581,15 +474,22 @@ public enum AgentClassifier {
                 idx += 1
                 continue
             }
-            return matchPackageOrCommand(arg)
+            break
         }
+
         if idx < arguments.count {
-            return matchPackageOrCommand(arguments[idx])
+            let target = arguments[idx]
+            let rest = Array(arguments.dropFirst(idx + 1))
+            let kind = matchedFromSpec ?? matchPackageOrCommand(target)
+            return UnwrappedInvocation(inferredKind: kind, agentArguments: rest)
+        }
+        if let matchedFromSpec {
+            return UnwrappedInvocation(inferredKind: matchedFromSpec, agentArguments: [])
         }
         return nil
     }
 
-    private static func classifySubcommandRunnerArguments(_ arguments: [String]) -> AgentKind? {
+    private static func unwrapSubcommandRunnerArguments(_ arguments: [String]) -> UnwrappedInvocation? {
         var idx = 0
         while idx < arguments.count {
             let arg = arguments[idx]
@@ -606,15 +506,15 @@ public enum AgentClassifier {
         guard idx < arguments.count else { return nil }
         let subcommand = arguments[idx].lowercased()
         if subcommand == "tool", idx + 1 < arguments.count, arguments[idx + 1].lowercased() == "run" {
-            return classifyPackageRunnerArguments(Array(arguments.dropFirst(idx + 2)))
+            return unwrapPackageRunnerArguments(Array(arguments.dropFirst(idx + 2)))
         }
         guard subcommand == "exec" || subcommand == "dlx" || subcommand == "run" else {
             return nil
         }
-        return classifyPackageRunnerArguments(Array(arguments.dropFirst(idx + 1)))
+        return unwrapPackageRunnerArguments(Array(arguments.dropFirst(idx + 1)))
     }
 
-    private static func classifyShellArguments(_ arguments: [String], depth: Int) -> AgentKind? {
+    private static func unwrapShellArguments(_ arguments: [String], depth: Int) -> UnwrappedInvocation? {
         guard depth < maxRecursionDepth else { return nil }
 
         var idx = 0
@@ -630,29 +530,27 @@ public enum AgentClassifier {
             }
             if arg == "-c" || (arg.hasPrefix("-") && !arg.hasPrefix("--") && arg.contains("c")) {
                 guard idx + 1 < arguments.count else { return nil }
-                return classifyShellCommandString(arguments[idx + 1], depth: depth + 1)
+                return unwrapShellCommandString(arguments[idx + 1], depth: depth + 1)
             }
             if arg.hasPrefix("-") || arg.hasPrefix("+") {
                 idx += 1
                 continue
             }
-            // Non-`-c` invocation: first positional argument is the shell script path
-            // (e.g. `/bin/sh /Users/.../.pi/agent/bin/pi`).
-            return matchScriptArgument(arg)
+            break
         }
-        if idx < arguments.count {
-            return matchScriptArgument(arguments[idx])
-        }
-        return nil
+        guard idx < arguments.count else { return nil }
+        let script = arguments[idx]
+        let rest = Array(arguments.dropFirst(idx + 1))
+        return UnwrappedInvocation(inferredKind: matchScriptArgument(script), agentArguments: rest)
     }
 
-    /// Inspects only the leading command token of a `sh -c "..."` string (skipping `exec`
-    /// and leading `KEY=VAL` env assignments) so `sh -c "grep claude README.md"` returns `nil`,
-    /// while `sh -c "env -u FOO claude"` routes `"env"` properly through `classifyEnvArguments`.
-    private static func classifyShellCommandString(_ command: String, depth: Int) -> AgentKind? {
+    /// Inspects only the leading simple command of a `sh -c "..."` string (skipping `exec`,
+    /// `command`, and leading `KEY=VAL` env assignments) so `sh -c "grep claude README.md"`
+    /// returns `nil` kind, while `sh -c "env -u FOO claude --resume"` unwraps both kind & args.
+    private static func unwrapShellCommandString(_ command: String, depth: Int) -> UnwrappedInvocation? {
         guard depth < maxRecursionDepth else { return nil }
 
-        let tokens = tokenizeShellCommand(command)
+        let tokens = ShellTokenizer.splitFirstSimpleCommand(command)
         var idx = 0
         while idx < tokens.count {
             let token = tokens[idx]
@@ -668,72 +566,16 @@ public enum AgentClassifier {
         }
         guard idx < tokens.count else { return nil }
         let first = tokens[idx]
+        let rest = Array(tokens.dropFirst(idx + 1))
         if let match = matchCommandToken(first) {
-            return match
+            return UnwrappedInvocation(inferredKind: match, agentArguments: rest)
         }
-        if let base = normalizedBasename(first), idx + 1 < tokens.count {
-            return classifyLauncherInvocation(
-                launcher: base,
-                arguments: Array(tokens.dropFirst(idx + 1)),
-                depth: depth + 1
-            )
+        if let base = normalizedBasename(first),
+           let nested = unwrapLauncher(launcher: base, arguments: rest, depth: depth + 1)
+        {
+            return nested
         }
-        return nil
-    }
-
-    private static func tokenizeShellCommand(_ command: String) -> [String] {
-        var tokens: [String] = []
-        var current = ""
-        var quote: Character?
-        var idx = command.startIndex
-
-        while idx < command.endIndex {
-            let ch = command[idx]
-            let nextIdx = command.index(after: idx)
-
-            if let activeQuote = quote {
-                if activeQuote == "\"", ch == "\\", nextIdx < command.endIndex {
-                    let escaped = command[nextIdx]
-                    if escaped == "\"" || escaped == "\\" || escaped == "$" || escaped == "`" {
-                        current.append(escaped)
-                    } else {
-                        current.append(ch)
-                        current.append(escaped)
-                    }
-                    idx = command.index(after: nextIdx)
-                    continue
-                }
-                if ch == activeQuote {
-                    quote = nil
-                } else {
-                    current.append(ch)
-                }
-            } else if ch == "\\", nextIdx < command.endIndex {
-                current.append(command[nextIdx])
-                idx = command.index(after: nextIdx)
-                continue
-            } else if ch == "'" || ch == "\"" {
-                quote = ch
-            } else if ch.isWhitespace {
-                if !current.isEmpty {
-                    tokens.append(current)
-                    current = ""
-                }
-            } else if ch == ";" || ch == "|" || ch == "&" {
-                // Only inspect the very first simple command in a pipeline/list.
-                if !current.isEmpty {
-                    tokens.append(current)
-                }
-                return tokens
-            } else {
-                current.append(ch)
-            }
-            idx = nextIdx
-        }
-        if !current.isEmpty {
-            tokens.append(current)
-        }
-        return tokens
+        return UnwrappedInvocation(inferredKind: nil, agentArguments: rest)
     }
 
     // MARK: - Token & Path Matchers

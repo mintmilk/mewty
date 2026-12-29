@@ -348,6 +348,154 @@ public enum ShellTokenizer {
         return String(slice[..<idx])
     }
 
+    /// Tokenizes the leading simple command in a shell string (stopping at the first unquoted
+    /// `;`, `|`, or `&`), stripping outer quotes and interpreting standard POSIX escapes.
+    /// Shared by `AgentClassifier` for `sh -c "..."` command unwrapping.
+    public static func splitFirstSimpleCommand(_ command: String) -> [String] {
+        splitUnquotedTokens(command, stopAtControlOperator: true)
+    }
+
+    /// Splits a command string into unquoted/unescaped argument tokens across the full line
+    /// (handling single quotes, double quotes, and backslash escapes). Shared by `ClaudeHookInstaller`.
+    public static func splitArguments(_ command: String) -> [String] {
+        splitUnquotedTokens(command, stopAtControlOperator: false)
+    }
+
+    private static func splitUnquotedTokens(
+        _ command: String,
+        stopAtControlOperator: Bool
+    ) -> [String] {
+        var tokens: [String] = []
+        var current = ""
+        var quote: Character?
+        var idx = command.startIndex
+
+        while idx < command.endIndex {
+            let ch = command[idx]
+            let nextIdx = command.index(after: idx)
+
+            if let activeQuote = quote {
+                if activeQuote == "\"", ch == "\\", nextIdx < command.endIndex {
+                    let escaped = command[nextIdx]
+                    if escaped == "\"" || escaped == "\\" || escaped == "$" || escaped == "`" {
+                        current.append(escaped)
+                    } else {
+                        current.append(ch)
+                        current.append(escaped)
+                    }
+                    idx = command.index(after: nextIdx)
+                    continue
+                }
+                if ch == activeQuote {
+                    quote = nil
+                } else {
+                    current.append(ch)
+                }
+            } else if ch == "\\", nextIdx < command.endIndex {
+                current.append(command[nextIdx])
+                idx = command.index(after: nextIdx)
+                continue
+            } else if ch == "'" || ch == "\"" {
+                quote = ch
+            } else if ch.isWhitespace {
+                if !current.isEmpty {
+                    tokens.append(current)
+                    current.removeAll(keepingCapacity: true)
+                }
+            } else if stopAtControlOperator && (ch == ";" || ch == "|" || ch == "&") {
+                if !current.isEmpty {
+                    tokens.append(current)
+                }
+                return tokens
+            } else {
+                current.append(ch)
+            }
+            idx = nextIdx
+        }
+        if !current.isEmpty {
+            tokens.append(current)
+        }
+        return tokens
+    }
+
+    /// Splits a full shell command line into raw tokens while preserving quotes/escapes and
+    /// emitting unquoted control operators (`|`, `||`, `&&`, `;`) as standalone tokens.
+    /// Shared by `SecretFilter` for multi-command pipeline inspection.
+    public static func splitPreservingQuotesAndOperators(_ text: String) -> [String] {
+        var tokens: [String] = []
+        var current = ""
+        var inSingle = false
+        var inDouble = false
+        var escaped = false
+
+        let chars = Array(text)
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if escaped {
+                current.append(ch)
+                escaped = false
+                i += 1
+                continue
+            }
+            if ch == "\\" && !inSingle {
+                escaped = true
+                current.append(ch)
+                i += 1
+                continue
+            }
+            if ch == "'" && !inDouble {
+                inSingle.toggle()
+                current.append(ch)
+                i += 1
+                continue
+            }
+            if ch == "\"" && !inSingle {
+                inDouble.toggle()
+                current.append(ch)
+                i += 1
+                continue
+            }
+            if !inSingle && !inDouble {
+                if ch.isWhitespace {
+                    if !current.isEmpty {
+                        tokens.append(current)
+                        current.removeAll(keepingCapacity: true)
+                    }
+                    i += 1
+                    continue
+                }
+                if ch == ";" {
+                    if !current.isEmpty {
+                        tokens.append(current)
+                        current.removeAll(keepingCapacity: true)
+                    }
+                    tokens.append(";")
+                    i += 1
+                    continue
+                }
+                if ch == "|" || ch == "&" {
+                    let isDouble = (i + 1 < chars.count && chars[i + 1] == ch)
+                    if ch == "|" || isDouble {
+                        if !current.isEmpty {
+                            tokens.append(current)
+                            current.removeAll(keepingCapacity: true)
+                        }
+                        tokens.append(isDouble ? String([ch, ch]) : String(ch))
+                        i += isDouble ? 2 : 1
+                        continue
+                    }
+                }
+            }
+            current.append(ch)
+            i += 1
+        }
+        if !current.isEmpty {
+            tokens.append(current)
+        }
+        return tokens
+    }
+
     private static func normalizeUnquotedSpaces(_ text: String) -> String {
         guard text.contains("  ") || text.contains("\t") else { return text }
         var result = ""

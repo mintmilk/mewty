@@ -338,55 +338,11 @@ public struct AgyLogAdapter: AgentLogAdapter {
     }
 
     private static func readFileTailUTF8(at url: URL, maxBytes: Int) -> String? {
-        let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC)
-        guard fd >= 0 else { return nil }
-        defer { Darwin.close(fd) }
-
-        var st = stat()
-        guard Darwin.fstat(fd, &st) == 0,
-              (st.st_mode & S_IFMT) == S_IFREG,
-              st.st_size > 0
-        else { return nil }
-
-        let fileSize = Int(st.st_size)
-        let readLength = min(fileSize, maxBytes)
-        let startOffset = fileSize - readLength
-        if startOffset > 0 {
-            guard Darwin.lseek(fd, off_t(startOffset), SEEK_SET) >= 0 else { return nil }
-        }
-
-        var buffer = Data(count: readLength)
-        var totalRead = 0
-        let ok = buffer.withUnsafeMutableBytes { raw -> Bool in
-            guard let base = raw.baseAddress else { return false }
-            while totalRead < readLength {
-                let n = Darwin.read(fd, base.advanced(by: totalRead), readLength - totalRead)
-                if n > 0 {
-                    totalRead += n
-                } else if n == 0 {
-                    break
-                } else if errno == EINTR {
-                    continue
-                } else {
-                    return false
-                }
-            }
-            return true
-        }
-        guard ok, totalRead > 0 else { return nil }
-        if totalRead < readLength {
-            buffer.count = totalRead
-        }
-
-        // If we started mid-file, drop the partial leading line before decoding UTF-8.
-        let slice: Data
-        if startOffset > 0, let firstNL = buffer.firstIndex(of: 0x0A) {
-            let nextIndex = buffer.index(after: firstNL)
-            slice = nextIndex < buffer.endIndex ? buffer[nextIndex...] : Data()
-        } else {
-            slice = buffer
-        }
-        guard !slice.isEmpty else { return nil }
+        guard let slice = POSIXFileReader.readTail(
+            atPath: url.path,
+            maxBytes: maxBytes,
+            dropLeadingPartialLine: true
+        ), !slice.isEmpty else { return nil }
         return String(decoding: slice, as: UTF8.self)
     }
 
@@ -904,14 +860,20 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
                 let bodySummary = AdapterJSON.compactSummary(messageBody, maxLength: 72)
                 let lower = (messageBody ?? content).lowercased()
 
-                if Self.waitingMessageCues.contains(where: { lower.contains($0) }) {
+                if Self.waitingMessageCues.contains(where: {
+                    StringSanitizers.containsPhrase($0, inLowercased: lower, rejectNegated: true)
+                }) {
                     events.append(.subagentUpsert(.waitingInput(
                         id: senderID,
                         activity: bodySummary ?? "Waiting for input",
                         timestamp: timestamp
                     )))
-                } else if Self.completionMessageCues.contains(where: { lower.contains($0) }) {
-                    let isError = Self.failureMessageCues.contains(where: { lower.contains($0) })
+                } else if Self.completionMessageCues.contains(where: {
+                    StringSanitizers.containsPhrase($0, inLowercased: lower, rejectNegated: true)
+                }) {
+                    let isError = Self.failureMessageCues.contains(where: {
+                        StringSanitizers.containsPhrase($0, inLowercased: lower, rejectNegated: true)
+                    })
                     events.append(.subagentUpsert(.finished(
                         id: senderID,
                         activity: bodySummary,

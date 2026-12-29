@@ -36,7 +36,7 @@ public final class DirectoryFileWatcher: @unchecked Sendable {
     }
 
     public static let defaultMaxAncestorDepth = 8
-    private static let logger = Logger(subsystem: "dev.mewty", category: "DirectoryFileWatcher")
+    private static let logger = Logger(subsystem: "dev.mewty.terminal", category: "DirectoryFileWatcher")
     private static var eventMask: DispatchSource.FileSystemEvent {
         [.write, .extend, .link, .rename, .delete, .revoke]
     }
@@ -143,7 +143,7 @@ public final class DirectoryFileWatcher: @unchecked Sendable {
     private func attachBestAvailableOnQueue() {
         guard !stopped, !targetDirectoryPath.isEmpty else { return }
 
-        let ancestorChain = Self.ancestorCandidates(
+        let ancestorChain = VnodeMonitor.ancestorCandidates(
             for: targetDirectoryPath,
             maxDepth: maxAncestorDepth
         )
@@ -324,21 +324,5 @@ public final class DirectoryFileWatcher: @unchecked Sendable {
         if !added.isEmpty || !modified.isEmpty {
             onChanges(ChangeSet(addedFiles: added, modifiedFiles: modified, isInitial: isInitial))
         }
-    }
-
-    private static func ancestorCandidates(
-        for targetPath: String,
-        maxDepth: Int
-    ) -> [(dirPath: String, nextChildPath: String)] {
-        var result: [(dirPath: String, nextChildPath: String)] = []
-        var childPath = targetPath
-
-        for _ in 0 ..< maxDepth {
-            let parent = PathUtils.normalize((childPath as NSString).deletingLastPathComponent)
-            guard !parent.isEmpty, parent != "/", parent != childPath else { break }
-            result.append((dirPath: parent, nextChildPath: childPath))
-            childPath = parent
-        }
-        return result
     }
 }

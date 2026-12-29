@@ -232,6 +232,10 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
         panel.isVisible
     }
 
+    var panelFrameForTesting: NSRect {
+        panel.frame
+    }
+
     public private(set) var filteredItems: [QuickSwitcherItem] = []
     public private(set) var selectedIndex: Int = 0
 
@@ -480,9 +484,15 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
 
         let pFrame = parentWindow.frame
         let height = desiredPanelHeight()
-        let x = round(pFrame.midX - Self.panelWidth / 2)
-        let y = round(pFrame.maxY - min(max(pFrame.height * 0.16, 72), 140) - height)
-        panel.setFrame(NSRect(x: x, y: y, width: Self.panelWidth, height: height), display: true)
+        let rawOrigin = NSPoint(
+            x: round(pFrame.midX - Self.panelWidth / 2),
+            y: round(pFrame.maxY - min(max(pFrame.height * 0.16, 72), 140) - height)
+        )
+        let clampedFrame = clampedPanelFrame(
+            NSRect(origin: rawOrigin, size: NSSize(width: Self.panelWidth, height: height)),
+            relativeTo: parentWindow
+        )
+        panel.setFrame(clampedFrame, display: true)
 
         if parentWindow.isVisible {
             if panel.parent !== parentWindow {
@@ -656,13 +666,18 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
     }
 
     private func activateItem(_ item: QuickSwitcherItem) {
-        let restoresFocus: Bool = switch item.action {
+        let keepsParentKey: Bool = switch item.action {
         case .runCommand(.openSettings), .runCommand(.openThemes):
             false
         default:
             true
         }
-        dismiss(restoreParentFocus: restoresFocus)
+        // Dismiss without firing `onDismiss` so switching tabs does not double-focus the
+        // old terminal before `onSelectAction` activates and focuses the target tab.
+        dismiss(restoreParentFocus: false)
+        if keepsParentKey {
+            parentWindow?.makeKey()
+        }
         onSelectAction?(item.action)
     }
 
@@ -684,6 +699,19 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
         let topY = frame.maxY
         frame.size.height = newHeight
         frame.origin.y = topY - newHeight
-        panel.setFrame(frame, display: true)
+        panel.setFrame(clampedPanelFrame(frame, relativeTo: parentWindow), display: true)
+    }
+
+    private func clampedPanelFrame(_ desired: NSRect, relativeTo parent: NSWindow?) -> NSRect {
+        guard let visible = (parent?.screen ?? NSScreen.main)?.visibleFrame else {
+            return desired
+        }
+        let margin: CGFloat = 12
+        var frame = desired
+        let maxX = max(visible.minX + margin, visible.maxX - frame.width - margin)
+        let maxY = max(visible.minY + margin, visible.maxY - frame.height - margin)
+        frame.origin.x = min(max(frame.origin.x, visible.minX + margin), maxX)
+        frame.origin.y = min(max(frame.origin.y, visible.minY + margin), maxY)
+        return frame
     }
 }

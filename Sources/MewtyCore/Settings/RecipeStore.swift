@@ -79,6 +79,7 @@ public final class RecipeStore {
 
     public let directoryURL: URL
     public private(set) var recipes: [MewtyRecipe] = []
+    private var fileURLsByRecipeID: [String: [URL]] = [:]
 
     public init(directoryURL: URL? = nil) {
         self.directoryURL = directoryURL ?? FileManager.default.homeDirectoryForCurrentUser
@@ -86,8 +87,8 @@ public final class RecipeStore {
         reloadInternal(notify: false)
     }
 
-    public func reload() {
-        reloadInternal(notify: true)
+    public func reload(notify: Bool = true) {
+        reloadInternal(notify: notify)
     }
 
     private func reloadInternal(notify: Bool) {
@@ -95,6 +96,7 @@ public final class RecipeStore {
         guard fm.fileExists(atPath: directoryURL.path) else {
             let changed = !recipes.isEmpty
             recipes = []
+            fileURLsByRecipeID = [:]
             if notify && changed {
                 NotificationCenter.default.post(name: .mewtyRecipesDidChange, object: self)
             }
@@ -117,12 +119,25 @@ public final class RecipeStore {
 
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        var loaded: [MewtyRecipe] = []
-        for url in urls where url.pathExtension.lowercased() == "json" {
+        var byID: [String: MewtyRecipe] = [:]
+        var urlsByID: [String: [URL]] = [:]
+
+        let sortedURLs = urls
+            .filter { $0.pathExtension.lowercased() == "json" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+
+        for url in sortedURLs {
             do {
                 let data = try Data(contentsOf: url)
                 let recipe = try decoder.decode(MewtyRecipe.self, from: data)
-                loaded.append(recipe)
+                urlsByID[recipe.id, default: []].append(url)
+                if let existing = byID[recipe.id] {
+                    if recipe.createdAt >= existing.createdAt {
+                        byID[recipe.id] = recipe
+                    }
+                } else {
+                    byID[recipe.id] = recipe
+                }
             } catch {
                 Self.logger.error(
                     "Failed to load recipe \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
@@ -130,7 +145,11 @@ public final class RecipeStore {
             }
         }
 
-        let sorted = loaded.sorted { $0.createdAt > $1.createdAt }
+        let sorted = byID.values.sorted {
+            if $0.createdAt != $1.createdAt { return $0.createdAt > $1.createdAt }
+            return $0.id < $1.id
+        }
+        fileURLsByRecipeID = urlsByID
         let changed = sorted != recipes
         recipes = sorted
         if notify && changed {
@@ -143,49 +162,106 @@ public final class RecipeStore {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !snapshots.isEmpty else { return nil }
         let items = snapshots.map {
-            RecipeTabItem(workingDirectory: $0.workingDirectory, agentKind: $0.agentKind)
+            RecipeTabItem(workingDirectory: $0.workingDirectory, agentKind: $0.agentKind, title: $0.customTitle)
         }
         let recipe = MewtyRecipe(name: trimmed, tabs: items)
         persist(recipe)
-        recipes.removeAll { $0.id == recipe.id }
-        recipes.append(recipe)
-        recipes.sort { $0.createdAt > $1.createdAt }
-        NotificationCenter.default.post(name: .mewtyRecipesDidChange, object: self)
         return recipe
     }
 
     public func persist(_ recipe: MewtyRecipe) {
-        let fileURL = directoryURL.appendingPathComponent("\(recipe.id).json")
+        let targetURL = fileURLsByRecipeID[recipe.id]?.first ?? safeFileURL(forRecipeID: recipe.id)
         do {
             try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             encoder.dateEncodingStrategy = .iso8601
             let data = try encoder.encode(recipe)
-            try data.write(to: fileURL, options: .atomic)
+            try data.write(to: targetURL, options: .atomic)
+
+            // Remove any duplicate sibling files previously loaded under the same recipe ID.
+            if let existingURLs = fileURLsByRecipeID[recipe.id] {
+                for url in existingURLs where url.standardizedFileURL != targetURL.standardizedFileURL {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
+            fileURLsByRecipeID[recipe.id] = [targetURL]
+
+            var updated = recipes
+            updated.removeAll { $0.id == recipe.id }
+            updated.append(recipe)
+            updated.sort {
+                if $0.createdAt != $1.createdAt { return $0.createdAt > $1.createdAt }
+                return $0.id < $1.id
+            }
+            let changed = updated != recipes
+            recipes = updated
+            if changed {
+                NotificationCenter.default.post(name: .mewtyRecipesDidChange, object: self)
+            }
         } catch {
             Self.logger.error(
-                "Failed to persist recipe \(recipe.id, privacy: .public) to \(fileURL.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                "Failed to persist recipe \(recipe.id, privacy: .public) to \(targetURL.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
             )
         }
     }
 
     public func deleteRecipe(id: String) {
-        let fileURL = directoryURL.appendingPathComponent("\(id).json")
         let fm = FileManager.default
-        if fm.fileExists(atPath: fileURL.path) {
-            do {
-                try fm.removeItem(at: fileURL)
-            } catch {
-                Self.logger.error(
-                    "Failed to delete recipe file \(fileURL.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
-                )
+        var candidateURLs = fileURLsByRecipeID.removeValue(forKey: id) ?? []
+        let fallbackURL = safeFileURL(forRecipeID: id)
+        if !candidateURLs.contains(where: { $0.standardizedFileURL == fallbackURL.standardizedFileURL }) {
+            candidateURLs.append(fallbackURL)
+        }
+
+        let baseDir = directoryURL.standardizedFileURL.path
+        for fileURL in candidateURLs {
+            let normalizedFile = fileURL.standardizedFileURL.path
+            // Strictly enforce containment inside `directoryURL` to prevent path traversal.
+            guard normalizedFile.hasPrefix(baseDir + "/") else { continue }
+            if fm.fileExists(atPath: normalizedFile) {
+                do {
+                    try fm.removeItem(atPath: normalizedFile)
+                } catch {
+                    Self.logger.error(
+                        "Failed to delete recipe file \(normalizedFile, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                    )
+                }
             }
         }
+
         let beforeCount = recipes.count
         recipes.removeAll { $0.id == id }
         if recipes.count != beforeCount {
             NotificationCenter.default.post(name: .mewtyRecipesDidChange, object: self)
         }
+    }
+
+    private func safeFileURL(forRecipeID id: String) -> URL {
+        let cleanedScalars = id.unicodeScalars.map { scalar -> Character in
+            let v = scalar.value
+            let isSafe = (v >= 0x30 && v <= 0x39)
+                || (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+                || scalar == "-" || scalar == "_"
+            return isSafe ? Character(scalar) : "_"
+        }
+        var stem = String(cleanedScalars).trimmingCharacters(in: CharacterSet(charactersIn: "._"))
+        if stem.isEmpty || stem.count > 128 {
+            stem = "recipe-\(Self.fnv1aHex(id))"
+        } else if stem != id {
+            // Preserve uniqueness when two unsafe IDs normalize to the same stem (e.g. `a/b` vs `a_b`).
+            stem = "\(stem)-\(Self.fnv1aHex(id))"
+        }
+        return directoryURL.appendingPathComponent("\(stem).json")
+    }
+
+    private static func fnv1aHex(_ value: String) -> String {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in value.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x0000_0100_0000_01b3
+        }
+        return String(format: "%016llx", hash)
     }
 }

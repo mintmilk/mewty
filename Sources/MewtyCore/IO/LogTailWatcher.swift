@@ -45,7 +45,7 @@ public final class LogTailWatcher: @unchecked Sendable {
     private static var parentEventMask: DispatchSource.FileSystemEvent {
         [.write, .extend, .link, .rename, .delete, .revoke]
     }
-    private static let logger = Logger(subsystem: "dev.mewty", category: "LogTailWatcher")
+    private static let logger = Logger(subsystem: "dev.mewty.terminal", category: "LogTailWatcher")
 
     public let path: String
     public let initialTailMaxBytes: UInt64
@@ -275,7 +275,7 @@ public final class LogTailWatcher: @unchecked Sendable {
     private func attachParentMonitorForCreationOnQueue() {
         guard !stopped else { return }
 
-        let ancestors = Self.parentAncestors(for: path, maxDepth: Self.maxParentAncestorDepth)
+        let ancestors = VnodeMonitor.ancestorCandidates(for: path, maxDepth: Self.maxParentAncestorDepth)
         for _ in 0 ..< (ancestors.count + 2) {
             guard !stopped else { return }
 
@@ -513,21 +513,5 @@ public final class LogTailWatcher: @unchecked Sendable {
                 currentOffset: offset
             )
         )
-    }
-
-    private static func parentAncestors(
-        for filePath: String,
-        maxDepth: Int
-    ) -> [(dirPath: String, nextChildPath: String)] {
-        var result: [(dirPath: String, nextChildPath: String)] = []
-        var childPath = filePath
-
-        for _ in 0 ..< maxDepth {
-            let parent = PathUtils.normalize((childPath as NSString).deletingLastPathComponent)
-            guard !parent.isEmpty, parent != "/", parent != childPath else { break }
-            result.append((dirPath: parent, nextChildPath: childPath))
-            childPath = parent
-        }
-        return result
     }
 }

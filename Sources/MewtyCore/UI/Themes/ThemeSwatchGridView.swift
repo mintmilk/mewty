@@ -43,6 +43,7 @@ public final class ThemeSwatchGridView: NSView, PaletteUpdatable {
     private var cardsByThemeID: [String: ThemeSwatchCardView] = [:]
     private var lastRenderedThemeIDs: [String] = []
     private var currentColumnCount: Int = 3
+    private var pendingColumnRelayout = false
     private weak var emptyStateLabel: NSTextField?
 
     public init(themeManager: ThemeManager = .shared) {
@@ -122,6 +123,9 @@ public final class ThemeSwatchGridView: NSView, PaletteUpdatable {
 
     public func applyTheme(_ theme: MewtyTheme) {
         applyPalette(SurfacePalette(theme: theme))
+        // Reconcile the card pool in case `⌘⇧,` Reload Configuration added/removed user themes
+        // (zero-cost no-op when the available theme list has not changed).
+        relayoutCards(forceGridRebuild: false)
     }
 
     public func applyPalette(_ palette: SurfacePalette) {
@@ -160,12 +164,18 @@ public final class ThemeSwatchGridView: NSView, PaletteUpdatable {
     }
 
     public override func layout() {
+        super.layout()
         let targetColumns = Self.columnCount(for: bounds.width)
         if targetColumns != currentColumnCount {
             currentColumnCount = targetColumns
-            relayoutCards(forceGridRebuild: true)
+            guard !pendingColumnRelayout else { return }
+            pendingColumnRelayout = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.pendingColumnRelayout = false
+                self.relayoutCards(forceGridRebuild: true)
+            }
         }
-        super.layout()
     }
 
     // MARK: - Layout & Card Pool Management

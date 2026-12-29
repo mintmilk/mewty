@@ -207,6 +207,9 @@ public enum QuickSwitcherSearchEngine {
             case .idle: "idle ready"
             }
             var subParts: [String] = []
+            if let groupName = snapshot.groupName, !groupName.isEmpty {
+                subParts.append(groupName)
+            }
             if snapshot.agentKind != .shell {
                 subParts.append(snapshot.agentKind.displayName)
             }
@@ -225,7 +228,7 @@ public enum QuickSwitcherSearchEngine {
                 isFinished: false,
                 isError: false,
                 shortcutHint: slotHint,
-                keywords: "\(snapshot.projectName) \(snapshot.agentKind.displayName) \(snapshot.workingDirectory) \(snapshot.gitBranch ?? "") \(statusTag) \(snapshot.latestNotification ?? "")",
+                keywords: "\(snapshot.projectName) \(snapshot.agentKind.displayName) \(snapshot.workingDirectory) \(snapshot.gitBranch ?? "") \(snapshot.groupName ?? "") \(snapshot.tag?.displayName ?? "") \(statusTag) \(snapshot.latestNotification ?? "")",
                 action: .selectTab(snapshot.id)
             ))
 

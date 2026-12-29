@@ -71,7 +71,9 @@ struct OttySettingsAndAutocompleteTests {
         try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        try "#!/bin/sh\n".write(to: fakeBin.appendingPathComponent("mewty-custom-cli"), atomically: true, encoding: .utf8)
+        let fakeCLI = fakeBin.appendingPathComponent("mewty-custom-cli")
+        try "#!/bin/sh\n".write(to: fakeCLI, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCLI.path)
         let zshHistory = """
         : 1700000001:0;git status -sb
         : 1700000002:0;git status -sb

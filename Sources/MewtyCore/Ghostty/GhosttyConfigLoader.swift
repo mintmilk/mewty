@@ -94,6 +94,12 @@ public enum GhosttyConfigLoader {
         "scrollbar = never",
     ]
 
+    /// Host-enforced Ghostty overrides applied *after* user config files so app-owned
+    /// interaction contracts (such as disabling middle-click paste) remain consistent.
+    public static let hostEnforcedLines: [String] = [
+        "middle-click-action = ignore",
+    ]
+
     /// Returns existing Ghostty config files in Ghostty's macOS precedence order:
     /// XDG config first, then `~/Library/Application Support/com.mitchellh.ghostty/`.
     public static func discoverUserConfigFiles(
@@ -133,7 +139,7 @@ public enum GhosttyConfigLoader {
     }
 
     /// Builds a merged Ghostty configuration string layering:
-    /// Mewty defaults -> user Ghostty config files -> targeted Mewty shortcut unbinds.
+    /// Mewty defaults -> user Ghostty config files -> host-enforced overrides & targeted Mewty shortcut unbinds.
     public static func buildMergedConfig(
         userFiles: [URL]? = nil,
         readFile: (URL) throws -> String = { try String(contentsOf: $0, encoding: .utf8) }
@@ -156,10 +162,8 @@ public enum GhosttyConfigLoader {
             }
         }
 
-        let unbindBlock = hostUnboundKeybinds
-            .map { "keybind = \($0)" }
-            .joined(separator: "\n")
-        sections.append(unbindBlock)
+        let hostOverrides = hostEnforcedLines + hostUnboundKeybinds.map { "keybind = \($0)" }
+        sections.append(hostOverrides.joined(separator: "\n"))
 
         return GhosttyConfigBuildResult(
             mergedConfig: sections.joined(separator: "\n") + "\n",
@@ -250,6 +254,39 @@ public enum GhosttyConfigLoader {
         )
     }
 
+    /// Extracts the primary effective `font-family = ...` value declared in a Ghostty config string
+    /// (ignoring comments, honoring `font-family =` list resets, and picking the primary entry rather
+    /// than trailing fallback fonts) so overlays match the user's Ghostty font when
+    /// `MewtySettingsValues.fontFamily` is left blank.
+    public static func extractFontFamily(from configText: String) -> String? {
+        var families: [String] = []
+        for rawLine in configText.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty, !trimmed.hasPrefix("#"),
+                  let eqIdx = trimmed.firstIndex(of: "=")
+            else { continue }
+
+            let key = trimmed[..<eqIdx].trimmingCharacters(in: .whitespaces)
+            guard key == "font-family" else { continue }
+
+            var value = trimmed[trimmed.index(after: eqIdx)...].trimmingCharacters(in: .whitespaces)
+            if value.count >= 2,
+               ((value.hasPrefix("\"") && value.hasSuffix("\""))
+                || (value.hasPrefix("'") && value.hasSuffix("'")))
+            {
+                value = String(value.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+            }
+            // In Ghostty config, `font-family` is a repeatable list (primary first, fallbacks after),
+            // and an empty `font-family =` resets prior font-family entries.
+            if value.isEmpty {
+                families.removeAll(keepingCapacity: true)
+            } else {
+                families.append(value)
+            }
+        }
+        return families.first
+    }
+
     /// Validates a Ghostty config snippet via the `GhosttyKit` C API.
     /// Must only be called after `ghostty_init` (e.g. after `TerminalController` initialization).
     public static func validateWithGhostty(_ configText: String) -> [String] {
@@ -287,12 +324,30 @@ public enum GhosttyConfigLoader {
             }
         }
 
-        let offending = findOffendingLines(
-            in: activeIndices,
-            lines: lines,
-            knownDiagnostics: initialDiagnostics,
-            validate: validate
-        ).sorted { $0.index < $1.index }
+        var remainingIndices = activeIndices
+        var offending: [(index: Int, diagnostics: [String])] = []
+        var currentDiagnostics = initialDiagnostics
+
+        // Repeat divide-and-conquer + cross-line conflict pruning until the surviving set
+        // validates cleanly (handling cross-half conflicts masked by single-line errors).
+        while !currentDiagnostics.isEmpty && !remainingIndices.isEmpty {
+            let newlyDropped = findOffendingLines(
+                in: remainingIndices,
+                lines: lines,
+                knownDiagnostics: currentDiagnostics,
+                validate: validate
+            )
+            guard !newlyDropped.isEmpty else { break }
+
+            offending.append(contentsOf: newlyDropped)
+            let newlyDroppedSet = Set(newlyDropped.map(\.index))
+            remainingIndices.removeAll { newlyDroppedSet.contains($0) }
+
+            guard !remainingIndices.isEmpty else { break }
+            currentDiagnostics = validate(configSnippet(for: remainingIndices, in: lines))
+        }
+
+        offending.sort { $0.index < $1.index }
 
         let droppedIndexSet = Set(offending.map(\.index))
         let dropped = offending.map {

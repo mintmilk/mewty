@@ -67,14 +67,35 @@ public enum ClaudeHookInstaller {
         HookBinaryLocator.locateHookBinary(includeDevAndSystemFallbacks: true)
     }
 
-    public static func isInstalled(settingsURL: URL = defaultSettingsURL) -> Bool {
+    public static func isInstalled(
+        settingsURL: URL = defaultSettingsURL,
+        verifyExecutable: Bool = false
+    ) -> Bool {
+        let tokens = installedHookBinaryTokens(settingsURL: settingsURL)
+        guard !tokens.isEmpty else {
+            return false
+        }
+        guard verifyExecutable else {
+            return true
+        }
+        return tokens.allSatisfy(isExecutableBinaryToken)
+    }
+
+    /// Returns the first `mewty-hook` command token (in deterministic sorted hook-event order)
+    /// currently configured in `settingsURL`, if any.
+    public static func installedHookBinaryToken(settingsURL: URL = defaultSettingsURL) -> String? {
+        installedHookBinaryTokens(settingsURL: settingsURL).first
+    }
+
+    private static func installedHookBinaryTokens(settingsURL: URL) -> [String] {
         guard let data = try? Data(contentsOf: settingsURL),
               let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let hooks = raw["hooks"] as? [String: Any]
-        else { return false }
+        else { return [] }
 
-        for value in hooks.values {
-            guard let groups = value as? [Any] else { continue }
+        var tokens: [String] = []
+        for eventKey in hooks.keys.sorted() {
+            guard let groups = hooks[eventKey] as? [Any] else { continue }
             for rawGroup in groups {
                 guard let group = rawGroup as? [String: Any],
                       let entries = group["hooks"] as? [Any]
@@ -83,13 +104,24 @@ public enum ClaudeHookInstaller {
                     guard let entry = rawEntry as? [String: Any],
                           let cmd = entry["command"] as? String
                     else { continue }
-                    if isMewtyCommand(cmd) {
-                        return true
+                    if let token = extractMewtyBinaryToken(from: cmd) {
+                        tokens.append(token)
                     }
                 }
             }
         }
-        return false
+        return tokens
+    }
+
+    private static func isExecutableBinaryToken(_ token: String) -> Bool {
+        let expanded = PathUtils.expandTilde(token)
+        if expanded.contains("/") {
+            var isDir: ObjCBool = false
+            return FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir)
+                && !isDir.boolValue
+                && FileManager.default.isExecutableFile(atPath: expanded)
+        }
+        return HookBinaryLocator.locateCLI(named: expanded) != nil
     }
 
     /// Installs Mewty hooks idempotently into `settingsURL`, preserving all unrelated user
@@ -100,10 +132,12 @@ public enum ClaudeHookInstaller {
         hookBinaryPath: String? = resolvedHookBinaryPath(),
         settingsURL: URL = defaultSettingsURL
     ) -> Result<String, ClaudeHookInstallerError> {
-        let trimmedPath = hookBinaryPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !trimmedPath.isEmpty else {
+        let rawPath = hookBinaryPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !rawPath.isEmpty else {
             return .failure(.hookBinaryNotFound)
         }
+        // Expand leading `~` so quoting paths with spaces never disables tilde expansion in `/bin/sh`.
+        let trimmedPath = PathUtils.expandTilde(rawPath)
 
         var root: [String: Any]
         switch loadExistingRootDict(at: settingsURL) {
@@ -123,7 +157,7 @@ public enum ClaudeHookInstaller {
             hooks = [:]
         }
 
-        let quotedBin = trimmedPath.contains(" ") ? "\"\(trimmedPath)\"" : trimmedPath
+        let quotedBin = shellQuoteBinaryPath(trimmedPath)
         let command = "\(quotedBin) --agent claude"
         let mewtyGroup: [String: Any] = [
             "hooks": [
@@ -223,43 +257,44 @@ public enum ClaudeHookInstaller {
     // MARK: - Safe Entry Pruning & JSON I/O
 
     private static func isMewtyCommand(_ command: String) -> Bool {
-        let tokens = tokenizeCommand(command)
+        extractMewtyBinaryToken(from: command) != nil
+    }
+
+    private static func extractMewtyBinaryToken(from command: String) -> String? {
+        let tokens = ShellTokenizer.splitArguments(command)
         for token in tokens {
             let base = (token as NSString).lastPathComponent
             if base == "mewty-hook" {
-                return true
+                return token
             }
         }
-        return false
+        return nil
     }
 
-    private static func tokenizeCommand(_ command: String) -> [String] {
-        var tokens: [String] = []
-        var current = ""
-        var activeQuote: Character?
-
-        for ch in command {
-            if let quote = activeQuote {
-                if ch == quote {
-                    activeQuote = nil
-                } else {
-                    current.append(ch)
-                }
-            } else if ch == "\"" || ch == "'" {
-                activeQuote = ch
-            } else if ch.isWhitespace {
-                if !current.isEmpty {
-                    tokens.append(current)
-                    current = ""
-                }
-            } else {
-                current.append(ch)
+    /// Quotes `path` safely for POSIX `/bin/sh -c` execution: leaves clean paths unquoted,
+    /// and wraps paths containing spaces or shell metacharacters in double quotes while
+    /// escaping `"`, `\`, `$`, and `` ` `` to prevent shell expansion or injection.
+    internal static func shellQuoteBinaryPath(_ path: String) -> String {
+        let isSimpleSafe = !path.isEmpty && path.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 0x30 && v <= 0x39)
+                || (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+                || scalar == "/" || scalar == "." || scalar == "_" || scalar == "-" || scalar == "+" || scalar == "@"
+        }
+        if isSimpleSafe {
+            return path
+        }
+        var escaped = "\""
+        escaped.reserveCapacity(path.count + 4)
+        for ch in path {
+            if ch == "\\" || ch == "\"" || ch == "$" || ch == "`" {
+                escaped.append("\\")
             }
+            escaped.append(ch)
         }
-        if !current.isEmpty {
-            tokens.append(current)
-        }
-        return tokens
+        escaped.append("\"")
+        return escaped
     }
 
     private static func pruneMewtyEntries(from groups: [Any]) -> [Any] {

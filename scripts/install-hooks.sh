@@ -139,6 +139,18 @@ def prune_mewty_entries(entries):
             cleaned.append(new_entry)
     return cleaned
 
+def quote_hook_binary(path: str) -> str:
+    safe_chars = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/._-+@")
+    if path and all(ch in safe_chars for ch in path):
+        return path
+    escaped = (
+        path.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("$", "\\$")
+        .replace("`", "\\`")
+    )
+    return f'"{escaped}"'
+
 if uninstall:
     for event_name in list(hooks.keys()):
         existing = hooks.get(event_name)
@@ -150,7 +162,7 @@ if uninstall:
         else:
             del hooks[event_name]
 else:
-    quoted_bin = f'"{hook_bin}"' if " " in hook_bin else hook_bin
+    quoted_bin = quote_hook_binary(hook_bin)
     hook_command = f"{quoted_bin} --agent claude"
     for event_name in claude_events:
         existing = hooks.get(event_name, [])

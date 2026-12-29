@@ -186,6 +186,58 @@ private func resolveSocketPath(options: CLIOptions, environment: [String: String
     return nil
 }
 
+private func processBSDInfo(pid: pid_t) -> (ppid: pid_t, name: String)? {
+    guard pid > 0 else { return nil }
+    var info = proc_bsdinfo()
+    let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
+    let read = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
+    guard read == size else { return nil }
+
+    let name: String = withUnsafePointer(to: &info.pbi_name) { ptr in
+        ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXCOMLEN) + 1) { cStr in
+            String(cString: cStr)
+        }
+    }
+    return (ppid: pid_t(info.pbi_ppid), name: name)
+}
+
+private let wrapperShellNames: Set<String> = [
+    "sh", "dash", "bash", "zsh", "fish", "ksh", "csh", "tcsh", "nu",
+]
+
+/// Captures the live process ancestry starting at `getppid()` while wrapper shells and
+/// the invoking Coding Agent are still alive, returning the first non-shell caller PID
+/// (skipping transient `/bin/sh -c` wrappers) plus the full ancestor chain for isolation checks.
+private func resolveCallerAncestry() -> (callerPID: pid_t?, ancestors: [Int]) {
+    let immediateParent = getppid()
+    guard immediateParent > 1 else { return (nil, []) }
+
+    var ancestors: [Int] = []
+    var visited = Set<pid_t>()
+    var nonShellCaller: pid_t?
+    var cursor = immediateParent
+
+    for _ in 0 ..< 16 {
+        guard cursor > 1, visited.insert(cursor).inserted else { break }
+        ancestors.append(Int(cursor))
+
+        guard let info = processBSDInfo(pid: cursor) else { break }
+        if nonShellCaller == nil {
+            var cleaned = info.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if cleaned.hasPrefix("-") {
+                cleaned.removeFirst()
+            }
+            if !cleaned.isEmpty, !wrapperShellNames.contains(cleaned) {
+                nonShellCaller = cursor
+            }
+        }
+        guard info.ppid > 1, info.ppid != cursor else { break }
+        cursor = info.ppid
+    }
+
+    return (nonShellCaller ?? immediateParent, ancestors)
+}
+
 private func buildPayload(options: CLIOptions, stdinData: Data, environment: [String: String]) -> Data? {
     var payload: [String: Any] = [:]
 
@@ -219,13 +271,14 @@ private func buildPayload(options: CLIOptions, stdinData: Data, environment: [St
     if let transcriptPath = options.transcriptPath, !transcriptPath.isEmpty {
         payload["transcript_path"] = transcriptPath
     }
+    let ancestry = resolveCallerAncestry()
     if let pid = options.pid, pid > 0 {
         payload["pid"] = pid
-    } else if payload["pid"] == nil {
-        let parent = getppid()
-        if parent > 1 {
-            payload["pid"] = Int(parent)
-        }
+    } else if payload["pid"] == nil, let callerPID = ancestry.callerPID, callerPID > 1 {
+        payload["pid"] = Int(callerPID)
+    }
+    if payload["ancestor_pids"] == nil, !ancestry.ancestors.isEmpty {
+        payload["ancestor_pids"] = ancestry.ancestors
     }
     if payload["v"] == nil {
         payload["v"] = 1

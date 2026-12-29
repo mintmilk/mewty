@@ -76,6 +76,23 @@ public final class MewtyTerminalView: AppTerminalView {
         super.mouseDown(with: event)
     }
 
+    public override func otherMouseDown(with event: NSEvent) {
+        // Middle-click paste is disabled in Mewty. Avoid forwarding to AppTerminalView,
+        // which unconditionally maps all otherMouse* buttons to GHOSTTY_MOUSE_MIDDLE.
+        guard event.buttonNumber != 2 else { return }
+        nextResponder?.otherMouseDown(with: event)
+    }
+
+    public override func otherMouseDragged(with event: NSEvent) {
+        guard event.buttonNumber != 2 else { return }
+        nextResponder?.otherMouseDragged(with: event)
+    }
+
+    public override func otherMouseUp(with event: NSEvent) {
+        guard event.buttonNumber != 2 else { return }
+        nextResponder?.otherMouseUp(with: event)
+    }
+
     public override func scrollWheel(with event: NSEvent) {
         onShouldClearAutocomplete?()
         super.scrollWheel(with: event)

@@ -11,9 +11,6 @@ public struct OttyThemePreferences: Equatable, Sendable {
     }
 }
 
-public typealias ThemePreferences = OttyThemePreferences
-public typealias ImportedThemePreferences = OttyThemePreferences
-
 /// Resolved theme preferences returned from a one-time legacy migration pass.
 public struct MigratedThemePreferences: Equatable, Sendable {
     public let followSystemAppearance: Bool
@@ -69,9 +66,9 @@ public enum OttyThemeMigrator {
         }
         return MigratedThemePreferences(
             followSystemAppearance: userDefaults.bool(forKey: LegacyDefaultsKey.followSystem),
-            selectedThemeName: userDefaults.string(forKey: LegacyDefaultsKey.selectedTheme) ?? "One Dark",
-            lightThemeName: userDefaults.string(forKey: LegacyDefaultsKey.lightTheme) ?? "Paper",
-            darkThemeName: userDefaults.string(forKey: LegacyDefaultsKey.darkTheme) ?? "Nord"
+            selectedThemeName: userDefaults.string(forKey: LegacyDefaultsKey.selectedTheme) ?? ThemeManager.defaultDarkThemeName,
+            lightThemeName: userDefaults.string(forKey: LegacyDefaultsKey.lightTheme) ?? ThemeManager.defaultLightThemeName,
+            darkThemeName: userDefaults.string(forKey: LegacyDefaultsKey.darkTheme) ?? ThemeManager.defaultDarkThemeName
         )
     }
 

@@ -214,11 +214,6 @@ public enum ThemeParser {
         )
     }
 
-    /// Forwarding helper preserved for legacy callers migrating to `OttyThemeMigrator`.
-    public static func parseConfigPreferences(_ contents: String) -> OttyThemePreferences {
-        OttyThemeMigrator.parseConfigPreferences(contents)
-    }
-
     // MARK: - Section Resolvers
 
     private static func resolveTerminal(

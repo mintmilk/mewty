@@ -58,25 +58,25 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
     public var searchKeywords: [String] {
         switch self {
         case .general:
-            ["general", "startup", "quit", "close", "confirm", "idle", "window"]
+            ["general", "startup", "quit", "close", "closing", "confirm", "confirmation", "idle", "window", "application"]
         case .shell:
-            ["shell", "zsh", "bash", "working directory", "cwd", "inherit", "term", "option", "alt", "scrollback"]
+            ["shell", "zsh", "bash", "program", "custom", "start", "working directory", "cwd", "inherit", "term", "integration", "osc", "prompt", "option", "alt", "scrollback"]
         case .controls:
-            ["controls", "autocomplete", "suggestions", "accept", "tab", "candidate", "panel", "escape", "inline", "ghost", "pinyin", "romaji", "path", "learning", "secrets", "database", "copy", "paste", "mouse"]
+            ["controls", "autocomplete", "suggestions", "accept", "tab", "candidate", "panel", "escape", "inline", "ghost", "pinyin", "romaji", "typo", "path", "word", "learning", "secrets", "database", "completion", "clipboard", "copy", "select", "paste", "protection", "mouse"]
         case .editor:
-            ["editor", "vscode", "cursor", "zed", "xcode", "click", "file", "finder", "highlight", "prompt"]
+            ["editor", "preferred", "vscode", "cursor", "zed", "windsurf", "xcode", "click", "file", "finder", "highlight", "prompt", "jump", "info", "seconds"]
         case .agents:
-            ["agents", "claude", "codex", "pi", "agy", "hooks", "integration", "sleep", "notification", "intervention", "transcript", "config", "directory"]
+            ["agents", "claude", "codex", "pi", "agy", "hooks", "integration", "sleep", "awake", "notification", "intervention", "sound", "dock", "bell", "transcript", "subagent", "kqueue", "discover", "config", "directory", "claude_config_dir", "codex_home"]
         case .view:
-            ["view", "sidebar", "details", "width", "tabs", "shortcut", "numbers", "title", "status", "indicator", "dot"]
+            ["view", "sidebar", "rail", "chrome", "details", "width", "tabs", "shortcut", "numbers", "title", "status", "indicator", "dot", "glow", "minimal", "accent", "bar", "launch"]
         case .appearance:
-            ["appearance", "theme", "themes", "color", "swatch", "palette", "light", "dark", "font", "size", "cursor", "blink", "padding", "opacity", "thicken"]
+            ["appearance", "theme", "themes", "color", "swatch", "palette", "light", "dark", "separated", "system", "mode", "font", "typography", "preview", "size", "cursor", "blink", "spacing", "padding", "opacity", "glass", "transparent", "thicken"]
         case .recipes:
-            ["recipes", "workspace", "snapshot", "workflow", "tabs", "launch", "save"]
+            ["recipes", "workspace", "snapshot", "workflow", "starter", "quick", "tabs", "launch", "save", "delete"]
         case .keyBindings:
-            ["key bindings", "shortcuts", "hotkey", "keyboard", "cmd", "tab", "escape"]
+            ["key bindings", "shortcuts", "hotkey", "keyboard", "cmd", "tab", "escape", "palette", "switcher", "inbox", "zoom", "clear", "reload", "fullscreen"]
         case .advanced:
-            ["advanced", "config", "json", "socket", "reset", "themes", "diagnostics"]
+            ["advanced", "config", "ghostty", "reload", "json", "socket", "reset", "clear", "maintenance", "storage", "files", "reveal", "themes", "diagnostics"]
         }
     }
 }
@@ -281,9 +281,9 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
 
     // Appearance — Theme Preferences
     public var themeFollowsSystem: Bool = true
-    public var selectedThemeName: String = "One Dark"
-    public var lightThemeName: String = "Paper"
-    public var darkThemeName: String = "One Dark"
+    public var selectedThemeName: String = ThemeManager.defaultDarkThemeName
+    public var lightThemeName: String = ThemeManager.defaultLightThemeName
+    public var darkThemeName: String = ThemeManager.defaultDarkThemeName
     public var hasInitializedThemePreferences: Bool = false
 
     // Appearance — Typography / Cursor / Spacing
@@ -314,6 +314,24 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
 
     public var resolvedDefaultAgent: AgentKind {
         defaultAgentKind
+    }
+
+    /// Returns `true` when every non-theme preference field matches `other`, allowing UI
+    /// observers to avoid full section rebuilds when only `ThemeManager` slot fields changed.
+    public func matchesExcludingThemePreferences(_ other: MewtySettingsValues) -> Bool {
+        var lhs = self
+        var rhs = other
+        lhs.themeFollowsSystem = false
+        lhs.selectedThemeName = ""
+        lhs.lightThemeName = ""
+        lhs.darkThemeName = ""
+        lhs.hasInitializedThemePreferences = false
+        rhs.themeFollowsSystem = false
+        rhs.selectedThemeName = ""
+        rhs.lightThemeName = ""
+        rhs.darkThemeName = ""
+        rhs.hasInitializedThemePreferences = false
+        return lhs == rhs
     }
 
     /// Generates the Ghostty `TerminalConfiguration` overrides applied on top of base config.
@@ -502,7 +520,16 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
         selectedThemeName = Self.decodeField(String.self, from: container, forKey: .selectedThemeName, default: defaults.selectedThemeName)
         lightThemeName = Self.decodeField(String.self, from: container, forKey: .lightThemeName, default: defaults.lightThemeName)
         darkThemeName = Self.decodeField(String.self, from: container, forKey: .darkThemeName, default: defaults.darkThemeName)
-        hasInitializedThemePreferences = Self.decodeField(Bool.self, from: container, forKey: .hasInitializedThemePreferences, default: defaults.hasInitializedThemePreferences)
+        let explicitThemeFieldPresent = container.contains(.themeFollowsSystem)
+            || container.contains(.selectedThemeName)
+            || container.contains(.lightThemeName)
+            || container.contains(.darkThemeName)
+        hasInitializedThemePreferences = Self.decodeField(
+            Bool.self,
+            from: container,
+            forKey: .hasInitializedThemePreferences,
+            default: explicitThemeFieldPresent
+        )
 
         fontFamily = Self.decodeField(String.self, from: container, forKey: .fontFamily, default: defaults.fontFamily)
         fontSize = Self.decodeField(Double.self, from: container, forKey: .fontSize, default: defaults.fontSize)
@@ -513,6 +540,9 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
         windowPaddingY = Self.decodeField(Int.self, from: container, forKey: .windowPaddingY, default: defaults.windowPaddingY)
         backgroundOpacityPercent = Self.decodeField(Int.self, from: container, forKey: .backgroundOpacityPercent, default: defaults.backgroundOpacityPercent)
         customizedGhosttyKeys = Self.decodeField(Set<String>.self, from: container, forKey: .customizedGhosttyKeys, default: defaults.customizedGhosttyKeys)
+        // Ensure Ghostty keys externally edited away from defaults in settings.json take effect
+        // even if the user did not manually maintain `customizedGhosttyKeys`.
+        recordCustomizedGhosttyKeys(comparedTo: defaults)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -622,10 +652,15 @@ public final class MewtySettings {
 
     public func reloadFromDisk() {
         if let loaded = Self.load(from: configFileURL) {
-            let (migrated, didMigrate) = Self.migrateIfNeeded(loaded)
+            var (migrated, didMigrate) = Self.migrateIfNeeded(loaded)
+            let previousCustomized = migrated.customizedGhosttyKeys
+            migrated.recordCustomizedGhosttyKeys(comparedTo: values)
+            migrated.recordCustomizedGhosttyKeys(comparedTo: MewtySettingsValues())
+            let updatedCustomKeys = migrated.customizedGhosttyKeys != previousCustomized
+
             if migrated != values {
                 values = migrated
-                if didMigrate {
+                if didMigrate || updatedCustomKeys {
                     save()
                 }
                 NotificationCenter.default.post(name: .mewtySettingsDidChange, object: self)

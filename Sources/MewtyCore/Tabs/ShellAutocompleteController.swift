@@ -50,6 +50,8 @@ public final class ShellAutocompleteController {
     private var refreshGeneration: UInt64 = 0
     private var currentInlineSuggestion: AutocompleteCandidate?
     private var lastAutocompleteInputLine: String?
+    private var lastAutocompleteResult: AutocompleteResult?
+    private var lastResolvedWorkingDirectory: String?
     private var verifiedShellPID: pid_t = 0
 
     public init(
@@ -111,6 +113,8 @@ public final class ShellAutocompleteController {
     public func resetShellVerification() {
         verifiedShellPID = 0
         lastAutocompleteInputLine = nil
+        lastAutocompleteResult = nil
+        lastResolvedWorkingDirectory = nil
     }
 
     public func clearUI() {
@@ -118,6 +122,7 @@ public final class ShellAutocompleteController {
         autocompleteTask?.cancel()
         autocompleteTask = nil
         currentInlineSuggestion = nil
+        lastAutocompleteResult = nil
         terminalView?.inlineSuggestionOverlay.hide()
         candidatePanel.dismiss()
     }
@@ -221,26 +226,47 @@ public final class ShellAutocompleteController {
         }
 
         // 4. `Tab to Resolve Paths` (pinyin / romaji / typos -> real path)
+        // Serves warm PathResolver cache in 0 syscalls on `@MainActor`, or resolves off `@MainActor`
+        // via `resolvePathOnTabAsync` (forwarding native Tab to the shell if no fuzzy match exists).
         if keyCode == KeyCode.tab, settingsValues.tabToResolvePaths {
             let coordinateView = overlayCoordinateView(for: terminalView)
             let geometry = terminalView.cursorCellGeometry(surface: ctx.surface, in: coordinateView)
-            if let inputLine = readCurrentShellInputLine(in: ctx, cursorColumn: geometry.cursorColumn) {
-                let wd = resolveImmediateWorkingDirectory(ctx: ctx)
-                let resolved = engine.resolvePathOnTab(
-                    inputLine: inputLine,
-                    workingDirectory: wd
-                )
-                if resolved.count == 1, let only = resolved.first {
-                    acceptCandidate(only)
-                    return true
-                } else if resolved.count > 1, let window = terminalView.window {
-                    terminalView.inlineSuggestionOverlay.hide()
-                    currentInlineSuggestion = nil
-                    candidatePanel.show(
-                        candidates: resolved,
-                        anchoredToScreenRect: terminalView.cursorScreenRect(),
-                        parentWindow: window,
-                        theme: themeManager.activeTheme
+            if let inputLine = readCurrentShellInputLine(in: ctx, cursorColumn: geometry.cursorColumn),
+               let lastToken = ShellTokenizer.extractLastTokenForPath(from: inputLine),
+               !lastToken.isEmpty
+            {
+                let wd = lastResolvedWorkingDirectory ?? ctx.workingDirectory
+                let targetDir = PathResolver.targetDirectoryPath(for: lastToken, workingDirectory: wd)
+                let hasWarmCache = targetDir.flatMap {
+                    PathResolver.cachedDirectoryEntryNames(for: $0, cacheOnly: true)
+                } != nil
+
+                if hasWarmCache {
+                    let resolved = engine.resolvePathOnTab(
+                        inputLine: inputLine,
+                        workingDirectory: wd,
+                        cacheOnly: true
+                    )
+                    if resolved.count == 1, let only = resolved.first {
+                        acceptCandidate(only)
+                        return true
+                    } else if resolved.count > 1, let window = terminalView.window {
+                        terminalView.inlineSuggestionOverlay.hide()
+                        currentInlineSuggestion = nil
+                        candidatePanel.show(
+                            candidates: resolved,
+                            anchoredToScreenRect: terminalView.cursorScreenRect(),
+                            parentWindow: window,
+                            theme: themeManager.activeTheme
+                        )
+                        return true
+                    }
+                } else {
+                    scheduleTabPathResolution(
+                        expectedInputLine: inputLine,
+                        foregroundPID: ctx.foregroundPID,
+                        fallbackWD: ctx.workingDirectory,
+                        alsoTriggerPanelOnMiss: settingsValues.candidatePanelTrigger == .tabKey
                     )
                     return true
                 }
@@ -248,6 +274,9 @@ public final class ShellAutocompleteController {
         }
 
         // 5. Explicit Candidate Panel trigger (`Escape Key` or `Tab`)
+        // Never performs synchronous filesystem I/O on `@MainActor`: serves cached off-MainActor
+        // suggestions instantaneously, or computes them asynchronously off `@MainActor` (forwarding
+        // the original key to the PTY if no candidates exist).
         let triggersPanel: Bool = switch settingsValues.candidatePanelTrigger {
         case .escapeKey: keyCode == KeyCode.escape
         case .tabKey: keyCode == KeyCode.tab
@@ -257,21 +286,26 @@ public final class ShellAutocompleteController {
             let coordinateView = overlayCoordinateView(for: terminalView)
             let geometry = terminalView.cursorCellGeometry(surface: ctx.surface, in: coordinateView)
             if let inputLine = readCurrentShellInputLine(in: ctx, cursorColumn: geometry.cursorColumn) {
-                let wd = resolveImmediateWorkingDirectory(ctx: ctx)
-                let result = engine.suggest(
-                    for: inputLine,
-                    workingDirectory: wd,
-                    allowPhoneticPaths: settingsValues.tabToResolvePaths
-                )
-                if !result.candidates.isEmpty {
-                    candidatePanel.show(
-                        candidates: result.candidates,
-                        anchoredToScreenRect: terminalView.cursorScreenRect(),
-                        parentWindow: window,
-                        theme: themeManager.activeTheme
-                    )
-                    return true
+                if lastAutocompleteInputLine == inputLine, let cached = lastAutocompleteResult {
+                    if !cached.candidates.isEmpty {
+                        candidatePanel.show(
+                            candidates: cached.candidates,
+                            anchoredToScreenRect: terminalView.cursorScreenRect(),
+                            parentWindow: window,
+                            theme: themeManager.activeTheme
+                        )
+                        return true
+                    }
+                    return false
                 }
+                scheduleExplicitPanelRefresh(
+                    expectedInputLine: inputLine,
+                    foregroundPID: ctx.foregroundPID,
+                    fallbackWD: ctx.workingDirectory,
+                    allowPhonetic: settingsValues.tabToResolvePaths,
+                    fallbackKey: keyCode == KeyCode.tab ? .tab : .escape
+                )
+                return true
             }
         }
 
@@ -375,6 +409,7 @@ public final class ShellAutocompleteController {
             }.value
 
             guard !Task.isCancelled, self.refreshGeneration == generation else { return }
+            self.lastResolvedWorkingDirectory = resolvedWD
 
             let result = await self.engine.suggestAsync(
                 for: captured.inputLine,
@@ -391,6 +426,8 @@ public final class ShellAutocompleteController {
             else {
                 return
             }
+
+            self.lastAutocompleteResult = result
 
             let settingsValues = self.settings.values
             let theme = self.themeManager.activeTheme
@@ -481,18 +518,150 @@ public final class ShellAutocompleteController {
         )
     }
 
-    private func overlayCoordinateView(for terminalView: MewtyTerminalView) -> NSView {
-        terminalView.inlineSuggestionOverlay.superview ?? terminalView
+    private func scheduleTabPathResolution(
+        expectedInputLine: String,
+        foregroundPID: pid_t?,
+        fallbackWD: String,
+        alsoTriggerPanelOnMiss: Bool
+    ) {
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
+        autocompleteTask?.cancel()
+
+        autocompleteTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let resolvedWD: String = await Task.detached(priority: .userInitiated) {
+                if let foregroundPID, foregroundPID > 1,
+                   let kernelCwd = ProcessInspector.workingDirectory(pid: foregroundPID),
+                   TerminalLaunchConfiguration.isUsableDirectory(kernelCwd)
+                {
+                    return kernelCwd
+                }
+                return fallbackWD
+            }.value
+
+            guard !Task.isCancelled, self.refreshGeneration == generation else { return }
+            self.lastResolvedWorkingDirectory = resolvedWD
+
+            let resolved = await self.engine.resolvePathOnTabAsync(
+                inputLine: expectedInputLine,
+                workingDirectory: resolvedWD
+            )
+
+            guard !Task.isCancelled,
+                  self.refreshGeneration == generation,
+                  let terminalView = self.terminalView,
+                  let latest = self.captureEditableInput(),
+                  latest.inputLine == expectedInputLine
+            else { return }
+
+            if resolved.count == 1, let only = resolved.first {
+                self.acceptCandidate(only)
+                return
+            }
+            if resolved.count > 1, let window = terminalView.window {
+                terminalView.inlineSuggestionOverlay.hide()
+                self.currentInlineSuggestion = nil
+                self.candidatePanel.show(
+                    candidates: resolved,
+                    anchoredToScreenRect: terminalView.cursorScreenRect(),
+                    parentWindow: window,
+                    theme: self.themeManager.activeTheme
+                )
+                return
+            }
+
+            if alsoTriggerPanelOnMiss, let window = terminalView.window {
+                let result = await self.engine.suggestAsync(
+                    for: expectedInputLine,
+                    workingDirectory: resolvedWD,
+                    allowPhoneticPaths: true
+                )
+                guard !Task.isCancelled,
+                      self.refreshGeneration == generation,
+                      let currentTerminal = self.terminalView,
+                      let currentLatest = self.captureEditableInput(),
+                      currentLatest.inputLine == expectedInputLine
+                else { return }
+
+                self.lastAutocompleteInputLine = expectedInputLine
+                self.lastAutocompleteResult = result
+                if !result.candidates.isEmpty {
+                    self.candidatePanel.show(
+                        candidates: result.candidates,
+                        anchoredToScreenRect: currentTerminal.cursorScreenRect(),
+                        parentWindow: window,
+                        theme: self.themeManager.activeTheme
+                    )
+                    return
+                }
+                _ = currentTerminal.sendKey(TerminalKeyPress(.tab))
+                return
+            }
+
+            // No phonetic/typo path match: forward native Tab to the interactive shell.
+            _ = terminalView.sendKey(TerminalKeyPress(.tab))
+        }
     }
 
-    private func resolveImmediateWorkingDirectory(ctx: SessionContext) -> String {
-        if let fg = ctx.foregroundPID, fg > 1,
-           let kernelCwd = ProcessInspector.workingDirectory(pid: fg),
-           TerminalLaunchConfiguration.isUsableDirectory(kernelCwd)
-        {
-            return kernelCwd
+    private func scheduleExplicitPanelRefresh(
+        expectedInputLine: String,
+        foregroundPID: pid_t?,
+        fallbackWD: String,
+        allowPhonetic: Bool,
+        fallbackKey: TerminalKey
+    ) {
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
+        autocompleteTask?.cancel()
+
+        autocompleteTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let resolvedWD: String = await Task.detached(priority: .userInitiated) {
+                if let foregroundPID, foregroundPID > 1,
+                   let kernelCwd = ProcessInspector.workingDirectory(pid: foregroundPID),
+                   TerminalLaunchConfiguration.isUsableDirectory(kernelCwd)
+                {
+                    return kernelCwd
+                }
+                return fallbackWD
+            }.value
+
+            guard !Task.isCancelled, self.refreshGeneration == generation else { return }
+            self.lastResolvedWorkingDirectory = resolvedWD
+
+            let result = await self.engine.suggestAsync(
+                for: expectedInputLine,
+                workingDirectory: resolvedWD,
+                allowPhoneticPaths: allowPhonetic
+            )
+
+            guard !Task.isCancelled,
+                  self.refreshGeneration == generation,
+                  let terminalView = self.terminalView,
+                  let window = terminalView.window,
+                  let latest = self.captureEditableInput(),
+                  latest.inputLine == expectedInputLine
+            else { return }
+
+            self.lastAutocompleteInputLine = expectedInputLine
+            self.lastAutocompleteResult = result
+            if !result.candidates.isEmpty {
+                self.candidatePanel.show(
+                    candidates: result.candidates,
+                    anchoredToScreenRect: terminalView.cursorScreenRect(),
+                    parentWindow: window,
+                    theme: self.themeManager.activeTheme
+                )
+            } else {
+                // Do not swallow Escape/Tab when Mewty has no candidates to show.
+                _ = terminalView.sendKey(TerminalKeyPress(fallbackKey))
+            }
         }
-        return ctx.workingDirectory
+    }
+
+    private func overlayCoordinateView(for terminalView: MewtyTerminalView) -> NSView {
+        terminalView.inlineSuggestionOverlay.superview ?? terminalView
     }
 
     private func acceptCandidate(_ candidate: AutocompleteCandidate) {

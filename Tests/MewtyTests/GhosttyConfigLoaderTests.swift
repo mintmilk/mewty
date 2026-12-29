@@ -1,4 +1,5 @@
 import Foundation
+import GhosttyKit
 import Testing
 @testable import MewtyCore
 
@@ -51,6 +52,7 @@ struct GhosttyConfigLoaderTests {
         let userContent = """
         adjust-cell-height = 20%
         foreground = #e5e5e5
+        middle-click-action = clipboard-paste
         keybind = cmd+shift+r=reload_config
         """
 
@@ -63,15 +65,18 @@ struct GhosttyConfigLoaderTests {
         #expect(!result.mergedConfig.contains("keybind = clear"))
         #expect(result.mergedConfig.contains("adjust-cell-height = 20%"))
         #expect(result.mergedConfig.contains("foreground = #e5e5e5"))
+        #expect(result.mergedConfig.contains("middle-click-action = ignore"))
         #expect(result.mergedConfig.contains("keybind = super+t=unbind"))
         #expect(result.mergedConfig.contains("keybind = super+1=unbind"))
 
         let defaultRange = result.mergedConfig.range(of: "window-padding-x = 10")
-        let userRange = result.mergedConfig.range(of: "foreground = #e5e5e5")
+        let userRange = result.mergedConfig.range(of: "middle-click-action = clipboard-paste")
+        let hostIgnoreRange = result.mergedConfig.range(of: "middle-click-action = ignore")
         let unbindRange = result.mergedConfig.range(of: "keybind = super+t=unbind")
-        #expect(defaultRange != nil && userRange != nil && unbindRange != nil)
+        #expect(defaultRange != nil && userRange != nil && hostIgnoreRange != nil && unbindRange != nil)
         #expect(defaultRange!.lowerBound < userRange!.lowerBound)
-        #expect(userRange!.lowerBound < unbindRange!.lowerBound)
+        #expect(userRange!.lowerBound < hostIgnoreRange!.lowerBound)
+        #expect(hostIgnoreRange!.lowerBound < unbindRange!.lowerBound)
     }
 
     @Test("Sanitize drops only offending lines while keeping valid settings")
@@ -102,8 +107,45 @@ struct GhosttyConfigLoaderTests {
     func runtimeInitializesWithoutDiagnostics() {
         let runtime = GhosttyRuntime.shared
         #expect(runtime.controller.lastConfigurationIssue == nil)
+        #expect(runtime.controller.renderedConfig.contains("middle-click-action = ignore"))
         #expect(runtime.controller.renderedConfig.contains("keybind = super+t=unbind"))
         #expect(runtime.controller.renderedConfig.contains("shell-integration = detect"))
+
+        // Verify middle-click-action = ignore validates cleanly even when overriding user config,
+        // rejects invalid enum values, survives sanitization, and resolves to `ignore` in libghostty.
+        let userOverride = URL(fileURLWithPath: "/Users/tester/.config/ghostty/config")
+        let merged = GhosttyConfigLoader.buildMergedConfig(
+            userFiles: [userOverride],
+            readFile: { _ in "middle-click-action = clipboard-paste\nmewty-nonexistent-key = true\n" }
+        )
+        #expect(!GhosttyConfigLoader.validateWithGhostty("middle-click-action = bogus-value\n").isEmpty)
+        let sanitizedMerged = GhosttyConfigLoader.sanitize(configText: merged.mergedConfig)
+        #expect(sanitizedMerged.mergedConfig.contains("middle-click-action = ignore"))
+        #expect(GhosttyConfigLoader.validateWithGhostty(sanitizedMerged.mergedConfig).isEmpty)
+
+        func readMiddleClickAction(_ configText: String) -> (found: Bool, value: UInt8) {
+            let tmpDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("mewty-mca-check-\(UUID().uuidString)", isDirectory: true)
+            try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmpDir) }
+            let url = tmpDir.appendingPathComponent("config")
+            try? configText.write(to: url, atomically: true, encoding: .utf8)
+            guard let cfg = ghostty_config_new() else { return (false, 255) }
+            defer { ghostty_config_free(cfg) }
+            ghostty_config_load_file(cfg, url.path)
+            ghostty_config_finalize(cfg)
+            var val: UInt8 = 255
+            let key = "middle-click-action"
+            let ok = ghostty_config_get(cfg, &val, key, UInt(key.utf8.count))
+            return (ok, val)
+        }
+
+        let ignoreAction = readMiddleClickAction("middle-click-action = ignore\n")
+        let pasteAction = readMiddleClickAction("middle-click-action = clipboard-paste\n")
+        let resolvedAction = readMiddleClickAction(sanitizedMerged.mergedConfig)
+        #expect(ignoreAction.found == true)
+        #expect(ignoreAction.value != pasteAction.value)
+        #expect(resolvedAction.value == ignoreAction.value)
 
         // Verify live GhosttyKit validation preserves valid user preferences while filtering bogus ones.
         let sample = """

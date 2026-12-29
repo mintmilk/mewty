@@ -96,7 +96,17 @@ public struct PromptHistoryEntry: Identifiable, Equatable, Sendable {
     /// 2-cell CJK/Emoji glyphs) so prompts wrapped inside narrow panes or boxed TUI bubbles still
     /// match reliably via Ghostty's scrollback search.
     public var searchNeedles: [String] {
-        let cleanedText = StringSanitizers.stripTerminalControlSequences(text)
+        Self.makeSearchNeedles(from: text, fallback: preview)
+    }
+
+    /// Builds ordered display-column-capped search needles (`[48, 26, 14]` terminal columns)
+    /// shared by both prompt and subagent scrollback quick jumps.
+    public static func makeSearchNeedles(
+        from rawText: String,
+        fallback: String? = nil,
+        columnBudgets: [Int] = [48, 26, 14]
+    ) -> [String] {
+        let cleanedText = StringSanitizers.stripTerminalControlSequences(rawText)
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
             .replacingOccurrences(of: "\t", with: " ")
@@ -106,7 +116,7 @@ public struct PromptHistoryEntry: Identifiable, Equatable, Sendable {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
 
-        let primaryLine = lines.first ?? preview
+        let primaryLine = lines.first ?? (fallback?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
         guard !primaryLine.isEmpty else { return [] }
 
         let collapsedLine = primaryLine
@@ -122,7 +132,7 @@ public struct PromptHistoryEntry: Identifiable, Equatable, Sendable {
 
         // Start with the longest prefix that comfortably fits on one terminal row (~48 cols =
         // ~24 CJK chars or ~48 ASCII chars), then fall back to narrower widths for boxed/narrow TUIs.
-        for columnBudget in [48, 26, 14] {
+        for columnBudget in columnBudgets {
             appendUnique(Self.prefixFittingColumns(primaryLine, maxColumns: columnBudget))
             if collapsedLine != primaryLine {
                 appendUnique(Self.prefixFittingColumns(collapsedLine, maxColumns: columnBudget))
@@ -370,10 +380,117 @@ public struct TabLaunchProfile: Equatable, Sendable {
     }
 }
 
+/// Adobe Illustrator-inspired vector layer color palette for tab tags and tab groups.
+/// Each color renders as a crisp vertical stripe at the leading edge of a tab or group layer.
+public enum TabTagColor: String, CaseIterable, Codable, Hashable, Sendable {
+    case lightBlue
+    case red
+    case green
+    case orange
+    case violet
+    case cyan
+    case magenta
+    case gold
+    case gray
+
+    /// Sequential layer color assignment order mirroring Adobe Illustrator's default new-layer cycle.
+    public static let defaultCycle: [TabTagColor] = [
+        .lightBlue,
+        .red,
+        .green,
+        .orange,
+        .violet,
+        .cyan,
+        .magenta,
+        .gold,
+        .gray,
+    ]
+
+    public var displayName: String {
+        switch self {
+        case .lightBlue: "Blue"
+        case .red: "Red"
+        case .green: "Green"
+        case .orange: "Orange"
+        case .violet: "Violet"
+        case .cyan: "Cyan"
+        case .magenta: "Magenta"
+        case .gold: "Gold"
+        case .gray: "Gray"
+        }
+    }
+
+    /// Canonical vibrant sRGB color value.
+    public var mewtyColor: MewtyColor {
+        color(isDark: true)
+    }
+
+    /// Theme-adapted sRGB color tuned for crisp vertical bar legibility on both dark and light chrome.
+    public func color(isDark: Bool) -> MewtyColor {
+        switch self {
+        case .lightBlue:
+            isDark ? MewtyColor(r8: 0x4F, g8: 0x9E, b8: 0xFF) : MewtyColor(r8: 0x25, g8: 0x7A, b8: 0xEE)
+        case .red:
+            isDark ? MewtyColor(r8: 0xFF, g8: 0x5A, b8: 0x5F) : MewtyColor(r8: 0xE0, g8: 0x3E, b8: 0x45)
+        case .green:
+            isDark ? MewtyColor(r8: 0x34, g8: 0xC7, b8: 0x59) : MewtyColor(r8: 0x1E, g8: 0x9E, b8: 0x43)
+        case .orange:
+            isDark ? MewtyColor(r8: 0xFF, g8: 0x9F, b8: 0x0A) : MewtyColor(r8: 0xDF, g8: 0x79, b8: 0x00)
+        case .violet:
+            isDark ? MewtyColor(r8: 0xA8, g8: 0x55, b8: 0xF7) : MewtyColor(r8: 0x8B, g8: 0x3A, b8: 0xE2)
+        case .cyan:
+            isDark ? MewtyColor(r8: 0x22, g8: 0xD3, b8: 0xEE) : MewtyColor(r8: 0x08, g8: 0x98, b8: 0xB8)
+        case .magenta:
+            isDark ? MewtyColor(r8: 0xEC, g8: 0x48, b8: 0x99) : MewtyColor(r8: 0xD6, g8: 0x2F, b8: 0x80)
+        case .gold:
+            isDark ? MewtyColor(r8: 0xF5, g8: 0xC5, b8: 0x42) : MewtyColor(r8: 0xC8, g8: 0x96, b8: 0x0C)
+        case .gray:
+            isDark ? MewtyColor(r8: 0x98, g8: 0x98, b8: 0x9F) : MewtyColor(r8: 0x74, g8: 0x74, b8: 0x7C)
+        }
+    }
+}
+
+/// Visual color tag rendered as a vertical bar at the leading edge of a tab.
+public struct TabTag: Hashable, Codable, Sendable {
+    public var color: TabTagColor
+    public var label: String?
+
+    public init(color: TabTagColor, label: String? = nil) {
+        self.color = color
+        let trimmed = label?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.label = (trimmed?.isEmpty == false) ? trimmed : nil
+    }
+
+    public var displayName: String {
+        label ?? color.displayName
+    }
+}
+
+/// Collapsible vector-layer-style tab group modeled after Adobe Illustrator's Layers panel.
+public struct TabGroup: Identifiable, Equatable, Codable, Sendable {
+    public let id: UUID
+    public var name: String
+    public var color: TabTagColor
+    public var isCollapsed: Bool
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        color: TabTagColor = .lightBlue,
+        isCollapsed: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.color = color
+        self.isCollapsed = isCollapsed
+    }
+}
+
 /// Immutable UI snapshot rendered by `TabRailView`, `DetailsPanelView`, and `QuickSwitcherPanel`.
 public struct TabSnapshot: Identifiable, Equatable, Sendable {
     public let id: UUID
     public let displayTitle: String
+    public let customTitle: String?
     public let projectName: String
     public let workingDirectory: String
     public let gitBranch: String?
@@ -390,10 +507,20 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
     public let subagents: [SubagentNode]
     public let isSubagentTreeExpanded: Bool
     public let selectedSubagentID: String?
+    public let tag: TabTag?
+    public let groupID: UUID?
+    public let groupName: String?
+    public let groupColor: TabTagColor?
     public let isActive: Bool
 
     /// Backwards-compatible alias for `foregroundPID`.
     public var foregroundPid: pid_t? { foregroundPID }
+
+    /// Leading color used for flat views (e.g. Inbox) where group headers are hidden:
+    /// explicit tab tag takes precedence, falling back to the containing layer group's color.
+    public var effectiveLeadingColor: TabTagColor? {
+        tag?.color ?? groupColor
+    }
 
     /// Whether this tab currently requires user attention (waiting input, unread alert, or waiting subagent).
     public var needsAttention: Bool {
@@ -410,6 +537,7 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
     public init(
         id: UUID,
         displayTitle: String,
+        customTitle: String? = nil,
         projectName: String? = nil,
         workingDirectory: String,
         gitBranch: String? = nil,
@@ -426,10 +554,15 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
         subagents: [SubagentNode],
         isSubagentTreeExpanded: Bool,
         selectedSubagentID: String? = nil,
+        tag: TabTag? = nil,
+        groupID: UUID? = nil,
+        groupName: String? = nil,
+        groupColor: TabTagColor? = nil,
         isActive: Bool
     ) {
         self.id = id
         self.displayTitle = displayTitle
+        self.customTitle = customTitle
         self.projectName = projectName ?? displayTitle
         self.workingDirectory = workingDirectory
         self.gitBranch = gitBranch
@@ -446,6 +579,10 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
         self.subagents = subagents
         self.isSubagentTreeExpanded = isSubagentTreeExpanded
         self.selectedSubagentID = selectedSubagentID
+        self.tag = tag
+        self.groupID = groupID
+        self.groupName = groupName
+        self.groupColor = groupColor
         self.isActive = isActive
     }
 }
@@ -461,9 +598,9 @@ public protocol TabSessionProviding: AnyObject, Identifiable where ID == UUID {
     var agentKind: AgentKind { get }
     var status: AgentStatus { get }
     var displayTitle: String { get }
+    var customTitle: String? { get }
     var ttyName: String? { get }
     var foregroundPID: pid_t? { get }
-    var foregroundPid: pid_t? { get }
     var trackedAgentPID: pid_t? { get }
     var sessionID: String? { get }
     var transcriptPath: String? { get }
@@ -481,6 +618,7 @@ public protocol TabSessionProviding: AnyObject, Identifiable where ID == UUID {
     func applyHookEvent(_ event: HookEvent)
     func markNotificationsRead()
     func markNotificationsRead(notify: Bool)
+    func setCustomTitle(_ title: String?)
     func setSubagentTreeExpanded(_ expanded: Bool, notify: Bool)
     @discardableResult
     func jumpToPrompt(id: String) -> Bool
@@ -491,9 +629,12 @@ public protocol TabSessionProviding: AnyObject, Identifiable where ID == UUID {
 }
 
 public extension TabSessionProviding {
-    var foregroundPID: pid_t? { foregroundPid }
+    /// One-way backwards-compatible alias for `foregroundPID` (eliminates mutual recursion).
     var foregroundPid: pid_t? { foregroundPID }
     var isResumingSession: Bool { false }
+    var customTitle: String? { nil }
+
+    func setCustomTitle(_: String?) {}
 
     func markNotificationsRead(notify _: Bool) {
         markNotificationsRead()

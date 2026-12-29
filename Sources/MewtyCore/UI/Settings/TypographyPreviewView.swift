@@ -73,7 +73,10 @@ public final class TypographyPreviewView: NSView {
         let padX = CGFloat(min(max(settingsValues.windowPaddingX, 0), 28)) + UISpacing.md
         let padY = CGFloat(min(max(settingsValues.windowPaddingY, 0), 22)) + 8
 
-        let font = settingsValues.resolveTerminalFont(clampedTo: 10 ... 20)
+        let font = settingsValues.resolveTerminalFont(
+            clampedTo: 10 ... 20,
+            fallbackFontFamily: GhosttyRuntime.cachedUserConfigFontFamily
+        )
         let fontSize = font.pointSize
 
         let paletteColors = theme.terminalPalette

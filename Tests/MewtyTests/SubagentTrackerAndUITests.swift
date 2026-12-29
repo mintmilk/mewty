@@ -325,7 +325,7 @@ struct SubagentTrackerAndUITests {
             var status: AgentStatus = .running
             var displayTitle = "Mewty · claude"
             var ttyName: String?
-            var foregroundPid: pid_t?
+            var foregroundPID: pid_t?
             var trackedAgentPID: pid_t?
             var sessionID: String? = "sess-ui"
             var transcriptPath: String?

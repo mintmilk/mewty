@@ -70,6 +70,7 @@ public struct HookEvent: Equatable, Sendable {
     public let transcriptPath: String?
     public let cwd: String?
     public let pid: pid_t?
+    public let ancestorPIDs: [pid_t]
     public let prompt: String?
     public let notificationTitle: String?
     public let notificationMessage: String?
@@ -84,6 +85,7 @@ public struct HookEvent: Equatable, Sendable {
         transcriptPath: String? = nil,
         cwd: String? = nil,
         pid: pid_t? = nil,
+        ancestorPIDs: [pid_t] = [],
         prompt: String? = nil,
         notificationTitle: String? = nil,
         notificationMessage: String? = nil,
@@ -97,6 +99,7 @@ public struct HookEvent: Equatable, Sendable {
         self.transcriptPath = transcriptPath
         self.cwd = cwd
         self.pid = pid
+        self.ancestorPIDs = ancestorPIDs
         self.prompt = prompt
         self.notificationTitle = notificationTitle
         self.notificationMessage = notificationMessage
@@ -130,6 +133,9 @@ public struct HookEvent: Equatable, Sendable {
         let cwd = stringValue(dict["cwd"])
             ?? (dict["workspacePaths"] as? [String])?.first.flatMap { stringValue($0) }
         let pid = intValue(dict["pid"]).flatMap { $0 > 0 ? pid_t(exactly: $0) : nil }
+        let ancestorPIDs: [pid_t] = (dict["ancestor_pids"] as? [Any])?.compactMap { raw in
+            intValue(raw).flatMap { $0 > 1 ? pid_t(exactly: $0) : nil }
+        } ?? []
         let prompt = stringValue(dict["prompt"])
             ?? stringValue(dict["lastUserInput"])
         let notificationTitle = stringValue(dict["title"])
@@ -147,7 +153,12 @@ public struct HookEvent: Equatable, Sendable {
             resolvedEvent = mapped
         } else if let claudeEvent = stringValue(dict["hook_event_name"]) {
             let notificationType = stringValue(dict["notification_type"])
-            resolvedEvent = mapClaudeHookEvent(claudeEvent, notificationType: notificationType)
+            resolvedEvent = mapClaudeHookEvent(
+                claudeEvent,
+                notificationType: notificationType,
+                notificationTitle: notificationTitle,
+                notificationMessage: notificationMessage
+            )
             if agent == nil {
                 agent = .claude
             }
@@ -180,6 +191,7 @@ public struct HookEvent: Equatable, Sendable {
             transcriptPath: transcriptPath,
             cwd: cwd,
             pid: pid,
+            ancestorPIDs: ancestorPIDs,
             prompt: prompt,
             notificationTitle: notificationTitle,
             notificationMessage: notificationMessage,
@@ -208,7 +220,12 @@ public struct HookEvent: Equatable, Sendable {
         }
     }
 
-    private static func mapClaudeHookEvent(_ raw: String, notificationType: String?) -> HookEventKind? {
+    private static func mapClaudeHookEvent(
+        _ raw: String,
+        notificationType: String?,
+        notificationTitle: String?,
+        notificationMessage: String?
+    ) -> HookEventKind? {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines) {
         case "SessionStart":
             return .idle
@@ -217,8 +234,27 @@ public struct HookEvent: Equatable, Sendable {
         case "PermissionRequest", "Elicitation":
             return .waitingInput
         case "Notification":
-            if let notificationType = notificationType?.lowercased(), notificationType == "idle_prompt" {
-                return .idle
+            if let type = notificationType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !type.isEmpty
+            {
+                switch type {
+                case "idle_prompt":
+                    return .idle
+                case "permission_prompt", "elicitation_dialog", "elicitation", "auth_error":
+                    return .waitingInput
+                case "auth_success":
+                    // Informational auth confirmation; never misclassify as waiting for input.
+                    return nil
+                default:
+                    break
+                }
+            }
+            if notificationTitle != nil || notificationMessage != nil {
+                let status = AgentStatusTelemetry.classifyNotification(
+                    title: notificationTitle ?? "",
+                    body: notificationMessage ?? ""
+                )
+                return status == .idle ? .idle : .waitingInput
             }
             return .waitingInput
         case "Stop":

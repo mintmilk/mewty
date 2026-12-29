@@ -109,13 +109,14 @@ public final class ShellAutocompleteEngine {
             plan: plan,
             pathMatches: pathMatches,
             validEntryNames: validEntryNames,
+            preloadedParentEntries: nil,
             workingDirectory: workingDirectory,
             limit: limit
         )
     }
 
-    /// Asynchronous variant of `suggest(...)` that runs filesystem path resolution and
-    /// phonetic/fuzzy matching off `@MainActor`.
+    /// Asynchronous variant of `suggest(...)` that runs ALL filesystem path resolution,
+    /// cross-directory history existence validation, and phonetic/fuzzy matching off `@MainActor`.
     public func suggestAsync(
         for inputLine: String,
         workingDirectory: String,
@@ -128,12 +129,14 @@ public final class ShellAutocompleteEngine {
 
         let pathMatches: [ResolvedPathMatch]
         let validEntryNames: Set<String>?
+        let preloadedParentEntries: [String: Set<String>]?
 
         if plan.needsPathResolution || plan.needsDirectoryValidation {
             let token = plan.context.currentToken
             let resolveLimit = max(limit, 12)
             let shouldResolve = plan.needsPathResolution
             let shouldValidate = plan.needsDirectoryValidation
+            let historyTokens = shouldValidate ? plan.historyTokens.map(\.token) : []
 
             let offMainResult = await Task.detached(priority: .userInitiated) {
                 let resolved: [ResolvedPathMatch] = shouldResolve
@@ -150,7 +153,21 @@ public final class ShellAutocompleteEngine {
                         workingDirectory: workingDirectory
                     ).flatMap { PathResolver.cachedDirectoryEntryNames(for: $0) }
                     : nil
-                return (resolved, entryNames)
+
+                var extraParents: [String: Set<String>] = [:]
+                if shouldValidate {
+                    let parentDirs = Self.crossDirectoryHistoryParents(
+                        for: historyTokens,
+                        typedToken: token,
+                        workingDirectory: workingDirectory
+                    )
+                    for parentDir in parentDirs {
+                        if let names = PathResolver.cachedDirectoryEntryNames(for: parentDir) {
+                            extraParents[parentDir] = names
+                        }
+                    }
+                }
+                return (resolved, entryNames, extraParents)
             }.value
 
             if Task.isCancelled {
@@ -158,15 +175,18 @@ public final class ShellAutocompleteEngine {
             }
             pathMatches = offMainResult.0
             validEntryNames = offMainResult.1
+            preloadedParentEntries = offMainResult.2
         } else {
             pathMatches = []
             validEntryNames = nil
+            preloadedParentEntries = [:]
         }
 
         return assembleResult(
             plan: plan,
             pathMatches: pathMatches,
             validEntryNames: validEntryNames,
+            preloadedParentEntries: preloadedParentEntries,
             workingDirectory: workingDirectory,
             limit: limit
         )
@@ -177,7 +197,8 @@ public final class ShellAutocompleteEngine {
     /// Performs a single `PathResolver.resolve` pass and inspects the top match's tier.
     public func resolvePathOnTab(
         inputLine: String,
-        workingDirectory: String
+        workingDirectory: String,
+        cacheOnly: Bool = false
     ) -> [AutocompleteCandidate] {
         guard let lastToken = ShellTokenizer.extractLastTokenForPath(from: inputLine),
               !lastToken.isEmpty
@@ -189,7 +210,8 @@ public final class ShellAutocompleteEngine {
             token: lastToken,
             workingDirectory: workingDirectory,
             allowFuzzyAndPhonetic: true,
-            limit: 6
+            limit: 6,
+            cacheOnly: cacheOnly
         )
 
         // Exact prefix matches always sort first (`tierRank == 4`); let native shell Tab handle them.
@@ -197,6 +219,32 @@ public final class ShellAutocompleteEngine {
             return []
         }
 
+        return buildPathCandidates(from: matches, typedToken: lastToken, historyBoosts: [:], limit: 6)
+    }
+
+    /// Off-MainActor variant of `resolvePathOnTab(...)` for cache misses.
+    public func resolvePathOnTabAsync(
+        inputLine: String,
+        workingDirectory: String
+    ) async -> [AutocompleteCandidate] {
+        guard let lastToken = ShellTokenizer.extractLastTokenForPath(from: inputLine),
+              !lastToken.isEmpty
+        else {
+            return []
+        }
+
+        let matches = await Task.detached(priority: .userInitiated) {
+            PathResolver.resolve(
+                token: lastToken,
+                workingDirectory: workingDirectory,
+                allowFuzzyAndPhonetic: true,
+                limit: 6
+            )
+        }.value
+
+        if Task.isCancelled || matches.first?.matchKind == .exactPrefix {
+            return []
+        }
         return buildPathCandidates(from: matches, typedToken: lastToken, historyBoosts: [:], limit: 6)
     }
 
@@ -297,6 +345,7 @@ public final class ShellAutocompleteEngine {
         plan: SuggestionPlan,
         pathMatches: [ResolvedPathMatch],
         validEntryNames: Set<String>?,
+        preloadedParentEntries: [String: Set<String>]?,
         workingDirectory: String,
         limit: Int
     ) -> AutocompleteResult {
@@ -325,6 +374,7 @@ public final class ShellAutocompleteEngine {
                     from: plan.historyTokens,
                     typedToken: token,
                     validEntryNames: nil,
+                    preloadedParentEntries: nil,
                     workingDirectory: workingDirectory,
                     validatePathExistence: false,
                     limit: limit
@@ -336,6 +386,7 @@ public final class ShellAutocompleteEngine {
                     from: plan.historyTokens,
                     typedToken: token,
                     validEntryNames: nil,
+                    preloadedParentEntries: nil,
                     workingDirectory: workingDirectory,
                     validatePathExistence: false,
                     limit: limit
@@ -377,6 +428,7 @@ public final class ShellAutocompleteEngine {
                 from: plan.historyTokens,
                 typedToken: token,
                 validEntryNames: validEntryNames,
+                preloadedParentEntries: preloadedParentEntries,
                 workingDirectory: workingDirectory,
                 validatePathExistence: true,
                 limit: limit
@@ -388,6 +440,7 @@ public final class ShellAutocompleteEngine {
                 from: plan.historyTokens,
                 typedToken: token,
                 validEntryNames: nil,
+                preloadedParentEntries: nil,
                 workingDirectory: workingDirectory,
                 validatePathExistence: false,
                 limit: limit
@@ -485,6 +538,7 @@ public final class ShellAutocompleteEngine {
         from aggregated: [AggregatedHistoryToken],
         typedToken: String,
         validEntryNames: Set<String>?,
+        preloadedParentEntries: [String: Set<String>]?,
         workingDirectory: String,
         validatePathExistence: Bool,
         limit: Int
@@ -497,6 +551,7 @@ public final class ShellAutocompleteEngine {
                     item.token,
                     typedToken: typedToken,
                     validEntryNames: validEntryNames,
+                    preloadedParentEntries: preloadedParentEntries,
                     workingDirectory: workingDirectory
                 ) {
                     continue
@@ -618,28 +673,18 @@ public final class ShellAutocompleteEngine {
         return results
     }
 
-    /// Validates a history path token in O(1) against the already-cached directory entry set
-    /// instead of issuing synchronous `FileManager.fileExists` syscalls per history candidate.
+    /// Validates a history path token in O(1) against preloaded/cached directory entry sets
+    /// without issuing synchronous disk I/O on `@MainActor` during `suggestAsync`.
     private func isHistoryPathValid(
         _ historyToken: String,
         typedToken: String,
         validEntryNames: Set<String>?,
+        preloadedParentEntries: [String: Set<String>]?,
         workingDirectory: String
     ) -> Bool {
-        var stripped = historyToken
-        if (stripped.hasPrefix("\"") && stripped.hasSuffix("\""))
-            || (stripped.hasPrefix("'") && stripped.hasSuffix("'")),
-            stripped.count >= 2
-        {
-            stripped = String(stripped.dropFirst().dropLast())
-        } else if stripped.hasPrefix("\"") || stripped.hasPrefix("'") {
-            stripped = String(stripped.dropFirst())
+        guard let withoutTrailingSlash = Self.cleanHistoryPathToken(historyToken) else {
+            return false
         }
-        let unescaped = PathResolver.unescapeShellToken(stripped)
-        let withoutTrailingSlash = (unescaped.count > 1 && unescaped.hasSuffix("/"))
-            ? String(unescaped.dropLast())
-            : unescaped
-        guard !withoutTrailingSlash.isEmpty else { return false }
 
         if withoutTrailingSlash == "/" || withoutTrailingSlash == "~"
             || withoutTrailingSlash == "." || withoutTrailingSlash == ".."
@@ -661,26 +706,85 @@ public final class ShellAutocompleteEngine {
             }
         }
 
-        // Fallback for cross-directory history paths (e.g. `cd /tmp/` when `typedToken` is empty):
-        // validate via `PathResolver`'s cached parent directory entry set (still zero uncached syscalls).
-        let expanded: String
-        if withoutTrailingSlash.hasPrefix("~/") {
-            expanded = PathUtils.expandTilde(withoutTrailingSlash)
-        } else if withoutTrailingSlash.hasPrefix("/") {
-            expanded = withoutTrailingSlash
-        } else {
-            let normalizedCWD = PathUtils.normalize(workingDirectory)
-            guard !normalizedCWD.isEmpty else { return false }
-            expanded = (normalizedCWD as NSString).appendingPathComponent(withoutTrailingSlash)
+        guard let (parentPath, leafName) = Self.resolveCrossDirectoryParentAndLeaf(
+            cleanedToken: withoutTrailingSlash,
+            workingDirectory: workingDirectory
+        ) else {
+            return false
         }
 
-        let url = URL(fileURLWithPath: expanded)
-        let parentPath = url.deletingLastPathComponent().path
-        let leafName = url.lastPathComponent
+        if let preloadedParentEntries {
+            // `suggestAsync` preloaded all required parent directories off `@MainActor`.
+            return preloadedParentEntries[parentPath]?.contains(leafName) ?? false
+        }
+
         guard let parentEntries = PathResolver.cachedDirectoryEntryNames(for: parentPath) else {
             return false
         }
         return parentEntries.contains(leafName)
+    }
+
+    private nonisolated static func cleanHistoryPathToken(_ historyToken: String) -> String? {
+        var stripped = historyToken
+        if (stripped.hasPrefix("\"") && stripped.hasSuffix("\""))
+            || (stripped.hasPrefix("'") && stripped.hasSuffix("'")),
+            stripped.count >= 2
+        {
+            stripped = String(stripped.dropFirst().dropLast())
+        } else if stripped.hasPrefix("\"") || stripped.hasPrefix("'") {
+            stripped = String(stripped.dropFirst())
+        }
+        let unescaped = PathResolver.unescapeShellToken(stripped)
+        let withoutTrailingSlash = (unescaped.count > 1 && unescaped.hasSuffix("/"))
+            ? String(unescaped.dropLast())
+            : unescaped
+        return withoutTrailingSlash.isEmpty ? nil : withoutTrailingSlash
+    }
+
+    private nonisolated static func resolveCrossDirectoryParentAndLeaf(
+        cleanedToken: String,
+        workingDirectory: String
+    ) -> (parentPath: String, leafName: String)? {
+        let expanded: String
+        if cleanedToken.hasPrefix("~/") {
+            expanded = PathUtils.expandTilde(cleanedToken)
+        } else if cleanedToken.hasPrefix("/") {
+            expanded = cleanedToken
+        } else {
+            let normalizedCWD = PathUtils.normalize(workingDirectory)
+            guard !normalizedCWD.isEmpty else { return nil }
+            expanded = (normalizedCWD as NSString).appendingPathComponent(cleanedToken)
+        }
+
+        let url = URL(fileURLWithPath: expanded)
+        let parentPath = PathUtils.normalize(url.deletingLastPathComponent().path)
+        let leafName = url.lastPathComponent
+        guard !parentPath.isEmpty, !leafName.isEmpty else { return nil }
+        return (parentPath, leafName)
+    }
+
+    private nonisolated static func crossDirectoryHistoryParents(
+        for historyTokens: [String],
+        typedToken: String,
+        workingDirectory: String
+    ) -> Set<String> {
+        var parents = Set<String>()
+        for token in historyTokens where !token.hasPrefix("-") {
+            guard let cleaned = cleanHistoryPathToken(token) else { continue }
+            if cleaned == "/" || cleaned == "~" || cleaned == "." || cleaned == ".." {
+                continue
+            }
+            if !typedToken.contains("/") && !cleaned.contains("/") {
+                continue
+            }
+            if let (parentPath, _) = resolveCrossDirectoryParentAndLeaf(
+                cleanedToken: cleaned,
+                workingDirectory: workingDirectory
+            ) {
+                parents.insert(parentPath)
+            }
+        }
+        return parents
     }
 
     private func computeTokenReplacement(

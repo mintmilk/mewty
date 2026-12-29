@@ -210,6 +210,7 @@ public final class IconButton: HoverTrackingView, PaletteUpdatable {
 
     public override func mouseDown(with event: NSEvent) {
         if event.modifierFlags.contains(.option), let menu = rightClickMenuProvider?() {
+            setPressedState(false)
             NSMenu.popUpContextMenu(menu, with: event, for: self)
             return
         }
@@ -217,6 +218,7 @@ public final class IconButton: HoverTrackingView, PaletteUpdatable {
     }
 
     public override func rightMouseDown(with event: NSEvent) {
+        setPressedState(false)
         if let menu = rightClickMenuProvider?() {
             NSMenu.popUpContextMenu(menu, with: event, for: self)
         } else {

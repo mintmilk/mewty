@@ -6,6 +6,7 @@ import OSLog
 public enum HookSocketError: Error, LocalizedError, Sendable {
     case pathTooLong(String)
     case unsafeSocketPath(String)
+    case socketAlreadyInUse(String)
     case socketCreationFailed(Int32)
     case bindFailed(String, Int32)
     case listenFailed(Int32)
@@ -16,6 +17,8 @@ public enum HookSocketError: Error, LocalizedError, Sendable {
             "Unix socket path exceeds macOS sun_path limit: \(path)"
         case let .unsafeSocketPath(path):
             "Refusing to remove non-socket path at \(path)"
+        case let .socketAlreadyInUse(path):
+            "Another Mewty instance is already listening at \(path)"
         case let .socketCreationFailed(code):
             "Failed to create AF_UNIX socket (errno \(code): \(String(cString: strerror(code))))"
         case let .bindFailed(path, code):
@@ -64,6 +67,16 @@ private final class ActiveHookSocketRegistry: @unchecked Sendable {
         defer { lock.unlock() }
         return !(tokensByPath[key]?.isEmpty ?? true)
     }
+
+    func anyListeningPath(preferring preferred: String) -> String? {
+        let preferredKey = PathUtils.normalize(preferred)
+        lock.lock()
+        defer { lock.unlock() }
+        if !(tokensByPath[preferredKey]?.isEmpty ?? true) {
+            return preferredKey
+        }
+        return tokensByPath.keys.sorted().first { !(tokensByPath[$0]?.isEmpty ?? true) }
+    }
 }
 
 /// Non-blocking `AF_UNIX` `SOCK_STREAM` NDJSON server backed by `DispatchSourceRead` (kqueue).
@@ -77,11 +90,16 @@ public final class HookSocketServer {
     public private(set) var isRunning = false
 
     private let ioQueue = DispatchQueue(label: "dev.mewty.hooks.socket", qos: .userInitiated)
-    private let ioQueueKey = DispatchSpecificKey<UInt8>()
     private var transport: SocketTransport?
 
     public nonisolated static func defaultSocketPath(uid: uid_t = getuid()) -> String {
         "/tmp/mewty-\(uid).sock"
+    }
+
+    /// Fallback per-process socket path used when another Mewty instance already owns
+    /// `defaultSocketPath()`, allowing multi-instance execution without socket collisions.
+    public nonisolated static func fallbackSocketPath(uid: uid_t = getuid(), pid: pid_t = getpid()) -> String {
+        "/tmp/mewty-\(uid)-\(pid).sock"
     }
 
     /// Returns `true` when an active in-process `HookSocketServer` is currently listening
@@ -90,9 +108,15 @@ public final class HookSocketServer {
         ActiveHookSocketRegistry.shared.isListening(at: path)
     }
 
+    /// Returns the active listening socket path for this process (preferring the default path),
+    /// or `nil` when no in-process `HookSocketServer` is currently listening.
+    public nonisolated static func activeListeningPath() -> String? {
+        ActiveHookSocketRegistry.shared.anyListeningPath(preferring: defaultSocketPath())
+    }
+
     public init(socketPath: String = HookSocketServer.defaultSocketPath()) {
         self.socketPath = socketPath
-        ioQueue.setSpecific(key: ioQueueKey, value: 1)
+        QueueDispatch.mark(ioQueue)
     }
 
     deinit {
@@ -104,8 +128,7 @@ public final class HookSocketServer {
 
         let transport = SocketTransport(
             socketPath: socketPath,
-            ioQueue: ioQueue,
-            ioQueueKey: ioQueueKey
+            ioQueue: ioQueue
         ) { [weak self] event in
             // Dispatch onto the serial main queue rather than spawning unstructured Tasks so
             // rapid sequential events (e.g. `running` -> `idle`) always deliver in strict FIFO order.
@@ -134,7 +157,6 @@ public final class HookSocketServer {
 /// All mutable socket state lives exclusively on `ioQueue`.
 private final class SocketTransport: @unchecked Sendable {
     private static let logger = Logger(subsystem: "dev.mewty.terminal", category: "HookSocketServer")
-    private static let bindLock = NSLock()
     private static let maxClientBufferBytes = 256 * 1024
     private static let readChunkSize = 4096
 
@@ -156,7 +178,6 @@ private final class SocketTransport: @unchecked Sendable {
 
     private let socketPath: String
     private let ioQueue: DispatchQueue
-    private let ioQueueKey: DispatchSpecificKey<UInt8>
     private let onDecodedEvent: @Sendable (HookEvent) -> Void
 
     private var serverFD: Int32 = -1
@@ -164,16 +185,15 @@ private final class SocketTransport: @unchecked Sendable {
     private var clients: [Int32: ClientState] = [:]
     private var stopped = false
     private var registryToken: UInt64?
+    private var boundIdentity: VnodeIdentity?
 
     init(
         socketPath: String,
         ioQueue: DispatchQueue,
-        ioQueueKey: DispatchSpecificKey<UInt8>,
         onDecodedEvent: @escaping @Sendable (HookEvent) -> Void
     ) {
         self.socketPath = socketPath
         self.ioQueue = ioQueue
-        self.ioQueueKey = ioQueueKey
         self.onDecodedEvent = onDecodedEvent
     }
 
@@ -182,16 +202,12 @@ private final class SocketTransport: @unchecked Sendable {
     }
 
     func start() throws {
-        var addr = sockaddr_un()
-        let maxPathLen = MemoryLayout.size(ofValue: addr.sun_path)
-        let pathUTF8 = Array(socketPath.utf8)
-        guard !pathUTF8.isEmpty, pathUTF8.count < maxPathLen else {
+        guard let targetAddr = Self.makeUnixAddress(for: socketPath) else {
             throw HookSocketError.pathTooLong(socketPath)
         }
 
-        // Only remove an existing entry if lstat confirms it is a Unix domain socket
-        // (never unlink regular files, directories, or symlinks).
-        try Self.removeExistingSocketIfSafe(at: socketPath)
+        // Refuse to clobber non-sockets OR sockets with an actively listening process.
+        try Self.validateExistingPathForBind(at: socketPath, address: targetAddr)
 
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
@@ -200,42 +216,71 @@ private final class SocketTransport: @unchecked Sendable {
 
         Self.configureSocketFlags(fd)
 
-        addr.sun_family = sa_family_t(AF_UNIX)
-        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
-        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
-            raw.initializeMemory(as: UInt8.self, repeating: 0)
-            for (index, byte) in pathUTF8.enumerated() {
-                raw[index] = byte
+        // Bind inside a private 0o700 staging directory, chmod(0o600), listen, then atomically
+        // publish with `renamex_np(..., RENAME_EXCL)` — completely avoiding process-global
+        // `umask()` races while preventing concurrent startups from overwriting a live peer.
+        let rawParentDir = (socketPath as NSString).deletingLastPathComponent
+        let parentDir = rawParentDir.isEmpty ? "." : rawParentDir
+        let stagingDir = "\(parentDir)/.m\(UUID().uuidString.prefix(6))"
+        let stagingSockPath = "\(stagingDir)/s"
+
+        var usedStagedBind = false
+        if let stagingAddr = Self.makeUnixAddress(for: stagingSockPath),
+           Darwin.mkdir(stagingDir, mode_t(0o700)) == 0
+        {
+            defer { _ = Darwin.rmdir(stagingDir) }
+            // Ensure directory permissions are strictly 0o700 regardless of process umask.
+            _ = Darwin.chmod(stagingDir, mode_t(0o700))
+
+            var mutableStagingAddr = stagingAddr
+            let bindResult = Self.bindSocket(fd: fd, address: &mutableStagingAddr)
+            if bindResult == 0 {
+                _ = Darwin.chmod(stagingSockPath, mode_t(0o600))
+                guard Darwin.listen(fd, 64) == 0 else {
+                    let code = errno
+                    Darwin.close(fd)
+                    _ = Darwin.unlink(stagingSockPath)
+                    throw HookSocketError.listenFailed(code)
+                }
+
+                do {
+                    try Self.publishStagedSocket(
+                        from: stagingSockPath,
+                        to: socketPath,
+                        targetAddress: targetAddr
+                    )
+                } catch {
+                    Darwin.close(fd)
+                    _ = Darwin.unlink(stagingSockPath)
+                    throw error
+                }
+                usedStagedBind = true
+            } else {
+                _ = Darwin.unlink(stagingSockPath)
             }
         }
 
-        // Restrict socket creation mode via umask(0o177) around bind() under a lock so the
-        // socket is created owner-only (0o600) with no bind->chmod TOCTOU window.
-        Self.bindLock.lock()
-        let previousMask = Darwin.umask(0o177)
-        let bindResult = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+        if !usedStagedBind {
+            // Fallback when staging path cannot be created (e.g. very close to sun_path limit).
+            try Self.removeStaleSocketIfSafe(at: socketPath, address: targetAddr)
+            var mutableTargetAddr = targetAddr
+            let bindResult = Self.bindSocket(fd: fd, address: &mutableTargetAddr)
+            guard bindResult == 0 else {
+                let code = errno
+                Darwin.close(fd)
+                throw HookSocketError.bindFailed(socketPath, code)
+            }
+            _ = Darwin.chmod(socketPath, mode_t(0o600))
+            let fallbackIdentity = Self.lstatSocketIdentity(at: socketPath)
+            guard Darwin.listen(fd, 64) == 0 else {
+                let code = errno
+                Darwin.close(fd)
+                Self.unlinkSocketIfOwned(at: socketPath, expectedIdentity: fallbackIdentity)
+                throw HookSocketError.listenFailed(code)
             }
         }
-        let bindErrno = errno
-        _ = Darwin.umask(previousMask)
-        Self.bindLock.unlock()
 
-        guard bindResult == 0 else {
-            Darwin.close(fd)
-            throw HookSocketError.bindFailed(socketPath, bindErrno)
-        }
-
-        // Enforce owner-only permissions explicitly as defense in depth.
-        _ = Darwin.chmod(socketPath, mode_t(0o600))
-
-        guard Darwin.listen(fd, 64) == 0 else {
-            let code = errno
-            Darwin.close(fd)
-            Self.unlinkSocketIfSafe(at: socketPath)
-            throw HookSocketError.listenFailed(code)
-        }
+        let boundID = Self.lstatSocketIdentity(at: socketPath)
 
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: ioQueue)
         source.setEventHandler { [weak self] in
@@ -246,11 +291,12 @@ private final class SocketTransport: @unchecked Sendable {
         }
 
         let token = ActiveHookSocketRegistry.shared.register(path: socketPath)
-        onIOQueueSync {
+        QueueDispatch.sync(on: ioQueue) {
             self.serverFD = fd
             self.acceptSource = source
             self.stopped = false
             self.registryToken = token
+            self.boundIdentity = boundID
         }
         source.resume()
     }
@@ -259,12 +305,15 @@ private final class SocketTransport: @unchecked Sendable {
         let pathToRemove = socketPath
         var tokenToUnregister: UInt64?
         var shouldUnlink = false
+        var expectedID: VnodeIdentity?
 
-        onIOQueueSync {
+        QueueDispatch.sync(on: ioQueue) {
             guard !self.stopped else { return }
             self.stopped = true
             tokenToUnregister = self.registryToken
             self.registryToken = nil
+            expectedID = self.boundIdentity
+            self.boundIdentity = nil
             shouldUnlink = (self.acceptSource != nil || tokenToUnregister != nil)
 
             let activeClients = Array(self.clients.values)
@@ -284,15 +333,7 @@ private final class SocketTransport: @unchecked Sendable {
             ActiveHookSocketRegistry.shared.unregister(path: pathToRemove, token: token)
         }
         if shouldUnlink {
-            Self.unlinkSocketIfSafe(at: pathToRemove)
-        }
-    }
-
-    private func onIOQueueSync(_ body: () -> Void) {
-        if DispatchQueue.getSpecific(key: ioQueueKey) == 1 {
-            body()
-        } else {
-            ioQueue.sync(execute: body)
+            Self.unlinkSocketIfOwned(at: pathToRemove, expectedIdentity: expectedID)
         }
     }
 
@@ -409,18 +450,110 @@ private final class SocketTransport: @unchecked Sendable {
         client.source.cancel()
     }
 
-    private static func removeExistingSocketIfSafe(at path: String) throws {
+    private static func makeUnixAddress(for path: String) -> sockaddr_un? {
+        var addr = sockaddr_un()
+        let maxPathLen = MemoryLayout.size(ofValue: addr.sun_path)
+        let pathUTF8 = Array(path.utf8)
+        guard !pathUTF8.isEmpty, pathUTF8.count < maxPathLen else { return nil }
+
+        addr.sun_family = sa_family_t(AF_UNIX)
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            raw.initializeMemory(as: UInt8.self, repeating: 0)
+            for (index, byte) in pathUTF8.enumerated() {
+                raw[index] = byte
+            }
+        }
+        return addr
+    }
+
+    private static func bindSocket(fd: Int32, address: inout sockaddr_un) -> Int32 {
+        withUnsafePointer(to: &address) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+    }
+
+    private static func isListenerAlive(at address: sockaddr_un) -> Bool {
+        let probeFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard probeFD >= 0 else { return false }
+        defer { Darwin.close(probeFD) }
+
+        configureSocketFlags(probeFD)
+        var mutableAddr = address
+        let rc = withUnsafePointer(to: &mutableAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.connect(probeFD, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        if rc == 0 {
+            return true
+        }
+        let err = errno
+        return err == EINPROGRESS || err == EAGAIN || err == EWOULDBLOCK || err == EISCONN
+    }
+
+    private static func validateExistingPathForBind(at path: String, address: sockaddr_un) throws {
         var st = stat()
         guard Darwin.lstat(path, &st) == 0 else { return }
         guard (st.st_mode & S_IFMT) == S_IFSOCK else {
             throw HookSocketError.unsafeSocketPath(path)
         }
-        _ = Darwin.unlink(path)
+        if isListenerAlive(at: address) {
+            throw HookSocketError.socketAlreadyInUse(path)
+        }
     }
 
-    private static func unlinkSocketIfSafe(at path: String) {
+    private static func publishStagedSocket(
+        from stagingPath: String,
+        to targetPath: String,
+        targetAddress: sockaddr_un
+    ) throws {
+        for attempt in 0 ..< 2 {
+            if Darwin.renamex_np(stagingPath, targetPath, UInt32(RENAME_EXCL)) == 0 {
+                return
+            }
+            let err = errno
+            if err == EEXIST {
+                // Re-validate existing entry: rejects live peers and non-sockets; unlinks only stale sockets.
+                try validateExistingPathForBind(at: targetPath, address: targetAddress)
+                guard attempt == 0 else {
+                    throw HookSocketError.socketAlreadyInUse(targetPath)
+                }
+                var st = stat()
+                if Darwin.lstat(targetPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFSOCK {
+                    _ = Darwin.unlink(targetPath)
+                }
+                continue
+            }
+            throw HookSocketError.bindFailed(targetPath, err)
+        }
+        throw HookSocketError.socketAlreadyInUse(targetPath)
+    }
+
+    private static func removeStaleSocketIfSafe(at path: String, address: sockaddr_un) throws {
+        try validateExistingPathForBind(at: path, address: address)
+        var st = stat()
+        if Darwin.lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFSOCK {
+            _ = Darwin.unlink(path)
+        }
+    }
+
+    private static func lstatSocketIdentity(at path: String) -> VnodeIdentity? {
         var st = stat()
         guard Darwin.lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFSOCK else {
+            return nil
+        }
+        return VnodeIdentity(stat: st)
+    }
+
+    /// Unlinks `path` ONLY when `lstat` confirms it is a Unix domain socket AND (when known)
+    /// still matches this server's exact `(st_dev, st_ino)` so a shutting-down instance can
+    /// never delete another live instance's socket.
+    private static func unlinkSocketIfOwned(at path: String, expectedIdentity: VnodeIdentity?) {
+        guard let currentIdentity = lstatSocketIdentity(at: path) else { return }
+        if let expectedIdentity, currentIdentity != expectedIdentity {
             return
         }
         _ = Darwin.unlink(path)

@@ -146,7 +146,7 @@ public enum SecretFilter {
         }
 
         // 5. Shell-aware token inspection for assignments, sensitive flags, and tool-specific auth flags
-        let tokens = tokenizeForInspection(trimmed)
+        let tokens = ShellTokenizer.splitPreservingQuotesAndOperators(trimmed)
         return inspectTokens(tokens)
     }
 
@@ -577,83 +577,6 @@ public enum SecretFilter {
 
     private static func isEnvVarReference(_ value: String) -> Bool {
         value.hasPrefix("$")
-    }
-
-    /// Splits a shell line into tokens while respecting single/double quotes, backslash escapes,
-    /// and unquoted command operators (`|`, `||`, `&&`, `;`).
-    private static func tokenizeForInspection(_ text: String) -> [String] {
-        var tokens: [String] = []
-        var current = ""
-        var inSingle = false
-        var inDouble = false
-        var escaped = false
-
-        let chars = Array(text)
-        var i = 0
-        while i < chars.count {
-            let ch = chars[i]
-            if escaped {
-                current.append(ch)
-                escaped = false
-                i += 1
-                continue
-            }
-            if ch == "\\" && !inSingle {
-                escaped = true
-                current.append(ch)
-                i += 1
-                continue
-            }
-            if ch == "'" && !inDouble {
-                inSingle.toggle()
-                current.append(ch)
-                i += 1
-                continue
-            }
-            if ch == "\"" && !inSingle {
-                inDouble.toggle()
-                current.append(ch)
-                i += 1
-                continue
-            }
-            if !inSingle && !inDouble {
-                if ch.isWhitespace {
-                    if !current.isEmpty {
-                        tokens.append(current)
-                        current.removeAll(keepingCapacity: true)
-                    }
-                    i += 1
-                    continue
-                }
-                if ch == ";" {
-                    if !current.isEmpty {
-                        tokens.append(current)
-                        current.removeAll(keepingCapacity: true)
-                    }
-                    tokens.append(";")
-                    i += 1
-                    continue
-                }
-                if ch == "|" || ch == "&" {
-                    let isDouble = (i + 1 < chars.count && chars[i + 1] == ch)
-                    if ch == "|" || isDouble {
-                        if !current.isEmpty {
-                            tokens.append(current)
-                            current.removeAll(keepingCapacity: true)
-                        }
-                        tokens.append(isDouble ? String([ch, ch]) : String(ch))
-                        i += isDouble ? 2 : 1
-                        continue
-                    }
-                }
-            }
-            current.append(ch)
-            i += 1
-        }
-        if !current.isEmpty {
-            tokens.append(current)
-        }
-        return tokens
     }
 
     private static func stripQuotes(_ s: String) -> String {

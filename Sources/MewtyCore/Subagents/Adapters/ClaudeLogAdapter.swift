@@ -15,7 +15,7 @@ public struct ClaudeLogAdapter: SubagentDirectoryAdapter {
     public static let transcriptExtension = ".jsonl"
     public static let metadataExtension = ".meta.json"
     private static let maxMetadataFileBytes = 64 * 1024
-    private static let logger = Logger(subsystem: "dev.mewty", category: "ClaudeLogAdapter")
+    private static let logger = Logger(subsystem: "dev.mewty.terminal", category: "ClaudeLogAdapter")
 
     public let agentKind: AgentKind = .claude
 
@@ -265,52 +265,14 @@ public struct ClaudeLogAdapter: SubagentDirectoryAdapter {
     }
 
     private static func readBoundedFile(at path: String, maxBytes: Int) -> (data: Data, mtime: Date)? {
-        let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC)
-        guard fd >= 0 else { return nil }
-        defer { Darwin.close(fd) }
-
-        var st = stat()
-        guard Darwin.fstat(fd, &st) == 0,
-              (st.st_mode & S_IFMT) == S_IFREG,
-              st.st_size > 0
-        else {
+        guard let result = POSIXFileReader.readBounded(atPath: path, maxBytes: maxBytes) else {
             return nil
         }
-
-        let fileSize = Int(st.st_size)
-        guard fileSize <= maxBytes else {
-            logger.warning("Skipping oversized metadata file (\(fileSize) bytes > \(maxBytes)): \(path, privacy: .public)")
+        if result.exceededLimit {
+            logger.warning("Skipping oversized metadata file (> \(maxBytes) bytes): \(path, privacy: .public)")
             return nil
         }
-
-        var data = Data(count: fileSize)
-        var totalRead = 0
-        let ok = data.withUnsafeMutableBytes { raw -> Bool in
-            guard let base = raw.baseAddress else { return false }
-            while totalRead < fileSize {
-                let n = Darwin.read(fd, base.advanced(by: totalRead), fileSize - totalRead)
-                if n > 0 {
-                    totalRead += n
-                } else if n == 0 {
-                    break
-                } else if errno == EINTR {
-                    continue
-                } else {
-                    return false
-                }
-            }
-            return true
-        }
-        guard ok, totalRead > 0 else { return nil }
-        if totalRead < fileSize {
-            data.count = totalRead
-        }
-
-        let mtime = Date(
-            timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec)
-                + TimeInterval(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
-        )
-        return (data, mtime)
+        return (result.data, result.mtime)
     }
 }
 

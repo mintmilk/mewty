@@ -9,6 +9,8 @@ import GhosttyTerminal
 @MainActor
 public final class TerminalSession: NSObject, TabSessionProviding {
     private static let negativeDiscoveryCooldownSeconds: TimeInterval = 2.0
+    private static let exitDiscoverySuppressionSeconds: TimeInterval = 3.0
+    private static let earlyProgressPromotionWindow: Duration = .seconds(2)
     private static let maxTurnMonitorDuration: Duration = .seconds(600)
 
     private struct BackgroundInspectionPayload: Sendable {
@@ -88,15 +90,23 @@ public final class TerminalSession: NSObject, TabSessionProviding {
     private var reportedWorkingDirectory: String?
     private var activeAgentStartTime: Date?
     private var lastTranscriptDiscoveryMissAt: Date?
+    private var suppressTranscriptDiscoveryUntil: Date?
     private var forceNextTranscriptDiscovery = false
     private var pendingCommandFinishedReset = false
     private var suppressSubagentChangeNotification = false
+    private var awaitingNewSessionAfterEnd = false
+    private var lastEndedSessionID: String?
+    private var lastEndedTranscriptPath: String?
+    private var retiredTranscriptPaths: Set<String> = []
+    private var pendingEarlyProgress: (state: TerminalProgressState, at: ContinuousClock.Instant)?
     private var isTerminating = false
 
     private var inspectionGeneration: UInt64 = 0
     private var turnMonitorGeneration: UInt64 = 0
+    private var directoryMetadataGeneration: UInt64 = 0
     private nonisolated(unsafe) var pendingInspectTask: Task<Void, Never>?
     private nonisolated(unsafe) var turnMonitorTask: Task<Void, Never>?
+    private nonisolated(unsafe) var directoryMetadataTask: Task<Void, Never>?
     private var turnMonitorRequiresIdleHysteresis = true
     private var lastScrollbarActivityAt: ContinuousClock.Instant?
 
@@ -122,6 +132,33 @@ public final class TerminalSession: NSObject, TabSessionProviding {
             return workingDirectory
         }
         return NSHomeDirectory()
+    }
+
+    /// Explicit user or recipe title override (`nil` when using live/auto titles).
+    public var customTitle: String? {
+        guard let titleOverride, !titleOverride.isEmpty else { return nil }
+        return titleOverride
+    }
+
+    /// Updates or clears the user-defined tab title override.
+    /// Passing `nil` or whitespace restores dynamic agent/OSC/project titles.
+    public func setCustomTitle(_ title: String?) {
+        let resolved = Self.sanitizedTitleOverride(title)
+        guard titleOverride != resolved else { return }
+        titleOverride = resolved
+        if !hasExited && !isTerminating {
+            onChange?(self)
+        }
+    }
+
+    private static func sanitizedTitleOverride(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let cleaned = raw
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? nil : cleaned
     }
 
     /// Tab and stage header title:
@@ -174,7 +211,7 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         self.gitBranch = metadata.gitBranch
         self.launchAgentKind = profile.agentKind
         self.stateMachine = AgentSessionStateMachine(agentKind: profile.agentKind, status: .idle)
-        self.titleOverride = profile.titleOverride
+        self.titleOverride = Self.sanitizedTitleOverride(profile.titleOverride)
 
         let view = MewtyTerminalView(frame: NSRect(x: 0, y: 0, width: 960, height: 640))
         self.terminalView = view
@@ -262,6 +299,7 @@ public final class TerminalSession: NSObject, TabSessionProviding {
     deinit {
         pendingInspectTask?.cancel()
         turnMonitorTask?.cancel()
+        directoryMetadataTask?.cancel()
     }
 
     // MARK: - Lifecycle & Teardown
@@ -276,6 +314,9 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         isTerminating = true
         hasExited = true
         cancelPendingInspections()
+        directoryMetadataGeneration &+= 1
+        directoryMetadataTask?.cancel()
+        directoryMetadataTask = nil
         autocompleteController?.teardown()
         promptController.cancelTasks()
         exitWatcher.stop()
@@ -289,6 +330,28 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         terminalView.setSurfaceVisible(false)
         terminalView.delegate = nil
         terminalView.controller = nil
+    }
+
+    /// Synchronizes kqueue transcript watching whenever the user toggles
+    /// `Auto-Discover Session Transcripts` in Settings while this session is open.
+    public func syncTranscriptDiscoverySetting() {
+        guard !hasExited, !isTerminating else { return }
+        if !settings.values.autoDiscoverTranscriptPrompts {
+            if subagentTracker.watchedMainTranscriptPath != nil {
+                subagentTracker.stopAsync()
+            }
+            return
+        }
+
+        guard agentKind != .shell || transcriptPath != nil else { return }
+        if let knownPath = transcriptPath {
+            startTranscriptWatcherIfNeeded(path: knownPath, agentKind: agentKind)
+        } else if subagentTracker.watchedMainTranscriptPath == nil {
+            lastTranscriptDiscoveryMissAt = nil
+            suppressTranscriptDiscoveryUntil = nil
+            forceNextTranscriptDiscovery = true
+            scheduleForegroundInspection(delaysMs: [100])
+        }
     }
 
     public func clearAutocompleteUI() {
@@ -319,29 +382,10 @@ public final class TerminalSession: NSObject, TabSessionProviding {
     /// On-demand process tree snapshot for the right Details Panel `Info` tab (zero polling).
     public func currentProcessTree() -> [ProcessDescriptor] {
         guard !hasExited, !isTerminating else { return [] }
-        guard let fg = foregroundPID ?? trackedAgentPID else { return [] }
-
-        var result: [ProcessDescriptor] = []
-        var visited = Set<pid_t>()
-
-        func appendIfPresent(_ pid: pid_t) {
-            guard pid > 1, visited.insert(pid).inserted else { return }
-            if let desc = ProcessInspector.inspect(pid: pid) {
-                result.append(desc)
-            }
-        }
-
-        if let tracked = trackedAgentPID {
-            appendIfPresent(tracked)
-            for child in ProcessInspector.childPIDs(of: tracked).prefix(8) {
-                appendIfPresent(child)
-            }
-        }
-        appendIfPresent(fg)
-        for child in ProcessInspector.childPIDs(of: fg).prefix(8) {
-            appendIfPresent(child)
-        }
-        return result
+        return ProcessInspector.collectProcessTree(
+            foregroundPID: foregroundPID,
+            trackedAgentPID: trackedAgentPID
+        )
     }
 
     // MARK: - Prompt & Subagent Quick Jump
@@ -394,13 +438,14 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         }
 
         if let cwd = event.cwd, TerminalLaunchConfiguration.isUsableDirectory(cwd) {
-            if updateWorkingDirectory(cwd) {
+            if updateWorkingDirectoryAsync(cwd, refreshMetadataIfUnchanged: false) {
                 changed = true
             }
         }
 
         // Cross-session isolation: if a DIFFERENT non-nil sessionID or canonical transcriptPath
-        // arrives in this tab, reset prior session subagents BEFORE binding the new session.
+        // arrives in this tab — OR a fresh session starts after `SessionEnd` (e.g. Claude `/clear`) —
+        // reset prior session subagents, prompts, agentTitle, and BOTH identity fields BEFORE binding.
         let normalizedSessionID = Self.nonEmptyTrimmed(event.sessionID)
         let normalizedTranscriptPath: String? = Self.nonEmptyTrimmed(event.transcriptPath).map { raw in
             let canonical = PathUtils.canonicalPath(raw)
@@ -413,43 +458,78 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         }
 
         if event.event != .sessionEnd {
-            let switchingSession = (normalizedSessionID != nil && sessionID != nil && sessionID != normalizedSessionID)
+            let matchesEndedSession = awaitingNewSessionAfterEnd
+                && ((normalizedSessionID != nil && normalizedSessionID == lastEndedSessionID)
+                    || (normalizedTranscriptPath != nil && normalizedTranscriptPath == lastEndedTranscriptPath))
+            let startingFreshAfterSessionEnd = awaitingNewSessionAfterEnd
+                && !matchesEndedSession
+                && (normalizedSessionID != nil
+                    || normalizedTranscriptPath != nil
+                    || event.prompt != nil
+                    || event.event == .running
+                    || event.event == .idle)
+
+            let switchingSession = startingFreshAfterSessionEnd
+                || (normalizedSessionID != nil && sessionID != nil && sessionID != normalizedSessionID)
                 || (normalizedTranscriptPath != nil && existingCanonicalTranscript != nil && existingCanonicalTranscript != normalizedTranscriptPath)
 
             if switchingSession {
+                if let oldPath = existingCanonicalTranscript {
+                    retiredTranscriptPaths.insert(oldPath)
+                }
+                if let endedPath = lastEndedTranscriptPath {
+                    retiredTranscriptPaths.insert(endedPath)
+                }
                 withSubagentNotificationsSuppressed {
                     subagentTracker.reset()
                 }
                 if promptController.reset() {
                     changed = true
                 }
-                if normalizedSessionID != nil { sessionID = nil }
-                if normalizedTranscriptPath != nil { transcriptPath = nil }
+                if stateMachine.clearAgentTitle() {
+                    changed = true
+                }
+                sessionID = nil
+                transcriptPath = nil
+                activeAgentStartTime = Date()
                 lastTranscriptDiscoveryMissAt = nil
+                suppressTranscriptDiscoveryUntil = nil
+                forceNextTranscriptDiscovery = false
+                awaitingNewSessionAfterEnd = false
+                lastEndedSessionID = nil
+                lastEndedTranscriptPath = nil
                 changed = true
             }
 
-            if let sid = normalizedSessionID {
-                if sessionID != sid {
-                    sessionID = sid
-                    changed = true
+            // Do not re-bind identity or re-start transcript watchers for late trailing events
+            // belonging to the session that just emitted `SessionEnd` (preserves `/clear` isolation).
+            if !matchesEndedSession {
+                if let sid = normalizedSessionID {
+                    if sessionID != sid {
+                        sessionID = sid
+                        changed = true
+                    }
+                    if subagentTracker.bindSession(id: sid, notify: false) {
+                        changed = true
+                    }
                 }
-                if subagentTracker.bindSession(id: sid, notify: false) {
-                    changed = true
-                }
-            }
 
-            if let path = normalizedTranscriptPath {
-                if existingCanonicalTranscript != path || transcriptPath != path {
-                    transcriptPath = path
-                    lastTranscriptDiscoveryMissAt = nil
-                    forceNextTranscriptDiscovery = false
-                    startTranscriptWatcherIfNeeded(
-                        path: path,
-                        agentKind: agentKind,
-                        extractPrompts: true
-                    )
-                    changed = true
+                if let path = normalizedTranscriptPath {
+                    retiredTranscriptPaths.remove(path)
+                    if existingCanonicalTranscript != path || transcriptPath != path {
+                        transcriptPath = path
+                        lastTranscriptDiscoveryMissAt = nil
+                        suppressTranscriptDiscoveryUntil = nil
+                        forceNextTranscriptDiscovery = false
+                        changed = true
+                    }
+                    startTranscriptWatcherIfNeeded(path: path, agentKind: agentKind)
+                } else if let knownPath = transcriptPath,
+                          agentKind != .shell,
+                          subagentTracker.watchedAgentKind != agentKind
+                {
+                    // Upgrade a previously `.shell`-bound transcript watcher once the real agent kind arrives.
+                    startTranscriptWatcherIfNeeded(path: knownPath, agentKind: agentKind)
                 }
             }
         }
@@ -490,9 +570,17 @@ public final class TerminalSession: NSObject, TabSessionProviding {
 
         switch event.event {
         case .sessionEnd:
+            awaitingNewSessionAfterEnd = true
+            lastEndedSessionID = sessionID ?? normalizedSessionID
+            let endedTranscript = existingCanonicalTranscript ?? normalizedTranscriptPath
+            lastEndedTranscriptPath = endedTranscript
+            if let endedTranscript {
+                retiredTranscriptPaths.insert(endedTranscript)
+            }
             sessionID = nil
             transcriptPath = nil
             lastTranscriptDiscoveryMissAt = nil
+            suppressTranscriptDiscoveryUntil = nil
             forceNextTranscriptDiscovery = false
             if subagentTracker.applyHookEvent(event, notify: false) {
                 changed = true
@@ -558,9 +646,12 @@ public final class TerminalSession: NSObject, TabSessionProviding {
                 let shouldAttemptDiscovery = !alreadyWatchingTranscript
                     && existingTranscript == nil
                     && self.canAttemptTranscriptDiscoveryNow()
-                let excludedPaths = shouldAttemptDiscovery
+                var excludedPaths = shouldAttemptDiscovery
                     ? (self.claimedTranscriptPathsProvider?(self.id) ?? [])
                     : []
+                if shouldAttemptDiscovery && !self.retiredTranscriptPaths.isEmpty {
+                    excludedPaths.formUnion(self.retiredTranscriptPaths)
+                }
                 let settingsValues = self.settings.values
                 let claudeConfigDir = settingsValues.claudeConfigDir
                 let codexHomeDir = settingsValues.codexHomeDir
@@ -620,9 +711,12 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         let shouldAttemptDiscovery = subagentTracker.watchedMainTranscriptPath == nil
             && transcriptPath == nil
             && canAttemptTranscriptDiscoveryNow()
-        let excludedPaths = shouldAttemptDiscovery
+        var excludedPaths = shouldAttemptDiscovery
             ? (claimedTranscriptPathsProvider?(id) ?? [])
             : []
+        if shouldAttemptDiscovery && !retiredTranscriptPaths.isEmpty {
+            excludedPaths.formUnion(retiredTranscriptPaths)
+        }
         let settingsValues = settings.values
 
         let payload = Self.performBackgroundInspection(
@@ -766,11 +860,21 @@ public final class TerminalSession: NSObject, TabSessionProviding {
             let replacedPreviousAgent = (previousPID != nil && newPID != nil && previousPID != newPID)
 
             if replacedPreviousAgent {
+                if let prevPath = transcriptPath, !prevPath.isEmpty {
+                    let canonicalPrev = PathUtils.canonicalPath(prevPath)
+                    if !canonicalPrev.isEmpty {
+                        retiredTranscriptPaths.insert(canonicalPrev)
+                    }
+                }
                 stateMachine.resetTelemetryFlagsForNewAgentRun(clearAgentTitle: true)
                 stopZeroHookTurnMonitor()
                 sessionID = nil
                 transcriptPath = nil
                 lastTranscriptDiscoveryMissAt = nil
+                suppressTranscriptDiscoveryUntil = nil
+                awaitingNewSessionAfterEnd = false
+                lastEndedSessionID = nil
+                lastEndedTranscriptPath = nil
                 forceNextTranscriptDiscovery = true
                 activeAgentStartTime = inspection.agentStartTime ?? Date()
                 _ = promptController.reset()
@@ -796,6 +900,26 @@ public final class TerminalSession: NSObject, TabSessionProviding {
                 changed = true
             }
 
+            // Promote any recent OSC 9;4 progress signal emitted right before `libproc` attached.
+            if let early = pendingEarlyProgress {
+                pendingEarlyProgress = nil
+                if early.at.duration(to: ContinuousClock.now) <= Self.earlyProgressPromotionWindow,
+                   !stateMachine.hasHookOwnership
+                {
+                    let progressOutcome = stateMachine.applyProgressReport(
+                        state: early.state,
+                        isTabSelected: isTabSelected,
+                        isAppActive: isApplicationActive,
+                        notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput
+                    )
+                    if progressOutcome.changed { changed = true }
+                    if progressOutcome.shouldStopZeroHookTurnTracking { stopZeroHookTurnMonitor() }
+                    if progressOutcome.shouldRequestUserAttention {
+                        presenter?.sessionRequestsUserAttention(self, beep: true)
+                    }
+                }
+            }
+
             let titleOutcome = stateMachine.promoteInitialOSCTitleIfNeeded(
                 for: detectedAgent,
                 isTabSelected: isTabSelected,
@@ -818,26 +942,31 @@ public final class TerminalSession: NSObject, TabSessionProviding {
                 }
             }
 
-            // Attach transcript watcher (respecting claimed transcript exclusion across open tabs).
-            if subagentTracker.watchedMainTranscriptPath == nil {
-                let extractPrompts = settings.values.autoDiscoverTranscriptPrompts
-                if let knownPath = transcriptPath {
-                    startTranscriptWatcherIfNeeded(
-                        path: knownPath,
-                        agentKind: detectedAgent,
-                        extractPrompts: extractPrompts
-                    )
-                } else if let discoveredPath = payload.discoveredTranscriptPath {
+            // Attach or upgrade transcript watcher (respecting `autoDiscoverTranscriptPrompts`
+            // and claimed transcript exclusion across open tabs).
+            if let knownPath = transcriptPath {
+                if subagentTracker.watchedMainTranscriptPath != knownPath
+                    || subagentTracker.watchedAgentKind != detectedAgent
+                {
+                    startTranscriptWatcherIfNeeded(path: knownPath, agentKind: detectedAgent)
+                }
+            } else if subagentTracker.watchedMainTranscriptPath == nil,
+                      settings.values.autoDiscoverTranscriptPrompts
+            {
+                if let discoveredPath = payload.discoveredTranscriptPath {
                     let canonicalDiscovered = PathUtils.canonicalPath(discoveredPath)
                     let claimed = claimedTranscriptPathsProvider?(id) ?? []
-                    if !canonicalDiscovered.isEmpty && !claimed.contains(canonicalDiscovered) {
+                    if !canonicalDiscovered.isEmpty
+                        && !claimed.contains(canonicalDiscovered)
+                        && !retiredTranscriptPaths.contains(canonicalDiscovered)
+                    {
                         transcriptPath = canonicalDiscovered
                         lastTranscriptDiscoveryMissAt = nil
+                        suppressTranscriptDiscoveryUntil = nil
                         forceNextTranscriptDiscovery = false
                         startTranscriptWatcherIfNeeded(
                             path: canonicalDiscovered,
-                            agentKind: detectedAgent,
-                            extractPrompts: extractPrompts
+                            agentKind: detectedAgent
                         )
                         changed = true
                     } else if isFinalDiscoveryAttempt {
@@ -850,8 +979,12 @@ public final class TerminalSession: NSObject, TabSessionProviding {
                 }
             }
 
-            if replacedPreviousAgent && subagentTracker.watchedMainTranscriptPath == nil && transcriptPath == nil {
-                scheduleForegroundInspection(delaysMs: [100])
+            if replacedPreviousAgent
+                && settings.values.autoDiscoverTranscriptPrompts
+                && subagentTracker.watchedMainTranscriptPath == nil
+                && transcriptPath == nil
+            {
+                scheduleForegroundInspection(delaysMs: [150, 500, 1200, 2500])
             }
 
             // Zero-hook initial screen inspection when no stronger signal owns the session.
@@ -872,16 +1005,21 @@ public final class TerminalSession: NSObject, TabSessionProviding {
                 }
             }
         } else if let watchedPID = trackedAgentPID, !payload.isWatchedAgentAlive {
+            pendingEarlyProgress = nil
             handleWatchedAgentExit(pid: watchedPID)
             return
         } else if triggeredByCommandFinished && launchAgentKind == .shell {
+            pendingEarlyProgress = nil
             if resetActiveAgentRun(fallbackAgentKind: .shell, clearOSCTitle: true) {
                 changed = true
             }
         } else if trackedAgentPID == nil && launchAgentKind == .shell && !stateMachine.hasHookOwnership {
+            pendingEarlyProgress = nil
             if resetActiveAgentRun(fallbackAgentKind: .shell, clearOSCTitle: true) {
                 changed = true
             }
+        } else {
+            pendingEarlyProgress = nil
         }
 
         if changed {
@@ -901,6 +1039,12 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         sessionID = nil
         transcriptPath = nil
         lastTranscriptDiscoveryMissAt = nil
+        suppressTranscriptDiscoveryUntil = nil
+        awaitingNewSessionAfterEnd = false
+        lastEndedSessionID = nil
+        lastEndedTranscriptPath = nil
+        retiredTranscriptPaths.removeAll()
+        pendingEarlyProgress = nil
         forceNextTranscriptDiscovery = false
         promptController.clearPendingSubmittedPrompt()
         autocompleteController?.resetShellVerification()
@@ -999,8 +1143,14 @@ public final class TerminalSession: NSObject, TabSessionProviding {
             }
 
             let isExitInput = submitted.map(AgentStatusTelemetry.isExitCommand) ?? false
-            if !isExitInput && subagentTracker.watchedMainTranscriptPath == nil && transcriptPath == nil {
-                forceNextTranscriptDiscovery = true
+            if !isExitInput {
+                suppressTranscriptDiscoveryUntil = nil
+                if settings.values.autoDiscoverTranscriptPrompts
+                    && subagentTracker.watchedMainTranscriptPath == nil
+                    && transcriptPath == nil
+                {
+                    forceNextTranscriptDiscovery = true
+                }
             }
 
             if changed {
@@ -1011,11 +1161,13 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         let isExitingAgent = agentKind != .shell && (submitted.map(AgentStatusTelemetry.isExitCommand) ?? false)
         // Bounded cold-start / post-Return inspection (runs off-MainActor).
         if isExitingAgent {
-            // Suppress transcript discovery while exiting so a dying agent never attaches a foreign log.
+            // Suppress transcript discovery briefly while exiting so a dying agent never attaches
+            // a foreign log, while self-healing cleanly if the user cancels the exit prompt.
             forceNextTranscriptDiscovery = false
-            lastTranscriptDiscoveryMissAt = Date.distantFuture
+            suppressTranscriptDiscoveryUntil = Date().addingTimeInterval(Self.exitDiscoverySuppressionSeconds)
             scheduleForegroundInspection(delaysMs: [200])
         } else if trackedAgentPID == nil {
+            pendingEarlyProgress = nil
             scheduleForegroundInspection(delaysMs: [150, 500, 1200, 2500])
         } else if forceNextTranscriptDiscovery {
             scheduleForegroundInspection(delaysMs: [250, 800, 1800, 3500])
@@ -1222,13 +1374,20 @@ public final class TerminalSession: NSObject, TabSessionProviding {
     }
 
     private func canAttemptTranscriptDiscoveryNow() -> Bool {
+        guard settings.values.autoDiscoverTranscriptPrompts else {
+            return false
+        }
+        let now = Date()
+        if let suppressedUntil = suppressTranscriptDiscoveryUntil, now < suppressedUntil {
+            return false
+        }
         if forceNextTranscriptDiscovery {
             return true
         }
         guard let lastMiss = lastTranscriptDiscoveryMissAt else {
             return true
         }
-        return Date().timeIntervalSince(lastMiss) >= Self.negativeDiscoveryCooldownSeconds
+        return now.timeIntervalSince(lastMiss) >= Self.negativeDiscoveryCooldownSeconds
     }
 
     private func withSubagentNotificationsSuppressed(_ body: () -> Void) {
@@ -1240,14 +1399,14 @@ public final class TerminalSession: NSObject, TabSessionProviding {
 
     private func startTranscriptWatcherIfNeeded(
         path: String,
-        agentKind: AgentKind,
-        extractPrompts: Bool = true
+        agentKind: AgentKind
     ) {
         guard !hasExited, !isTerminating, !path.isEmpty else { return }
+        guard settings.values.autoDiscoverTranscriptPrompts else { return }
         subagentTracker.watchMainTranscript(
             path: path,
             agentKind: agentKind,
-            extractPrompts: extractPrompts
+            extractPrompts: true
         )
     }
 
@@ -1270,14 +1429,50 @@ public final class TerminalSession: NSObject, TabSessionProviding {
         return UInt(sb.total > lead ? sb.total - lead : 0)
     }
 
+    /// Updates `workingDirectory` immediately on `@MainActor` (zero disk I/O) and resolves
+    /// Git root / branch metadata asynchronously off `@MainActor` via `directoryMetadataTask`.
     @discardableResult
-    private func updateWorkingDirectory(_ path: String) -> Bool {
-        let meta = Self.resolveDirectoryMetadata(for: path)
-        return applyWorkingDirectoryMetadata(
-            path: path,
-            projectName: meta.projectName,
-            gitBranch: meta.gitBranch
-        )
+    private func updateWorkingDirectoryAsync(
+        _ path: String,
+        refreshMetadataIfUnchanged: Bool
+    ) -> Bool {
+        let dirChanged = (workingDirectory != path)
+        if dirChanged {
+            workingDirectory = path
+        }
+        if dirChanged || refreshMetadataIfUnchanged {
+            scheduleDirectoryMetadataRefresh(for: path)
+        }
+        return dirChanged
+    }
+
+    private func scheduleDirectoryMetadataRefresh(for path: String) {
+        directoryMetadataGeneration &+= 1
+        let generation = directoryMetadataGeneration
+        directoryMetadataTask?.cancel()
+
+        directoryMetadataTask = Task { @MainActor [weak self] in
+            let meta = await Task.detached(priority: .utility) {
+                Self.resolveDirectoryMetadata(for: path)
+            }.value
+
+            guard !Task.isCancelled,
+                  let self,
+                  !self.hasExited,
+                  !self.isTerminating,
+                  self.directoryMetadataGeneration == generation,
+                  self.workingDirectory == path
+            else { return }
+
+            self.directoryMetadataTask = nil
+            if self.applyWorkingDirectoryMetadata(
+                path: path,
+                projectName: meta.projectName,
+                gitBranch: meta.gitBranch
+            ) {
+                self.onChange?(self)
+            }
+        }
     }
 
     @discardableResult
@@ -1381,9 +1576,16 @@ extension TerminalSession: TerminalSurfaceScrollbarDelegate {
 extension TerminalSession: TerminalSurfaceProgressReportDelegate {
     public func terminalDidReportProgress(state: TerminalProgressState, percent _: Int?) {
         guard !hasExited, !isTerminating else { return }
-        // Ignore OSC 9;4 in plain shell tabs (`brew`, `cargo`, etc.) so they never pollute
-        // shell status or blind zero-hook detection for agents launched later in the same tab.
-        guard agentKind != .shell else { return }
+        // While still classified as `.shell`, do not pollute shell status with `brew`/`cargo`
+        // OSC 9;4 reports — buffer briefly and trigger foreground inspection so a fast-starting
+        // coding agent promotes its early progress state once `libproc` identifies it.
+        guard agentKind != .shell else {
+            pendingEarlyProgress = (state, ContinuousClock.now)
+            if trackedAgentPID == nil {
+                scheduleForegroundInspection(delaysMs: [80, 400])
+            }
+            return
+        }
 
         if trackedAgentPID == nil {
             scheduleForegroundInspection(delaysMs: [80, 400])
@@ -1458,7 +1660,7 @@ extension TerminalSession: TerminalSurfacePwdDelegate {
         guard !hasExited, !isTerminating else { return }
         guard TerminalLaunchConfiguration.isUsableDirectory(path) else { return }
         reportedWorkingDirectory = path
-        if updateWorkingDirectory(path) {
+        if updateWorkingDirectoryAsync(path, refreshMetadataIfUnchanged: true) {
             onChange?(self)
         }
         if trackedAgentPID == nil {
@@ -1471,6 +1673,7 @@ extension TerminalSession: TerminalSurfaceCommandFinishedDelegate {
     public func terminalDidFinishCommand(exitCode _: Int?, durationNanos _: UInt64) {
         autocompleteController?.resetShellVerification()
         clearAutocompleteUI()
+        pendingEarlyProgress = nil
         // Preserve `pendingCommandFinishedReset` across coalesced reschedules so a title
         // change arriving within 40ms never drops the command-finished agent reset.
         pendingCommandFinishedReset = true
@@ -1489,25 +1692,42 @@ extension TerminalSession: TerminalSurfaceCloseDelegate {
 
 extension TerminalSession: TerminalSurfaceBellDelegate {
     public func terminalDidRingBell() {
-        presenter?.sessionRequestsUserAttention(self, beep: true)
+        guard !hasExited, !isTerminating else { return }
 
-        guard !hasExited, !isTerminating, !stateMachine.hasHookOwnership, agentKind != .shell else { return }
-        if let tail = attachedSurface?.readScreenText(fromRow: activeViewportStartRow()),
-           let inferred = AgentStatusTelemetry.classifyScreenTail(tail, agentKind: agentKind)
-        {
-            if inferred == .waitingInput || inferred == .idle {
-                applyTelemetry(
-                    inferred,
-                    notification: inferred == .waitingInput ? "Waiting for input" : nil,
+        var requestedAttention = false
+        if !stateMachine.hasHookOwnership, agentKind != .shell {
+            let previousStatus = status
+            if let tail = attachedSurface?.readScreenText(fromRow: activeViewportStartRow()),
+               let inferred = AgentStatusTelemetry.classifyScreenTail(tail, agentKind: agentKind)
+            {
+                if inferred == .waitingInput || inferred == .idle {
+                    let changed = applyTelemetry(
+                        inferred,
+                        notification: inferred == .waitingInput ? "Waiting for input" : nil,
+                        markUnreadWhenUnfocused: true
+                    )
+                    if changed && inferred == .waitingInput && previousStatus != .waitingInput
+                        && settings.values.notifyWhenWaitingInput && !isApplicationActive
+                    {
+                        requestedAttention = true
+                    }
+                }
+            } else if status == .running {
+                let changed = applyTelemetry(
+                    .waitingInput,
+                    notification: "Attention requested",
                     markUnreadWhenUnfocused: true
                 )
+                if changed && settings.values.notifyWhenWaitingInput && !isApplicationActive {
+                    requestedAttention = true
+                }
             }
-        } else if status == .running {
-            applyTelemetry(
-                .waitingInput,
-                notification: "Attention requested",
-                markUnreadWhenUnfocused: true
-            )
+        }
+
+        // Only alert/bounce Dock for background attention when notifications are enabled
+        // (never bounce Dock on an already-focused terminal tab).
+        if !requestedAttention, !isApplicationActive, settings.values.notifyWhenWaitingInput {
+            presenter?.sessionRequestsUserAttention(self, beep: true)
         }
     }
 }

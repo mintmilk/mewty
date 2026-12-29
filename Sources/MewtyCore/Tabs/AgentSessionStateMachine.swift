@@ -102,6 +102,13 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
     }
 
     @discardableResult
+    public mutating func clearAgentTitle() -> Bool {
+        guard agentTitle != nil else { return false }
+        agentTitle = nil
+        return true
+    }
+
+    @discardableResult
     public mutating func markNotificationsRead() -> Bool {
         guard hasUnreadNotification else { return false }
         hasUnreadNotification = false
@@ -332,35 +339,12 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
             return AgentStatusTransitionOutcome(changed: changed)
         }
 
-        let signal = AgentStatusTelemetry.classifyTitle(trimmed, previouslyHadSpinner: titleHadActiveSpinner)
-        titleHadActiveSpinner = signal.hasActiveSpinner
-        if signal.hasActiveSpinner {
-            if authority < .titleSpinner {
-                authority = .titleSpinner
-            }
-        } else if authority == .titleSpinner {
-            authority = .none
-        }
-
-        guard let nextStatus = signal.status else {
-            return AgentStatusTransitionOutcome(changed: changed)
-        }
-
-        let result = transitionStatus(
-            to: nextStatus,
-            notification: nil,
-            clearNotificationIfNil: nextStatus == .running,
-            markUnreadWhenUnfocused: nextStatus == .waitingInput,
-            isUnfocused: !isTabSelected || !isAppActive,
+        return applyTitleTelemetry(
+            trimmed,
+            isTabSelected: isTabSelected,
+            isAppActive: isAppActive,
             notifyWhenWaitingInput: notifyWhenWaitingInput,
-            isAppActive: isAppActive
-        )
-
-        return AgentStatusTransitionOutcome(
-            changed: changed || result.changed,
-            shouldRequestUserAttention: result.shouldRequestUserAttention,
-            shouldStopZeroHookTurnTracking: result.shouldStopZeroHookTurnTracking,
-            shouldStartZeroHookTurnObserver: nextStatus == .running && !signal.hasActiveSpinner
+            priorChanged: changed
         )
     }
 
@@ -387,16 +371,34 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
             return AgentStatusTransitionOutcome(changed: changed)
         }
 
-        let signal = AgentStatusTelemetry.classifyTitle(latestOsc, previouslyHadSpinner: titleHadActiveSpinner)
+        return applyTitleTelemetry(
+            latestOsc,
+            isTabSelected: isTabSelected,
+            isAppActive: isAppActive,
+            notifyWhenWaitingInput: notifyWhenWaitingInput,
+            priorChanged: changed
+        )
+    }
+
+    private mutating func applyTitleTelemetry(
+        _ title: String,
+        isTabSelected: Bool,
+        isAppActive: Bool,
+        notifyWhenWaitingInput: Bool,
+        priorChanged: Bool
+    ) -> AgentStatusTransitionOutcome {
+        let signal = AgentStatusTelemetry.classifyTitle(title, previouslyHadSpinner: titleHadActiveSpinner)
         titleHadActiveSpinner = signal.hasActiveSpinner
-        if signal.hasActiveSpinner, authority < .titleSpinner {
-            authority = .titleSpinner
-        } else if !signal.hasActiveSpinner, authority == .titleSpinner {
+        if signal.hasActiveSpinner {
+            if authority < .titleSpinner {
+                authority = .titleSpinner
+            }
+        } else if authority == .titleSpinner {
             authority = .none
         }
 
         guard let nextStatus = signal.status else {
-            return AgentStatusTransitionOutcome(changed: changed)
+            return AgentStatusTransitionOutcome(changed: priorChanged)
         }
 
         let result = transitionStatus(
@@ -408,8 +410,9 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
             notifyWhenWaitingInput: notifyWhenWaitingInput,
             isAppActive: isAppActive
         )
+
         return AgentStatusTransitionOutcome(
-            changed: changed || result.changed,
+            changed: priorChanged || result.changed,
             shouldRequestUserAttention: result.shouldRequestUserAttention,
             shouldStopZeroHookTurnTracking: result.shouldStopZeroHookTurnTracking,
             shouldStartZeroHookTurnObserver: nextStatus == .running && !signal.hasActiveSpinner

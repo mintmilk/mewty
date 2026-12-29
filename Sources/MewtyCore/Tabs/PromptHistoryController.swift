@@ -27,7 +27,6 @@ public final class PromptHistoryController {
     private static let maxPromptHistoryCount = 200
     private static let maxLiveSubmissionHints = 8
     private static let crossSourceMergeWindowSeconds: TimeInterval = 20.0
-    private static let maxSubagentSearchQueryLength = 48
 
     public private(set) var entries: [PromptHistoryEntry] = []
 
@@ -267,25 +266,48 @@ public final class PromptHistoryController {
         )
     }
 
-    /// Selects the highest-signal search query for a clicked `SubagentNode` in priority order:
-    /// cleaned `task` (up to 48 chars) -> non-generic `name` -> `activity` -> `id`.
-    public static func searchQuery(for node: SubagentNode) -> String? {
-        if let task = cleanSearchFragment(node.task, maxLength: maxSubagentSearchQueryLength) {
-            return task
+    /// Builds ordered display-column-capped fallback search needles for a clicked `SubagentNode`
+    /// in priority order: `task` -> non-generic `name` -> `activity` -> `id`, handling 2-cell
+    /// CJK/Emoji widths cleanly so wrapped TUI lines still match reliably in Ghostty scrollback.
+    public static func searchNeedles(for node: SubagentNode) -> [String] {
+        var fragments: [String] = []
+        if let task = node.task?.trimmingCharacters(in: .whitespacesAndNewlines), !task.isEmpty {
+            fragments.append(task)
         }
-        if let name = cleanSearchFragment(node.name, maxLength: maxSubagentSearchQueryLength),
+        if let name = Optional(node.name.trimmingCharacters(in: .whitespacesAndNewlines)),
+           !name.isEmpty,
            name.caseInsensitiveCompare("Subagent") != .orderedSame
         {
-            return name
+            fragments.append(name)
         }
-        if let activity = cleanSearchFragment(node.activity, maxLength: maxSubagentSearchQueryLength) {
-            return activity
+        if let activity = node.activity?.trimmingCharacters(in: .whitespacesAndNewlines), !activity.isEmpty {
+            fragments.append(activity)
         }
-        return cleanSearchFragment(node.id, maxLength: maxSubagentSearchQueryLength)
+        let trimmedID = node.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedID.isEmpty {
+            fragments.append(trimmedID)
+        }
+
+        var needles: [String] = []
+        for fragment in fragments {
+            for candidate in PromptHistoryEntry.makeSearchNeedles(from: fragment) {
+                if !needles.contains(candidate) {
+                    needles.append(candidate)
+                }
+            }
+        }
+        return needles
+    }
+
+    /// Selects the highest-signal search query for a clicked `SubagentNode` in priority order:
+    /// display-column-capped `task` -> non-generic `name` -> `activity` -> `id`.
+    public static func searchQuery(for node: SubagentNode) -> String? {
+        searchNeedles(for: node).first
     }
 
     /// L1 subagent click jump: focuses the tab's terminal and searches scrollback for the most
-    /// recent mention of `node`, highlighting briefly before clearing search chrome.
+    /// recent mention of `node` using display-column-aware fallback needles, highlighting briefly
+    /// before clearing search chrome.
     @discardableResult
     public func jumpToSubagent(
         _ node: SubagentNode,
@@ -293,13 +315,14 @@ public final class PromptHistoryController {
         surface: TerminalSurface? = nil,
         settings: MewtySettingsValues
     ) -> Bool {
-        guard let query = Self.searchQuery(for: node) else { return false }
+        let needles = Self.searchNeedles(for: node)
+        guard !needles.isEmpty else { return false }
 
         resetActiveSearch(in: terminalView, surface: surface)
         terminalView.focusTerminal()
 
         return startScrollbackSearch(
-            needles: [query],
+            needles: needles,
             navigateAction: "navigate_search:next",
             navigationSteps: 1,
             fallbackAnchorRow: nil,
@@ -481,18 +504,5 @@ public final class PromptHistoryController {
 
         let matched = liveSubmissionHints.remove(at: idx)
         return matched.anchorRow
-    }
-
-    private static func cleanSearchFragment(_ raw: String?, maxLength: Int) -> String? {
-        guard let raw, maxLength > 0 else { return nil }
-        let firstLine = raw
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { !$0.isEmpty } ?? ""
-        guard !firstLine.isEmpty else { return nil }
-        let collapsed = firstLine.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        guard !collapsed.isEmpty else { return nil }
-        return String(collapsed.prefix(maxLength))
     }
 }

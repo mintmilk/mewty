@@ -67,6 +67,8 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     private var needsRefreshOnPresent = false
     private var needsThemeSyncOnPresent = false
     private var internalSettingsMutationDepth = 0
+    private var isRebuildingSection = false
+    private var lastObservedSettings: MewtySettingsValues
 
     public init(
         settings: MewtySettings = .shared,
@@ -97,6 +99,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
 
         let initialPalette = SurfacePalette(theme: themeManager.activeTheme)
         self.palette = initialPalette
+        self.lastObservedSettings = settings.values
         self.formBuilder = SettingsFormBuilder(palette: initialPalette)
         self.actionCoordinator = SettingsActionCoordinator(
             settings: settings,
@@ -205,7 +208,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
 
         if let window {
             if !window.isVisible {
-                if let parentWindow {
+                if let parentWindow, parentWindow.isVisible, !parentWindow.isMiniaturized {
                     let parentFrame = parentWindow.frame
                     window.setFrameOrigin(NSPoint(
                         x: parentFrame.midX - window.frame.width / 2,
@@ -241,7 +244,15 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         detailScrollView.reflectScrolledClipView(detailScrollView.contentView)
     }
 
-    // MARK: - NSWindowDelegate
+    // MARK: - NSWindowDelegate & Menu Actions
+
+    @objc public func closeActiveTab(_ sender: Any?) {
+        window?.performClose(sender)
+    }
+
+    @objc public func closeCurrentWindow(_ sender: Any?) {
+        window?.performClose(sender)
+    }
 
     public func windowWillClose(_: Notification) {
         window?.commitActiveTextEditor()
@@ -286,6 +297,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         internalSettingsMutationDepth += 1
         defer { internalSettingsMutationDepth -= 1 }
         settings.update(mutate)
+        lastObservedSettings = settings.values
     }
 
     func ensureThemeSwatchGrid() -> ThemeSwatchGridView {
@@ -306,6 +318,12 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     }
 
     func rebuildCurrentSection() {
+        guard !isRebuildingSection else { return }
+        isRebuildingSection = true
+        defer { isRebuildingSection = false }
+
+        lastObservedSettings = settings.values
+
         // Detach cached swatch grid cleanly so its reusable card pool stays intact across visits.
         themeSwatchGrid?.removeFromSuperview()
         detailStack.removeAllArrangedSubviews()
@@ -383,7 +401,24 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     }
 
     @objc private func handleSettingsChanged() {
+        let latest = settings.values
+        let previous = lastObservedSettings
+        lastObservedSettings = latest
+
         guard internalSettingsMutationDepth == 0 else { return }
+
+        // Clicking a theme swatch or toggling Auto Light/Dark persists theme slot fields
+        // into `MewtySettings` via `ThemeManager`; `handleThemeChanged` already updates
+        // colors, badges, and subtitles in place, so skip tearing down the entire section.
+        if latest.matchesExcludingThemePreferences(previous) {
+            if window?.isVisible == true {
+                themeSwatchGrid?.applyTheme(themeManager.activeTheme)
+            } else {
+                needsThemeSyncOnPresent = true
+            }
+            return
+        }
+
         guard window?.isVisible == true else {
             needsRefreshOnPresent = true
             return
@@ -392,6 +427,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     }
 
     @objc private func handleRecipesChanged() {
+        guard !isRebuildingSection else { return }
         guard window?.isVisible == true else {
             needsRefreshOnPresent = true
             return

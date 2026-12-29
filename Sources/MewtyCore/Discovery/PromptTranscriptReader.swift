@@ -323,10 +323,7 @@ public enum PromptTranscriptReader {
         } else {
             let trimmed = extracted.trimmingCharacters(in: .whitespacesAndNewlines)
             // Reject internal system/subagent notification envelopes when no <USER_REQUEST> is present.
-            if trimmed.contains("<SYSTEM_MESSAGE>")
-                || trimmed.hasPrefix("[Message]")
-                || trimmed.hasPrefix("Created the following subagent:")
-            {
+            if isInternalNoisePrompt(trimmed, agentKind: .agy) {
                 return nil
             }
             cleaned = trimmed
@@ -506,7 +503,7 @@ public final class TranscriptPromptWatcher {
     public init() {}
 
     deinit {
-        tailWatcher?.stop()
+        tailWatcher?.stopAsync()
     }
 
     public func watch(
@@ -524,7 +521,7 @@ public final class TranscriptPromptWatcher {
             return
         }
 
-        stop()
+        stopAsync()
         watchGeneration &+= 1
         let expectedGeneration = watchGeneration
         watchedPath = canonical
@@ -535,9 +532,11 @@ public final class TranscriptPromptWatcher {
                 PromptTranscriptReader.extractPrompt(fromJSONLLine: $0, agentKind: agentKind)
             }
             guard !entries.isEmpty else { return }
-            Task { @MainActor [weak self] in
-                guard let self, self.watchGeneration == expectedGeneration else { return }
-                self.onPromptsHandler?(entries)
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.watchGeneration == expectedGeneration else { return }
+                    self.onPromptsHandler?(entries)
+                }
             }
         }
         self.tailWatcher = watcher

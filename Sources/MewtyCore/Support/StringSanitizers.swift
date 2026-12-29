@@ -94,4 +94,115 @@ public enum StringSanitizers {
         let slice = UnsafeRawBufferPointer(rebasing: raw[0 ..< length])
         return String(decoding: slice, as: UTF8.self)
     }
+
+    private static let asciiNegationWords: [String] = [
+        "no longer",
+        "not yet",
+        "without",
+        "cannot",
+        "can't",
+        "don't",
+        "doesn't",
+        "isn't",
+        "aren't",
+        "won't",
+        "never",
+        "not",
+        "no",
+    ]
+
+    private static let cjkNegationPrefixes: [String] = [
+        "不需要",
+        "无需",
+        "不用",
+        "不再",
+        "未",
+        "还没",
+        "没有",
+    ]
+
+    /// Matches a lowercased word or multi-word phrase inside `lowercasedText` with strict
+    /// word-boundary enforcement for ASCII edges (preventing e.g. `"unblocked"` from matching
+    /// `"blocked"` or `"unfinished"` from matching `"finished"`).
+    ///
+    /// When `rejectNegated` is `true`, ignores occurrences immediately preceded by a negation
+    /// cue (e.g. `"no clarification needed"`, `"not yet completed"`, `"without approval"`, `"无需确认"`).
+    public static func containsPhrase(
+        _ phrase: String,
+        inLowercased lowercasedText: String,
+        rejectNegated: Bool = false
+    ) -> Bool {
+        guard !phrase.isEmpty else { return false }
+
+        let startsWithASCIIWordChar = phrase.first.map(isASCIIWordChar) ?? false
+        let endsWithASCIIWordChar = phrase.last.map(isASCIIWordChar) ?? false
+        let isASCIIPhrase = phrase.unicodeScalars.allSatisfy(\.isASCII)
+
+        var searchStart = lowercasedText.startIndex
+        while let range = lowercasedText.range(of: phrase, range: searchStart ..< lowercasedText.endIndex) {
+            searchStart = range.upperBound
+
+            if startsWithASCIIWordChar, range.lowerBound > lowercasedText.startIndex {
+                let prev = lowercasedText[lowercasedText.index(before: range.lowerBound)]
+                if isASCIIWordChar(prev) {
+                    continue
+                }
+            }
+            if endsWithASCIIWordChar, range.upperBound < lowercasedText.endIndex {
+                let next = lowercasedText[range.upperBound]
+                if isASCIIWordChar(next) {
+                    continue
+                }
+            }
+
+            if rejectNegated && isPrecededByNegation(in: lowercasedText, before: range.lowerBound, isASCIIPhrase: isASCIIPhrase) {
+                continue
+            }
+
+            return true
+        }
+        return false
+    }
+
+    private static func isASCIIWordChar(_ ch: Character) -> Bool {
+        guard ch.isASCII else { return false }
+        return ch.isLetter || ch.isNumber || ch == "_"
+    }
+
+    private static func isPrecededByNegation(
+        in text: String,
+        before startIndex: String.Index,
+        isASCIIPhrase: Bool
+    ) -> Bool {
+        let prefix = text[..<startIndex]
+        if isASCIIPhrase {
+            // Require at least one whitespace character separating the negation word from the phrase.
+            var end = startIndex
+            while end > text.startIndex {
+                let prevIdx = text.index(before: end)
+                if text[prevIdx].isWhitespace {
+                    end = prevIdx
+                } else {
+                    break
+                }
+            }
+            guard end < startIndex else { return false }
+            let trimmed = text[..<end]
+            for neg in asciiNegationWords where trimmed.hasSuffix(neg) {
+                let negStart = text.index(end, offsetBy: -neg.count)
+                if negStart == text.startIndex {
+                    return true
+                }
+                let beforeNeg = text[text.index(before: negStart)]
+                if !isASCIIWordChar(beforeNeg) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        let trimmedPrefix = prefix.reversed().drop(while: \.isWhitespace)
+        let cleanPrefix = String(trimmedPrefix.reversed())
+        return cjkNegationPrefixes.contains { cleanPrefix.hasSuffix($0) }
+    }
 }

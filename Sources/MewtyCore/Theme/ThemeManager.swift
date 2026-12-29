@@ -10,6 +10,12 @@ public extension Notification {
     var mewtyTheme: MewtyTheme? {
         userInfo?[ThemeManager.themeNotificationUserInfoKey] as? MewtyTheme
     }
+
+    /// Indicates whether the active rendered `MewtyTheme` itself changed (vs only an inactive
+    /// auto Light/Dark slot preference changing).
+    var mewtyActiveThemeDidChange: Bool {
+        (userInfo?[ThemeManager.activeThemeChangedUserInfoKey] as? Bool) ?? true
+    }
 }
 
 /// Discovers, resolves, persists, and live-switches Mewty themes from
@@ -20,7 +26,10 @@ public extension Notification {
 public final class ThemeManager {
     public static let shared = ThemeManager()
 
+    public nonisolated static let defaultLightThemeName = "Paper"
+    public nonisolated static let defaultDarkThemeName = "Nord"
     public nonisolated static let themeNotificationUserInfoKey = "theme"
+    public nonisolated static let activeThemeChangedUserInfoKey = "activeThemeChanged"
     public nonisolated static let supportedFileExtensions: Set<String> = ["mewtytheme", "ottytheme"]
 
     public let themeDirectories: [URL]
@@ -29,9 +38,9 @@ public final class ThemeManager {
     public private(set) var activeTheme: MewtyTheme
 
     public private(set) var followSystemAppearance: Bool = true
-    public private(set) var selectedThemeName: String = "One Dark"
-    public private(set) var lightThemeName: String = "Paper"
-    public private(set) var darkThemeName: String = "One Dark"
+    public private(set) var selectedThemeName: String = ThemeManager.defaultDarkThemeName
+    public private(set) var lightThemeName: String = ThemeManager.defaultLightThemeName
+    public private(set) var darkThemeName: String = ThemeManager.defaultDarkThemeName
 
     public var lightThemes: [MewtyTheme] {
         themes.filter { !$0.isDark }
@@ -46,9 +55,11 @@ public final class ThemeManager {
     private let ottyConfigURL: URL
     private let systemIsDarkProvider: () -> Bool
     private var reloadGeneration: UInt64 = 0
+    private var isPersistingToSettings = false
 
     private nonisolated(unsafe) var appearanceObservation: NSKeyValueObservation?
     private nonisolated(unsafe) var launchObserver: (any NSObjectProtocol)?
+    private nonisolated(unsafe) var settingsObserver: (any NSObjectProtocol)?
 
     public init(
         themeDirectories: [URL]? = nil,
@@ -70,10 +81,27 @@ public final class ThemeManager {
 
         let loaded = Self.loadThemes(from: self.themeDirectories)
         self.themes = loaded
-        self.activeTheme = loaded.first ?? Self.fallbackOneDark
+        self.activeTheme = loaded.first ?? Self.fallbackNord
 
         loadOrBootstrapPreferences()
         self.activeTheme = resolveActiveTheme()
+
+        self.settingsObserver = NotificationCenter.default.addObserver(
+            forName: .mewtySettingsDidChange,
+            object: settings,
+            queue: nil
+        ) { [weak self] _ in
+            guard let manager = self else { return }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    manager.syncPreferencesFromSettings()
+                }
+            } else {
+                Task { @MainActor [weak manager] in
+                    manager?.syncPreferencesFromSettings()
+                }
+            }
+        }
 
         if observeSystemAppearance {
             startObservingSystemAppearance()
@@ -86,6 +114,10 @@ public final class ThemeManager {
         if let launchObserver {
             NotificationCenter.default.removeObserver(launchObserver)
             self.launchObserver = nil
+        }
+        if let settingsObserver {
+            NotificationCenter.default.removeObserver(settingsObserver)
+            self.settingsObserver = nil
         }
     }
 
@@ -140,6 +172,11 @@ public final class ThemeManager {
     public func selectTheme(named name: String, respectAutoSlots: Bool = false) -> Bool {
         guard let target = findTheme(named: name) else { return false }
 
+        let previousFollow = followSystemAppearance
+        let previousSelected = selectedThemeName
+        let previousLight = lightThemeName
+        let previousDark = darkThemeName
+
         if followSystemAppearance {
             if target.isDark {
                 darkThemeName = target.name
@@ -156,7 +193,16 @@ public final class ThemeManager {
             selectedThemeName = target.name
         }
 
-        applyResolvedTheme(forceNotify: false, persist: true)
+        let preferencesChanged = followSystemAppearance != previousFollow
+            || selectedThemeName != previousSelected
+            || lightThemeName != previousLight
+            || darkThemeName != previousDark
+
+        applyResolvedTheme(
+            forceNotify: false,
+            persist: true,
+            preferencesChanged: preferencesChanged
+        )
         return true
     }
 
@@ -164,19 +210,31 @@ public final class ThemeManager {
     @discardableResult
     public func setSlotTheme(named name: String, forDark: Bool) -> Bool {
         guard let target = findTheme(named: name) else { return false }
+        let previousLight = lightThemeName
+        let previousDark = darkThemeName
         if forDark {
             darkThemeName = target.name
         } else {
             lightThemeName = target.name
         }
-        applyResolvedTheme(forceNotify: false, persist: true)
+        let preferencesChanged = (lightThemeName != previousLight) || (darkThemeName != previousDark)
+        applyResolvedTheme(
+            forceNotify: false,
+            persist: true,
+            preferencesChanged: preferencesChanged
+        )
         return true
     }
 
     public func setFollowSystemAppearance(_ enabled: Bool) {
         guard followSystemAppearance != enabled else { return }
         followSystemAppearance = enabled
-        applyResolvedTheme(forceNotify: false, persist: true)
+        // Keep the currently visible active theme pinned when disabling Auto Light/Dark
+        // so turning off system following never abruptly jumps to a stale fixed selection.
+        if !enabled {
+            selectedThemeName = activeTheme.name
+        }
+        applyResolvedTheme(forceNotify: false, persist: true, preferencesChanged: true)
     }
 
     public func syncWithSystemAppearance() {
@@ -221,13 +279,56 @@ public final class ThemeManager {
             darkThemeName = migrated.darkThemeName
         } else {
             // Fresh install default: Paper (light) + Nord (dark), following system appearance.
-            followSystemAppearance = true
-            lightThemeName = findTheme(named: "Paper")?.name ?? lightThemes.first?.name ?? "Paper"
-            darkThemeName = findTheme(named: "Nord")?.name ?? darkThemes.first?.name ?? "Nord"
-            selectedThemeName = systemIsDarkProvider() ? darkThemeName : lightThemeName
+            applyFreshInstallDefaults()
         }
 
         persistPreferencesToSettings()
+    }
+
+    private func applyFreshInstallDefaults() {
+        followSystemAppearance = true
+        lightThemeName = findTheme(named: Self.defaultLightThemeName)?.name
+            ?? lightThemes.first?.name
+            ?? Self.defaultLightThemeName
+        darkThemeName = findTheme(named: Self.defaultDarkThemeName)?.name
+            ?? findTheme(named: "One Dark")?.name
+            ?? darkThemes.first?.name
+            ?? Self.defaultDarkThemeName
+        selectedThemeName = systemIsDarkProvider() ? darkThemeName : lightThemeName
+    }
+
+    /// Re-syncs theme preferences whenever `MewtySettings` updates externally (e.g. `⌘⇧,`
+    /// `reloadFromDisk()` after hand-editing `settings.json`, or `resetToDefaults()`).
+    private func syncPreferencesFromSettings() {
+        guard !isPersistingToSettings else { return }
+        let stored = settings.values
+
+        let previousFollow = followSystemAppearance
+        let previousSelected = selectedThemeName
+        let previousLight = lightThemeName
+        let previousDark = darkThemeName
+        var shouldPersist = false
+
+        if stored.hasInitializedThemePreferences {
+            followSystemAppearance = stored.themeFollowsSystem
+            selectedThemeName = stored.selectedThemeName
+            lightThemeName = stored.lightThemeName
+            darkThemeName = stored.darkThemeName
+        } else {
+            applyFreshInstallDefaults()
+            shouldPersist = true
+        }
+
+        let preferencesChanged = followSystemAppearance != previousFollow
+            || selectedThemeName != previousSelected
+            || lightThemeName != previousLight
+            || darkThemeName != previousDark
+
+        applyResolvedTheme(
+            forceNotify: false,
+            persist: shouldPersist,
+            preferencesChanged: preferencesChanged
+        )
     }
 
     private func persistPreferencesToSettings() {
@@ -235,6 +336,8 @@ public final class ThemeManager {
         let selected = selectedThemeName
         let light = lightThemeName
         let dark = darkThemeName
+        isPersistingToSettings = true
+        defer { isPersistingToSettings = false }
         settings.update { values in
             values.themeFollowsSystem = follow
             values.selectedThemeName = selected
@@ -254,12 +357,14 @@ public final class ThemeManager {
         }
         if followSystemAppearance {
             if findTheme(named: lightThemeName) == nil {
-                lightThemeName = findTheme(named: "Paper")?.name ?? lightThemes.first?.name ?? fallback.name
+                lightThemeName = findTheme(named: Self.defaultLightThemeName)?.name
+                    ?? lightThemes.first?.name
+                    ?? fallback.name
                 didReconcile = true
             }
             if findTheme(named: darkThemeName) == nil {
-                darkThemeName = findTheme(named: "One Dark")?.name
-                    ?? findTheme(named: "Nord")?.name
+                darkThemeName = findTheme(named: Self.defaultDarkThemeName)?.name
+                    ?? findTheme(named: "One Dark")?.name
                     ?? darkThemes.first?.name
                     ?? fallback.name
                 didReconcile = true
@@ -283,13 +388,20 @@ public final class ThemeManager {
             return match
         }
 
-        if let fallback = findTheme(named: "One Dark") ?? findTheme(named: "Nord") ?? themes.first {
+        if let fallback = findTheme(named: Self.defaultDarkThemeName)
+            ?? findTheme(named: "One Dark")
+            ?? themes.first
+        {
             return fallback
         }
-        return Self.fallbackOneDark
+        return Self.fallbackNord
     }
 
-    private func applyResolvedTheme(forceNotify: Bool, persist: Bool) {
+    private func applyResolvedTheme(
+        forceNotify: Bool,
+        persist: Bool,
+        preferencesChanged: Bool = false
+    ) {
         let next = resolveActiveTheme()
         let changed = next != activeTheme
         activeTheme = next
@@ -298,11 +410,14 @@ public final class ThemeManager {
             persistPreferencesToSettings()
         }
 
-        guard changed || forceNotify else { return }
+        guard changed || preferencesChanged || forceNotify else { return }
         NotificationCenter.default.post(
             name: .mewtyThemeDidChange,
             object: self,
-            userInfo: [Self.themeNotificationUserInfoKey: next]
+            userInfo: [
+                Self.themeNotificationUserInfoKey: next,
+                Self.activeThemeChangedUserInfoKey: changed || forceNotify,
+            ]
         )
     }
 
