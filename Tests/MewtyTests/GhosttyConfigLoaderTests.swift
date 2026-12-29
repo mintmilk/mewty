@@ -161,4 +161,51 @@ struct GhosttyConfigLoaderTests {
         #expect(!sanitized.mergedConfig.contains("mewty-nonexistent-key"))
         #expect(sanitized.droppedLines.contains { $0.line.contains("mewty-nonexistent-key") })
     }
+
+    @Test("Mewty's own defaults go before the user's config")
+    func baseDefaults() {
+        #expect(Set(GhosttyConfigLoader.baseDefaults.rendered.split(separator: "\n")) == [
+            "window-padding-x = 10", "window-padding-y = 8", "window-padding-balance = true", "window-padding-color = extend",
+            "macos-option-as-alt = true", "scrollback-limit = 5000000", "shell-integration = detect",
+            "clipboard-read = deny", "clipboard-write = allow", "clipboard-paste-protection = false", "scrollbar = never",
+        ])
+    }
+
+    @Test("Each setting that Ghostty has too overrides the user's config once it was changed, and only then")
+    func customizedSettings() throws {
+        let defaults = MewtySettingsValues()
+        var values = defaults
+        values.fontSize = 40
+        values.fontThicken = true
+        values.cursorStyle = .bar
+        values.cursorBlink = true
+        values.windowPaddingX = 1
+        values.windowPaddingY = 99
+        values.optionAsAlt = false
+        values.shellIntegration = false
+        values.scrollbackLimitMB = 0
+        values.copyOnSelect = true
+        values.pasteProtection = true
+        values.termValue = "xterm-256color"
+        values.recordCustomizedGhosttyKeys(comparedTo: defaults)
+
+        // The settings file refers to them by the names of their properties.
+        let file = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(defaults)) as? [String: Any])
+        #expect(values.customizedGhosttyKeys == Set(GhosttySetting.all.map(\.key)))
+        #expect(values.customizedGhosttyKeys.isSubset(of: file.keys))
+        #expect(values.makeGhosttyOverrides(respectingUserConfig: true).rendered == """
+        font-size = 28
+        font-thicken = true
+        cursor-style = bar
+        cursor-style-blink = true
+        window-padding-x = 1
+        window-padding-y = 32
+        macos-option-as-alt = false
+        shell-integration = none
+        scrollback-limit = 1000000
+        copy-on-select = clipboard
+        clipboard-paste-protection = true
+        """)
+        #expect(defaults.makeGhosttyOverrides(respectingUserConfig: true).rendered.isEmpty)
+    }
 }

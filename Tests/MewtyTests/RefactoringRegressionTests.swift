@@ -214,7 +214,7 @@ struct RefactoringRegressionTests {
 
         // Once explicitly modified via `update`, only the modified key joins `customizedGhosttyKeys`
         store.update { $0.windowPaddingX = 14 }
-        #expect(store.values.customizedGhosttyKeys.contains(MewtySettingsValues.GhosttyOverrideKey.windowPaddingX))
+        #expect(store.values.customizedGhosttyKeys.contains("windowPaddingX"))
         let customized = store.values.makeGhosttyOverrides(respectingUserConfig: true).rendered
         #expect(customized.contains("window-padding-x = 14"))
     }

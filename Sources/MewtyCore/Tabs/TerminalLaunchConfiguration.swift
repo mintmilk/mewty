@@ -116,7 +116,7 @@ public enum TerminalLaunchConfiguration {
         ]
 
         let shouldEmitTerm = !respectingUserGhosttyConfig
-            || settings.customizedGhosttyKeys.contains(MewtySettingsValues.GhosttyOverrideKey.termValue)
+            || settings.hasCustomized(.term)
         if shouldEmitTerm {
             let term = settings.termValue.trimmingCharacters(in: .whitespacesAndNewlines)
             env["TERM"] = term.isEmpty ? "xterm-ghostty" : term

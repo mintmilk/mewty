@@ -1,5 +1,6 @@
 import Foundation
 import GhosttyKit
+import GhosttyTerminal
 
 public struct GhosttyDroppedConfigLine: Equatable, Sendable {
     public let line: String
@@ -80,19 +81,16 @@ public enum GhosttyConfigLoader {
     ]
 
     /// Gentle Mewty defaults applied *before* user config so user preferences always win.
-    public static let baseDefaultLines: [String] = [
-        "window-padding-x = 10",
-        "window-padding-y = 8",
-        "window-padding-balance = true",
-        "window-padding-color = extend",
-        "macos-option-as-alt = true",
-        "scrollback-limit = 5000000",
-        "shell-integration = detect",
-        "clipboard-read = deny",
-        "clipboard-write = allow",
-        "clipboard-paste-protection = false",
-        "scrollbar = never",
-    ]
+    public static let baseDefaults = TerminalConfiguration { builder in
+        for setting in GhosttySetting.all where setting.hasOwnDefault {
+            setting.write(&builder, MewtySettingsValues())
+        }
+        builder.withCustom("window-padding-balance", "true")
+        builder.withCustom("window-padding-color", "extend")
+        builder.withCustom("clipboard-read", "deny")
+        builder.withCustom("clipboard-write", "allow")
+        builder.withCustom("scrollbar", "never")
+    }
 
     /// Host-enforced Ghostty overrides applied *after* user config files so app-owned
     /// interaction contracts (such as disabling middle-click paste) remain consistent.
@@ -146,7 +144,7 @@ public enum GhosttyConfigLoader {
     ) -> GhosttyConfigBuildResult {
         let resolvedFiles = userFiles ?? discoverUserConfigFiles()
         var sections: [String] = []
-        sections.append(baseDefaultLines.joined(separator: "\n"))
+        sections.append(baseDefaults.rendered)
 
         var loadedFiles: [URL] = []
         for fileURL in resolvedFiles {

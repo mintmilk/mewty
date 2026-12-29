@@ -178,21 +178,6 @@ public enum TabStatusIndicatorStyle: String, CaseIterable, Codable, Sendable {
 public struct MewtySettingsValues: Codable, Equatable, Sendable {
     public static let currentSchemaVersion: Int = 2
 
-    public enum GhosttyOverrideKey {
-        public static let fontSize = "fontSize"
-        public static let fontThicken = "fontThicken"
-        public static let cursorStyle = "cursorStyle"
-        public static let cursorBlink = "cursorBlink"
-        public static let windowPaddingX = "windowPaddingX"
-        public static let windowPaddingY = "windowPaddingY"
-        public static let optionAsAlt = "optionAsAlt"
-        public static let shellIntegration = "shellIntegration"
-        public static let scrollbackLimitMB = "scrollbackLimitMB"
-        public static let copyOnSelect = "copyOnSelect"
-        public static let pasteProtection = "pasteProtection"
-        public static let termValue = "termValue"
-    }
-
     // Schema
     public var settingsSchemaVersion: Int = MewtySettingsValues.currentSchemaVersion
 
@@ -285,11 +270,7 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
     /// (`customizedGhosttyKeys`) plus any non-empty `fontFamily` are emitted, allowing untouched
     /// settings to inherit cleanly from the user's native Ghostty config.
     public func makeGhosttyOverrides(respectingUserConfig: Bool = false) -> TerminalConfiguration {
-        let shouldEmit: (String) -> Bool = { key in
-            !respectingUserConfig || customizedGhosttyKeys.contains(key)
-        }
-
-        return TerminalConfiguration { builder in
+        TerminalConfiguration { builder in
             let trimmedFont = fontFamily.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmedFont.isEmpty {
                 // Reset any inherited Ghostty `font-family` list before appending Mewty's override
@@ -297,55 +278,18 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
                 builder.withCustom("font-family", "")
                 builder.withFontFamily(trimmedFont)
             }
-            if shouldEmit(GhosttyOverrideKey.fontSize) {
-                builder.withFontSize(Float(min(max(fontSize, 9), 28)))
-            }
-            if shouldEmit(GhosttyOverrideKey.fontThicken) {
-                builder.withFontThicken(fontThicken)
-            }
-            if shouldEmit(GhosttyOverrideKey.cursorStyle) {
-                builder.withCursorStyle(cursorStyle.ghosttyStyle)
-            }
-            if shouldEmit(GhosttyOverrideKey.cursorBlink) {
-                builder.withCursorStyleBlink(cursorBlink)
-            }
-            if shouldEmit(GhosttyOverrideKey.windowPaddingX) {
-                builder.withWindowPaddingX(min(max(windowPaddingX, 0), 32))
-            }
-            if shouldEmit(GhosttyOverrideKey.windowPaddingY) {
-                builder.withWindowPaddingY(min(max(windowPaddingY, 0), 32))
-            }
-            if shouldEmit(GhosttyOverrideKey.optionAsAlt) {
-                builder.withCustom("macos-option-as-alt", optionAsAlt ? "true" : "false")
-            }
-            if shouldEmit(GhosttyOverrideKey.shellIntegration) {
-                builder.withCustom("shell-integration", shellIntegration ? "detect" : "none")
-            }
-            if shouldEmit(GhosttyOverrideKey.scrollbackLimitMB) {
-                builder.withCustom("scrollback-limit", "\(max(1, scrollbackLimitMB) * 1_000_000)")
-            }
-            if shouldEmit(GhosttyOverrideKey.copyOnSelect) {
-                builder.withCustom("copy-on-select", copyOnSelect ? "clipboard" : "false")
-            }
-            if shouldEmit(GhosttyOverrideKey.pasteProtection) {
-                builder.withCustom("clipboard-paste-protection", pasteProtection ? "true" : "false")
+            for setting in GhosttySetting.all where !respectingUserConfig || hasCustomized(setting) {
+                setting.write(&builder, self)
             }
         }
     }
 
+    func hasCustomized(_ setting: GhosttySetting) -> Bool {
+        customizedGhosttyKeys.contains(setting.key)
+    }
+
     mutating func recordCustomizedGhosttyKeys(comparedTo previous: MewtySettingsValues) {
-        if fontSize != previous.fontSize { customizedGhosttyKeys.insert(GhosttyOverrideKey.fontSize) }
-        if fontThicken != previous.fontThicken { customizedGhosttyKeys.insert(GhosttyOverrideKey.fontThicken) }
-        if cursorStyle != previous.cursorStyle { customizedGhosttyKeys.insert(GhosttyOverrideKey.cursorStyle) }
-        if cursorBlink != previous.cursorBlink { customizedGhosttyKeys.insert(GhosttyOverrideKey.cursorBlink) }
-        if windowPaddingX != previous.windowPaddingX { customizedGhosttyKeys.insert(GhosttyOverrideKey.windowPaddingX) }
-        if windowPaddingY != previous.windowPaddingY { customizedGhosttyKeys.insert(GhosttyOverrideKey.windowPaddingY) }
-        if optionAsAlt != previous.optionAsAlt { customizedGhosttyKeys.insert(GhosttyOverrideKey.optionAsAlt) }
-        if shellIntegration != previous.shellIntegration { customizedGhosttyKeys.insert(GhosttyOverrideKey.shellIntegration) }
-        if scrollbackLimitMB != previous.scrollbackLimitMB { customizedGhosttyKeys.insert(GhosttyOverrideKey.scrollbackLimitMB) }
-        if copyOnSelect != previous.copyOnSelect { customizedGhosttyKeys.insert(GhosttyOverrideKey.copyOnSelect) }
-        if pasteProtection != previous.pasteProtection { customizedGhosttyKeys.insert(GhosttyOverrideKey.pasteProtection) }
-        if termValue != previous.termValue { customizedGhosttyKeys.insert(GhosttyOverrideKey.termValue) }
+        customizedGhosttyKeys.formUnion(GhosttySetting.all.filter { $0.differs(self, previous) }.map(\.key))
     }
 
     // MARK: - Reading a Settings File

@@ -37,7 +37,7 @@ struct MewtySettingsAndRecipesTests {
         let cleanJSON = #"{"settingsSchemaVersion":2,"customizedGhosttyKeys":[]}"#
         try cleanJSON.write(to: fileURL, atomically: true, encoding: .utf8)
         reloaded.reloadFromDisk()
-        #expect(!reloaded.values.customizedGhosttyKeys.contains(MewtySettingsValues.GhosttyOverrideKey.fontSize))
+        #expect(!reloaded.values.customizedGhosttyKeys.contains("fontSize"))
 
         // Corrupt JSON triggers a `.corrupt.<timestamp>` backup rather than silently losing data.
         let corruptURL = tempDir.appendingPathComponent("corrupt.json")

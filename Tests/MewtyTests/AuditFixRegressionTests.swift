@@ -391,13 +391,13 @@ struct AuditFixRegressionTests {
 
         let settingsURL = tempDir.appendingPathComponent("settings.json")
         let store = MewtySettings(configFileURL: settingsURL)
-        #expect(!store.values.customizedGhosttyKeys.contains(MewtySettingsValues.GhosttyOverrideKey.fontSize))
+        #expect(!store.values.customizedGhosttyKeys.contains("fontSize"))
 
         // Hand-edit fontSize on disk without touching customizedGhosttyKeys
         try #"{"fontSize": 18}"#.write(to: settingsURL, atomically: true, encoding: .utf8)
         store.reloadFromDisk()
         #expect(store.values.fontSize == 18)
-        #expect(store.values.customizedGhosttyKeys.contains(MewtySettingsValues.GhosttyOverrideKey.fontSize))
+        #expect(store.values.customizedGhosttyKeys.contains("fontSize"))
         #expect(store.values.makeGhosttyOverrides(respectingUserConfig: true).rendered.contains("font-size = 18"))
 
         // Surface environment never injects MEWTY_* hook variables and respects Ghostty term config by default.
