@@ -306,7 +306,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         palette = nextPalette
 
         CATransaction.withoutActions {
-            window?.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
+            window?.appearance = theme.appearance
             window?.backgroundColor = nextPalette.canvas.nsColor
 
             detailContainer.layer?.backgroundColor = nextPalette.canvas.cgColor

@@ -432,7 +432,7 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
         guard !hasAppliedInitialTheme || self.theme != theme else { return }
         hasAppliedInitialTheme = true
         self.theme = theme
-        panel.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
+        panel.appearance = theme.appearance
 
         CATransaction.withoutActions {
             panel.contentView?.layer?.borderColor = theme.panelBorder.cgColor
@@ -700,18 +700,13 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
     }
 
     private func activateItem(_ item: QuickSwitcherItem) {
-        let keepsParentKey: Bool = switch item.action {
-        case .runCommand(.openSettings), .runCommand(.openThemes):
-            false
-        default:
-            true
-        }
+        let opensSettings = if case let .runCommand(command) = item.action { command.opensSettings } else { false }
         // Dismiss without firing `onDismiss`, execute the chosen action BEFORE making
         // `parentWindow` key so `windowDidBecomeKey` lands on the newly selected tab
         // instead of clearing unread badges or focusing the previous tab first.
         dismiss(restoreParentFocus: false)
         onSelectAction?(item.action)
-        if keepsParentKey {
+        if !opensSettings {
             parentWindow?.makeKey()
         }
     }

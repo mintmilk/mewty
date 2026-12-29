@@ -20,6 +20,11 @@ public enum PaletteCommand: String, CaseIterable, Equatable, Sendable {
     case removeFromGroup
     case closeActiveTab
 
+    /// Whether it leads to another window, which keeps the keyboard.
+    var opensSettings: Bool {
+        self == .openSettings || self == .openThemes
+    }
+
     public var title: String {
         switch self {
         case .nextWaitingTab: "Jump to Next Waiting Tab"

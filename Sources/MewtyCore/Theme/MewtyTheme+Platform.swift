@@ -17,6 +17,11 @@ public extension MewtyColor {
 // MARK: - AppKit & Ghostty Theme Adapters
 
 public extension MewtyTheme {
+    /// Makes the system's own controls match the theme.
+    var appearance: NSAppearance? {
+        NSAppearance(named: isDark ? .darkAqua : .aqua)
+    }
+
     var activeTabNSFontWeight: NSFont.Weight {
         switch tabActiveWeight {
         case ..<450: .regular

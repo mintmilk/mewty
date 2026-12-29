@@ -186,8 +186,8 @@ struct TabStoreTests {
         agentTab.subagents = [SubagentNode(id: "sub-1", name: "Explore", state: .done)]
         #expect(store.shouldConfirmClosing(session: agentTab, ignoreIdleAgents: true) == false)
         #expect(store.shouldConfirmClosing(session: agentTab, ignoreIdleAgents: false) == true)
-        #expect(store.hasActiveRunningSessions(ignoreIdleAgents: true) == false)
-        #expect(store.hasActiveRunningSessions(ignoreIdleAgents: false) == true)
+        #expect(store.sessionsRequiringCloseConfirmation(ignoreIdleAgents: true).isEmpty)
+        #expect(!store.sessionsRequiringCloseConfirmation(ignoreIdleAgents: false).isEmpty)
 
         // Already-exited agent never prompts
         agentTab.hasExited = true
@@ -237,10 +237,10 @@ struct TabStoreTests {
         let store = TabStore { StubSession(profile: $0) }
         let claude = store.createTab(profile: .agent(.claude, workingDirectory: "/repo-a")) as! StubSession
         claude.status = .waitingInput
-        #expect(MainWindowController.closeConfirmationMessage(for: [claude]).contains("waiting for your input"))
+        #expect(CloseConfirmation.message(for: [claude]).contains("waiting for your input"))
 
         let pi = store.createTab(profile: .agent(.pi, workingDirectory: "/repo-b")) as! StubSession
-        let multiMsg = MainWindowController.closeConfirmationMessage(for: [claude, pi])
+        let multiMsg = CloseConfirmation.message(for: [claude, pi])
         #expect(multiMsg.contains("2 tabs"))
         #expect(multiMsg.contains("repo-a · claude"))
         #expect(multiMsg.contains("repo-b · pi"))

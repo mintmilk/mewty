@@ -383,11 +383,6 @@ public final class TabStore {
         sessions.filter { shouldConfirmClosing(session: $0, ignoreIdleAgents: ignoreIdleAgents) }
     }
 
-    /// Returns whether closing the window or quitting should warn the user based on Mewty's close rules.
-    public func hasActiveRunningSessions(ignoreIdleAgents: Bool) -> Bool {
-        !sessionsRequiringCloseConfirmation(ignoreIdleAgents: ignoreIdleAgents).isEmpty
-    }
-
     /// Acquires or releases macOS `idleSystemSleepDisabled` activity whenever any tab or active
     /// background subagent is running and `Prevent Sleep While Processing` is enabled (zero polling).
     public func syncSleepPrevention() {

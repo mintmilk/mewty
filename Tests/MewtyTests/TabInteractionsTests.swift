@@ -98,7 +98,7 @@ struct TabInteractionsTests {
 
         var confirmPrompts: [(title: String, message: String, confirmTitle: String)] = []
         var shouldConfirmClose = false
-        controller.closeConfirmationAnswer = { title, message, confirmTitle in
+        controller.closeConfirmation.answer = { title, message, confirmTitle in
             confirmPrompts.append((title, message, confirmTitle))
             return shouldConfirmClose
         }
@@ -205,7 +205,7 @@ struct TabInteractionsTests {
         controller.copyToPasteboard = { copiedPaths.append($0) }
 
         var closePromptCount = 0
-        controller.closeConfirmationAnswer = { _, _, _ in
+        controller.closeConfirmation.answer = { _, _, _ in
             closePromptCount += 1
             return false
         }
@@ -586,7 +586,7 @@ struct TabInteractionsTests {
         let tabD = store.createTab(profile: .shell(workingDirectory: "/tmp/delta")) as! StubSession
         window.contentView?.layoutSubtreeIfNeeded()
         var disclosureClosePrompts = 0
-        controller.closeConfirmationAnswer = { _, _, _ in
+        controller.closeConfirmation.answer = { _, _, _ in
             disclosureClosePrompts += 1
             return true
         }
@@ -742,7 +742,7 @@ struct TabInteractionsTests {
 
         // 1C. Left on SubagentDisclosureButton + Middle chord must NOT bubble to press or close TabRowView.
         var confirmCalled = false
-        controller.closeConfirmationAnswer = { _, _, _ in
+        controller.closeConfirmation.answer = { _, _, _ in
             confirmCalled = true
             return true
         }
@@ -923,7 +923,7 @@ struct TabInteractionsTests {
 
         var confirmPrompts: [(title: String, message: String, confirmTitle: String)] = []
         var shouldConfirmClose = false
-        controller.closeConfirmationAnswer = { title, message, confirmTitle in
+        controller.closeConfirmation.answer = { title, message, confirmTitle in
             confirmPrompts.append((title, message, confirmTitle))
             return shouldConfirmClose
         }
@@ -1135,7 +1135,7 @@ struct TabInteractionsTests {
 
         var confirmPrompts = 0
         var shouldConfirmClose = false
-        controller.closeConfirmationAnswer = { _, _, _ in
+        controller.closeConfirmation.answer = { _, _, _ in
             confirmPrompts += 1
             return shouldConfirmClose
         }
@@ -1264,7 +1264,7 @@ struct TabInteractionsTests {
         window.contentView?.layoutSubtreeIfNeeded()
 
         var confirmPrompts = 0
-        controller.closeConfirmationAnswer = { _, _, _ in
+        controller.closeConfirmation.answer = { _, _, _ in
             confirmPrompts += 1
             return true
         }

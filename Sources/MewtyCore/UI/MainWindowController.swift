@@ -12,15 +12,6 @@ import QuartzCore
 /// - `TerminalSessionPresenter` non-blocking sheets, external URL opening, and user attention alerts
 @MainActor
 public final class MainWindowController: NSWindowController, NSWindowDelegate, TerminalSessionPresenter {
-    private struct ProcessTreeCacheKey: Equatable {
-        let tabID: UUID
-        let foregroundPID: pid_t?
-        let trackedAgentPID: pid_t?
-    }
-
-    private static let processTreeRefreshThrottle: Duration = .seconds(1)
-    private static let maxClipboardPreviewCharacters = 4096
-
     public let tabStore: TabStore
     public let themeManager: ThemeManager
     public let settings: MewtySettings
@@ -37,12 +28,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     private var settingsWindowController: SettingsWindowController?
     private var quickSwitcherPanel: QuickSwitcherPanel?
 
-    private nonisolated(unsafe) var localKeyMonitor: Any?
-    private nonisolated(unsafe) var processTreeTask: Task<Void, Never>?
-    private var processTreeGeneration: UInt64 = 0
-    private var cachedProcessTree: [ProcessDescriptor] = []
-    private var lastProcessTreeKey: ProcessTreeCacheKey?
-    private var lastProcessTreeFetchAt: ContinuousClock.Instant?
+    private var keyMonitor: LocalKeyMonitor?
+    private let processTree = ProcessTreeLoader()
+    let closeConfirmation = CloseConfirmation()
 
     private var lastAppliedTheme: MewtyTheme
     private var lastAppliedSettings: MewtySettingsValues
@@ -121,7 +109,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             name: NSApplication.didResignActiveNotification,
             object: nil
         )
-        installWindowKeyboardMonitor()
+        keyMonitor = LocalKeyMonitor { [weak self] in
+            self?.handleKeyDown($0) ?? false
+        }
 
         window.center()
         if tabStore.sessions.isEmpty {
@@ -137,10 +127,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     }
 
     deinit {
-        processTreeTask?.cancel()
-        if let monitor = localKeyMonitor {
-            NSEvent.removeMonitor(monitor)
-        }
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -148,55 +134,37 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         quickSwitcherPanel
     }
 
-    /// Answers for the user when closing something that is still working, instead of an alert.
-    var closeConfirmationAnswer: ((_ title: String, _ message: String, _ confirmButtonTitle: String) -> Bool)?
-
     var copyToPasteboard: (String) -> Void = {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString($0, forType: .string)
     }
 
-    /// Installs a lightweight window-scoped key monitor for Ghostty shortcuts that AppKit's
-    /// NSMenu does not route reliably (`⌃⇥` next_tab, `⌃⇧⇥` previous_tab, and `⌘⇧P` toggle
-    /// while the floating Command Palette itself is key).
-    private func installWindowKeyboardMonitor() {
-        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self else { return event }
-            let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+    /// Handles `⌃⇥` and `⌃⇧⇥`, and `⌘⇧P` while the command palette itself has the keyboard.
+    private func handleKeyDown(_ event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
 
-            // `⌘⇧P` toggles Command Palette closed when the palette itself is focused
-            // (matches physical `p` keyCode 35 as fallback for non-Latin keyboard layouts).
-            if mods == Shortcut.commandPalette.keys.modifiers,
-               (event.charactersIgnoringModifiers?.lowercased() == Shortcut.commandPalette.keys.key || event.keyCode == 35),
-               self.quickSwitcherPanel?.isVisible == true
-            {
-                self.quickSwitcherPanel?.dismiss(restoreParentFocus: true)
-                return nil
-            }
-
-            // `⌃⇥` / `⌃⇧⇥` (Ghostty default next_tab / previous_tab) when this window is key.
-            guard event.window === self.window, event.keyCode == KeyCode.tab else {
-                return event
-            }
-            if mods == Shortcut.cycleTabsForward.keys.modifiers {
-                self.window?.commitActiveTextEditor()
-                self.tabStore.selectNextTab()
-                return nil
-            }
-            if mods == Shortcut.cycleTabsBackward.keys.modifiers {
-                self.window?.commitActiveTextEditor()
-                self.tabStore.selectPreviousTab()
-                return nil
-            }
-            return event
+        // The key code finds the physical P on keyboard layouts without Latin letters.
+        let palette = Shortcut.commandPalette.keys
+        if modifiers == palette.modifiers,
+           event.charactersIgnoringModifiers?.lowercased() == palette.key || event.keyCode == 35,
+           let quickSwitcherPanel, quickSwitcherPanel.isVisible
+        {
+            quickSwitcherPanel.dismiss(restoreParentFocus: true)
+            return true
         }
-    }
 
-    private func teardownWindowKeyboardMonitor() {
-        if let monitor = localKeyMonitor {
-            NSEvent.removeMonitor(monitor)
-            localKeyMonitor = nil
+        guard event.window === window, event.keyCode == KeyCode.tab else { return false }
+        switch modifiers {
+        case Shortcut.cycleTabsForward.keys.modifiers:
+            window?.commitActiveTextEditor()
+            tabStore.selectNextTab()
+        case Shortcut.cycleTabsBackward.keys.modifiers:
+            window?.commitActiveTextEditor()
+            tabStore.selectPreviousTab()
+        default:
+            return false
         }
+        return true
     }
 
     @objc private func handleApplicationDidResignActive(_: Notification) {
@@ -292,6 +260,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             )
         }
 
+        processTree.onLoad = { [weak self] processes in
+            guard let self else { return }
+            self.detailsPanelView.update(snapshot: self.tabStore.activeSnapshot, processTree: processes)
+        }
+
         tabStore.onScopedChange = { [weak self] scope in
             self?.renderState(scope: scope)
         }
@@ -377,7 +350,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
 
         CATransaction.withoutActions {
             if let window {
-                window.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
+                window.appearance = theme.appearance
                 window.isOpaque = true
                 window.backgroundColor = theme.windowBackground.nsColor
             }
@@ -465,82 +438,27 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     private func refreshDetailsPanel(activeSnapshot: TabSnapshot?, forceProcessRefresh: Bool) {
         guard isDetailsPanelVisible else { return }
 
-        guard let activeSnapshot else {
-            cancelProcessTreeFetch()
-            cachedProcessTree = []
-            lastProcessTreeKey = nil
-            detailsPanelView.update(snapshot: nil, processTree: [])
-            return
-        }
-
-        guard detailsPanelView.selectedTab == .info else {
-            cancelProcessTreeFetch()
+        guard let activeSnapshot, detailsPanelView.selectedTab == .info else {
+            processTree.cancel()
             detailsPanelView.update(snapshot: activeSnapshot, processTree: [])
             return
         }
 
-        if let terminalSession = tabStore.activeTerminalSession,
-           terminalSession.id == activeSnapshot.id
-        {
-            let key = ProcessTreeCacheKey(
-                tabID: activeSnapshot.id,
-                foregroundPID: terminalSession.foregroundPID,
-                trackedAgentPID: terminalSession.trackedAgentPID
+        let processes: [ProcessDescriptor]
+        if let session = tabStore.activeTerminalSession, session.id == activeSnapshot.id {
+            processes = processTree.processes(
+                of: .init(
+                    tabID: session.id,
+                    foregroundPID: session.foregroundPID,
+                    trackedAgentPID: session.trackedAgentPID
+                ),
+                reload: forceProcessRefresh
             )
-            if lastProcessTreeKey?.tabID != key.tabID {
-                cachedProcessTree = []
-            }
-
-            detailsPanelView.update(snapshot: activeSnapshot, processTree: cachedProcessTree)
-
-            let throttleExpired = lastProcessTreeFetchAt.map {
-                $0.duration(to: ContinuousClock.now) >= Self.processTreeRefreshThrottle
-            } ?? true
-            if forceProcessRefresh || lastProcessTreeKey != key || throttleExpired {
-                lastProcessTreeKey = key
-                lastProcessTreeFetchAt = ContinuousClock.now
-                scheduleAsyncProcessTreeFetch(for: key)
-            }
         } else {
-            cancelProcessTreeFetch()
-            let processes = tabStore.activeSession?.currentProcessTree() ?? []
-            cachedProcessTree = processes
-            lastProcessTreeKey = nil
-            detailsPanelView.update(snapshot: activeSnapshot, processTree: processes)
+            processTree.cancel()
+            processes = tabStore.activeSession?.currentProcessTree() ?? []
         }
-    }
-
-    private func scheduleAsyncProcessTreeFetch(for key: ProcessTreeCacheKey) {
-        processTreeGeneration &+= 1
-        let generation = processTreeGeneration
-        processTreeTask?.cancel()
-
-        processTreeTask = Task { @MainActor [weak self] in
-            let processes = await Task.detached(priority: .utility) {
-                ProcessInspector.collectProcessTree(
-                    foregroundPID: key.foregroundPID,
-                    trackedAgentPID: key.trackedAgentPID
-                )
-            }.value
-
-            guard !Task.isCancelled,
-                  let self,
-                  self.processTreeGeneration == generation,
-                  self.isDetailsPanelVisible,
-                  self.detailsPanelView.selectedTab == .info,
-                  self.tabStore.activeTabID == key.tabID
-            else { return }
-
-            self.cachedProcessTree = processes
-            let latestSnapshot = self.tabStore.activeSnapshot
-            self.detailsPanelView.update(snapshot: latestSnapshot, processTree: processes)
-        }
-    }
-
-    private func cancelProcessTreeFetch() {
-        processTreeGeneration &+= 1
-        processTreeTask?.cancel()
-        processTreeTask = nil
+        detailsPanelView.update(snapshot: activeSnapshot, processTree: processes)
     }
 
     // MARK: - TerminalSessionPresenter
@@ -554,31 +472,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             return
         }
 
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.window.appearance = NSAppearance(named: themeManager.activeTheme.isDark ? .darkAqua : .aqua)
-        switch request.kind {
-        case .paste:
-            alert.messageText = "Allow Pasting Potentially Unsafe Text?"
-            alert.informativeText = "The clipboard text for \"\(session.displayTitle)\" contains newlines or control sequences that may execute immediately."
-            alert.addButton(withTitle: "Paste")
-            alert.addButton(withTitle: "Cancel")
-        case .osc52Read:
-            alert.messageText = "Allow Terminal Program to Read Clipboard?"
-            alert.informativeText = "A program in \"\(session.displayTitle)\" requested access to read your macOS clipboard."
-            alert.addButton(withTitle: "Allow")
-            alert.addButton(withTitle: "Deny")
-        case .osc52Write:
-            alert.messageText = "Allow Terminal Program to Write Clipboard?"
-            alert.informativeText = "A program in \"\(session.displayTitle)\" requested permission to overwrite your macOS clipboard."
-            alert.addButton(withTitle: "Allow")
-            alert.addButton(withTitle: "Deny")
-        }
-
-        if !request.contents.isEmpty {
-            alert.accessoryView = makeClipboardPreviewAccessoryView(contents: request.contents)
-        }
-
+        let alert = ClipboardConfirmation.makeAlert(
+            for: request,
+            sessionTitle: session.displayTitle,
+            theme: themeManager.activeTheme
+        )
         alert.beginSheetModal(for: window) { response in
             request.respond(allow: response == .alertFirstButtonReturn)
         }
@@ -602,33 +500,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
 
     public func sessionDidTerminate(_ session: TerminalSession) {
         notificationCenter.tabDidClose(tabID: session.id)
-    }
-
-    private func makeClipboardPreviewAccessoryView(contents: String) -> NSView {
-        let previewText: String = contents.count > Self.maxClipboardPreviewCharacters
-            ? String(contents.prefix(Self.maxClipboardPreviewCharacters))
-                + "\n… (\(contents.count - Self.maxClipboardPreviewCharacters) more characters)"
-            : contents
-
-        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 360, height: 110))
-        scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = false
-        scrollView.autohidesScrollers = true
-        scrollView.borderType = .bezelBorder
-
-        let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 344, height: 110))
-        textView.isEditable = false
-        textView.isSelectable = true
-        textView.font = UITypography.monoRow
-        textView.string = previewText
-        textView.textContainerInset = NSSize(width: 4, height: 4)
-        textView.isVerticallyResizable = true
-        textView.isHorizontallyResizable = false
-        textView.autoresizingMask = [.width]
-        textView.textContainer?.widthTracksTextView = true
-
-        scrollView.documentView = textView
-        return scrollView
     }
 
     // MARK: - Window Actions (Menu & Keyboard Targets)
@@ -719,54 +590,35 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             stageView.focusActiveTerminal()
 
         case let .runCommand(command):
-            switch command {
-            case .nextWaitingTab:
-                selectNextWaitingTab(nil)
+            perform(command)
+            if !command.opensSettings, command != .closeActiveTab {
                 stageView.focusActiveTerminal()
-            case .toggleSubagentTree:
-                toggleSubagentTree(nil)
-                stageView.focusActiveTerminal()
-            case .toggleSidebar:
-                toggleSidebar(nil)
-                stageView.focusActiveTerminal()
-            case .toggleInbox:
-                toggleInbox(nil)
-                stageView.focusActiveTerminal()
-            case .toggleDetailsPanel:
-                toggleDetailsPanel(nil)
-                stageView.focusActiveTerminal()
-            case .clearScreen:
-                clearScreen(nil)
-                stageView.focusActiveTerminal()
-            case .reloadConfig:
-                reloadConfiguration(nil)
-                stageView.focusActiveTerminal()
-            case .openSettings:
-                openSettings(section: nil)
-            case .openThemes:
-                openSettings(section: .appearance)
-            case .increaseFontSize:
-                increaseFontSize(nil)
-                stageView.focusActiveTerminal()
-            case .decreaseFontSize:
-                decreaseFontSize(nil)
-                stageView.focusActiveTerminal()
-            case .resetFontSize:
-                resetFontSize(nil)
-                stageView.focusActiveTerminal()
-            case .toggleFullScreen:
-                toggleWindowFullScreen(nil)
-                stageView.focusActiveTerminal()
-            case .newGroup:
-                performOnActiveTab { .createGroup(tabID: $0) }
-            case .removeFromGroup:
-                performOnActiveTab { .removeTabFromGroup($0) }
-            case .closeActiveTab:
-                closeActiveTab(nil)
             }
 
         case let .moveActiveTabToGroup(groupID):
             performOnActiveTab { .moveTabToGroup(tabID: $0, groupID: groupID) }
+            stageView.focusActiveTerminal()
+        }
+    }
+
+    private func perform(_ command: PaletteCommand) {
+        switch command {
+        case .nextWaitingTab: selectNextWaitingTab(nil)
+        case .toggleSubagentTree: toggleSubagentTree(nil)
+        case .toggleSidebar: toggleSidebar(nil)
+        case .toggleInbox: toggleInbox(nil)
+        case .toggleDetailsPanel: toggleDetailsPanel(nil)
+        case .clearScreen: clearScreen(nil)
+        case .reloadConfig: reloadConfiguration(nil)
+        case .openSettings: openSettings(section: nil)
+        case .openThemes: openSettings(section: .appearance)
+        case .increaseFontSize: increaseFontSize(nil)
+        case .decreaseFontSize: decreaseFontSize(nil)
+        case .resetFontSize: resetFontSize(nil)
+        case .toggleFullScreen: toggleWindowFullScreen(nil)
+        case .newGroup: performOnActiveTab { .createGroup(tabID: $0) }
+        case .removeFromGroup: performOnActiveTab { .removeTabFromGroup($0) }
+        case .closeActiveTab: closeActiveTab(nil)
         }
     }
 
@@ -774,7 +626,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         if let tabID = tabStore.activeTabID {
             handleRailAction(action(tabID))
         }
-        stageView.focusActiveTerminal()
     }
 
     /// Fills the menu bar's list of groups for the active tab.
@@ -847,56 +698,24 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     }
 
     public func requestCloseTab(id targetID: UUID) {
-        guard let target = tabStore.sessions.first(where: { $0.id == targetID }) else { return }
-        let v = settings.values
-        if v.confirmBeforeClosingActiveTabs,
-           tabStore.shouldConfirmClosing(session: target, ignoreIdleAgents: v.ignoreIdleAgentsOnClose)
-        {
-            let title = "Close Active Tab?"
-            let message = Self.closeConfirmationMessage(for: [target])
-            presentCloseConfirmation(
-                title: title,
-                message: message,
-                confirmButtonTitle: "Close Tab"
-            ) { [weak self] in
-                guard let self, self.tabStore.sessions.contains(where: { $0.id == targetID }) else { return }
-                self.tabStore.closeTab(id: targetID)
-            }
+        guard let blocking = sessionsToConfirmClosing.first(where: { $0.id == targetID }) else {
+            tabStore.closeTab(id: targetID)
             return
         }
-        tabStore.closeTab(id: targetID)
+        closeConfirmation.ask(
+            toClose: .tab,
+            with: [blocking],
+            in: window,
+            theme: themeManager.activeTheme
+        ) { [weak self] in
+            self?.tabStore.closeTab(id: targetID)
+        }
     }
 
-    private func presentCloseConfirmation(
-        title: String,
-        message: String,
-        confirmButtonTitle: String,
-        onConfirm: @escaping () -> Void
-    ) {
-        if let closeConfirmationAnswer {
-            if closeConfirmationAnswer(title, message, confirmButtonTitle) {
-                onConfirm()
-            }
-            return
-        }
-
-        guard window?.attachedSheet == nil else { return }
-
-        let alert = makeCloseConfirmationAlert(
-            title: title,
-            message: message,
-            confirmButtonTitle: confirmButtonTitle
-        )
-        let handleResponse: (NSApplication.ModalResponse) -> Void = { response in
-            guard response == .alertFirstButtonReturn else { return }
-            onConfirm()
-        }
-
-        if let window {
-            alert.beginSheetModal(for: window, completionHandler: handleResponse)
-        } else {
-            handleResponse(alert.runModal())
-        }
+    /// The tabs that may only be closed once the user has agreed.
+    private var sessionsToConfirmClosing: [any TabSessionProviding] {
+        guard settings.values.confirmBeforeClosingActiveTabs else { return [] }
+        return tabStore.sessionsRequiringCloseConfirmation(ignoreIdleAgents: settings.values.ignoreIdleAgentsOnClose)
     }
 
     /// Copies the live working directory path of `tabID` to the macOS pasteboard.
@@ -908,69 +727,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     /// Prompts for confirmation before quitting the application (`⌘Q` / menu / Dock) whenever
     /// any open tab has a running or live coding agent session.
     public func confirmApplicationTermination() -> Bool {
-        let v = settings.values
-        guard v.confirmBeforeClosingActiveTabs else { return true }
-        let blocking = tabStore.sessionsRequiringCloseConfirmation(ignoreIdleAgents: v.ignoreIdleAgentsOnClose)
+        let blocking = sessionsToConfirmClosing
         guard !blocking.isEmpty else { return true }
-
-        let title = "Quit Mewty?"
-        let message = Self.closeConfirmationMessage(for: blocking)
-        if closeConfirmationAnswer == nil {
+        if closeConfirmation.answer == nil {
             window?.makeKeyAndOrderFront(nil)
         }
-        return confirmClosingModally(title: title, message: message, confirmButtonTitle: "Quit Mewty")
-    }
-
-    private func confirmClosingModally(title: String, message: String, confirmButtonTitle: String) -> Bool {
-        if let closeConfirmationAnswer {
-            return closeConfirmationAnswer(title, message, confirmButtonTitle)
-        }
-        return makeCloseConfirmationAlert(title: title, message: message, confirmButtonTitle: confirmButtonTitle)
-            .runModal() == .alertFirstButtonReturn
-    }
-
-    private func makeCloseConfirmationAlert(
-        title: String,
-        message: String,
-        confirmButtonTitle: String
-    ) -> NSAlert {
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = message
-        alert.alertStyle = .warning
-        alert.window.appearance = NSAppearance(named: themeManager.activeTheme.isDark ? .darkAqua : .aqua)
-        let confirmButton = alert.addButton(withTitle: confirmButtonTitle)
-        confirmButton.hasDestructiveAction = true
-        let cancelButton = alert.addButton(withTitle: "Cancel")
-        cancelButton.keyEquivalent = "\u{1b}"
-        return alert
-    }
-
-    public static func closeConfirmationMessage(for sessions: [any TabSessionProviding]) -> String {
-        guard let first = sessions.first else {
-            return "One or more tabs still have an active coding agent."
-        }
-        if sessions.count == 1 {
-            let reason: String
-            if first.status == .running {
-                reason = first.agentKind == .shell
-                    ? "still has a running command"
-                    : "still has a running \(first.agentKind.displayName) agent"
-            } else if first.status == .waitingInput {
-                reason = "is waiting for your input"
-            } else if first.subagents.contains(where: \.isActive) {
-                reason = "still has active subagents running"
-            } else if first.agentKind != .shell {
-                reason = "still has an open \(first.agentKind.displayName) agent session"
-            } else {
-                reason = "still has an active session"
-            }
-            return "\"\(first.displayTitle)\" \(reason)."
-        }
-
-        let listedNames = sessions.prefix(3).map(\.displayTitle).joined(separator: ", ")
-        let overflow = sessions.count > 3 ? " and \(sessions.count - 3) more" : ""
-        return "\(sessions.count) tabs still have active coding agents (\(listedNames)\(overflow))."
+        return closeConfirmation.confirms(closing: .app, with: blocking, theme: themeManager.activeTheme)
     }
 
     @objc public func selectNextTab(_: Any?) {
@@ -1041,7 +803,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     private func setDetailsPanelVisible(_ visible: Bool) {
         isDetailsPanelVisible = visible
         if !visible {
-            cancelProcessTreeFetch()
+            processTree.cancel()
         } else if detailsNeedsThemeSync {
             detailsPanelView.applyTheme(themeManager.activeTheme)
             detailsNeedsThemeSync = false
@@ -1099,25 +861,16 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     }
 
     public func windowShouldClose(_: NSWindow) -> Bool {
-        let v = settings.values
-        guard v.confirmBeforeClosingActiveTabs else {
-            return true
-        }
-        let blocking = tabStore.sessionsRequiringCloseConfirmation(ignoreIdleAgents: v.ignoreIdleAgentsOnClose)
-        guard !blocking.isEmpty else {
-            return true
-        }
-
-        let title = "Close Active Terminal Window?"
-        let message = Self.closeConfirmationMessage(for: blocking)
-        return confirmClosingModally(title: title, message: message, confirmButtonTitle: "Close Window")
+        let blocking = sessionsToConfirmClosing
+        return blocking.isEmpty
+            || closeConfirmation.confirms(closing: .window, with: blocking, theme: themeManager.activeTheme)
     }
 
     public func windowWillClose(_: Notification) {
         NotificationCenter.default.removeObserver(self)
         window?.delegate = nil
-        teardownWindowKeyboardMonitor()
-        cancelProcessTreeFetch()
+        keyMonitor = nil
+        processTree.cancel()
         detailsPanelView.cancelPendingWork()
         quickSwitcherPanel?.dismiss(restoreParentFocus: false)
         quickSwitcherPanel = nil
