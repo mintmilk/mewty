@@ -5,7 +5,7 @@ import Foundation
 
 @MainActor
 extension SettingsWindowController {
-    // 1. GENERAL (Startup & Closing + Input & Clipboard)
+    // 1. GENERAL (Startup & Closing)
     func buildGeneralSection() {
         let v = settings.values
         formBuilder.addSubsectionHeading("Application", to: detailStack)
@@ -38,33 +38,15 @@ extension SettingsWindowController {
                         },
                     ]
                 ),
-                (
-                    header: "Input & Clipboard",
-                    rows: [
-                        formBuilder.makeToggleRow(
-                            title: "Copy on Select",
-                            subtitle: "Automatically copy highlighted terminal text to the clipboard",
-                            isOn: v.copyOnSelect
-                        ) { [weak self] on in
-                            self?.updateSettings { $0.copyOnSelect = on }
-                        },
-                        formBuilder.makeToggleRow(
-                            title: "Paste Protection",
-                            subtitle: "Confirm before pasting multi-line or potentially unsafe commands",
-                            isOn: v.pasteProtection
-                        ) { [weak self] on in
-                            self?.updateSettings { $0.pasteProtection = on }
-                        },
-                    ]
-                ),
             ]
         )
     }
 
-    // 2. TERMINAL (Session Startup + Terminal Behavior + Prompt Jump)
+    // 2. TERMINAL (Session Startup + Terminal Behavior)
     func buildTerminalSection() {
         let v = settings.values
-        let scrollbackOptions: [Double] = [5, 10, 25, 50]
+        let unlimitedSentinel: Double = 100
+        let scrollbackOptions: [Double] = [1, 5, 10, 25, 50, unlimitedSentinel]
         let highlightDurations = [1.5, 2.2, 3.5]
 
         let (customDirControls, _, _) = makeDirectoryPickerControl(
@@ -82,21 +64,57 @@ extension SettingsWindowController {
         )
         customStartDirectoryRow = customDirRow
 
+        let resetScrollbackButton = NativeSettingsButton(
+            title: "Reset",
+            controlSize: .small
+        )
+        resetScrollbackButton.toolTip = "Reset to Mewty default (\(MewtySettingsValues.defaultScrollbackLimitMB) MB)"
+        resetScrollbackButton.isHidden = (v.clampedScrollbackLimitMB == MewtySettingsValues.defaultScrollbackLimitMB)
+
+        let selectedScrollbackSliderValue: Double = v.isScrollbackUnlimited
+            ? unlimitedSentinel
+            : Double(v.clampedScrollbackLimitMB)
+        let scrollbackSlider = NativeSettingsSteppedSlider(
+            values: scrollbackOptions,
+            selectedValue: selectedScrollbackSliderValue,
+            formatValue: { val in
+                Int(val) == Int(unlimitedSentinel) ? "Unlimited" : "\(Int(val)) MB"
+            },
+            accessibilityLabel: "Scrollback Limit"
+        ) { [weak self, weak resetScrollbackButton] val in
+            let nextMB = Int(val) == Int(unlimitedSentinel)
+                ? MewtySettingsValues.unlimitedScrollbackLimitMB
+                : Int(val)
+            self?.updateSettings { $0.scrollbackLimitMB = nextMB }
+            resetScrollbackButton?.isHidden = (nextMB == MewtySettingsValues.defaultScrollbackLimitMB)
+        }
+        resetScrollbackButton.onClick = { [weak self, weak scrollbackSlider, weak resetScrollbackButton] in
+            let defaultMB = MewtySettingsValues.defaultScrollbackLimitMB
+            self?.updateSettings { $0.scrollbackLimitMB = defaultMB }
+            scrollbackSlider?.setSelectedValue(Double(defaultMB))
+            resetScrollbackButton?.isHidden = true
+        }
+
+        let scrollbackControls = NSStackView(views: [scrollbackSlider, resetScrollbackButton])
+        scrollbackControls.orientation = .horizontal
+        scrollbackControls.alignment = .centerY
+        scrollbackControls.spacing = 8
+        scrollbackControls.translatesAutoresizingMaskIntoConstraints = false
+
         let startupRows: [NSView] = [
             formBuilder.makeControlRow(
                 title: "Shell Program",
                 subtitle: "Leave blank to use your login shell (\(TerminalLaunchConfiguration.loginShellPath()))",
-                control: TextInputView(
+                control: NativeSettingsTextField(
                     value: v.customShellPath,
                     placeholder: "/bin/zsh",
                     width: 196,
-                    palette: palette,
                     accessibilityLabel: "Shell Program"
                 ) { [weak self] val in
                     self?.updateSettings { $0.customShellPath = val }
                 }
             ),
-            formBuilder.makeCapsulePopUpRow(
+            formBuilder.makePopUpRow(
                 title: "New Tab Working Directory",
                 subtitle: "Where newly opened tabs start",
                 options: WorkingDirectoryInheritance.allCases.map(\.displayTitle),
@@ -106,14 +124,6 @@ extension SettingsWindowController {
                 self?.updateConditionalRowsVisibility()
             },
             customDirRow,
-            formBuilder.makeSegmentedRow(
-                title: "Terminal Identity ($TERM)",
-                subtitle: "Advertised terminal capability string for new sessions",
-                options: ["xterm-ghostty", "xterm-256color"],
-                selectedIndex: v.termValue == "xterm-256color" ? 1 : 0
-            ) { [weak self] idx in
-                self?.updateSettings { $0.termValue = idx == 1 ? "xterm-256color" : "xterm-ghostty" }
-            },
         ]
 
         formBuilder.addSubsectionHeading("Environment", to: detailStack)
@@ -127,30 +137,11 @@ extension SettingsWindowController {
                 (
                     header: "Terminal Behavior",
                     rows: [
-                        formBuilder.makeToggleRow(
-                            title: "Shell Integration",
-                            subtitle: "Report prompt boundaries (OSC 133) and working directory (OSC 7)",
-                            helpTooltip: "Enables zero-polling CWD updates and prompt jump anchors.",
-                            isOn: v.shellIntegration
-                        ) { [weak self] on in
-                            self?.updateSettings { $0.shellIntegration = on }
-                        },
-                        formBuilder.makeToggleRow(
-                            title: "Option Key as Alt",
-                            subtitle: "Send Esc+ sequences when holding Option for readline/emacs navigation",
-                            isOn: v.optionAsAlt
-                        ) { [weak self] on in
-                            self?.updateSettings { $0.optionAsAlt = on }
-                        },
-                        formBuilder.makeSliderRow(
+                        formBuilder.makeControlRow(
                             title: "Scrollback Limit",
-                            subtitle: "Memory ceiling per tab for terminal scrollback buffer",
-                            values: scrollbackOptions,
-                            selectedValue: Double(v.scrollbackLimitMB),
-                            formatValue: { "\(Int($0)) MB" }
-                        ) { [weak self] val in
-                            self?.updateSettings { $0.scrollbackLimitMB = Int(val) }
-                        },
+                            subtitle: "Managed independently by Mewty (applies to newly created terminals)",
+                            control: scrollbackControls
+                        ),
                         formBuilder.makeSegmentedRow(
                             title: "Prompt Jump Highlight",
                             subtitle: "Duration matched scrollback text stays highlighted after jumping",

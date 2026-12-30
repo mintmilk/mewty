@@ -2,30 +2,27 @@ import AppKit
 import Foundation
 import QuartzCore
 
-/// Live solid terminal typography, cursor, and padding preview banner displayed
-/// inside Settings -> Appearance.
+/// Live solid terminal typography & cursor preview banner displayed inside Settings -> Appearance.
 @MainActor
 public final class TypographyPreviewView: NSView {
     private var theme: MewtyTheme
     private var settingsValues: MewtySettingsValues
-    private var palette: SurfacePalette
 
-    public init(theme: MewtyTheme, settings: MewtySettingsValues, palette: SurfacePalette) {
+    public init(theme: MewtyTheme, settings: MewtySettingsValues) {
         self.theme = theme
         self.settingsValues = settings
-        self.palette = palette
         super.init(frame: .zero)
 
         wantsLayer = true
-        layer?.cornerRadius = UIRadius.lg + 1
+        layer?.cornerRadius = 8
         layer?.masksToBounds = true
         layer?.borderWidth = 0.75
-        layer?.borderColor = palette.cardBorder.cgColor
         translatesAutoresizingMaskIntoConstraints = false
 
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 120),
+            heightAnchor.constraint(equalToConstant: 114),
         ])
+        updateBorderColor()
     }
 
     @available(*, unavailable)
@@ -33,14 +30,24 @@ public final class TypographyPreviewView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    public func update(theme: MewtyTheme, settings: MewtySettingsValues, palette: SurfacePalette) {
+    public func update(theme: MewtyTheme, settings: MewtySettingsValues) {
         self.theme = theme
         self.settingsValues = settings
-        self.palette = palette
-        CATransaction.withoutActions {
-            layer?.borderColor = palette.cardBorder.cgColor
-        }
+        updateBorderColor()
         needsDisplay = true
+    }
+
+    public override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateBorderColor()
+    }
+
+    private func updateBorderColor() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            CATransaction.withoutActions {
+                layer?.borderColor = NSColor.separatorColor.cgColor
+            }
+        }
     }
 
     public override func draw(_ dirtyRect: NSRect) {
@@ -50,14 +57,14 @@ public final class TypographyPreviewView: NSView {
         ctx.setFillColor(theme.terminalBackground.withAlpha(1.0).cgColor)
         ctx.fill(bounds)
 
-        let clampedPadX = min(max(settingsValues.windowPaddingX, 0), 32)
-        let clampedPadY = min(max(settingsValues.windowPaddingY, 0), 32)
-        let padX = CGFloat(min(clampedPadX, 24)) + UISpacing.md
-        let padY = CGFloat(min(clampedPadY, 16)) + 8
+        let padX: CGFloat = 16
+        let padY: CGFloat = 14
 
+        let inheritedSize = GhosttyRuntime.cachedUserConfigFontSize ?? GhosttyRuntime.cachedDefaultGhosttyFontSize
         let font = settingsValues.resolveTerminalFont(
             clampedTo: 10 ... 20,
-            fallbackFontFamily: GhosttyRuntime.cachedUserConfigFontFamily
+            fallbackFontFamily: GhosttyRuntime.cachedUserConfigFontFamily,
+            fallbackFontSize: CGFloat(inheritedSize)
         )
         let fontSize = font.pointSize
 
@@ -80,7 +87,7 @@ public final class TypographyPreviewView: NSView {
         line2.append(NSAttributedString(string: "swift test", attributes: [.font: font, .foregroundColor: cFg]))
 
         let lineHeight = ceil(font.ascender - font.descender + font.leading) + 4
-        let metaClearance: CGFloat = 24
+        let metaClearance: CGFloat = 22
         let y1 = min(bounds.height - padY - lineHeight, bounds.height - lineHeight - 6)
         let y2 = max(metaClearance, y1 - lineHeight - 2)
 
@@ -92,31 +99,26 @@ public final class TypographyPreviewView: NSView {
         let cursorColor = (theme.cursorColor ?? theme.terminalForeground).nsColor
         ctx.setFillColor(cursorColor.cgColor)
 
-        switch settingsValues.cursorStyle {
-        case .block:
-            let charW = max(7, ceil(fontSize * 0.6))
-            let rect = CGRect(x: cursorX, y: y2 + 2, width: charW, height: lineHeight - 3)
-            let path = CGPath(roundedRect: rect, cornerWidth: 1.5, cornerHeight: 1.5, transform: nil)
-            ctx.addPath(path)
-            ctx.fillPath()
-        case .bar:
-            let rect = CGRect(x: cursorX, y: y2 + 2, width: 2.0, height: lineHeight - 3)
-            ctx.fill(rect)
-        case .underline:
-            let charW = max(7, ceil(fontSize * 0.6))
-            let rect = CGRect(x: cursorX, y: y2 + 2, width: charW, height: 2.2)
-            ctx.fill(rect)
-        }
+        let charW = max(7, ceil(fontSize * 0.6))
+        let rect = CGRect(x: cursorX, y: y2 + 2, width: charW, height: lineHeight - 3)
+        let path = CGPath(roundedRect: rect, cornerWidth: 1.5, cornerHeight: 1.5, transform: nil)
+        ctx.addPath(path)
+        ctx.fillPath()
 
         let customName = settingsValues.fontFamily.trimmingCharacters(in: .whitespacesAndNewlines)
-        let fontLabel = customName.isEmpty ? (font.familyName ?? "System Mono") : customName
-        let displaySize = Int(min(max(settingsValues.fontSize, 9), 28))
-        let metaText = "\(fontLabel) · \(displaySize)pt · \(settingsValues.cursorStyle.displayTitle)"
+        let fontLabel = customName.isEmpty
+            ? (GhosttyRuntime.cachedUserConfigFontFamily ?? font.familyName ?? "System Mono")
+            : customName
+        let effectiveSize = settingsValues.clampedFontSize ?? inheritedSize
+        let sizeSource = settingsValues.clampedFontSize != nil
+            ? "Mewty"
+            : (GhosttyRuntime.cachedUserConfigFontSize != nil ? "Ghostty" : "Default")
+        let metaText = "\(fontLabel) · \(Int(effectiveSize.rounded()))pt (\(sizeSource))"
         let metaAttr = NSAttributedString(
             string: metaText,
             attributes: [
                 .font: UITypography.microLabel,
-                .foregroundColor: (theme.isDark ? MewtyColor.white : MewtyColor.black).withAlpha(0.42).nsColor,
+                .foregroundColor: (theme.isDark ? MewtyColor.white : MewtyColor.black).withAlpha(0.45).nsColor,
             ]
         )
         let metaSize = metaAttr.size()

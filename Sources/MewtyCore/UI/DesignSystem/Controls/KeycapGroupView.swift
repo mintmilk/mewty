@@ -2,15 +2,15 @@ import AppKit
 import Foundation
 import QuartzCore
 
-/// Sculpted individual keyboard keycap chips (`⌘`, `⇧`, `[`) supporting `/` alternates,
-/// `–` ranges, and in-place `SurfacePalette` updates.
+/// Native semantic-colored keyboard shortcut keycaps (`⌘`, `⇧`, `[`) supporting `/` alternates
+/// and `–` ranges without requiring custom surface palettes.
 @MainActor
-public final class KeycapGroupView: NSView, PaletteUpdatable {
-    private var capViews: [NSView] = []
+public final class KeycapGroupView: NSView {
+    private var capViews: [NSBox] = []
     private var capLabels: [NSTextField] = []
     private var separatorLabels: [NSTextField] = []
 
-    public init(shortcut: String, palette: SurfacePalette) {
+    public init(shortcut: String) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         setAccessibilityLabel(shortcut)
@@ -37,8 +37,7 @@ public final class KeycapGroupView: NSView, PaletteUpdatable {
                 stack.addArrangedSubview(slash)
             }
 
-            let tokens = Self.tokenizeKeycaps(group)
-            for token in tokens {
+            for token in Self.tokenizeKeycaps(group) {
                 if token == "–" {
                     let dash = makeSeparator("–")
                     separatorLabels.append(dash)
@@ -51,8 +50,6 @@ public final class KeycapGroupView: NSView, PaletteUpdatable {
                 }
             }
         }
-
-        applyPalette(palette)
     }
 
     @available(*, unavailable)
@@ -68,51 +65,37 @@ public final class KeycapGroupView: NSView, PaletteUpdatable {
         .staticText
     }
 
-    public func applyPalette(_ palette: SurfacePalette) {
-        CATransaction.withoutActions {
-            for cap in capViews {
-                cap.layer?.backgroundColor = palette.controlFill.cgColor
-                cap.layer?.borderColor = palette.controlBorder.cgColor
-                cap.layer?.shadowOpacity = palette.isDark ? 0.35 : 0.10
-            }
-            for label in capLabels {
-                label.textColor = palette.primaryText.withAlpha(0.88).nsColor
-            }
-            for sep in separatorLabels {
-                sep.textColor = palette.tertiaryText.nsColor
-            }
-        }
-    }
-
     private func makeSeparator(_ symbol: String) -> NSTextField {
         let field = NSTextField(labelWithString: symbol)
         field.font = UITypography.badge(weight: .regular)
+        field.textColor = .tertiaryLabelColor
         field.translatesAutoresizingMaskIntoConstraints = false
         return field
     }
 
-    private func makeKeycap(token: String) -> (view: NSView, label: NSTextField) {
-        let cap = NSView()
-        cap.wantsLayer = true
-        cap.layer?.cornerRadius = UIRadius.sm
-        cap.layer?.borderWidth = 0.75
-        cap.layer?.shadowColor = NSColor.black.cgColor
-        cap.layer?.shadowRadius = 0.5
-        cap.layer?.shadowOffset = CGSize(width: 0, height: -1)
+    private func makeKeycap(token: String) -> (view: NSBox, label: NSTextField) {
+        let cap = NSBox()
+        cap.boxType = .custom
+        cap.borderWidth = 0.75
+        cap.cornerRadius = UIRadius.sm
+        cap.fillColor = .controlBackgroundColor
+        cap.borderColor = .separatorColor
+        cap.contentViewMargins = .zero
         cap.translatesAutoresizingMaskIntoConstraints = false
 
         let label = NSTextField(labelWithString: token)
         label.font = UITypography.caption(weight: .medium)
+        label.textColor = .labelColor
         label.alignment = .center
         label.translatesAutoresizingMaskIntoConstraints = false
-        cap.addSubview(label)
+        cap.contentView?.addSubview(label)
 
-        let minW: CGFloat = token.count == 1 ? 24 : 34
+        let minW: CGFloat = token.count == 1 ? 22 : 32
         NSLayoutConstraint.activate([
-            cap.heightAnchor.constraint(equalToConstant: 24),
+            cap.heightAnchor.constraint(equalToConstant: 22),
             cap.widthAnchor.constraint(greaterThanOrEqualToConstant: minW),
-            label.leadingAnchor.constraint(equalTo: cap.leadingAnchor, constant: 7),
-            label.trailingAnchor.constraint(equalTo: cap.trailingAnchor, constant: -7),
+            label.leadingAnchor.constraint(equalTo: cap.leadingAnchor, constant: 6),
+            label.trailingAnchor.constraint(equalTo: cap.trailingAnchor, constant: -6),
             label.centerYAnchor.constraint(equalTo: cap.centerYAnchor),
         ])
         return (cap, label)

@@ -72,8 +72,8 @@ private final class DetailsTabButton: HoverTrackingView {
 /// Right-side Details Panel (`220pt` wide, `⌘⇧R` or right-edge hover toggle).
 ///
 /// Hosts two focused sub-views:
-/// 1. **Info** (`DetailsInfoTabView`): Working directory, Git branch, quick actions,
-///    active Agent/Session status, clickable subagents, processes, and async files.
+/// 1. **Info** (`DetailsInfoTabView`): Live working directory (+ optional Git branch),
+///    clickable subagents, and on-demand collapsible Session & Processes technical details.
 /// 2. **Prompts** (`DetailsPromptsTabView`): Chronological user prompts with live search
 ///    filtering, clear button, and single-click scrollback quick jump.
 @MainActor
@@ -98,28 +98,41 @@ public final class DetailsPanelView: NSView {
     }
 
     public var onSelectTabChanged: ((DetailsPanelTab) -> Void)?
+    public var onTechnicalDetailsExpansionChanged: ((Bool) -> Void)? {
+        didSet { infoTabView.onTechnicalDetailsExpansionChanged = onTechnicalDetailsExpansionChanged }
+    }
 
     public private(set) var selectedTab: DetailsPanelTab = .info
+    public let infoTabView: DetailsInfoTabView
+    public let promptsTabView: DetailsPromptsTabView
 
     public var isFilterFieldFocused: Bool {
         !isHidden && selectedTab == .prompts && promptsTabView.isFilterFieldFocused
     }
 
+    public var isTechnicalDetailsExpanded: Bool {
+        infoTabView.isTechnicalDetailsExpanded
+    }
+
     private var theme: MewtyTheme
+    private var appliedTheme: MewtyTheme?
+    private var accessibilityOptions: AccessibilityDisplayOptions = .current
+    private var appliedAccessibility: AccessibilityDisplayOptions?
     private var displayPreferences: ChromeDisplayPreferences
 
+    let materialBackdrop = ChromeMaterialBackdropView(region: .details)
     private let dragHeader = WindowDragHeaderView()
     private let infoTabButton: DetailsTabButton
     private let promptsTabButton: DetailsTabButton
     let hideButton: IconButton
-    private let infoTabView: DetailsInfoTabView
-    private let promptsTabView: DetailsPromptsTabView
 
     private var currentSnapshot: TabSnapshot?
     private var currentProcesses: [ProcessDescriptor] = []
     private var isPanelVisible: Bool = true
     private var needsRefreshWhenVisible: Bool = false
-    private var contentFlushGeneration: UInt64 = 0
+    private var needsThemeSyncWhenVisible: Bool = false
+    private(set) var contentFlushGeneration: UInt64 = 0
+    var updateCallCount: UInt64 { contentFlushGeneration }
 
     private var dragHeaderHeightConstraint: NSLayoutConstraint?
     private var tabStackCenterYConstraint: NSLayoutConstraint?
@@ -146,7 +159,7 @@ public final class DetailsPanelView: NSView {
 
         super.init(frame: .zero)
         setup()
-        applyTheme(theme)
+        applyThemeNow(theme)
     }
 
     @available(*, unavailable)
@@ -161,12 +174,28 @@ public final class DetailsPanelView: NSView {
         }
     }
 
+    private var isEffectivelyVisible: Bool {
+        guard isPanelVisible && !isHidden else { return false }
+        if let window {
+            return !window.isMiniaturized
+        }
+        return true
+    }
+
     private func setup() {
         wantsLayer = true
         hover.onChange = { [weak self] animated in
             guard let self else { return }
             self.hideButton.setRevealed(self.hover.isHovered, animated: animated)
         }
+
+        addSubview(materialBackdrop)
+        NSLayoutConstraint.activate([
+            materialBackdrop.topAnchor.constraint(equalTo: topAnchor),
+            materialBackdrop.leadingAnchor.constraint(equalTo: leadingAnchor),
+            materialBackdrop.trailingAnchor.constraint(equalTo: trailingAnchor),
+            materialBackdrop.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
 
         dragHeader.translatesAutoresizingMaskIntoConstraints = false
         addSubview(dragHeader)
@@ -246,19 +275,35 @@ public final class DetailsPanelView: NSView {
         guard displayPreferences != preferences else { return }
         displayPreferences = preferences
         infoTabView.applyDisplayPreferences(preferences)
+        if !isEffectivelyVisible {
+            needsRefreshWhenVisible = true
+        }
     }
 
-    public func applyTheme(_ theme: MewtyTheme) {
+    public func applyTheme(
+        _ theme: MewtyTheme,
+        accessibility: AccessibilityDisplayOptions = .current
+    ) {
         self.theme = theme
-        CATransaction.withoutActions {
-            layer?.backgroundColor = theme.detailsBackground.cgColor
+        self.accessibilityOptions = accessibility
+        guard isEffectivelyVisible else {
+            needsThemeSyncWhenVisible = true
+            return
         }
+        applyThemeNow(theme)
+    }
 
-        infoTabButton.applyTheme(theme)
-        promptsTabButton.applyTheme(theme)
-        hideButton.applyTheme(theme)
-        infoTabView.applyTheme(theme)
-        promptsTabView.applyTheme(theme)
+    /// Flushes any deferred theme or content updates when the host window is restored from Dock
+    /// or becomes visible again.
+    public func syncPendingUpdatesIfVisible() {
+        guard isEffectivelyVisible else { return }
+        if needsThemeSyncWhenVisible || appliedTheme != theme || appliedAccessibility != accessibilityOptions {
+            applyThemeNow(theme)
+        }
+        if needsRefreshWhenVisible {
+            needsRefreshWhenVisible = false
+            flushContentUpdate()
+        }
     }
 
     public func setPanelVisible(_ visible: Bool) {
@@ -276,9 +321,6 @@ public final class DetailsPanelView: NSView {
         promptsTabButton.isSelected = (tab == .prompts)
         infoTabView.isHidden = (tab != .info)
         promptsTabView.isHidden = (tab != .prompts)
-        if tab != .info {
-            infoTabView.cancelPendingWork()
-        }
         if leavingPromptsWithFocus {
             if let onRequestFocusTerminal {
                 onRequestFocusTerminal()
@@ -290,33 +332,51 @@ public final class DetailsPanelView: NSView {
         let flushBeforeCallback = contentFlushGeneration
         onSelectTabChanged?(tab)
 
-        guard isPanelVisible && !isHidden else {
+        guard isEffectivelyVisible else {
             needsRefreshWhenVisible = true
             return
+        }
+        if needsThemeSyncWhenVisible || appliedTheme != theme {
+            applyThemeNow(theme)
         }
         if contentFlushGeneration == flushBeforeCallback {
             flushContentUpdate()
         }
     }
 
-    public func cancelPendingWork() {
-        infoTabView.cancelPendingWork()
-    }
-
     public func update(snapshot: TabSnapshot?, processTree: [ProcessDescriptor] = []) {
         currentSnapshot = snapshot
         currentProcesses = processTree
 
-        guard isPanelVisible && !isHidden else {
+        guard isEffectivelyVisible else {
             needsRefreshWhenVisible = true
             return
         }
 
+        if needsThemeSyncWhenVisible || appliedTheme != theme {
+            applyThemeNow(theme)
+        }
         needsRefreshWhenVisible = false
         flushContentUpdate()
     }
 
     // MARK: - Visibility & Content Flush
+
+    private func applyThemeNow(_ theme: MewtyTheme) {
+        appliedTheme = theme
+        appliedAccessibility = accessibilityOptions
+        needsThemeSyncWhenVisible = false
+        materialBackdrop.apply(theme: theme, accessibility: accessibilityOptions)
+        CATransaction.withoutActions {
+            layer?.backgroundColor = NSColor.clear.cgColor
+        }
+
+        infoTabButton.applyTheme(theme)
+        promptsTabButton.applyTheme(theme)
+        hideButton.applyTheme(theme)
+        infoTabView.applyTheme(theme)
+        promptsTabView.applyTheme(theme)
+    }
 
     private func handleVisibilityChange(visible: Bool) {
         let wasVisible = isPanelVisible
@@ -325,9 +385,15 @@ public final class DetailsPanelView: NSView {
             if promptsTabView.isFilterFieldFocused {
                 onRequestFocusTerminal?()
             }
-            infoTabView.cancelPendingWork()
             hover.reset()
             return
+        }
+        guard isEffectivelyVisible else {
+            needsRefreshWhenVisible = true
+            return
+        }
+        if needsThemeSyncWhenVisible || appliedTheme != theme {
+            applyThemeNow(theme)
         }
         if !wasVisible || needsRefreshWhenVisible {
             needsRefreshWhenVisible = false
@@ -352,6 +418,11 @@ public final class DetailsPanelView: NSView {
     public override func viewDidHide() {
         super.viewDidHide()
         hover.reset()
+    }
+
+    public override func viewDidUnhide() {
+        super.viewDidUnhide()
+        syncPendingUpdatesIfVisible()
     }
 
     public override func viewWillMove(toWindow newWindow: NSWindow?) {

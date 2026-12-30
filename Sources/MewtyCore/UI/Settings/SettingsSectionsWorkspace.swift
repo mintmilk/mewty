@@ -8,7 +8,7 @@ final class AgentsSectionBinder {
     struct AgentRowRefs {
         weak var expandableRow: SettingsExpandableRowView?
         weak var subtitleLabel: NSTextField?
-        weak var statusPill: SettingsStatusPillView?
+        weak var statusBadge: NativeSettingsStatusBadge?
         weak var metadataList: SettingsMetadataListView?
     }
 
@@ -16,15 +16,15 @@ final class AgentsSectionBinder {
         let setting: WritableKeyPath<MewtySettingsValues, String>
         let defaultPathDisplay: String
         let envVarName: String
-        weak var input: TextInputView?
+        weak var input: NativeSettingsTextField?
         weak var subtitleLabel: NSTextField?
-        weak var clearButton: IconButton?
+        weak var clearButton: NativeSettingsButton?
     }
 
     weak var defaultAgentSubtitleLabel: NSTextField?
     weak var notificationBannerSubtitleLabel: NSTextField?
-    weak var notificationBannerStatusPill: SettingsStatusPillView?
-    weak var notificationBannerActionButton: CapsuleButton?
+    weak var notificationBannerStatusBadge: NativeSettingsStatusBadge?
+    weak var notificationBannerActionButton: NativeSettingsButton?
     var agentRows: [AgentKind: AgentRowRefs] = [:]
     var directoryRows: [AgentKind: DirectoryRowRefs] = [:]
     var onIntegrationsApplied: (() -> Void)?
@@ -83,7 +83,7 @@ final class AgentsSectionBinder {
             guard let refs = agentRows[item.agentKind] else { continue }
             let presentation = Self.presentation(for: item)
             refs.subtitleLabel?.stringValue = presentation.subtitle
-            refs.statusPill?.update(text: item.statusBadgeText, tone: presentation.pillTone)
+            refs.statusBadge?.update(text: item.statusBadgeText, tone: presentation.tone)
             let metadataRows = Self.metadataItems(for: item)
             if let metadataList = refs.metadataList {
                 for (index, entry) in metadataRows.enumerated() {
@@ -129,11 +129,11 @@ final class AgentsSectionBinder {
     func refreshNotificationPermissionInPlace(authState: NotificationAuthorizationState) {
         let presentation = Self.notificationPermissionPresentation(for: authState)
         notificationBannerSubtitleLabel?.stringValue = presentation.subtitle
-        notificationBannerStatusPill?.update(text: presentation.badgeText, tone: presentation.pillTone)
+        notificationBannerStatusBadge?.update(text: presentation.badgeText, tone: presentation.tone)
         if let button = notificationBannerActionButton {
             if let buttonTitle = presentation.actionTitle {
-                button.setTitle(buttonTitle)
-                button.setStyle(presentation.actionStyle)
+                button.title = buttonTitle
+                button.applyRole(presentation.actionRole)
                 button.isHidden = false
             } else {
                 button.isHidden = true
@@ -146,9 +146,9 @@ final class AgentsSectionBinder {
     ) -> (
         subtitle: String,
         badgeText: String,
-        pillTone: SettingsStatusPillTone,
+        tone: SettingsStatusTone,
         actionTitle: String?,
-        actionStyle: CapsuleButton.Style
+        actionRole: NativeSettingsButton.Role
     ) {
         switch authState {
         case .authorized, .provisional:
@@ -157,7 +157,7 @@ final class AgentsSectionBinder {
                 "Allowed",
                 .positive,
                 "Send Test",
-                .secondary
+                .standard
             )
         case .notDetermined:
             return (
@@ -165,7 +165,7 @@ final class AgentsSectionBinder {
                 "Not Enabled",
                 .neutral,
                 "Enable",
-                .accent
+                .primary
             )
         case .denied:
             return (
@@ -173,7 +173,7 @@ final class AgentsSectionBinder {
                 "Disabled",
                 .warning,
                 "System Settings",
-                .secondary
+                .standard
             )
         case .unavailable:
             return (
@@ -181,7 +181,7 @@ final class AgentsSectionBinder {
                 "App Bundle Required",
                 .neutral,
                 nil,
-                .secondary
+                .standard
             )
         }
     }
@@ -193,12 +193,12 @@ final class AgentsSectionBinder {
         if let snapshot, !snapshot.isCLIInstalled {
             return "Used by Quick Agent Tab (\(Shortcut.newDefaultAgentTab)) · \"\(snapshot.cliName)\" not detected on PATH"
         }
-        return "Used by Quick Agent Tab (\(Shortcut.newDefaultAgentTab)) and Starter Recipes"
+        return "Used by Quick Agent Tab (\(Shortcut.newDefaultAgentTab))"
     }
 
     static func presentation(
         for item: AgentIntegrationSnapshot
-    ) -> (subtitle: String, pillTone: SettingsStatusPillTone) {
+    ) -> (subtitle: String, tone: SettingsStatusTone) {
         switch item.integrationStatus {
         case .cliMissing:
             return ("CLI \"\(item.cliName)\" not detected on PATH · \(item.abbreviatedConfigDirectory)", .neutral)
@@ -250,7 +250,7 @@ final class AgentsSectionBinder {
 
 @MainActor
 extension SettingsWindowController {
-    // 4. WORKSPACE (Sidebars + Tabs + External Editor + Recipes)
+    // 4. WORKSPACE (Sidebars + Tabs)
     func buildWorkspaceSection() {
         let v = settings.values
         let sidebarWidths: [Double] = [168, 176, 188, 200, 216, 228, 240]
@@ -314,132 +314,7 @@ extension SettingsWindowController {
                         ) { [weak self] on in
                             self?.updateSettings { $0.allowProgramsToSetTitle = on }
                         },
-                        formBuilder.makeSegmentedRow(
-                            title: "Status Indicator Style",
-                            subtitle: "How running and waiting-for-input agents are highlighted in the tab rail",
-                            options: ["Glow Dot", "Minimal", "Accent Bar"],
-                            selectedIndex: TabStatusIndicatorStyle.allCases.firstIndex(of: v.statusIndicatorStyle) ?? 0
-                        ) { [weak self] idx in
-                            self?.updateSettings { $0.statusIndicatorStyle = TabStatusIndicatorStyle.allCases[idx] }
-                        },
                     ]
-                ),
-                (
-                    header: "Files & External Editor",
-                    rows: [
-                        formBuilder.makeCapsulePopUpRow(
-                            title: "Preferred Editor",
-                            subtitle: "Application launched when opening files or working directories",
-                            options: ExternalEditorApp.allCases.map(\.displayTitle),
-                            selectedIndex: ExternalEditorApp.allCases.firstIndex(of: v.externalEditor) ?? 0
-                        ) { [weak self] idx in
-                            self?.updateSettings { $0.externalEditor = ExternalEditorApp.allCases[idx] }
-                        },
-                        formBuilder.makeSegmentedRow(
-                            title: "Clicking a File in Info Panel",
-                            subtitle: "Action performed on single-click in the right sidebar file list",
-                            options: ["Copy Path", "Editor", "Finder"],
-                            selectedIndex: FileClickBehavior.allCases.firstIndex(of: v.clickFileBehavior) ?? 0
-                        ) { [weak self] idx in
-                            self?.updateSettings { $0.clickFileBehavior = FileClickBehavior.allCases[idx] }
-                        },
-                    ]
-                ),
-            ]
-        )
-
-        // Recipes / Workspace Snapshots
-        recipeStore.reload(notify: false)
-
-        let saveButton = CapsuleButton(title: "Save Snapshot", palette: palette, style: .accent)
-        saveButton.onClick = { [weak self] in
-            guard let self else { return }
-            let snapshots = self.currentTabSnapshotsProvider()
-            let defaultName = self.activeProjectNameProvider() ?? "Workspace"
-            self.actionCoordinator.promptSaveRecipe(
-                in: self.window,
-                snapshots: snapshots,
-                defaultName: defaultName
-            ) { [weak self] in
-                if self?.window?.isVisible != true {
-                    self?.rebuildCurrentSection()
-                }
-            }
-        }
-
-        let quickAgentPairButton = CapsuleButton(title: "Launch", palette: palette, style: .secondary)
-        quickAgentPairButton.onClick = { [weak self] in
-            guard let self else { return }
-            let cwd = self.activeWorkingDirectoryProvider()
-            let defaultAgent = self.settings.values.resolvedDefaultAgent
-            if let onLaunchAgentPair = self.onLaunchAgentPair {
-                onLaunchAgentPair(defaultAgent, cwd)
-            } else {
-                self.onLaunchRecipe?(MewtyRecipe.agentShellStarter(agent: defaultAgent, workingDirectory: cwd))
-            }
-        }
-
-        var savedRows: [NSView] = []
-        if recipeStore.recipes.isEmpty {
-            savedRows.append(formBuilder.makeEmptyStateRow(
-                message: "No saved recipes yet — capture your current tabs above to relaunch anytime."
-            ))
-        } else {
-            for recipe in recipeStore.recipes {
-                let actionsStack = NSStackView()
-                actionsStack.orientation = .horizontal
-                actionsStack.alignment = .centerY
-                actionsStack.spacing = 8
-                actionsStack.translatesAutoresizingMaskIntoConstraints = false
-
-                let launchBtn = CapsuleButton(title: "Launch", palette: palette, style: .secondary)
-                launchBtn.onClick = { [weak self] in
-                    self?.onLaunchRecipe?(recipe)
-                }
-                let deleteBtn = CapsuleButton(title: "Delete", palette: palette, style: .destructive)
-                deleteBtn.onClick = { [weak self] in
-                    guard let self else { return }
-                    self.recipeStore.deleteRecipe(id: recipe.id)
-                    if self.window?.isVisible != true {
-                        self.rebuildCurrentSection()
-                    }
-                }
-                actionsStack.addArrangedSubview(launchBtn)
-                actionsStack.addArrangedSubview(deleteBtn)
-
-                savedRows.append(
-                    formBuilder.makeControlRow(
-                        title: recipe.name,
-                        subtitle: recipe.summary,
-                        control: actionsStack
-                    )
-                )
-            }
-        }
-
-        let defaultAgentTitle = v.resolvedDefaultAgent.displayTitle
-        formBuilder.addSubsectionHeading("Workspace Snapshots", to: detailStack, topGap: true)
-        formBuilder.addCard(
-            to: detailStack,
-            groups: [
-                (
-                    header: "Quick Actions",
-                    rows: [
-                        formBuilder.makeControlRow(
-                            title: "Save Current Tabs as Recipe",
-                            subtitle: "Capture open tabs, working directories, and active coding agents",
-                            control: saveButton
-                        ),
-                        formBuilder.makeControlRow(
-                            title: "Quick Starter: \(defaultAgentTitle) + Shell",
-                            subtitle: "Opens an agent tab alongside a shell tab in your active working directory",
-                            control: quickAgentPairButton
-                        ),
-                    ]
-                ),
-                (
-                    header: "Saved Recipes",
-                    rows: savedRows
                 ),
             ]
         )
@@ -456,8 +331,6 @@ extension SettingsWindowController {
         }
         agentsSectionBinder = binder
 
-        // Build lightweight placeholder snapshots immediately on `@MainActor` (zero stat calls),
-        // then populate live CLI detection and directory checks off-MainActor via `binder.refreshInPlaceAsync`.
         let placeholderSnapshots = AgentIntegrationSnapshot.inspectAll(
             settings: v,
             checkDirectoryExists: false,
@@ -515,15 +388,14 @@ extension SettingsWindowController {
 
         let authState = notificationCenter.authorizationState
         let notifPresentation = AgentsSectionBinder.notificationPermissionPresentation(for: authState)
-        let notifPill = SettingsStatusPillView(
+        let notifBadge = NativeSettingsStatusBadge(
             text: notifPresentation.badgeText,
-            tone: notifPresentation.pillTone,
-            palette: palette
+            tone: notifPresentation.tone
         )
-        let notifActionButton = CapsuleButton(
+        let notifActionButton = NativeSettingsButton(
             title: notifPresentation.actionTitle ?? "Enable",
-            palette: palette,
-            style: notifPresentation.actionStyle
+            role: notifPresentation.actionRole,
+            controlSize: .small
         )
         notifActionButton.isHidden = (notifPresentation.actionTitle == nil)
         notifActionButton.onClick = { [weak self] in
@@ -547,10 +419,10 @@ extension SettingsWindowController {
             }
         }
 
-        let notifControls = NSStackView(views: [notifPill, notifActionButton])
+        let notifControls = NSStackView(views: [notifBadge, notifActionButton])
         notifControls.orientation = .horizontal
         notifControls.alignment = .centerY
-        notifControls.spacing = UISpacing.sm
+        notifControls.spacing = 8
         notifControls.translatesAutoresizingMaskIntoConstraints = false
 
         let (macOSBannerRow, macOSBannerSubtitle) = formBuilder.makeControlRowWithSubtitleRef(
@@ -559,7 +431,7 @@ extension SettingsWindowController {
             control: notifControls
         )
         binder.notificationBannerSubtitleLabel = macOSBannerSubtitle
-        binder.notificationBannerStatusPill = notifPill
+        binder.notificationBannerStatusBadge = notifBadge
         binder.notificationBannerActionButton = notifActionButton
 
         formBuilder.addCard(
@@ -653,7 +525,6 @@ extension SettingsWindowController {
             ]
         )
 
-        // Populate live CLI readiness & macOS notification permission off-MainActor.
         binder.refreshInPlaceAsync(settings: v)
         refreshNotificationAuthorizationAsync()
     }
@@ -664,14 +535,13 @@ extension SettingsWindowController {
         binder: AgentsSectionBinder
     ) -> SettingsExpandableRowView {
         let presentation = AgentsSectionBinder.presentation(for: item)
-        let statusPill = SettingsStatusPillView(
+        let statusBadge = NativeSettingsStatusBadge(
             text: item.statusBadgeText,
-            tone: presentation.pillTone,
-            palette: palette
+            tone: presentation.tone
         )
 
         var drawerViews: [NSView] = []
-        var drawerSearchableRows: [SettingsRowContainerView] = []
+        var drawerSearchableRows: [NativeSettingsRowView] = []
 
         if let descriptor = item.agentKind.descriptor, let override = descriptor.directoryOverride {
             let setting = override.setting
@@ -693,8 +563,7 @@ extension SettingsWindowController {
         let metadataEntries = AgentsSectionBinder.metadataItems(for: item)
         let metadataList = SettingsMetadataListView(
             items: metadataEntries,
-            leadingInset: SettingsExpandableRowView.contentLeadingInset,
-            palette: palette
+            leadingInset: SettingsExpandableRowView.contentLeadingInset
         )
         drawerViews.append(metadataList)
 
@@ -707,14 +576,12 @@ extension SettingsWindowController {
         let expandableRow = SettingsExpandableRowView(
             title: item.displayTitle,
             subtitle: presentation.subtitle,
-            helpTooltip: nil,
-            trailingControl: statusPill,
+            trailingControl: statusBadge,
             drawerViews: drawerViews,
             drawerSearchableRows: drawerSearchableRows,
             extraHeaderSearchText: extraHeaderSearchText,
             extraDrawerSearchText: extraDrawerSearchText,
-            initiallyExpanded: isInitiallyExpanded,
-            palette: palette
+            initiallyExpanded: isInitiallyExpanded
         )
         expandableRow.onExpandedChange = { [weak self] expanded in
             guard let self else { return }
@@ -731,7 +598,7 @@ extension SettingsWindowController {
         binder.agentRows[item.agentKind] = AgentsSectionBinder.AgentRowRefs(
             expandableRow: expandableRow,
             subtitleLabel: expandableRow.subtitleLabel,
-            statusPill: statusPill,
+            statusBadge: statusBadge,
             metadataList: metadataList
         )
         return expandableRow
@@ -744,7 +611,7 @@ extension SettingsWindowController {
         placeholder: String,
         binder: AgentsSectionBinder,
         onCommit: @escaping (String) -> Void
-    ) -> SettingsRowContainerView {
+    ) -> NativeSettingsRowView {
         let initialSubtitle = AgentsSectionBinder.directorySubtitle(
             rawValue: value,
             envVarName: override.environmentVariable,
@@ -778,31 +645,24 @@ extension SettingsWindowController {
         return row
     }
 
-    /// Reusable recessed directory input + conditional Clear (`×`) + Browse (`folder`) control
-    /// shared across `Agents` custom directories and `Terminal → Custom Start Directory`.
+    /// Reusable native directory `NSTextField` + conditional Clear + Browse buttons
+    /// shared across `Agents` custom directories and `Terminal -> Custom Start Directory`.
     func makeDirectoryPickerControl(
         value: String,
         placeholder: String,
         accessibilityLabel: String,
         pickerTitle: String,
         onCommit: @escaping (String) -> Void
-    ) -> (container: NSView, input: TextInputView, clearButton: IconButton) {
-        let clearButton = IconButton(
-            symbolName: "xmark",
-            accessibilityDescription: "Reset \(accessibilityLabel) to default",
-            palette: palette,
-            symbolPointSize: 10.5,
-            pillSize: 28,
-            style: .capsule
-        )
+    ) -> (container: NSView, input: NativeSettingsTextField, clearButton: NativeSettingsButton) {
+        let clearButton = NativeSettingsButton(title: "Clear", controlSize: .small)
         clearButton.toolTip = "Reset to default (\(placeholder))"
+        clearButton.setAccessibilityLabel("Reset \(accessibilityLabel) to default")
         clearButton.isHidden = value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
-        let input = TextInputView(
+        let input = NativeSettingsTextField(
             value: value,
             placeholder: placeholder,
             width: 172,
-            palette: palette,
             accessibilityLabel: accessibilityLabel
         ) { nextValue in
             clearButton.isHidden = nextValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -814,15 +674,9 @@ extension SettingsWindowController {
             input?.setValue("", notify: true)
         }
 
-        let browseButton = IconButton(
-            symbolName: "folder",
-            accessibilityDescription: "Browse for \(accessibilityLabel)",
-            palette: palette,
-            symbolPointSize: 12,
-            pillSize: 30,
-            style: .capsule
-        )
+        let browseButton = NativeSettingsButton(title: "Choose…", controlSize: .small)
         browseButton.toolTip = "Choose directory…"
+        browseButton.setAccessibilityLabel("Browse for \(accessibilityLabel)")
         browseButton.onClick = { [weak self, weak input, weak clearButton] in
             guard let self else { return }
             let current = input?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -840,7 +694,7 @@ extension SettingsWindowController {
         let controls = NSStackView(views: [input, clearButton, browseButton])
         controls.orientation = .horizontal
         controls.alignment = .centerY
-        controls.spacing = UISpacing.sm
+        controls.spacing = 6
         controls.translatesAutoresizingMaskIntoConstraints = false
         return (controls, input, clearButton)
     }
@@ -858,25 +712,22 @@ extension SettingsWindowController {
                         formBuilder.makeControlRow(
                             title: entry.title,
                             subtitle: entry.subtitle,
-                            control: KeycapGroupView(shortcut: entry.shortcut, palette: palette)
+                            control: KeycapGroupView(shortcut: entry.shortcut)
                         )
                     }
                 )
             }
         )
 
-        let revealConfigBtn = CapsuleButton(title: "Reveal", palette: palette, style: .secondary)
-        revealConfigBtn.onClick = { [weak self] in
+        let revealConfigBtn = NativeSettingsButton(title: "Reveal", controlSize: .small) { [weak self] in
             self?.actionCoordinator.revealSettingsFile()
         }
 
-        let openThemesBtn = CapsuleButton(title: "Open Folder", palette: palette, style: .secondary)
-        openThemesBtn.onClick = { [weak self] in
-            self?.actionCoordinator.openThemesDirectory()
-        }
-
-        let resetBtn = CapsuleButton(title: "Reset Defaults", palette: palette, style: .destructive)
-        resetBtn.onClick = { [weak self] in
+        let resetBtn = NativeSettingsButton(
+            title: "Reset Defaults",
+            role: .destructive,
+            controlSize: .small
+        ) { [weak self] in
             guard let self else { return }
             self.actionCoordinator.promptResetSettings(in: self.window) { [weak self] in
                 if self?.window?.isVisible != true {
@@ -886,7 +737,6 @@ extension SettingsWindowController {
         }
 
         let settingsDisplayPath = PathUtils.abbreviateHome(settings.configFileURL.path)
-        let themesDirPath = PathUtils.abbreviateHome(themeManager.primaryUserThemesDirectory().path)
 
         var configRows: [NSView] = [
             formBuilder.makeControlRow(
@@ -894,20 +744,18 @@ extension SettingsWindowController {
                 subtitle: settingsDisplayPath,
                 control: revealConfigBtn
             ),
-            formBuilder.makeControlRow(
-                title: "Themes Directory",
-                subtitle: "\(themesDirPath)/ (\(themeManager.themes.count) loaded · .mewtytheme)",
-                control: openThemesBtn
-            ),
         ]
 
         if let onReloadGhosttyConfig {
-            let reloadConfigBtn = CapsuleButton(title: "Reload Now", palette: palette, style: .secondary)
-            reloadConfigBtn.onClick = onReloadGhosttyConfig
+            let reloadConfigBtn = NativeSettingsButton(
+                title: "Reload Now",
+                controlSize: .small,
+                onClick: onReloadGhosttyConfig
+            )
             configRows.append(
                 formBuilder.makeControlRow(
                     title: "Reload Configuration",
-                    subtitle: "Hot-reload Ghostty config, Mewty settings, and user themes (\(Shortcut.reloadConfiguration))",
+                    subtitle: "Hot-reload Ghostty config and Mewty settings (\(Shortcut.reloadConfiguration))",
                     control: reloadConfigBtn
                 )
             )

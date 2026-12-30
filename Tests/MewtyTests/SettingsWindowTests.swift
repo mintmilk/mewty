@@ -16,10 +16,8 @@ final class SettingsWindowTests {
         defaults = try #require(UserDefaults(suiteName: defaultsName))
         settings = MewtySettings(configFileURL: directory.appendingPathComponent("settings.json"))
         themes = ThemeManager(
-            themeDirectories: [directory],
             settings: settings,
-            observeSystemAppearance: false,
-            systemIsDarkProvider: { true }
+            observeAccessibility: false
         )
     }
 
@@ -32,72 +30,123 @@ final class SettingsWindowTests {
         SettingsWindowController(settings: settings, themeManager: themes, userDefaults: defaults)
     }
 
-    @Test("A recipe added on disk is listed once")
-    func recipeAddedOnDisk() throws {
-        let recipesDir = directory.appendingPathComponent("recipes", isDirectory: true)
-        try FileManager.default.createDirectory(at: recipesDir, withIntermediateDirectories: true)
-        let controller = SettingsWindowController(
-            settings: settings,
-            themeManager: themes,
-            recipeStore: RecipeStore(directoryURL: recipesDir),
-            userDefaults: defaults
-        )
-        controller.window?.orderBack(nil)
+    @Test("Uses native AppKit controls across sections and omits removed Files/Editor/Recipe settings")
+    func nativeControlsAndRemovedFeatures() throws {
+        let controller = makeController()
         defer { controller.close() }
+        let contentView = try #require(controller.window?.contentView)
 
-        // Write a recipe externally onto disk AFTER RecipeStore initialized
-        let externalRecipe = MewtyRecipe(
-            id: "ext-1",
-            name: "External Flow",
-            tabs: [RecipeTabItem(workingDirectory: "/tmp", agentKind: .claude)]
-        )
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        let data = try encoder.encode(externalRecipe)
-        try data.write(to: recipesDir.appendingPathComponent("custom-file.json"))
+        // Sidebar uses native NSSearchField.
+        #expect(!views(of: NSSearchField.self, in: contentView).isEmpty)
 
+        // General uses native NSSwitch and has none of the removed Ghostty/Editor items.
+        controller.selectSection(.general)
+        let generalLabels = labels(in: contentView)
+        #expect(!views(of: NSSwitch.self, in: contentView).isEmpty)
+        #expect(generalLabels.contains("Quit When Last Window Closes"))
+        #expect(!generalLabels.contains("Copy on Select"))
+        #expect(!generalLabels.contains("Open With App"))
+
+        // Terminal uses native NSTextField, NSPopUpButton, NSSlider, NSSegmentedControl,
+        // and supports Unlimited scrollback on the rightmost slider tick.
+        controller.selectSection(.terminal)
+        let terminalLabels = labels(in: contentView)
+        #expect(!views(of: NSTextField.self, in: contentView).isEmpty)
+        #expect(!views(of: NSPopUpButton.self, in: contentView).isEmpty)
+        let sliders = views(of: NativeSettingsSteppedSlider.self, in: contentView)
+        #expect(!sliders.isEmpty)
+        #expect(!views(of: NSSegmentedControl.self, in: contentView).isEmpty)
+        #expect(terminalLabels.contains("Scrollback Limit"))
+        #expect(!terminalLabels.contains("Shell Integration"))
+
+        let scrollbackSlider = try #require(sliders.first)
+        scrollbackSlider.slider.doubleValue = scrollbackSlider.slider.maxValue
+        _ = scrollbackSlider.slider.sendAction(scrollbackSlider.slider.action, to: scrollbackSlider.slider.target)
+        #expect(settings.values.scrollbackLimitMB == MewtySettingsValues.unlimitedScrollbackLimitMB)
+        #expect(settings.values.isScrollbackUnlimited == true)
+        #expect(scrollbackSlider.valueLabel.stringValue == "Unlimited")
+
+        // Reset restores Mewty default (5 MB).
+        let terminalReset = try #require(views(of: NSButton.self, in: contentView).first { $0.title == "Reset" && !$0.isHidden })
+        terminalReset.performClick(nil)
+        #expect(settings.values.scrollbackLimitMB == MewtySettingsValues.defaultScrollbackLimitMB)
+        #expect(scrollbackSlider.valueLabel.stringValue == "5 MB")
+
+        // Appearance offers Inherit Ghostty for font/fontSize and Reset (never Inherit) for cursorBlink.
+        settings.update {
+            $0.fontFamily = "Menlo"
+            $0.fontSize = 16
+            $0.cursorBlink = true
+        }
+        controller.selectSection(.appearance)
+        let appearanceButtons = views(of: NSButton.self, in: contentView).filter { !$0.isHidden }
+        #expect(appearanceButtons.filter { $0.title == "Inherit Ghostty" }.count == 2)
+        #expect(appearanceButtons.contains { $0.title == "Reset" })
+
+        // Workspace has NO Files & External Editor and NO Workspace Snapshots / Recipes!
         controller.selectSection(.workspace)
-
-        let labels = labels(in: try #require(controller.window?.contentView))
-        #expect(labels.filter { $0 == "Workspace Snapshots" }.count == 1)
-        #expect(labels.filter { $0 == "External Flow" }.count == 1)
+        let workspaceLabels = labels(in: contentView)
+        #expect(workspaceLabels.contains("Show Left Tabs Rail on Launch"))
+        #expect(!workspaceLabels.contains("Preferred Editor"))
+        #expect(!workspaceLabels.contains("Clicking a File in Info Panel"))
+        #expect(!workspaceLabels.contains("Workspace Snapshots"))
+        #expect(!workspaceLabels.contains("Saved Recipes"))
+        #expect(!workspaceLabels.contains("Save Current Tabs as Recipe"))
     }
 
-    @Test("Choosing a theme leaves the page as it is")
+    @Test("Choosing a theme updates Appearance in place using native two-option selector without rebuilding the page")
     func themeChoiceKeepsPage() throws {
         let controller = makeController()
         controller.window?.orderBack(nil)
         defer { controller.close() }
         controller.selectSection(.appearance)
         let previewBefore = try #require(controller.typographyPreviewView)
-        let gridBefore = try #require(controller.themeSwatchGrid)
+        let segmentBefore = try #require(controller.themeSegmentedControl)
+        #expect(segmentBefore.segmentCount == 2)
+        #expect(segmentBefore.label(forSegment: 0) == "One Dark")
+        #expect(segmentBefore.label(forSegment: 1) == "Ink Mist")
 
-        #expect(themes.selectTheme(named: "One Dark", respectAutoSlots: true) == true)
+        #expect(themes.selectTheme(named: "Ink Mist") == true)
         #expect(controller.typographyPreviewView === previewBefore)
-        #expect(controller.themeSwatchGrid === gridBefore)
+        #expect(controller.themeSegmentedControl === segmentBefore)
+        #expect(segmentBefore.selectedSegment == 1)
     }
 
-    @Test("Reloading the themes adds a swatch for a new one")
-    func swatchesFollowThemes() throws {
+    @Test("Minimized or hidden Settings defers rebuilds and immediately syncs theme & settings when restored from Dock")
+    func minimizedRestoreSyncsThemeAndSettings() throws {
         let controller = makeController()
-        controller.window?.orderBack(nil)
+        let window = try #require(controller.window)
         defer { controller.close() }
-        controller.selectSection(.appearance)
-        let grid = try #require(controller.themeSwatchGrid)
-        #expect(!labels(in: grid).contains("Midnight Mint"))
 
-        let newThemeTOML = """
-        [meta]
-        name = "Midnight Mint"
-        mode = "dark"
-        [terminal]
-        foreground = "#E6F4EE"
-        background = "#0F1D18"
-        palette = ["#0F1D18","#E06C75","#98C379","#E5C07B","#61AFEF","#C678DD","#56B6C2","#D8E6DF","#4A635A","#E06C75","#98C379","#E5C07B","#61AFEF","#C678DD","#56B6C2","#FFFFFF"]
-        """
-        try newThemeTOML.write(to: directory.appendingPathComponent("midnight-mint.mewtytheme"), atomically: true, encoding: .utf8)
-        themes.reloadThemes()
-        #expect(labels(in: grid).contains("Midnight Mint"))
+        controller.selectSection(.general)
+        // Window is NOT visible (equivalent to minimized/hidden) -> external updates must NOT rebuild.
+        #expect(window.isVisible == false)
+        let rebuildsBefore = controller.rebuildCount
+
+        let altTheme = ThemeManager.inkMist
+        #expect(themes.selectTheme(named: altTheme.name) == true)
+        settings.update { $0.quitWhenLastWindowClosed = false }
+
+        // Zero background rebuilds while hidden/minimized!
+        #expect(controller.rebuildCount == rebuildsBefore)
+        #expect(controller.lastAppliedTheme != altTheme)
+
+        // Restoring from Dock (`windowDidDeminiaturize`) immediately applies theme & settings without pressing ⌘,.
+        controller.windowDidDeminiaturize(Notification(name: NSWindow.didDeminiaturizeNotification, object: window))
+        #expect(controller.lastAppliedTheme == altTheme)
+        #expect(controller.rebuildCount == rebuildsBefore + 1)
+
+        let switches = views(of: NativeSettingsSwitch.self, in: try #require(window.contentView))
+        let quitSwitch = try #require(switches.first { $0.accessibilityLabel() == "Quit When Last Window Closes" })
+        #expect(quitSwitch.state == .off)
+
+        // Closing and reopening also picks up subsequent changes cleanly.
+        controller.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: window))
+        settings.update { $0.quitWhenLastWindowClosed = true }
+        controller.present(section: .general, relativeTo: nil)
+        let reopenedSwitches = views(of: NativeSettingsSwitch.self, in: try #require(window.contentView))
+        let reopenedQuit = try #require(reopenedSwitches.first { $0.accessibilityLabel() == "Quit When Last Window Closes" })
+        #expect(reopenedQuit.state == .on)
     }
 
     @Test("The menu commands for closing also work here")
@@ -108,7 +157,7 @@ final class SettingsWindowTests {
         #expect(controller.responds(to: #selector(MainWindowController.closeCurrentWindow(_:))))
     }
 
-    @Test("The Agents page covers every agent and offers no hooks")
+    @Test("The Agents page covers every agent and offers no hooks or starter recipe text")
     func agentsPage() throws {
         let controller = makeController()
         defer { controller.close() }
@@ -135,6 +184,7 @@ final class SettingsWindowTests {
         #expect(!labels.contains("Install Hooks"))
         #expect(!labels.contains("CLAUDE_CONFIG_DIR"))
         #expect(!labels.contains("Local Event Socket"))
+        #expect(!labels.contains { $0.contains("Starter Recipes") })
     }
 
     @Test("An agent opens for a search and stays open when opened by hand")
@@ -143,34 +193,21 @@ final class SettingsWindowTests {
         defer { controller.close() }
         controller.selectSection(.agents)
 
-        // Default expansion: all agent rows start collapsed cleanly (no hook installation push).
         let binder = try #require(controller.agentsSectionBinder)
         #expect(binder.agentRows[.claude]?.expandableRow?.isExpanded == false)
         #expect(binder.agentRows[.pi]?.expandableRow?.isExpanded == false)
         #expect(binder.agentRows[.agy]?.expandableRow?.isExpanded == false)
 
-        // Live sidebar search for a collapsed drawer item auto-expands Claude, then restores on clear.
         controller.applySidebarSearch("claude_config_dir")
         #expect(binder.agentRows[.claude]?.expandableRow?.isExpanded == true)
         controller.applySidebarSearch("")
         #expect(binder.agentRows[.claude]?.expandableRow?.isExpanded == false)
 
-        // Manual expand toggle persists across section navigation.
         binder.agentRows[.agy]?.expandableRow?.toggleExpanded()
         #expect(binder.agentRows[.agy]?.expandableRow?.isExpanded == true)
         controller.selectSection(.general)
         controller.selectSection(.agents)
         #expect(controller.agentsSectionBinder?.agentRows[.agy]?.expandableRow?.isExpanded == true)
-    }
-
-    @Test("The General page has no setting that belongs elsewhere")
-    func generalPage() throws {
-        let controller = makeController()
-        defer { controller.close() }
-        controller.selectSection(.general)
-        let labels = labels(in: try #require(controller.window?.contentView))
-        #expect(labels.contains("Copy on Select"))
-        #expect(!labels.contains("Open With App"))
     }
 
     @Test("A search also covers what was found out about an agent later")
@@ -181,7 +218,6 @@ final class SettingsWindowTests {
         let binder = try #require(controller.agentsSectionBinder)
         binder.cancelPendingInspection()
 
-        // Search "ready" while placeholders show CLI Missing -> then apply real Ready integration for Claude.
         controller.applySidebarSearch("ready")
         let claudeRow = try #require(binder.agentRows[.claude]?.expandableRow)
         let piRow = try #require(binder.agentRows[.pi]?.expandableRow)
@@ -207,7 +243,6 @@ final class SettingsWindowTests {
         binder.applyIntegrations([readyClaude, missingPi], values: settings.values)
         #expect(binder.agentRows[.claude]?.subtitleLabel?.stringValue.contains("Automatic read-only") == true)
         #expect(binder.agentRows[.pi]?.subtitleLabel?.stringValue.contains("not detected on PATH") == true)
-        // Search for metadata string updated asynchronously ("/usr/local/bin/claude") expands Claude drawer!
         controller.applySidebarSearch("/usr/local/bin/claude")
         #expect(claudeRow.isExpanded == true)
         #expect(piRow.isExpanded == false)
@@ -221,23 +256,22 @@ final class SettingsWindowTests {
         let window = try #require(controller.window)
         window.layoutIfNeeded()
 
-        // Clicking the already-selected sidebar section preserves mounted views (no teardown/scroll loss).
         let firstBinder = try #require(controller.agentsSectionBinder)
         controller.selectSection(.agents)
         #expect(controller.agentsSectionBinder === firstBinder)
 
         firstBinder.agentRows[.claude]?.expandableRow?.toggleExpanded()
         window.layoutIfNeeded()
-        let inputs = views(of: TextInputView.self, in: try #require(window.contentView))
-        let input = try #require(inputs.first { $0.textField.accessibilityLabel() == "Claude Config Directory" })
+        let inputs = views(of: NativeSettingsTextField.self, in: try #require(window.contentView))
+        let input = try #require(inputs.first { $0.accessibilityLabel() == "Claude Config Directory" })
 
-        type("/custom/claude", into: input.textField)
+        type("/custom/claude", into: input)
         window.commitActiveTextEditor()
         #expect(settings.values.claudeConfigDir == "/custom/claude")
         #expect(controller.agentsSectionBinder === firstBinder)
         #expect(firstBinder.agentRows[.claude]?.expandableRow?.isExpanded == true)
 
-        type("/other/claude", into: input.textField)
+        type("/other/claude", into: input)
         controller.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: window))
         #expect(settings.values.claudeConfigDir == "/other/claude")
     }

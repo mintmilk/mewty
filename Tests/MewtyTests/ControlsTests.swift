@@ -5,11 +5,9 @@ import Testing
 @Suite("Controls")
 @MainActor
 struct ControlsTests {
-    private let palette = SurfacePalette(theme: ThemeManager.fallbackOneDark)
-
     @Test("Return belongs to an input method while it is composing")
     func composingText() {
-        let input = TextInputView(value: "init", placeholder: "p", palette: palette) { _ in }
+        let input = NativeSettingsTextField(value: "init", placeholder: "p", accessibilityLabel: "p") { _ in }
         let search = CapsuleSearchField(placeholder: "Search")
         var searchSubmitted = false
         search.onSubmit = { _ in searchSubmitted = true }
@@ -17,18 +15,23 @@ struct ControlsTests {
         let markedTextView = NSTextView(frame: NSRect(x: 0, y: 0, width: 100, height: 24))
         markedTextView.setMarkedText("nihao", selectedRange: NSRange(location: 5, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
         #expect(markedTextView.hasMarkedText() == true)
-        #expect(input.control(input.textField, textView: markedTextView, doCommandBy: #selector(NSResponder.insertNewline(_:))) == false)
+        #expect(input.control(input, textView: markedTextView, doCommandBy: #selector(NSResponder.insertNewline(_:))) == false)
         #expect(search.control(search.textField, textView: markedTextView, doCommandBy: #selector(NSResponder.insertNewline(_:))) == false)
         #expect(searchSubmitted == false)
     }
 
     @Test("A slider with a single value stands on it")
     func sliderWithOneValue() {
-        let singleSlider = SteppedSliderControl(values: [14], selectedValue: 14, formatValue: { "\(Int($0))" }, palette: palette) { _ in }
+        let singleSlider = NativeSettingsSteppedSlider(
+            values: [14],
+            selectedValue: 14,
+            formatValue: { "\(Int($0))" },
+            accessibilityLabel: "Font Size"
+        ) { _ in }
         #expect(singleSlider.selectedIndex == 0)
     }
 
-    @Test("A click on a button commits the field being edited first")
+    @Test("A click on a native settings button commits the field being edited first")
     func buttonCommitsField() throws {
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 420, height: 180),
@@ -42,55 +45,33 @@ struct ControlsTests {
         window.contentView = content
 
         var committedValue = "initial"
-        let input = TextInputView(value: "initial", placeholder: "path", palette: palette) { value in
+        let input = NativeSettingsTextField(
+            value: "initial",
+            placeholder: "path",
+            accessibilityLabel: "Path"
+        ) { value in
             committedValue = value
         }
-        input.frame = NSRect(x: 20, y: 80, width: 180, height: 30)
+        input.frame = NSRect(x: 20, y: 80, width: 180, height: 24)
         content.addSubview(input)
 
         var valueObservedInClick: String?
-        let button = CapsuleButton(title: "Apply", palette: palette, style: .accent)
-        button.frame = NSRect(x: 220, y: 80, width: 100, height: 30)
-        button.onClick = {
+        let button = NativeSettingsButton(title: "Apply", role: .primary) {
             valueObservedInClick = committedValue
         }
+        button.frame = NSRect(x: 220, y: 80, width: 100, height: 28)
         content.addSubview(button)
 
-        type("/custom/claude", into: input.textField)
+        type("/custom/claude", into: input)
 
-        // Click the CapsuleButton directly; mouseDown must resign the field editor first!
-        let clickPoint = button.convert(NSPoint(x: 50, y: 15), to: nil)
-        let downEvent = try #require(NSEvent.mouseEvent(
-            with: .leftMouseDown,
-            location: clickPoint,
-            modifierFlags: [],
-            timestamp: 0,
-            windowNumber: window.windowNumber,
-            context: nil,
-            eventNumber: 1,
-            clickCount: 1,
-            pressure: 1
-        ))
-        let upEvent = try #require(NSEvent.mouseEvent(
-            with: .leftMouseUp,
-            location: clickPoint,
-            modifierFlags: [],
-            timestamp: 0.05,
-            windowNumber: window.windowNumber,
-            context: nil,
-            eventNumber: 2,
-            clickCount: 1,
-            pressure: 0
-        ))
-
-        button.mouseDown(with: downEvent)
-        button.mouseUp(with: upEvent)
+        // Clicking button commits active field editor before invoking click handler.
+        button.performClick(nil)
 
         #expect(committedValue == "/custom/claude")
         #expect(valueObservedInClick == "/custom/claude")
     }
 
-    @Test("A field commits only what was changed and not taken back")
+    @Test("A native settings text field commits only what was changed and reverts on Escape")
     func fieldCommitsChanges() {
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 420, height: 180),
@@ -102,34 +83,38 @@ struct ControlsTests {
         defer { window.close() }
 
         var commitCount = 0
-        let input = TextInputView(value: "initial", placeholder: "p", palette: palette) { _ in
+        let input = NativeSettingsTextField(
+            value: "initial",
+            placeholder: "p",
+            accessibilityLabel: "Path"
+        ) { _ in
             commitCount += 1
         }
-        input.frame = NSRect(x: 10, y: 30, width: 200, height: 30)
+        input.frame = NSRect(x: 10, y: 30, width: 200, height: 24)
         window.contentView?.addSubview(input)
 
         // Focus & blur with unchanged value -> 0 commits
-        window.makeFirstResponder(input.textField)
+        window.makeFirstResponder(input)
         window.makeFirstResponder(nil)
         #expect(commitCount == 0)
 
         // Edit & press Escape (`cancelOperation:`) -> reverts to "initial", 0 commits
-        window.makeFirstResponder(input.textField)
+        window.makeFirstResponder(input)
         if let editor = window.firstResponder as? NSTextView {
             editor.string = "discard-me"
-            _ = input.control(input.textField, textView: editor, doCommandBy: #selector(NSResponder.cancelOperation(_:)))
+            _ = input.control(input, textView: editor, doCommandBy: #selector(NSResponder.cancelOperation(_:)))
         }
         #expect(input.stringValue == "initial")
         #expect(commitCount == 0)
     }
 
-    @Test("Choosing the segment that is chosen does nothing")
+    @Test("Choosing the segment that is already selected does nothing")
     func segmentChosenAgain() {
         var segmentCallbacks = 0
-        let seg = SegmentedPillControl(
+        let seg = NativeSettingsSegmentedControl(
             titles: ["One", "Two"],
             selectedIndex: 0,
-            palette: palette
+            accessibilityLabel: "Choice"
         ) { _ in
             segmentCallbacks += 1
         }

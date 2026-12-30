@@ -12,6 +12,14 @@ public struct ShortcutEntry: Equatable, Sendable {
         self.shortcut = shortcut
     }
 
+    init(command: PaletteCommand, subtitleOverride: String? = nil) {
+        self.init(
+            title: command.title,
+            subtitle: subtitleOverride ?? command.subtitle,
+            shortcut: command.shortcut?.description ?? ""
+        )
+    }
+
     init(title: String, subtitle: String, shortcuts: Shortcut...) {
         self.init(title: title, subtitle: subtitle, shortcut: shortcuts.map(\.description).joined(separator: " / "))
     }
@@ -39,18 +47,13 @@ public enum SettingsShortcutsRegistry {
                 entries: [
                     ShortcutEntry(
                         title: "Command Palette & Quick Switcher",
-                        subtitle: "Fuzzy search tabs, subagents, launch agents & commands (! waiting · > commands)",
+                        subtitle: "Fuzzy search tabs, subagents, launch agents & commands (! needs attention · > commands)",
                         shortcuts: .commandPalette
                     ),
                     ShortcutEntry(
-                        title: "Open Terminal",
-                        subtitle: "Open or focus the terminal window and create a new tab",
-                        shortcuts: .openTerminal
-                    ),
-                    ShortcutEntry(
                         title: "New Tab",
-                        subtitle: "Open a new shell tab",
-                        shortcuts: .newTab
+                        subtitle: "Open a new shell tab (⌘N compatible alias)",
+                        shortcuts: .newTab, .openTerminal
                     ),
                     ShortcutEntry(
                         title: "New Default Agent Tab",
@@ -82,21 +85,13 @@ public enum SettingsShortcutsRegistry {
                         subtitle: "Cycle next or previous tab",
                         shortcuts: .cycleTabsForward, .cycleTabsBackward
                     ),
-                    ShortcutEntry(
-                        title: "Next Waiting Tab",
-                        subtitle: "Jump to the next tab that needs your attention",
-                        shortcuts: .nextWaitingTab
-                    ),
+                    ShortcutEntry(command: .nextWaitingTab),
                 ]
             ),
             ShortcutGroup(
                 title: "Terminal & Ghostty Native",
                 entries: [
-                    ShortcutEntry(
-                        title: "Clear Screen",
-                        subtitle: "Ghostty native clear_screen on active surface",
-                        shortcuts: .clearScreen
-                    ),
+                    ShortcutEntry(command: .clearScreen),
                     ShortcutEntry(
                         title: "Font Size Zoom",
                         subtitle: "Increase, decrease, or reset terminal font size",
@@ -107,46 +102,18 @@ public enum SettingsShortcutsRegistry {
                         subtitle: "Navigate previous or next shell prompt (OSC 133)",
                         shortcut: "⌘↑ / ⌘↓" // Ghostty's own
                     ),
-                    ShortcutEntry(
-                        title: "Reload Configuration",
-                        subtitle: "Hot-reload Ghostty config, Mewty settings & themes",
-                        shortcuts: .reloadConfiguration
-                    ),
-                    ShortcutEntry(
-                        title: "Toggle Full Screen",
-                        subtitle: "Enter or exit native macOS full screen",
-                        shortcuts: .toggleFullScreen
-                    ),
+                    ShortcutEntry(command: .reloadConfig),
+                    ShortcutEntry(command: .toggleFullScreen),
                 ]
             ),
             ShortcutGroup(
                 title: "Panels & Settings",
                 entries: [
-                    ShortcutEntry(
-                        title: "Toggle Left Sidebar",
-                        subtitle: "Show or hide the conversation tabs rail",
-                        shortcuts: .toggleSidebar
-                    ),
-                    ShortcutEntry(
-                        title: "Toggle Subagent Tree",
-                        subtitle: "Expand or collapse subagents under the active tab",
-                        shortcuts: .toggleSubagentTree
-                    ),
-                    ShortcutEntry(
-                        title: "Toggle Inbox",
-                        subtitle: "Filter tabs needing attention or actively running",
-                        shortcuts: .toggleInbox
-                    ),
-                    ShortcutEntry(
-                        title: "Toggle Details Panel",
-                        subtitle: "Show or hide right-side Info & Prompts inspector",
-                        shortcuts: .toggleDetailsPanel
-                    ),
-                    ShortcutEntry(
-                        title: "Open Settings",
-                        subtitle: "Open this Settings window",
-                        shortcuts: .openSettings
-                    ),
+                    ShortcutEntry(command: .toggleSidebar),
+                    ShortcutEntry(command: .toggleSubagentTree),
+                    ShortcutEntry(command: .toggleInbox),
+                    ShortcutEntry(command: .toggleDetailsPanel),
+                    ShortcutEntry(command: .openSettings, subtitleOverride: "Open this Settings window"),
                 ]
             ),
         ]

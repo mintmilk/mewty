@@ -168,18 +168,33 @@ final class PromptHistoryRowView: HoverTrackingView {
 
 @MainActor
 public final class DetailsPromptsTabView: NSView {
+    /// Lightweight O(N)-hash / zero-allocation diff fingerprint so unchanged prompt lists
+    /// never rebuild filtered arrays or per-prompt structs on unrelated tab metadata ticks.
     private struct RenderedSignature: Equatable {
-        struct ItemSignature: Equatable {
-            let index: Int
-            let id: String
-            let preview: String
-            let timestamp: Date
-        }
-
         let tabID: UUID
         let query: String
         let selectedPromptID: String?
-        let items: [ItemSignature]
+        let promptCount: Int
+        let contentDigest: Int
+
+        init(
+            tabID: UUID,
+            query: String,
+            selectedPromptID: String?,
+            prompts: [PromptHistoryEntry]
+        ) {
+            self.tabID = tabID
+            self.query = query
+            self.selectedPromptID = selectedPromptID
+            self.promptCount = prompts.count
+            var hasher = Hasher()
+            for entry in prompts {
+                hasher.combine(entry.id)
+                hasher.combine(entry.preview)
+                hasher.combine(entry.timestamp.timeIntervalSinceReferenceDate.bitPattern)
+            }
+            self.contentDigest = hasher.finalize()
+        }
     }
 
     public var onJumpToPrompt: ((UUID, String) -> Void)?
@@ -220,6 +235,7 @@ public final class DetailsPromptsTabView: NSView {
     private var lastSelectedPromptID: String?
     private var lastRenderedSignature: RenderedSignature?
     private var isSearchFieldEditing = false
+    private(set) var rowRenderCount = 0
 
     public init(theme: MewtyTheme = ThemeManager.shared.activeTheme) {
         self.theme = theme
@@ -345,6 +361,16 @@ public final class DetailsPromptsTabView: NSView {
         }
 
         let query = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let signature = RenderedSignature(
+            tabID: snapshot.id,
+            query: query,
+            selectedPromptID: lastSelectedPromptID,
+            prompts: snapshot.promptHistory
+        )
+        guard force || signature != lastRenderedSignature else { return }
+        lastRenderedSignature = signature
+        rowRenderCount += 1
+
         let filtered: [(index: Int, entry: PromptHistoryEntry)] = snapshot.promptHistory.enumerated().compactMap { idx, entry in
             if query.isEmpty { return (idx + 1, entry) }
             if entry.text.lowercased().contains(query) || entry.preview.lowercased().contains(query) {
@@ -352,22 +378,6 @@ public final class DetailsPromptsTabView: NSView {
             }
             return nil
         }
-
-        let signature = RenderedSignature(
-            tabID: snapshot.id,
-            query: query,
-            selectedPromptID: lastSelectedPromptID,
-            items: filtered.map {
-                RenderedSignature.ItemSignature(
-                    index: $0.index,
-                    id: $0.entry.id,
-                    preview: $0.entry.preview,
-                    timestamp: $0.entry.timestamp
-                )
-            }
-        )
-        guard force || signature != lastRenderedSignature else { return }
-        lastRenderedSignature = signature
         visibleEntries = filtered
 
         emptyLabel.isHidden = !filtered.isEmpty

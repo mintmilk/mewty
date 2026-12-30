@@ -2,55 +2,43 @@ import AppKit
 import Foundation
 import QuartzCore
 
-/// Native AppKit Settings window (`⌘,`):
-/// - Translucent frosted `.sidebar` vibrancy with full-pill live search & 6 lean sections.
-/// - Calm neutral graphite/porcelain elevation hierarchy (`SurfacePalette`).
-/// - Zero-rebuild in-place theme switching and in-place search highlighting.
-/// - Releases window view hierarchy cleanly on close via `onWindowDidClose`.
+/// Native AppKit Settings window (`⌘,`) owned solely by `AppDelegate`:
+/// - Uses native AppKit controls (`NSSwitch`, `NSButton`, `NSTextField`, `NSPopUpButton`,
+///   `NSSegmentedControl`, `NSSlider`, `NSSearchField`) and macOS semantic colors.
+/// - Zero background rebuilds while closed or minimized; restores immediately on deminiaturize
+///   or reopen with the latest theme and preference state.
 @MainActor
-public final class SettingsWindowController: NSWindowController, NSWindowDelegate {
+public final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSSearchFieldDelegate {
     private static let lastSectionDefaultsKey = "dev.mewty.settings.lastSection"
 
     let themeManager: ThemeManager
     let settings: MewtySettings
-    let recipeStore: RecipeStore
     let notificationCenter: AgentNotificationCenter
     let actionCoordinator: SettingsActionCoordinator
-    let formBuilder: SettingsFormBuilder
+    let formBuilder = SettingsFormBuilder()
     private let userDefaults: UserDefaults
 
-    let currentTabSnapshotsProvider: () -> [TabSnapshot]
-    let activeWorkingDirectoryProvider: () -> String
-    let activeProjectNameProvider: () -> String?
-    let onLaunchRecipe: ((MewtyRecipe) -> Void)?
-    let onLaunchAgentPair: ((AgentKind, String) -> Void)?
     let onReloadGhosttyConfig: (() -> Void)?
     public var onWindowDidClose: (() -> Void)?
 
     public private(set) var selectedSection: SettingsSection
-    public private(set) var themeSwatchGrid: ThemeSwatchGridView?
+    public private(set) var lastAppliedTheme: MewtyTheme
+    private var lastAppliedAccessibility: AccessibilityDisplayOptions
 
-    var palette: SurfacePalette
     var activeSearchQuery: String = ""
 
     private let rootView = NSView()
-    private let sidebarBackdrop = NSVisualEffectView()
+    let sidebarBackdrop = ChromeMaterialBackdropView(region: .settingsSidebar)
     private let sidebarContainer = NSView()
-    private let sidebarSearchField = CapsuleSearchField(
-        placeholder: "Search",
-        height: 30,
-        font: UITypography.searchInput,
-        shape: .pill
-    )
+    private let sidebarSearchField = NSSearchField()
     private let sidebarStack = NSStackView()
     private let sidebarEmptyLabel = NSTextField(labelWithString: "No matching settings")
-    private var sidebarItems: [SettingsSection: SettingsSidebarItemView] = [:]
+    private var sidebarItems: [SettingsSection: NativeSettingsSidebarButton] = [:]
 
-    private let verticalDivider = NSView()
+    private let verticalDivider = NSBox()
     private let detailContainer = NSView()
     private let topDragBar = WindowDragHeaderView()
     private let topBarTitle = NSTextField(labelWithString: "Settings")
-    private let topFadeOverlay = SettingsTopFadeOverlayView()
     private var topDragBarHeightConstraint: NSLayoutConstraint?
     private var topTitleStackCenterYConstraint: NSLayoutConstraint?
 
@@ -59,12 +47,15 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     let detailStack = NSStackView()
 
     weak var typographyPreviewView: TypographyPreviewView?
-    weak var customStartDirectoryRow: SettingsRowContainerView?
+    weak var themeSegmentedControl: NativeSettingsSegmentedControl?
+    weak var themeSubtitleLabel: NSTextField?
+    weak var customStartDirectoryRow: NativeSettingsRowView?
     var agentsSectionBinder: AgentsSectionBinder?
     var expandedAgentIntegrations: Set<AgentKind>?
 
-    private var needsRefreshOnPresent = false
-    private var needsThemeSyncOnPresent = false
+    private(set) var rebuildCount: Int = 0
+    private var pendingContentRefresh = false
+    private var pendingThemeSync = false
     private var hasBeenPresented = false
     private var isObservingNotifications = false
     private var lastObservedSettings: MewtySettingsValues
@@ -73,39 +64,19 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     public init(
         settings: MewtySettings = .shared,
         themeManager: ThemeManager = .shared,
-        recipeStore: RecipeStore = .shared,
         notificationCenter: AgentNotificationCenter = .shared,
         userDefaults: UserDefaults = .standard,
-        currentTabSnapshotsProvider: @escaping () -> [TabSnapshot] = { [] },
-        activeWorkingDirectoryProvider: @escaping () -> String = {
-            FileManager.default.homeDirectoryForCurrentUser.path
-        },
-        activeProjectNameProvider: @escaping () -> String? = { nil },
-        onLaunchRecipe: ((MewtyRecipe) -> Void)? = nil,
-        onLaunchAgentPair: ((AgentKind, String) -> Void)? = nil,
         onReloadGhosttyConfig: (() -> Void)? = nil
     ) {
         self.settings = settings
         self.themeManager = themeManager
-        self.recipeStore = recipeStore
         self.notificationCenter = notificationCenter
         self.userDefaults = userDefaults
-        self.currentTabSnapshotsProvider = currentTabSnapshotsProvider
-        self.activeWorkingDirectoryProvider = activeWorkingDirectoryProvider
-        self.activeProjectNameProvider = activeProjectNameProvider
-        self.onLaunchRecipe = onLaunchRecipe
-        self.onLaunchAgentPair = onLaunchAgentPair
         self.onReloadGhosttyConfig = onReloadGhosttyConfig
-
-        let initialPalette = SurfacePalette(theme: themeManager.activeTheme)
-        self.palette = initialPalette
+        self.lastAppliedTheme = themeManager.activeTheme
+        self.lastAppliedAccessibility = themeManager.accessibilityDisplayOptions
         self.lastObservedSettings = settings.values
-        self.formBuilder = SettingsFormBuilder(palette: initialPalette)
-        self.actionCoordinator = SettingsActionCoordinator(
-            settings: settings,
-            themeManager: themeManager,
-            recipeStore: recipeStore
-        )
+        self.actionCoordinator = SettingsActionCoordinator(settings: settings)
 
         if let savedRaw = userDefaults.string(forKey: Self.lastSectionDefaultsKey),
            let savedSection = SettingsSection.fromStoredRawValue(savedRaw)
@@ -116,14 +87,14 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         }
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 920, height: 660),
+            contentRect: NSRect(x: 0, y: 0, width: 880, height: 640),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         window.title = "Settings"
         WindowChromeMetrics.applyAppleCompactTitlebar(to: window, toolbarIdentifier: "MewtySettingsToolbar")
-        window.minSize = NSSize(width: 740, height: 520)
+        window.minSize = NSSize(width: 720, height: 500)
         window.isReleasedWhenClosed = false
         window.tabbingMode = .disallowed
 
@@ -140,39 +111,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         installObservers()
     }
 
-    /// Convenience initializer wiring `TabStore` directly for existing call sites and tests.
-    public convenience init(
-        tabStore: TabStore?,
-        themeManager: ThemeManager = .shared,
-        settings: MewtySettings = .shared,
-        recipeStore: RecipeStore = .shared,
-        userDefaults: UserDefaults = .standard
-    ) {
-        self.init(
-            settings: settings,
-            themeManager: themeManager,
-            recipeStore: recipeStore,
-            userDefaults: userDefaults,
-            currentTabSnapshotsProvider: { [weak tabStore] in
-                tabStore?.snapshots ?? []
-            },
-            activeWorkingDirectoryProvider: { [weak tabStore] in
-                tabStore?.activeSession?.resolvedWorkingDirectory
-                    ?? FileManager.default.homeDirectoryForCurrentUser.path
-            },
-            activeProjectNameProvider: { [weak tabStore] in
-                tabStore?.activeSession?.projectName
-            },
-            onLaunchRecipe: { [weak tabStore] recipe in
-                tabStore?.launchRecipe(recipe)
-            },
-            onLaunchAgentPair: { [weak tabStore] defaultAgent, cwd in
-                tabStore?.launchRecipe(MewtyRecipe.agentShellStarter(agent: defaultAgent, workingDirectory: cwd))
-            },
-            onReloadGhosttyConfig: nil
-        )
-    }
-
     @available(*, unavailable)
     public required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
@@ -183,10 +121,14 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         NotificationCenter.default.removeObserver(self)
     }
 
+    private var isWindowActivelyShown: Bool {
+        guard let window else { return false }
+        return window.isVisible && !window.isMiniaturized
+    }
+
     // MARK: - Presentation & Navigation
 
     public func present(section: SettingsSection? = nil, relativeTo parentWindow: NSWindow? = nil) {
-        // Re-arm observers & delegate cleanly if a closed controller instance is re-presented.
         if window?.delegate == nil {
             window?.delegate = self
         }
@@ -194,41 +136,45 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             installObservers()
         }
 
-        let wasHidden = (window?.isVisible != true)
-        let shouldForceRebuildOnReopen = hasBeenPresented && wasHidden
+        let wasHiddenOrMiniaturized = !isWindowActivelyShown
+        let settingsStale = (settings.values != lastObservedSettings)
+        let shouldForceRebuildOnReopen = (hasBeenPresented && wasHiddenOrMiniaturized) || settingsStale
         var didRebuildAgents = false
+
         if let section {
             let willRebuild = (selectedSection != section)
                 || detailStack.arrangedSubviews.isEmpty
                 || shouldForceRebuildOnReopen
-                || needsRefreshOnPresent
-            selectSection(section, persist: true, forceRebuild: shouldForceRebuildOnReopen || needsRefreshOnPresent)
+                || pendingContentRefresh
+            selectSection(
+                section,
+                persist: true,
+                forceRebuild: shouldForceRebuildOnReopen || pendingContentRefresh
+            )
             didRebuildAgents = willRebuild && section == .agents
-            needsRefreshOnPresent = false
-        } else if needsRefreshOnPresent {
+            pendingContentRefresh = false
+        } else if pendingContentRefresh || settingsStale {
             rebuildCurrentSectionPreservingScroll()
             didRebuildAgents = (selectedSection == .agents)
-            needsRefreshOnPresent = false
+            pendingContentRefresh = false
         } else if shouldForceRebuildOnReopen, selectedSection == .agents {
             agentsSectionBinder?.refreshInPlaceAsync(
                 settings: settings.values,
                 notificationAuthState: notificationCenter.authorizationState
             )
         }
+
         if selectedSection == .agents, !didRebuildAgents {
             refreshNotificationAuthorizationAsync()
         }
 
         hasBeenPresented = true
-
-        let currentTheme = themeManager.activeTheme
-        if needsThemeSyncOnPresent || palette != SurfacePalette(theme: currentTheme) {
-            applyTheme(currentTheme)
-        }
-        needsThemeSyncOnPresent = false
+        syncPendingThemeIfNeeded()
 
         if let window {
-            if !window.isVisible {
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            } else if !window.isVisible {
                 if let parentWindow, parentWindow.isVisible, !parentWindow.isMiniaturized {
                     let parentFrame = parentWindow.frame
                     window.setFrameOrigin(NSPoint(
@@ -256,7 +202,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             userDefaults.set(section.rawValue, forKey: Self.lastSectionDefaultsKey)
         }
         for (sec, item) in sidebarItems {
-            item.isSelected = (sec == section)
+            item.isSelectedSection = (sec == section)
         }
         guard !isSameSection || forceRebuild else { return }
 
@@ -275,6 +221,14 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         window?.performClose(sender)
     }
 
+    public func windowDidDeminiaturize(_: Notification) {
+        syncPendingStateIfNeeded()
+    }
+
+    public func windowDidBecomeKey(_: Notification) {
+        syncPendingStateIfNeeded()
+    }
+
     public func windowWillClose(_: Notification) {
         window?.commitActiveTextEditor()
         notificationAuthRefreshTask?.cancel()
@@ -288,6 +242,29 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         handler?()
     }
 
+    /// Reconciles deferred theme or settings updates immediately when a minimized or hidden
+    /// Settings window is restored from the Dock or becomes key again.
+    func syncPendingStateIfNeeded() {
+        syncPendingThemeIfNeeded()
+        if pendingContentRefresh || settings.values != lastObservedSettings {
+            pendingContentRefresh = false
+            rebuildCurrentSectionPreservingScroll()
+        } else if selectedSection == .agents {
+            agentsSectionBinder?.refreshNotificationPermissionInPlace(
+                authState: notificationCenter.authorizationState
+            )
+        }
+    }
+
+    private func syncPendingThemeIfNeeded() {
+        let currentTheme = themeManager.activeTheme
+        let currentAccessibility = themeManager.accessibilityDisplayOptions
+        if pendingThemeSync || lastAppliedTheme != currentTheme || lastAppliedAccessibility != currentAccessibility {
+            pendingThemeSync = false
+            applyTheme(currentTheme)
+        }
+    }
+
     func refreshNotificationAuthorizationAsync() {
         notificationAuthRefreshTask?.cancel()
         notificationAuthRefreshTask = Task { @MainActor [weak self] in
@@ -299,57 +276,40 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         }
     }
 
-    // MARK: - In-Place Theme Propagation (Zero Rebuild)
+    // MARK: - In-Place Theme Propagation
 
     public func applyTheme(_ theme: MewtyTheme) {
-        let nextPalette = SurfacePalette(theme: theme)
-        palette = nextPalette
+        let accessibility = themeManager.accessibilityDisplayOptions
+        lastAppliedTheme = theme
+        lastAppliedAccessibility = accessibility
+        pendingThemeSync = false
+
+        let usesGlass = theme.usesFrostedGlass(accessibility: accessibility)
+        sidebarBackdrop.apply(theme: theme, accessibility: accessibility)
 
         CATransaction.withoutActions {
             window?.appearance = theme.appearance
-            window?.backgroundColor = nextPalette.canvas.nsColor
-
-            detailContainer.layer?.backgroundColor = nextPalette.canvas.cgColor
-            sidebarContainer.layer?.backgroundColor = nextPalette.sidebarTint.cgColor
-            verticalDivider.layer?.backgroundColor = nextPalette.verticalDivider.cgColor
-            topBarTitle.textColor = nextPalette.secondaryText.nsColor
-            sidebarEmptyLabel.textColor = nextPalette.tertiaryText.nsColor
+            window?.isOpaque = !usesGlass
+            window?.backgroundColor = usesGlass ? .clear : .windowBackgroundColor
+            detailContainer.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
         }
 
-        topFadeOverlay.applyPalette(nextPalette)
-        sidebarSearchField.applyPalette(nextPalette)
-
-        for item in sidebarItems.values {
-            item.applyPalette(nextPalette)
+        if let themeIndex = themeManager.themes.firstIndex(where: { $0.id == theme.id }) {
+            themeSegmentedControl?.select(index: themeIndex, notify: false)
         }
-
-        formBuilder.applyPalette(nextPalette)
-        themeSwatchGrid?.applyTheme(theme)
+        themeSubtitleLabel?.stringValue = Self.themeSelectionSubtitle(for: theme)
         typographyPreviewView?.update(
             theme: theme,
-            settings: settings.values,
-            palette: nextPalette
+            settings: settings.values
         )
     }
 
     // MARK: - Internal Helpers for Section Builders
 
-    /// For the controls of this window, which already show the change they make.
     func updateSettings(_ mutate: (inout MewtySettingsValues) -> Void) {
         let next = settings.values.changed(by: mutate)
         lastObservedSettings = next
         settings.replaceValues(with: next)
-    }
-
-    func ensureThemeSwatchGrid() -> ThemeSwatchGridView {
-        if let existing = themeSwatchGrid {
-            existing.removeFromSuperview()
-            existing.applyTheme(themeManager.activeTheme)
-            return existing
-        }
-        let created = ThemeSwatchGridView(themeManager: themeManager)
-        themeSwatchGrid = created
-        return created
     }
 
     func updateConditionalRowsVisibility() {
@@ -359,18 +319,19 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     }
 
     func rebuildCurrentSection() {
+        rebuildCount += 1
         lastObservedSettings = settings.values
 
-        // Detach cached swatch grid cleanly so its reusable card pool stays intact across visits.
-        themeSwatchGrid?.removeFromSuperview()
         detailStack.removeAllArrangedSubviews()
 
         agentsSectionBinder?.cancelPendingInspection()
         typographyPreviewView = nil
+        themeSegmentedControl = nil
+        themeSubtitleLabel = nil
         customStartDirectoryRow = nil
         agentsSectionBinder = nil
 
-        formBuilder.reset(palette: palette, searchQuery: activeSearchQuery)
+        formBuilder.reset(searchQuery: activeSearchQuery)
         formBuilder.addPageTitle(selectedSection.title, to: detailStack)
 
         let theme = themeManager.activeTheme
@@ -393,7 +354,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         detailScrollView.reflectScrolledClipView(detailScrollView.contentView)
     }
 
-    // MARK: - Observers (Zero Background CPU When Closed)
+    // MARK: - Observers (Zero Background Rebuilds When Closed or Minimized)
 
     private func installObservers() {
         guard !isObservingNotifications else { return }
@@ -413,12 +374,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         )
         nc.addObserver(
             self,
-            selector: #selector(handleRecipesChanged),
-            name: .mewtyRecipesDidChange,
-            object: recipeStore
-        )
-        nc.addObserver(
-            self,
             selector: #selector(handleNotificationAuthorizationChanged),
             name: .mewtyNotificationAuthorizationDidChange,
             object: notificationCenter
@@ -426,8 +381,8 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     }
 
     @objc private func handleNotificationAuthorizationChanged() {
-        guard window?.isVisible == true else {
-            needsRefreshOnPresent = true
+        guard isWindowActivelyShown else {
+            pendingContentRefresh = true
             return
         }
         if selectedSection == .agents {
@@ -438,8 +393,8 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     }
 
     @objc private func handleThemeChanged() {
-        guard window?.isVisible == true else {
-            needsThemeSyncOnPresent = true
+        guard isWindowActivelyShown else {
+            pendingThemeSync = true
             return
         }
         applyTheme(themeManager.activeTheme)
@@ -451,34 +406,45 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         guard latest != previous else { return }
         lastObservedSettings = latest
 
-        // Clicking a theme swatch or toggling Auto Light/Dark persists theme slot fields
-        // into `MewtySettings` via `ThemeManager`; `handleThemeChanged` already updates
-        // colors, badges, and subtitles in place, so avoid redundant swatch-grid refreshes.
         if latest.matchesExcludingThemePreferences(previous) {
-            if window?.isVisible != true {
-                needsThemeSyncOnPresent = true
+            if !isWindowActivelyShown {
+                pendingThemeSync = true
             }
             return
         }
 
-        guard window?.isVisible == true else {
-            needsRefreshOnPresent = true
+        guard isWindowActivelyShown else {
+            pendingContentRefresh = true
             return
         }
         rebuildCurrentSectionPreservingScroll()
     }
 
-    @objc private func handleRecipesChanged() {
-        guard window?.isVisible == true else {
-            needsRefreshOnPresent = true
-            return
-        }
-        if selectedSection == .workspace {
-            rebuildCurrentSectionPreservingScroll()
-        }
+    // MARK: - Live Sidebar Search (`NSSearchFieldDelegate`)
+
+    public func controlTextDidChange(_ notification: Notification) {
+        guard notification.object as? NSSearchField === sidebarSearchField else { return }
+        applySidebarSearch(sidebarSearchField.stringValue)
     }
 
-    // MARK: - Live Sidebar Search (In-Place Highlighting)
+    public func control(
+        _ control: NSControl,
+        textView: NSTextView,
+        doCommandBy commandSelector: Selector
+    ) -> Bool {
+        guard control === sidebarSearchField else { return false }
+        if commandSelector == #selector(NSResponder.insertNewline(_:)), textView.hasMarkedText() {
+            return false
+        }
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)), !textView.hasMarkedText() {
+            if !sidebarSearchField.stringValue.isEmpty {
+                sidebarSearchField.stringValue = ""
+                applySidebarSearch("")
+                return true
+            }
+        }
+        return false
+    }
 
     func applySidebarSearch(_ rawQuery: String) {
         let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -512,30 +478,27 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         rootView.wantsLayer = true
         window.contentView = rootView
 
-        // 1. Left frosted macOS sidebar (genuine behind-window vibrancy)
-        sidebarBackdrop.blendingMode = .behindWindow
-        sidebarBackdrop.material = .sidebar
-        sidebarBackdrop.state = .followsWindowActiveState
-        sidebarBackdrop.translatesAutoresizingMaskIntoConstraints = false
         rootView.addSubview(sidebarBackdrop)
 
-        sidebarContainer.wantsLayer = true
         sidebarContainer.translatesAutoresizingMaskIntoConstraints = false
         rootView.addSubview(sidebarContainer)
 
-        sidebarSearchField.onTextChange = { [weak self] query in
-            self?.applySidebarSearch(query)
-        }
+        sidebarSearchField.placeholderString = "Search"
+        sidebarSearchField.sendsSearchStringImmediately = true
+        sidebarSearchField.sendsWholeSearchString = false
+        sidebarSearchField.delegate = self
+        sidebarSearchField.setAccessibilityLabel("Search Settings")
+        sidebarSearchField.translatesAutoresizingMaskIntoConstraints = false
         sidebarContainer.addSubview(sidebarSearchField)
 
         sidebarStack.orientation = .vertical
         sidebarStack.alignment = .leading
-        sidebarStack.spacing = 3
+        sidebarStack.spacing = 2
         sidebarStack.translatesAutoresizingMaskIntoConstraints = false
         sidebarContainer.addSubview(sidebarStack)
 
         for section in SettingsSection.allCases {
-            let item = SettingsSidebarItemView(section: section, palette: palette)
+            let item = NativeSettingsSidebarButton(section: section)
             item.onSelect = { [weak self] picked in
                 self?.selectSection(picked)
             }
@@ -544,17 +507,17 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             item.widthAnchor.constraint(equalTo: sidebarStack.widthAnchor).isActive = true
         }
 
-        sidebarEmptyLabel.font = UITypography.caption
+        sidebarEmptyLabel.font = .systemFont(ofSize: 12)
+        sidebarEmptyLabel.textColor = .tertiaryLabelColor
         sidebarEmptyLabel.alignment = .center
         sidebarEmptyLabel.isHidden = true
         sidebarEmptyLabel.translatesAutoresizingMaskIntoConstraints = false
         sidebarContainer.addSubview(sidebarEmptyLabel)
 
-        verticalDivider.wantsLayer = true
+        verticalDivider.boxType = .separator
         verticalDivider.translatesAutoresizingMaskIntoConstraints = false
         rootView.addSubview(verticalDivider)
 
-        // 2. Right detail canvas
         detailContainer.wantsLayer = true
         detailContainer.translatesAutoresizingMaskIntoConstraints = false
         rootView.addSubview(detailContainer)
@@ -562,7 +525,8 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         topDragBar.translatesAutoresizingMaskIntoConstraints = false
         detailContainer.addSubview(topDragBar)
 
-        topBarTitle.font = UITypography.rowTitle(weight: .medium)
+        topBarTitle.font = .systemFont(ofSize: 13, weight: .medium)
+        topBarTitle.textColor = .secondaryLabelColor
         topBarTitle.translatesAutoresizingMaskIntoConstraints = false
 
         let topBarBadge = NSImageView()
@@ -570,14 +534,14 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         topBarBadge.imageScaling = .scaleProportionallyUpOrDown
         topBarBadge.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            topBarBadge.widthAnchor.constraint(equalToConstant: 24),
-            topBarBadge.heightAnchor.constraint(equalToConstant: 24),
+            topBarBadge.widthAnchor.constraint(equalToConstant: 20),
+            topBarBadge.heightAnchor.constraint(equalToConstant: 20),
         ])
 
         let topTitleStack = NSStackView(views: [topBarBadge, topBarTitle])
         topTitleStack.orientation = .horizontal
         topTitleStack.alignment = .centerY
-        topTitleStack.spacing = 5
+        topTitleStack.spacing = 6
         topTitleStack.translatesAutoresizingMaskIntoConstraints = false
         topDragBar.addSubview(topTitleStack)
 
@@ -589,19 +553,17 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         detailScrollView.translatesAutoresizingMaskIntoConstraints = false
         detailContainer.addSubview(detailScrollView)
 
-        detailContainer.addSubview(topFadeOverlay)
-
         detailDocument.translatesAutoresizingMaskIntoConstraints = false
         detailScrollView.documentView = detailDocument
 
         detailStack.orientation = .vertical
         detailStack.alignment = .leading
-        detailStack.spacing = UISpacing.lg
+        detailStack.spacing = 14
         detailStack.translatesAutoresizingMaskIntoConstraints = false
         detailDocument.addSubview(detailStack)
 
-        let sidebarWidth: CGFloat = 222
-        let preferredContentWidth = detailStack.widthAnchor.constraint(equalToConstant: 680)
+        let sidebarWidth: CGFloat = 216
+        let preferredContentWidth = detailStack.widthAnchor.constraint(equalToConstant: 640)
         preferredContentWidth.priority = .defaultHigh
         let topBarHeight = topDragBar.heightAnchor.constraint(equalToConstant: WindowChromeMetrics.defaultHeaderHeight)
         let topTitleCenterY = topTitleStack.centerYAnchor.constraint(
@@ -622,17 +584,17 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             sidebarContainer.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
             sidebarContainer.widthAnchor.constraint(equalToConstant: sidebarWidth),
 
-            sidebarSearchField.topAnchor.constraint(equalTo: sidebarContainer.topAnchor, constant: 48),
+            sidebarSearchField.topAnchor.constraint(equalTo: sidebarContainer.topAnchor, constant: 44),
             sidebarSearchField.leadingAnchor.constraint(equalTo: sidebarContainer.leadingAnchor, constant: 12),
             sidebarSearchField.trailingAnchor.constraint(equalTo: sidebarContainer.trailingAnchor, constant: -12),
 
-            sidebarStack.topAnchor.constraint(equalTo: sidebarSearchField.bottomAnchor, constant: UISpacing.lg),
-            sidebarStack.leadingAnchor.constraint(equalTo: sidebarContainer.leadingAnchor, constant: UISpacing.md),
-            sidebarStack.trailingAnchor.constraint(equalTo: sidebarContainer.trailingAnchor, constant: -UISpacing.md),
+            sidebarStack.topAnchor.constraint(equalTo: sidebarSearchField.bottomAnchor, constant: 12),
+            sidebarStack.leadingAnchor.constraint(equalTo: sidebarContainer.leadingAnchor, constant: 10),
+            sidebarStack.trailingAnchor.constraint(equalTo: sidebarContainer.trailingAnchor, constant: -10),
 
-            sidebarEmptyLabel.topAnchor.constraint(equalTo: sidebarSearchField.bottomAnchor, constant: UISpacing.xl),
-            sidebarEmptyLabel.leadingAnchor.constraint(equalTo: sidebarContainer.leadingAnchor, constant: UISpacing.lg),
-            sidebarEmptyLabel.trailingAnchor.constraint(equalTo: sidebarContainer.trailingAnchor, constant: -UISpacing.lg),
+            sidebarEmptyLabel.topAnchor.constraint(equalTo: sidebarSearchField.bottomAnchor, constant: 24),
+            sidebarEmptyLabel.leadingAnchor.constraint(equalTo: sidebarContainer.leadingAnchor, constant: 16),
+            sidebarEmptyLabel.trailingAnchor.constraint(equalTo: sidebarContainer.trailingAnchor, constant: -16),
 
             verticalDivider.topAnchor.constraint(equalTo: rootView.topAnchor),
             verticalDivider.leadingAnchor.constraint(equalTo: sidebarContainer.trailingAnchor),
@@ -657,22 +619,17 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             detailScrollView.trailingAnchor.constraint(equalTo: detailContainer.trailingAnchor),
             detailScrollView.bottomAnchor.constraint(equalTo: detailContainer.bottomAnchor),
 
-            topFadeOverlay.topAnchor.constraint(equalTo: detailScrollView.topAnchor),
-            topFadeOverlay.leadingAnchor.constraint(equalTo: detailScrollView.leadingAnchor),
-            topFadeOverlay.trailingAnchor.constraint(equalTo: detailScrollView.trailingAnchor),
-            topFadeOverlay.heightAnchor.constraint(equalToConstant: 16),
-
             detailDocument.topAnchor.constraint(equalTo: detailScrollView.contentView.topAnchor),
             detailDocument.leadingAnchor.constraint(equalTo: detailScrollView.contentView.leadingAnchor),
             detailDocument.trailingAnchor.constraint(equalTo: detailScrollView.contentView.trailingAnchor),
 
-            detailStack.topAnchor.constraint(equalTo: detailDocument.topAnchor, constant: 12),
+            detailStack.topAnchor.constraint(equalTo: detailDocument.topAnchor, constant: 10),
             detailStack.centerXAnchor.constraint(equalTo: detailDocument.centerXAnchor),
-            detailStack.widthAnchor.constraint(lessThanOrEqualToConstant: 680),
+            detailStack.widthAnchor.constraint(lessThanOrEqualToConstant: 640),
             preferredContentWidth,
-            detailStack.leadingAnchor.constraint(greaterThanOrEqualTo: detailDocument.leadingAnchor, constant: 32),
-            detailStack.trailingAnchor.constraint(lessThanOrEqualTo: detailDocument.trailingAnchor, constant: -32),
-            detailStack.bottomAnchor.constraint(equalTo: detailDocument.bottomAnchor, constant: -36),
+            detailStack.leadingAnchor.constraint(greaterThanOrEqualTo: detailDocument.leadingAnchor, constant: 28),
+            detailStack.trailingAnchor.constraint(lessThanOrEqualTo: detailDocument.trailingAnchor, constant: -28),
+            detailStack.bottomAnchor.constraint(equalTo: detailDocument.bottomAnchor, constant: -32),
         ])
     }
 }

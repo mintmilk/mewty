@@ -2,18 +2,36 @@ import AppKit
 import Foundation
 import QuartzCore
 
-// MARK: - Compact Quick Action Chip (Copy / Finder / New Tab)
+// MARK: - Compact Interactive Working Directory Row (Click Copies, Right-Click Menu)
 
 @MainActor
-private final class DetailsActionChip: HoverTrackingView {
-    private var theme: MewtyTheme
-    private var symbolName: String
-    private let iconView = NSImageView()
-    private let titleLabel = NSTextField(labelWithString: "")
+final class DetailsDirectoryRowView: HoverTrackingView {
+    var onCopyPath: ((String) -> Void)?
+    var onNewTabInDirectory: ((String) -> Void)?
+    var onOpenDirectory: ((String) -> Void)?
 
-    init(symbolName: String, title: String, theme: MewtyTheme) {
+    private var theme: MewtyTheme
+    private(set) var fullPath: String = ""
+    private(set) var branchName: String?
+
+    private let stack = NSStackView()
+    private let pathRow = NSStackView()
+    private let folderIcon = NSImageView()
+    private let pathLabel = NSTextField(labelWithString: "")
+    private let copiedBadge = NSTextField(labelWithString: "Copied")
+
+    private let branchRow = NSStackView()
+    private let branchIcon = NSImageView()
+    private let branchLabel = NSTextField(labelWithString: "")
+
+    private nonisolated(unsafe) var copiedResetTask: Task<Void, Never>?
+
+    deinit {
+        copiedResetTask?.cancel()
+    }
+
+    init(theme: MewtyTheme) {
         self.theme = theme
-        self.symbolName = symbolName
         super.init(frame: .zero)
 
         tracksOutsideKeyWindow = true
@@ -21,39 +39,109 @@ private final class DetailsActionChip: HoverTrackingView {
         layer?.cornerRadius = UIRadius.xs
         translatesAutoresizingMaskIntoConstraints = false
 
-        iconView.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.detachesHiddenViews = true
+        stack.spacing = 4
+        stack.translatesAutoresizingMaskIntoConstraints = false
 
-        titleLabel.font = UITypography.badge
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        pathRow.orientation = .horizontal
+        pathRow.alignment = .centerY
+        pathRow.spacing = 6
+        pathRow.translatesAutoresizingMaskIntoConstraints = false
 
-        addSubview(iconView)
-        addSubview(titleLabel)
+        let folderCfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
+        folderIcon.image = NSImage(systemSymbolName: "folder", accessibilityDescription: "Working directory")?
+            .withSymbolConfiguration(folderCfg)
+        folderIcon.setContentHuggingPriority(.required, for: .horizontal)
+        folderIcon.translatesAutoresizingMaskIntoConstraints = false
+
+        pathLabel.font = UITypography.monoRow
+        pathLabel.lineBreakMode = .byTruncatingMiddle
+        pathLabel.maximumNumberOfLines = 1
+        pathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        pathLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        copiedBadge.font = UITypography.badge
+        copiedBadge.isHidden = true
+        copiedBadge.setContentHuggingPriority(.required, for: .horizontal)
+        copiedBadge.translatesAutoresizingMaskIntoConstraints = false
+
+        pathRow.addArrangedSubview(folderIcon)
+        pathRow.addArrangedSubview(pathLabel)
+        pathRow.addArrangedSubview(copiedBadge)
+
+        branchRow.orientation = .horizontal
+        branchRow.alignment = .centerY
+        branchRow.spacing = 5
+        branchRow.isHidden = true
+        branchRow.translatesAutoresizingMaskIntoConstraints = false
+
+        let branchCfg = NSImage.SymbolConfiguration(pointSize: 10, weight: .medium)
+        branchIcon.image = NSImage(systemSymbolName: "arrow.triangle.branch", accessibilityDescription: "Git branch")?
+            .withSymbolConfiguration(branchCfg)
+        branchIcon.setContentHuggingPriority(.required, for: .horizontal)
+        branchIcon.translatesAutoresizingMaskIntoConstraints = false
+
+        branchLabel.font = UITypography.monoCaption(weight: .regular)
+        branchLabel.lineBreakMode = .byTruncatingTail
+        branchLabel.maximumNumberOfLines = 1
+        branchLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        branchLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        branchRow.addArrangedSubview(branchIcon)
+        branchRow.addArrangedSubview(branchLabel)
+
+        stack.addArrangedSubview(pathRow)
+        stack.addArrangedSubview(branchRow)
+        addSubview(stack)
 
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 22),
-            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
-            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            titleLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 4),
-            titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -7),
-            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 5),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -5),
+            pathRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
         ])
 
-        configure(symbolName: symbolName, title: title, toolTip: nil)
+        onAction = { [weak self] in
+            self?.triggerCopy()
+        }
+
         performAppearanceUpdate()
     }
 
-    func configure(symbolName: String, title: String, toolTip: String?) {
-        if self.symbolName != symbolName || iconView.image == nil {
-            self.symbolName = symbolName
-            let cfg = NSImage.SymbolConfiguration(pointSize: 10, weight: .medium)
-            iconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: title)?
-                .withSymbolConfiguration(cfg)
+    func configure(workingDirectory: String, gitBranch: String?, theme: MewtyTheme) {
+        self.fullPath = workingDirectory
+        self.theme = theme
+
+        let abbreviated = PathUtils.abbreviateHome(workingDirectory)
+        if pathLabel.stringValue != abbreviated {
+            pathLabel.stringValue = abbreviated
         }
-        if titleLabel.stringValue != title {
-            titleLabel.stringValue = title
+
+        let trimmedBranch = gitBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedBranch = (trimmedBranch?.isEmpty == false) ? trimmedBranch : nil
+        self.branchName = resolvedBranch
+        if let resolvedBranch {
+            if branchLabel.stringValue != resolvedBranch {
+                branchLabel.stringValue = resolvedBranch
+            }
+            branchRow.isHidden = false
+        } else {
+            branchLabel.stringValue = ""
+            branchRow.isHidden = true
         }
-        self.toolTip = toolTip
-        setAccessibilityLabel(toolTip ?? title)
+
+        var tip = "\(workingDirectory)\nClick to copy path · Right-click for actions"
+        if let resolvedBranch {
+            tip = "\(workingDirectory) (\(resolvedBranch))\nClick to copy path · Right-click for actions"
+        }
+        if toolTip != tip {
+            toolTip = tip
+        }
+        setAccessibilityLabel("Working directory \(abbreviated)")
+        performAppearanceUpdate()
     }
 
     func applyTheme(_ theme: MewtyTheme) {
@@ -63,14 +151,74 @@ private final class DetailsActionChip: HoverTrackingView {
 
     override func updateAppearance() {
         let highlighted = isHovered || isPressed
-        layer?.backgroundColor = (highlighted ? theme.tabActiveBackground : theme.tabHoverBackground).cgColor
-        let fg = highlighted ? theme.tabActiveForeground.nsColor : theme.foreground.withAlpha(0.76).nsColor
-        iconView.contentTintColor = fg
-        titleLabel.textColor = fg
+        layer?.backgroundColor = highlighted ? theme.tabHoverBackground.cgColor : NSColor.clear.cgColor
+        folderIcon.contentTintColor = highlighted ? theme.foreground.withAlpha(0.84).nsColor : theme.secondary.nsColor
+        pathLabel.textColor = highlighted ? theme.foreground.nsColor : theme.foreground.withAlpha(0.88).nsColor
+        copiedBadge.textColor = theme.success.nsColor
+        branchIcon.contentTintColor = theme.accent.nsColor
+        branchLabel.textColor = theme.secondary.nsColor
+    }
+
+    func buildContextMenu() -> NSMenu {
+        let menu = NSMenu(title: "Working Directory")
+        let copyItem = NSMenuItem(title: "Copy Path", action: #selector(handleCopyMenuItem), keyEquivalent: "")
+        copyItem.target = self
+        menu.addItem(copyItem)
+
+        menu.addItem(.separator())
+
+        let newTabItem = NSMenuItem(
+            title: "New Tab in Directory",
+            action: #selector(handleNewTabMenuItem),
+            keyEquivalent: ""
+        )
+        newTabItem.target = self
+        menu.addItem(newTabItem)
+
+        let openTitle = WorkingDirectoryOpener.isVSCodeInstalled ? "Open in VS Code" : "Reveal in Finder"
+        let openItem = NSMenuItem(
+            title: openTitle,
+            action: #selector(handleOpenDirectoryMenuItem),
+            keyEquivalent: ""
+        )
+        openItem.target = self
+        menu.addItem(openItem)
+        return menu
+    }
+
+    override func menu(for _: NSEvent) -> NSMenu? {
+        guard !fullPath.isEmpty else { return nil }
+        return buildContextMenu()
+    }
+
+    func triggerCopy() {
+        guard !fullPath.isEmpty else { return }
+        onCopyPath?(fullPath)
+        copiedBadge.isHidden = false
+        copiedResetTask?.cancel()
+        copiedResetTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(1.2))
+            guard !Task.isCancelled else { return }
+            self?.copiedBadge.isHidden = true
+        }
+    }
+
+    @objc private func handleCopyMenuItem() {
+        triggerCopy()
+    }
+
+    @objc private func handleNewTabMenuItem() {
+        guard !fullPath.isEmpty else { return }
+        onNewTabInDirectory?(fullPath)
+    }
+
+    @objc private func handleOpenDirectoryMenuItem() {
+        guard !fullPath.isEmpty else { return }
+        onOpenDirectory?(fullPath)
     }
 }
 
-// MARK: - Persistent Key / Value Row (TTY, Session ID, Processes)
+// MARK: - Compact Key / Value Row (On-Demand TTY, Session ID, Processes)
 
 @MainActor
 private final class DetailsKeyValueRow: NSView {
@@ -89,6 +237,7 @@ private final class DetailsKeyValueRow: NSView {
         keyField.translatesAutoresizingMaskIntoConstraints = false
 
         valueField.font = UITypography.monoRow
+        valueField.isSelectable = true
         valueField.lineBreakMode = .byTruncatingTail
         valueField.maximumNumberOfLines = 1
         valueField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -145,10 +294,9 @@ private final class DetailsSubagentRowView: HoverTrackingView {
 
     private var currentNode: SubagentNode?
     private var isSelectedRow: Bool = false
-    private var indicatorStyle: TabStatusIndicatorStyle = .glowDot
     private var theme: MewtyTheme
 
-    private let dotView = StatusDotView(diameter: 5)
+    private let dotView = StatusDotView(diameter: 6)
     private let nameLabel = NSTextField(labelWithString: "")
     private let detailLabel = NSTextField(labelWithString: "")
 
@@ -203,7 +351,6 @@ private final class DetailsSubagentRowView: HoverTrackingView {
         item: SubagentTreeItem,
         tabID: UUID,
         isSelected: Bool,
-        indicatorStyle: TabStatusIndicatorStyle,
         theme: MewtyTheme
     ) {
         let node = item.node
@@ -211,7 +358,6 @@ private final class DetailsSubagentRowView: HoverTrackingView {
         self.subagentID = node.id
         self.currentNode = node
         self.isSelectedRow = isSelected
-        self.indicatorStyle = indicatorStyle
         self.theme = theme
 
         let indent = 6.0 + CGFloat(min(max(item.depth, 0), 3)) * 10.0
@@ -249,9 +395,8 @@ private final class DetailsSubagentRowView: HoverTrackingView {
         performAppearanceUpdate()
     }
 
-    func applyTheme(_ theme: MewtyTheme, indicatorStyle: TabStatusIndicatorStyle) {
+    func applyTheme(_ theme: MewtyTheme) {
         self.theme = theme
-        self.indicatorStyle = indicatorStyle
         performAppearanceUpdate()
     }
 
@@ -274,106 +419,58 @@ private final class DetailsSubagentRowView: HoverTrackingView {
         }
 
         if let node = currentNode {
-            dotView.configure(subagentState: node.state, theme: theme, indicatorStyle: indicatorStyle)
+            dotView.configure(subagentState: node.state, theme: theme)
         }
     }
 }
 
-// MARK: - Pooled Directory File Row (Injected Settings, Standard Click + Double-Click)
+// MARK: - Collapsible Disclosure Header (On-Demand Technical Details)
 
 @MainActor
-private final class DetailsFileRowView: HoverTrackingView {
-    var onWillBeginClick: ((DetailsFileRowView) -> Void)?
-
-    private var displayPreferences: ChromeDisplayPreferences
-    private var entry: DirectoryEntry?
+private final class DetailsDisclosureHeaderView: HoverTrackingView {
+    private let chevronView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
     private var theme: MewtyTheme
-    private var lastIsDirectory: Bool?
-    private var lastMouseDownClickCount = 0
-    private nonisolated(unsafe) var pendingSingleClickTask: Task<Void, Never>?
 
-    private let iconView = NSImageView()
-    private let nameLabel = NSTextField(labelWithString: "")
-
-    deinit {
-        pendingSingleClickTask?.cancel()
+    var isExpanded: Bool = false {
+        didSet {
+            guard isExpanded != oldValue else { return }
+            updateChevron()
+        }
     }
 
-    init(theme: MewtyTheme, displayPreferences: ChromeDisplayPreferences) {
+    init(title: String, theme: MewtyTheme) {
         self.theme = theme
-        self.displayPreferences = displayPreferences
         super.init(frame: .zero)
-
         tracksOutsideKeyWindow = false
         isInteractive = true
         layer?.cornerRadius = UIRadius.xs
         translatesAutoresizingMaskIntoConstraints = false
 
-        iconView.translatesAutoresizingMaskIntoConstraints = false
+        chevronView.imageScaling = .scaleProportionallyDown
+        chevronView.translatesAutoresizingMaskIntoConstraints = false
 
-        nameLabel.font = UITypography.caption
-        nameLabel.lineBreakMode = .byTruncatingMiddle
-        nameLabel.maximumNumberOfLines = 1
-        nameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        nameLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.stringValue = title
+        titleLabel.font = UITypography.microLabel
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        addSubview(iconView)
-        addSubview(nameLabel)
+        addSubview(chevronView)
+        addSubview(titleLabel)
 
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 22),
-            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
-            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            iconView.widthAnchor.constraint(equalToConstant: 14),
-            nameLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 5),
-            nameLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
-            nameLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            heightAnchor.constraint(equalToConstant: 20),
+            chevronView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
+            chevronView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            chevronView.widthAnchor.constraint(equalToConstant: 10),
+            chevronView.heightAnchor.constraint(equalToConstant: 10),
+            titleLabel.leadingAnchor.constraint(equalTo: chevronView.trailingAnchor, constant: 4),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -4),
+            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
-    }
 
-    func configure(entry: DirectoryEntry, theme: MewtyTheme) {
-        pendingSingleClickTask?.cancel()
-        pendingSingleClickTask = nil
-        self.entry = entry
-        self.theme = theme
-
-        if lastIsDirectory != entry.isDirectory {
-            lastIsDirectory = entry.isDirectory
-            let cfg = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .regular)
-            iconView.image = NSImage(
-                systemSymbolName: entry.isDirectory ? "folder" : "doc.text",
-                accessibilityDescription: entry.name
-            )?.withSymbolConfiguration(cfg)
-        }
-
-        if nameLabel.stringValue != entry.name {
-            nameLabel.stringValue = entry.name
-        }
-        refreshTooltip()
-        setAccessibilityLabel(entry.isDirectory ? "Folder \(entry.name)" : "File \(entry.name)")
-        syncHoverStateFromCursor()
+        setAccessibilityLabel(title)
+        updateChevron()
         performAppearanceUpdate()
-    }
-
-    func cancelPendingClick() {
-        pendingSingleClickTask?.cancel()
-        pendingSingleClickTask = nil
-    }
-
-    func applyDisplayPreferences(_ preferences: ChromeDisplayPreferences) {
-        guard displayPreferences != preferences else { return }
-        displayPreferences = preferences
-        refreshTooltip()
-    }
-
-    func refreshTooltip() {
-        guard let entry else { return }
-        let clickHint: String = switch displayPreferences.clickFileBehavior {
-        case .copyPath: "Click to copy path"
-        case .openInEditor: "Click to open in \(displayPreferences.externalEditor.displayTitle)"
-        case .revealInFinder: "Click to reveal in Finder"
-        }
-        toolTip = "\(entry.path) — \(clickHint), double-click to reveal in Finder"
     }
 
     func applyTheme(_ theme: MewtyTheme) {
@@ -381,74 +478,19 @@ private final class DetailsFileRowView: HoverTrackingView {
         performAppearanceUpdate()
     }
 
+    private func updateChevron() {
+        let symbol = isExpanded ? "chevron.down" : "chevron.right"
+        let cfg = NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
+        chevronView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(cfg)
+    }
+
     override func updateAppearance() {
         let highlighted = isHovered || isPressed
         layer?.backgroundColor = highlighted ? theme.tabHoverBackground.cgColor : NSColor.clear.cgColor
-        iconView.contentTintColor = highlighted
-            ? theme.foreground.withAlpha(0.76).nsColor
-            : theme.tertiary.nsColor
-        nameLabel.textColor = highlighted
-            ? theme.foreground.withAlpha(0.92).nsColor
-            : theme.foreground.withAlpha(0.74).nsColor
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        lastMouseDownClickCount = event.clickCount
-        if event.clickCount >= 2 {
-            pendingSingleClickTask?.cancel()
-            pendingSingleClickTask = nil
-        }
-        super.mouseDown(with: event)
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        defer { lastMouseDownClickCount = 0 }
-        super.mouseUp(with: event)
-    }
-
-    override func performAction() {
-        guard let entry else { return }
-        onWillBeginClick?(self)
-
-        let clickCount = lastMouseDownClickCount
-        lastMouseDownClickCount = 0
-        guard clickCount <= 2 else { return }
-
-        let behavior = displayPreferences.clickFileBehavior
-        let editor = displayPreferences.externalEditor
-        if clickCount == 2 {
-            cancelPendingClick()
-            // If single-click already revealed in Finder, ignore click #2 to avoid duplicate activation.
-            guard behavior != .revealInFinder else { return }
-            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: entry.path)])
-            return
-        }
-
-        if behavior == .revealInFinder {
-            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: entry.path)])
-            return
-        }
-
-        // Defer single-click behavior briefly so a double-click cancels it and only reveals in Finder.
-        let targetPath = entry.path
-        let delaySeconds = min(0.26, max(0.15, NSEvent.doubleClickInterval * 0.5))
-        let delayNs = UInt64(delaySeconds * 1_000_000_000)
-
-        cancelPendingClick()
-        pendingSingleClickTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: delayNs)
-            guard !Task.isCancelled, let self else { return }
-            self.pendingSingleClickTask = nil
-            switch behavior {
-            case .copyPath:
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(targetPath, forType: .string)
-            case .openInEditor:
-                editor.open(path: targetPath)
-            case .revealInFinder:
-                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: targetPath)])
-            }
-        }
+        let color = highlighted ? theme.foreground.withAlpha(0.84).nsColor : theme.tertiary.nsColor
+        chevronView.contentTintColor = color
+        titleLabel.textColor = color
     }
 }
 
@@ -495,76 +537,65 @@ private final class DetailsSectionView: NSStackView {
     }
 }
 
-// MARK: - Dedicated Info Tab View (In-Place Updates + Async Directory Service)
+// MARK: - Streamlined Info Tab View
 
+/// Focused Info tab inside `DetailsPanelView`:
+/// - One live working-directory row (with Git branch only when present; click copies, right-click opens new tab or VS Code / Finder)
+/// - Clickable Subagents tree (when present)
+/// - On-demand collapsible Session & Processes technical details (TTY, Session ID, process tree)
+/// - Never duplicates the stage header's title or status, and never lists directory files.
 @MainActor
 public final class DetailsInfoTabView: NSView {
     public var onNewTabInDirectory: ((String) -> Void)?
     public var onSelectSubagent: ((UUID, String) -> Void)?
+    public var onTechnicalDetailsExpansionChanged: ((Bool) -> Void)?
+    public var copyPathHandler: (String) -> Void = { path in
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(path, forType: .string)
+    }
+    public var openDirectoryHandler: (String) -> Void = { path in
+        _ = WorkingDirectoryOpener.openInVSCodeOrFinder(path: path)
+    }
+
+    public private(set) var isTechnicalDetailsExpanded: Bool = false
 
     private var theme: MewtyTheme
     private var displayPreferences: ChromeDisplayPreferences
-    private let directoryService: DirectoryListingService
 
     private let scrollView = NSScrollView()
     private let documentView = FlippedView()
     private let contentStack = NSStackView()
 
-    // 1. Working Directory & Quick Actions
-    private let dirSection = DetailsSectionView(title: "WORKING DIRECTORY", spacing: 6)
-    private let pathLabel = NSTextField(wrappingLabelWithString: "")
-    private let branchRow = NSStackView()
-    private let branchIcon = NSImageView()
-    private let branchLabel = NSTextField(labelWithString: "")
-    private let copyChip: DetailsActionChip
-    private let openChip: DetailsActionChip
-    private let newTabChip: DetailsActionChip
+    // 1. Working Directory (single real row + optional Git branch)
+    private let dirSection = DetailsSectionView(title: "WORKING DIRECTORY", spacing: 4)
+    let directoryRow: DetailsDirectoryRowView
 
-    // 2. Session Context
-    private let sessionSection = DetailsSectionView(title: "SESSION", spacing: 6)
-    private let statusDot = StatusDotView(diameter: 6)
-    private let statusLabel = NSTextField(labelWithString: "")
-    private let ttyRow: DetailsKeyValueRow
-    private let sessionIDRow: DetailsKeyValueRow
-
-    // 3. Subagents
+    // 2. Subagents (only when present)
     private let subagentsSection = DetailsSectionView(title: "SUBAGENTS", spacing: 4)
     private let subagentsStack = NSStackView()
     private lazy var subagentRows = StackRowPool<DetailsSubagentRowView>(in: subagentsStack)
 
-    // 4. Running Processes
-    private let processesSection = DetailsSectionView(title: "PROCESSES", spacing: 4)
+    // 3. Technical Details (on-demand collapsible: TTY, Session ID, Processes)
+    private let technicalSection = NSStackView()
+    private let technicalHeader: DetailsDisclosureHeaderView
+    private let technicalContent = NSStackView()
+    private let ttyRow: DetailsKeyValueRow
+    private let sessionIDRow: DetailsKeyValueRow
     private let processesStack = NSStackView()
     private lazy var processRows = StackRowPool<DetailsKeyValueRow>(in: processesStack)
 
-    // 5. Directory Files (Async)
-    private let filesSection = DetailsSectionView(title: "FILES", spacing: 2)
-    private let filesStack = NSStackView()
-    private lazy var fileRows = StackRowPool<DetailsFileRowView>(in: filesStack)
-    private let filesOverflowLabel = NSTextField(labelWithString: "")
-
     private var currentSnapshot: TabSnapshot?
-    private var lastDirectoryResult: DirectoryListingResult?
-    private var lastDirectoryListedAt: Date?
-    private var inFlightDirectoryPath: String?
-    private var directoryLoadGeneration: UInt64 = 0
-    private nonisolated(unsafe) var directoryLoadTask: Task<Void, Never>?
-    private nonisolated(unsafe) var trailingDirectoryRefreshTask: Task<Void, Never>?
-    private static let directoryRefreshThrottleSeconds: TimeInterval = 5.0
+    private var currentProcesses: [ProcessDescriptor] = []
 
     public init(
         theme: MewtyTheme = ThemeManager.shared.activeTheme,
         settings: MewtySettings = .shared,
-        displayPreferences: ChromeDisplayPreferences? = nil,
-        directoryService: DirectoryListingService = DirectoryListingService()
+        displayPreferences: ChromeDisplayPreferences? = nil
     ) {
         self.theme = theme
         self.displayPreferences = displayPreferences ?? ChromeDisplayPreferences(from: settings.values)
-        self.directoryService = directoryService
-
-        self.copyChip = DetailsActionChip(symbolName: "doc.on.doc", title: "Copy", theme: theme)
-        self.openChip = DetailsActionChip(symbolName: "arrow.up.forward.app", title: "Open", theme: theme)
-        self.newTabChip = DetailsActionChip(symbolName: "plus", title: "Tab", theme: theme)
+        self.directoryRow = DetailsDirectoryRowView(theme: theme)
+        self.technicalHeader = DetailsDisclosureHeaderView(title: "SESSION & PROCESSES", theme: theme)
         self.ttyRow = DetailsKeyValueRow(theme: theme)
         self.sessionIDRow = DetailsKeyValueRow(theme: theme)
 
@@ -576,11 +607,6 @@ public final class DetailsInfoTabView: NSView {
     @available(*, unavailable)
     public required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
-    }
-
-    deinit {
-        directoryLoadTask?.cancel()
-        trailingDirectoryRefreshTask?.cancel()
     }
 
     private func setup() {
@@ -604,12 +630,10 @@ public final class DetailsInfoTabView: NSView {
         documentView.addSubview(contentStack)
 
         setupDirectorySection()
-        setupSessionSection()
         setupSubagentsSection()
-        setupProcessesSection()
-        setupFilesSection()
+        setupTechnicalSection()
 
-        for section in [dirSection, sessionSection, subagentsSection, processesSection, filesSection] {
+        for section in [dirSection, subagentsSection, technicalSection] {
             contentStack.addArrangedSubview(section)
             section.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
             section.isHidden = true
@@ -633,84 +657,16 @@ public final class DetailsInfoTabView: NSView {
     }
 
     private func setupDirectorySection() {
-        pathLabel.font = UITypography.monoRow
-        pathLabel.isSelectable = true
-        pathLabel.translatesAutoresizingMaskIntoConstraints = false
-        dirSection.addFullWidthSubview(pathLabel)
-
-        branchRow.orientation = .horizontal
-        branchRow.alignment = .centerY
-        branchRow.spacing = 5
-        branchRow.translatesAutoresizingMaskIntoConstraints = false
-
-        let branchCfg = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium)
-        branchIcon.image = NSImage(systemSymbolName: "arrow.triangle.branch", accessibilityDescription: "Git branch")?
-            .withSymbolConfiguration(branchCfg)
-        branchIcon.translatesAutoresizingMaskIntoConstraints = false
-
-        branchLabel.font = UITypography.monoRow
-        branchLabel.lineBreakMode = .byTruncatingTail
-        branchLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        branchLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        branchRow.addArrangedSubview(branchIcon)
-        branchRow.addArrangedSubview(branchLabel)
-        branchRow.isHidden = true
-        dirSection.addArrangedSubview(branchRow)
-
-        let actionsContainer = NSView()
-        actionsContainer.translatesAutoresizingMaskIntoConstraints = false
-
-        let actionsRow = NSStackView(views: [copyChip, openChip, newTabChip])
-        actionsRow.orientation = .horizontal
-        actionsRow.spacing = UISpacing.sm
-        actionsRow.translatesAutoresizingMaskIntoConstraints = false
-        actionsContainer.addSubview(actionsRow)
-
-        NSLayoutConstraint.activate([
-            actionsRow.topAnchor.constraint(equalTo: actionsContainer.topAnchor),
-            actionsRow.leadingAnchor.constraint(equalTo: actionsContainer.leadingAnchor),
-            actionsRow.trailingAnchor.constraint(lessThanOrEqualTo: actionsContainer.trailingAnchor),
-            actionsRow.bottomAnchor.constraint(equalTo: actionsContainer.bottomAnchor),
-        ])
-
-        copyChip.onAction = { [weak self] in
-            guard let dir = self?.currentSnapshot?.workingDirectory else { return }
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(dir, forType: .string)
+        directoryRow.onCopyPath = { [weak self] path in
+            self?.copyPathHandler(path)
         }
-        openChip.onAction = { [weak self] in
-            guard let self, let dir = self.currentSnapshot?.workingDirectory else { return }
-            self.displayPreferences.externalEditor.open(path: dir)
+        directoryRow.onNewTabInDirectory = { [weak self] path in
+            self?.onNewTabInDirectory?(path)
         }
-        newTabChip.onAction = { [weak self] in
-            guard let dir = self?.currentSnapshot?.workingDirectory else { return }
-            self?.onNewTabInDirectory?(dir)
+        directoryRow.onOpenDirectory = { [weak self] path in
+            self?.openDirectoryHandler(path)
         }
-
-        dirSection.addFullWidthSubview(actionsContainer)
-    }
-
-    private func setupSessionSection() {
-        let statusRow = NSStackView()
-        statusRow.orientation = .horizontal
-        statusRow.alignment = .centerY
-        statusRow.spacing = UISpacing.sm
-        statusRow.translatesAutoresizingMaskIntoConstraints = false
-
-        statusLabel.font = UITypography.caption(weight: .medium)
-        statusLabel.lineBreakMode = .byTruncatingTail
-        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        statusLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        statusRow.addArrangedSubview(statusDot)
-        statusRow.addArrangedSubview(statusLabel)
-        sessionSection.addArrangedSubview(statusRow)
-
-        ttyRow.isHidden = true
-        sessionIDRow.isHidden = true
-        sessionSection.addFullWidthSubview(ttyRow)
-        sessionSection.addFullWidthSubview(sessionIDRow)
+        dirSection.addFullWidthSubview(directoryRow)
     }
 
     private func setupSubagentsSection() {
@@ -722,184 +678,127 @@ public final class DetailsInfoTabView: NSView {
         subagentsSection.addFullWidthSubview(subagentsStack)
     }
 
-    private func setupProcessesSection() {
+    private func setupTechnicalSection() {
+        technicalSection.orientation = .vertical
+        technicalSection.alignment = .leading
+        technicalSection.detachesHiddenViews = true
+        technicalSection.spacing = 6
+        technicalSection.translatesAutoresizingMaskIntoConstraints = false
+
+        technicalHeader.onAction = { [weak self] in
+            guard let self else { return }
+            self.setTechnicalDetailsExpanded(!self.isTechnicalDetailsExpanded)
+        }
+        technicalSection.addArrangedSubview(technicalHeader)
+        technicalHeader.widthAnchor.constraint(equalTo: technicalSection.widthAnchor).isActive = true
+
+        technicalContent.orientation = .vertical
+        technicalContent.alignment = .leading
+        technicalContent.detachesHiddenViews = true
+        technicalContent.spacing = 4
+        technicalContent.isHidden = true
+        technicalContent.translatesAutoresizingMaskIntoConstraints = false
+
+        ttyRow.isHidden = true
+        sessionIDRow.isHidden = true
+        technicalContent.addArrangedSubview(ttyRow)
+        ttyRow.widthAnchor.constraint(equalTo: technicalContent.widthAnchor).isActive = true
+        technicalContent.addArrangedSubview(sessionIDRow)
+        sessionIDRow.widthAnchor.constraint(equalTo: technicalContent.widthAnchor).isActive = true
+
         processesStack.orientation = .vertical
         processesStack.alignment = .leading
         processesStack.detachesHiddenViews = true
-        processesStack.spacing = 4
+        processesStack.spacing = 3
         processesStack.translatesAutoresizingMaskIntoConstraints = false
-        processesSection.addFullWidthSubview(processesStack)
+        technicalContent.addArrangedSubview(processesStack)
+        processesStack.widthAnchor.constraint(equalTo: technicalContent.widthAnchor).isActive = true
+
+        technicalSection.addArrangedSubview(technicalContent)
+        technicalContent.widthAnchor.constraint(equalTo: technicalSection.widthAnchor).isActive = true
     }
 
-    private func setupFilesSection() {
-        filesStack.orientation = .vertical
-        filesStack.alignment = .leading
-        filesStack.detachesHiddenViews = true
-        filesStack.spacing = 1
-        filesStack.translatesAutoresizingMaskIntoConstraints = false
-        filesSection.addFullWidthSubview(filesStack)
+    // MARK: - Public API
 
-        filesOverflowLabel.font = UITypography.compactRowSubtitle
-        filesOverflowLabel.isHidden = true
-        filesOverflowLabel.translatesAutoresizingMaskIntoConstraints = false
-        filesSection.addFullWidthSubview(filesOverflowLabel)
-    }
-
-    // MARK: - Public Updates
-
-    public func cancelPendingWork() {
-        directoryLoadGeneration &+= 1
-        inFlightDirectoryPath = nil
-        lastDirectoryListedAt = nil
-        directoryLoadTask?.cancel()
-        directoryLoadTask = nil
-        trailingDirectoryRefreshTask?.cancel()
-        trailingDirectoryRefreshTask = nil
-        for row in fileRows.rows {
-            row.cancelPendingClick()
+    public func setTechnicalDetailsExpanded(_ expanded: Bool) {
+        guard isTechnicalDetailsExpanded != expanded else { return }
+        isTechnicalDetailsExpanded = expanded
+        technicalHeader.isExpanded = expanded
+        technicalContent.isHidden = !expanded
+        if expanded, let snapshot = currentSnapshot {
+            updateTechnicalRows(snapshot: snapshot, processes: currentProcesses)
         }
+        onTechnicalDetailsExpansionChanged?(expanded)
     }
 
     public func applyDisplayPreferences(_ preferences: ChromeDisplayPreferences) {
         guard displayPreferences != preferences else { return }
         displayPreferences = preferences
-
-        let editorApp = preferences.externalEditor
-        openChip.configure(
-            symbolName: editorApp == .finder ? "folder" : "arrow.up.forward.app",
-            title: editorApp == .finder ? "Finder" : "Open",
-            toolTip: "Open in \(editorApp.displayTitle)"
-        )
-
-        if let snapshot = currentSnapshot {
-            statusDot.configure(
-                status: snapshot.status,
-                theme: theme,
-                indicatorStyle: preferences.statusIndicatorStyle,
-                hasUnreadNotification: snapshot.hasUnreadNotification,
-                isActiveTab: snapshot.isActive,
-                agentKind: snapshot.agentKind
-            )
-        }
-
-        for row in subagentRows.rows {
-            row.applyTheme(theme, indicatorStyle: preferences.statusIndicatorStyle)
-        }
-        for row in fileRows.rows {
-            row.applyDisplayPreferences(preferences)
-        }
     }
 
     public func applyTheme(_ theme: MewtyTheme) {
         self.theme = theme
-        let indicatorStyle = displayPreferences.statusIndicatorStyle
 
         CATransaction.withoutActions {
-            for section in [dirSection, sessionSection, subagentsSection, processesSection, filesSection] {
-                section.applyTheme(theme)
-            }
-
-            pathLabel.textColor = theme.foreground.withAlpha(0.88).nsColor
-            branchIcon.contentTintColor = theme.accent.nsColor
-            branchLabel.textColor = theme.foreground.withAlpha(0.84).nsColor
-            statusLabel.textColor = theme.foreground.withAlpha(0.88).nsColor
-            filesOverflowLabel.textColor = theme.tertiary.nsColor
+            dirSection.applyTheme(theme)
+            subagentsSection.applyTheme(theme)
         }
 
-        copyChip.applyTheme(theme)
-        openChip.applyTheme(theme)
-        newTabChip.applyTheme(theme)
+        directoryRow.applyTheme(theme)
+        technicalHeader.applyTheme(theme)
         ttyRow.applyTheme(theme)
         sessionIDRow.applyTheme(theme)
 
-        if let snapshot = currentSnapshot {
-            statusDot.configure(
-                status: snapshot.status,
-                theme: theme,
-                indicatorStyle: indicatorStyle,
-                hasUnreadNotification: snapshot.hasUnreadNotification,
-                isActiveTab: snapshot.isActive,
-                agentKind: snapshot.agentKind
-            )
-        }
-
         for row in subagentRows.rows {
-            row.applyTheme(theme, indicatorStyle: indicatorStyle)
-        }
-        for row in processRows.rows {
             row.applyTheme(theme)
         }
-        for row in fileRows.rows {
+        for row in processRows.rows {
             row.applyTheme(theme)
         }
     }
 
     public func update(snapshot: TabSnapshot?, processes: [ProcessDescriptor]) {
         currentSnapshot = snapshot
+        currentProcesses = processes
 
         guard let snapshot else {
-            cancelPendingWork()
-            for section in [dirSection, sessionSection, subagentsSection, processesSection, filesSection] {
-                section.isHidden = true
-            }
+            dirSection.isHidden = true
+            subagentsSection.isHidden = true
+            technicalSection.isHidden = true
+            subagentRows.hideAll()
+            processRows.hideAll()
             return
         }
 
-        let editorApp = displayPreferences.externalEditor
-        openChip.configure(
-            symbolName: editorApp == .finder ? "folder" : "arrow.up.forward.app",
-            title: editorApp == .finder ? "Finder" : "Open",
-            toolTip: "Open in \(editorApp.displayTitle)"
-        )
-
-        // 2. Session & Status
-        sessionSection.isHidden = false
-        let statusText: String = switch snapshot.status {
-        case .idle: snapshot.agentKind == .shell ? "Idle" : "Done"
-        case .running: "Working"
-        case .waitingInput: "Needs attention"
-        }
-        statusLabel.stringValue = "\(snapshot.agentKind.displayName) · \(statusText)"
-        statusDot.configure(
-            status: snapshot.status,
-            theme: theme,
-            indicatorStyle: displayPreferences.statusIndicatorStyle,
-            hasUnreadNotification: snapshot.hasUnreadNotification,
-            isActiveTab: snapshot.isActive,
-            agentKind: snapshot.agentKind
-        )
-
-        if let tty = snapshot.ttyName, !tty.isEmpty {
-            ttyRow.configure(key: "TTY", value: tty, theme: theme)
-            ttyRow.isHidden = false
+        // 1. Working directory (single real row; Git branch only when present)
+        if !snapshot.workingDirectory.isEmpty {
+            directoryRow.configure(
+                workingDirectory: snapshot.workingDirectory,
+                gitBranch: snapshot.gitBranch,
+                theme: theme
+            )
+            dirSection.isHidden = false
         } else {
-            ttyRow.isHidden = true
+            dirSection.isHidden = true
         }
 
-        if let sid = snapshot.sessionID, !sid.isEmpty {
-            let shortID = sid.count > 14 ? String(sid.prefix(14)) + "…" : sid
-            sessionIDRow.configure(key: "Session", value: shortID, tooltip: sid, theme: theme)
-            sessionIDRow.isHidden = false
-        } else {
-            sessionIDRow.isHidden = true
+        // 2. Subagents
+        updateSubagents(snapshot: snapshot)
+
+        // 3. Technical details (on-demand collapsible: TTY, Session ID, Processes)
+        let hasTTY = snapshot.ttyName?.isEmpty == false
+        let hasSessionID = snapshot.sessionID?.isEmpty == false
+        let hasTechnicalInfo = hasTTY || hasSessionID || !processes.isEmpty
+        technicalSection.isHidden = !hasTechnicalInfo
+        technicalContent.isHidden = !(hasTechnicalInfo && isTechnicalDetailsExpanded)
+        if hasTechnicalInfo && isTechnicalDetailsExpanded {
+            updateTechnicalRows(snapshot: snapshot, processes: processes)
         }
-
-        // 3. Subagents (clickable -> L1 jump, with selected highlight)
-        updateSubagents(snapshot: snapshot, indicatorStyle: displayPreferences.statusIndicatorStyle)
-
-        // 4. Running Processes
-        updateProcesses(processes)
-
-        // 5. Directory Files (async off-MainActor with mtime cache invalidation)
-        for row in fileRows.visibleRows {
-            row.refreshTooltip()
-        }
-        scheduleDirectoryListing(for: snapshot.workingDirectory)
     }
 
     // MARK: - Section Updaters
 
-    private func updateSubagents(snapshot: TabSnapshot, indicatorStyle: TabStatusIndicatorStyle) {
+    private func updateSubagents(snapshot: TabSnapshot) {
         if snapshot.subagents.isEmpty {
             subagentsSection.isHidden = true
             subagentRows.hideAll()
@@ -927,139 +826,47 @@ public final class DetailsInfoTabView: NSView {
                 item: item,
                 tabID: snapshot.id,
                 isSelected: snapshot.selectedSubagentID == item.node.id,
-                indicatorStyle: indicatorStyle,
                 theme: theme
             )
         }
     }
 
-    private func updateProcesses(_ processes: [ProcessDescriptor]) {
+    private func updateTechnicalRows(snapshot: TabSnapshot, processes: [ProcessDescriptor]) {
+        if let tty = snapshot.ttyName, !tty.isEmpty {
+            ttyRow.configure(key: "TTY", value: tty, theme: theme)
+            ttyRow.isHidden = false
+        } else {
+            ttyRow.isHidden = true
+        }
+
+        if let sid = snapshot.sessionID, !sid.isEmpty {
+            let shortID = sid.count > 14 ? String(sid.prefix(14)) + "…" : sid
+            sessionIDRow.configure(key: "Session", value: shortID, tooltip: sid, theme: theme)
+            sessionIDRow.isHidden = false
+        } else {
+            sessionIDRow.isHidden = true
+        }
+
         let capped = Array(processes.prefix(6))
         if capped.isEmpty {
-            processesSection.isHidden = true
+            processesStack.isHidden = true
             processRows.hideAll()
-            return
-        }
-
-        processesSection.isHidden = false
-        processRows.show(capped) {
-            DetailsKeyValueRow(theme: theme)
-        } configure: { row, process in
-            let label = process.arguments.first.map { ($0 as NSString).lastPathComponent }
-                ?? process.processName
-                ?? process.executablePath.map { ($0 as NSString).lastPathComponent }
-                ?? "pid \(process.pid)"
-            row.configure(
-                key: "\(process.pid)",
-                value: label,
-                tooltip: process.arguments.joined(separator: " "),
-                theme: theme
-            )
-        }
-    }
-
-    private func scheduleDirectoryListing(for directory: String) {
-        let normalizedTarget = PathUtils.normalize(PathUtils.expandTilde(directory))
-        if let last = lastDirectoryResult, last.directoryPath != normalizedTarget {
-            lastDirectoryResult = nil
-            lastDirectoryListedAt = nil
-            trailingDirectoryRefreshTask?.cancel()
-            trailingDirectoryRefreshTask = nil
-            filesSection.isHidden = true
-            fileRows.hideAll()
-        }
-
-        // Throttle rapid metadata ticks for the same directory while scheduling a single
-        // trailing refresh so newly created/deleted files are never permanently missed.
-        if let last = lastDirectoryResult,
-           last.directoryPath == normalizedTarget,
-           let listedAt = lastDirectoryListedAt
-        {
-            let elapsed = Date().timeIntervalSince(listedAt)
-            if elapsed < Self.directoryRefreshThrottleSeconds {
-                let remaining = max(0.1, Self.directoryRefreshThrottleSeconds - elapsed)
-                if trailingDirectoryRefreshTask == nil {
-                    let generation = directoryLoadGeneration
-                    trailingDirectoryRefreshTask = Task { @MainActor [weak self] in
-                        try? await Task.sleep(for: .seconds(remaining))
-                        guard !Task.isCancelled,
-                              let self,
-                              self.directoryLoadGeneration == generation,
-                              let activeDir = self.currentSnapshot?.workingDirectory
-                        else { return }
-                        self.trailingDirectoryRefreshTask = nil
-                        self.lastDirectoryListedAt = nil
-                        self.scheduleDirectoryListing(for: activeDir)
-                    }
-                }
-                return
-            }
-        }
-
-        // Coalesce rapid updates for the exact same directory while a listing is already in flight.
-        if directoryLoadTask != nil && inFlightDirectoryPath == normalizedTarget {
-            return
-        }
-
-        trailingDirectoryRefreshTask?.cancel()
-        trailingDirectoryRefreshTask = nil
-
-        directoryLoadGeneration &+= 1
-        let generation = directoryLoadGeneration
-        inFlightDirectoryPath = normalizedTarget
-        let service = directoryService
-
-        directoryLoadTask?.cancel()
-        directoryLoadTask = Task { @MainActor [weak self] in
-            let result = await service.list(
-                directory: directory,
-                maxItems: DirectoryListingService.defaultMaxItems
-            )
-            guard !Task.isCancelled,
-                  let self,
-                  self.directoryLoadGeneration == generation
-            else { return }
-            self.inFlightDirectoryPath = nil
-            self.directoryLoadTask = nil
-            self.lastDirectoryListedAt = Date()
-            self.applyDirectoryListing(result)
-        }
-    }
-
-    private func applyDirectoryListing(_ result: DirectoryListingResult) {
-        if lastDirectoryResult == result {
-            filesSection.isHidden = result.entries.isEmpty
-            return
-        }
-        lastDirectoryResult = result
-
-        if result.entries.isEmpty {
-            filesSection.isHidden = true
-            filesOverflowLabel.isHidden = true
-            fileRows.rows.forEach { $0.cancelPendingClick() }
-            fileRows.hideAll()
-            return
-        }
-
-        filesSection.isHidden = false
-        fileRows.show(result.entries) {
-            let row = DetailsFileRowView(theme: theme, displayPreferences: displayPreferences)
-            row.onWillBeginClick = { [weak self] clickedRow in
-                guard let self else { return }
-                for other in self.fileRows.rows where other !== clickedRow {
-                    other.cancelPendingClick()
-                }
-            }
-            return row
-        } configure: { row, entry in
-            row.configure(entry: entry, theme: theme)
-        }
-
-        if result.overflowCount > 0 {
-            filesOverflowLabel.stringValue = "… \(result.overflowCount) more"
-            filesOverflowLabel.isHidden = false
         } else {
-            filesOverflowLabel.isHidden = true
+            processesStack.isHidden = false
+            processRows.show(capped) {
+                DetailsKeyValueRow(theme: theme)
+            } configure: { row, process in
+                let label = process.arguments.first.map { ($0 as NSString).lastPathComponent }
+                    ?? process.processName
+                    ?? process.executablePath.map { ($0 as NSString).lastPathComponent }
+                    ?? "pid \(process.pid)"
+                row.configure(
+                    key: "\(process.pid)",
+                    value: label,
+                    tooltip: process.arguments.joined(separator: " "),
+                    theme: theme
+                )
+            }
         }
     }
 }

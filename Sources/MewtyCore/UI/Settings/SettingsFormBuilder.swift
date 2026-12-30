@@ -1,220 +1,29 @@
 import AppKit
 import Foundation
-import QuartzCore
 
-// MARK: - Palette-Tracked Settings Building Blocks
-
-@MainActor
-private final class PaletteTextField: NSTextField, PaletteUpdatable {
-    private let colorResolver: (SurfacePalette) -> NSColor
-
-    init(text: String, font: NSFont, palette: SurfacePalette, colorResolver: @escaping (SurfacePalette) -> NSColor) {
-        self.colorResolver = colorResolver
-        super.init(frame: .zero)
-        stringValue = text
-        isEditable = false
-        isSelectable = false
-        isBordered = false
-        drawsBackground = false
-        self.font = font
-        textColor = colorResolver(palette)
-        translatesAutoresizingMaskIntoConstraints = false
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    func applyPalette(_ palette: SurfacePalette) {
-        textColor = colorResolver(palette)
-    }
-}
-
-@MainActor
-private final class SettingsCardView: NSView, PaletteUpdatable {
-    init(palette: SurfacePalette) {
-        super.init(frame: .zero)
-        wantsLayer = true
-        layer?.cornerRadius = UIRadius.card
-        layer?.borderWidth = 0.75
-        translatesAutoresizingMaskIntoConstraints = false
-        applyPalette(palette)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    func applyPalette(_ palette: SurfacePalette) {
-        CATransaction.withoutActions {
-            layer?.backgroundColor = palette.cardSurface.cgColor
-            layer?.borderColor = palette.cardBorder.cgColor
-            if !palette.isDark {
-                layer?.shadowColor = NSColor.black.cgColor
-                layer?.shadowOpacity = 0.045
-                layer?.shadowRadius = 8
-                layer?.shadowOffset = CGSize(width: 0, height: -2)
-            } else {
-                layer?.shadowOpacity = 0
-            }
-        }
-    }
-}
-
-@MainActor
-private final class SettingsInsetDividerView: NSView, PaletteUpdatable {
-    private let line = NSView()
-
-    init(palette: SurfacePalette, topSpacing: CGFloat = 0, bottomSpacing: CGFloat = 0) {
-        super.init(frame: .zero)
-        translatesAutoresizingMaskIntoConstraints = false
-        line.wantsLayer = true
-        line.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(line)
-
-        NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 1 + topSpacing + bottomSpacing),
-            line.topAnchor.constraint(equalTo: topAnchor, constant: topSpacing),
-            line.heightAnchor.constraint(equalToConstant: 1),
-            line.leadingAnchor.constraint(equalTo: leadingAnchor, constant: UISpacing.xl),
-            line.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -UISpacing.xl),
-        ])
-
-        applyPalette(palette)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    func applyPalette(_ palette: SurfacePalette) {
-        CATransaction.withoutActions {
-            line.layer?.backgroundColor = palette.divider.cgColor
-        }
-    }
-}
-
-enum SettingsStatusPillTone: Equatable, Sendable {
-    case positive
-    case warning
-    case neutral
-
-    func color(in palette: SurfacePalette) -> MewtyColor {
-        switch self {
-        case .positive: palette.success
-        case .warning: palette.warning
-        case .neutral: palette.tertiaryText
-        }
-    }
-}
-
-@MainActor
-final class SettingsStatusPillView: NSView, PaletteUpdatable {
-    private var tone: SettingsStatusPillTone
-    private var currentPalette: SurfacePalette
-    private let dotView = StatusDotView(diameter: 6)
-    private let label: NSTextField
-
-    init(text: String, tone: SettingsStatusPillTone, palette: SurfacePalette) {
-        self.tone = tone
-        self.currentPalette = palette
-        self.label = NSTextField(labelWithString: text)
-        super.init(frame: .zero)
-
-        wantsLayer = true
-        layer?.cornerRadius = UIRadius.xl
-        layer?.borderWidth = 0.5
-        translatesAutoresizingMaskIntoConstraints = false
-
-        label.font = UITypography.caption(weight: .semibold)
-        label.translatesAutoresizingMaskIntoConstraints = false
-
-        addSubview(dotView)
-        addSubview(label)
-
-        NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 24),
-            dotView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: UISpacing.md),
-            dotView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            label.leadingAnchor.constraint(equalTo: dotView.trailingAnchor, constant: UISpacing.sm),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -11),
-            label.centerYAnchor.constraint(equalTo: centerYAnchor),
-        ])
-
-        applyPalette(palette)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    func update(text: String, tone: SettingsStatusPillTone) {
-        self.tone = tone
-        if label.stringValue != text {
-            label.stringValue = text
-        }
-        applyPalette(currentPalette)
-    }
-
-    func applyPalette(_ palette: SurfacePalette) {
-        currentPalette = palette
-        let tint = tone.color(in: palette)
-        dotView.configure(color: tint.nsColor)
-        CATransaction.withoutActions {
-            layer?.backgroundColor = tint.withAlpha(palette.isDark ? 0.16 : 0.12).cgColor
-            layer?.borderColor = tint.withAlpha(0.28).cgColor
-            label.textColor = tint.nsColor
-        }
-    }
-}
-
-// MARK: - Settings Form Builder
-
-/// Constructs Settings cards, section headings, metric badges, and control rows while
-/// automatically registering every created view for zero-rebuild in-place theme switching
-/// and in-place live search highlighting.
+/// Constructs native AppKit Settings sections, grouped `NSBox` containers, and rows using
+/// macOS semantic colors (`NSColor.labelColor`, `secondaryLabelColor`, `controlBackgroundColor`,
+/// `separatorColor`) and standard AppKit controls.
 @MainActor
 final class SettingsFormBuilder {
-    var palette: SurfacePalette
     var activeSearchQuery: String = ""
 
-    private(set) var paletteUpdatables: [any PaletteUpdatable] = []
-    private(set) var searchableRows: [SettingsRowContainerView] = []
+    private(set) var searchableRows: [NativeSettingsRowView] = []
     private(set) var expandableRows: [SettingsExpandableRowView] = []
 
-    init(palette: SurfacePalette) {
-        self.palette = palette
-    }
-
-    func reset(palette: SurfacePalette, searchQuery: String) {
-        self.palette = palette
-        self.activeSearchQuery = searchQuery
-        paletteUpdatables.removeAll()
+    func reset(searchQuery: String) {
+        activeSearchQuery = searchQuery
         searchableRows.removeAll()
         expandableRows.removeAll()
     }
 
     func registerExpandableRow(_ row: SettingsExpandableRowView) {
-        paletteUpdatables.append(row)
         expandableRows.append(row)
         if !activeSearchQuery.isEmpty {
             row.applySearchQuery(activeSearchQuery)
         }
     }
 
-    /// Propagates a new `SurfacePalette` to every mounted view in the active section in place.
-    func applyPalette(_ palette: SurfacePalette) {
-        self.palette = palette
-        for item in paletteUpdatables {
-            item.applyPalette(palette)
-        }
-    }
-
-    /// Updates search-match highlight accents across all mounted rows in place.
     func updateSearchHighlights(query: String) {
         activeSearchQuery = query
         for row in searchableRows {
@@ -225,59 +34,39 @@ final class SettingsFormBuilder {
         }
     }
 
-    // MARK: - Section & Card Builders
+    // MARK: - Section & Group Builders
 
     func addPageTitle(_ text: String, to stack: NSStackView) {
-        let title = PaletteTextField(
-            text: text,
-            font: UITypography.pageTitle,
-            palette: palette,
-            colorResolver: { $0.primaryText.nsColor }
-        )
-        paletteUpdatables.append(title)
+        let title = NSTextField(labelWithString: text)
+        title.font = .systemFont(ofSize: 20, weight: .semibold)
+        title.textColor = .labelColor
+        title.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(title)
-        stack.setCustomSpacing(18, after: title)
+        stack.setCustomSpacing(16, after: title)
     }
 
     func addSubsectionHeading(_ text: String, to stack: NSStackView, topGap: Bool = false) {
         if topGap, let last = stack.arrangedSubviews.last {
-            stack.setCustomSpacing(24, after: last)
+            stack.setCustomSpacing(22, after: last)
         }
-        let label = PaletteTextField(
-            text: text,
-            font: UITypography.sectionTitle,
-            palette: palette,
-            colorResolver: { $0.primaryText.withAlpha(0.92).nsColor }
-        )
-        paletteUpdatables.append(label)
+        let label = NSTextField(labelWithString: text)
+        label.font = .systemFont(ofSize: 13, weight: .semibold)
+        label.textColor = .labelColor
+        label.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(label)
-        stack.setCustomSpacing(UISpacing.md, after: label)
+        stack.setCustomSpacing(8, after: label)
     }
 
-    func makeCardContainer() -> NSView {
-        let card = SettingsCardView(palette: palette)
-        paletteUpdatables.append(card)
-        return card
-    }
-
-    func makeEmptyStateRow(message: String) -> NSView {
-        let emptyRow = NSView()
-        emptyRow.translatesAutoresizingMaskIntoConstraints = false
-        let emptyLabel = PaletteTextField(
-            text: message,
-            font: UITypography.controlLabel(weight: .regular),
-            palette: palette,
-            colorResolver: { $0.secondaryText.nsColor }
-        )
-        paletteUpdatables.append(emptyLabel)
-        emptyRow.addSubview(emptyLabel)
-        NSLayoutConstraint.activate([
-            emptyRow.heightAnchor.constraint(equalToConstant: 56),
-            emptyLabel.leadingAnchor.constraint(equalTo: emptyRow.leadingAnchor, constant: UISpacing.xl),
-            emptyLabel.trailingAnchor.constraint(equalTo: emptyRow.trailingAnchor, constant: -UISpacing.xl),
-            emptyLabel.centerYAnchor.constraint(equalTo: emptyRow.centerYAnchor),
-        ])
-        return emptyRow
+    func makeGroupBox() -> NSBox {
+        let box = NSBox()
+        box.boxType = .custom
+        box.borderWidth = 0.75
+        box.cornerRadius = 10
+        box.fillColor = .controlBackgroundColor
+        box.borderColor = .separatorColor
+        box.contentViewMargins = .zero
+        box.translatesAutoresizingMaskIntoConstraints = false
+        return box
     }
 
     func addCard(
@@ -285,50 +74,47 @@ final class SettingsFormBuilder {
         headerAccessory: NSView? = nil,
         groups: [(header: String?, rows: [NSView])]
     ) {
-        let card = makeCardContainer()
+        let box = makeGroupBox()
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 0
         stack.translatesAutoresizingMaskIntoConstraints = false
-        card.addSubview(stack)
+        box.contentView?.addSubview(stack)
 
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: UISpacing.xs),
-            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor),
-            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -UISpacing.xs),
+            stack.topAnchor.constraint(equalTo: box.topAnchor, constant: 2),
+            stack.leadingAnchor.constraint(equalTo: box.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: box.trailingAnchor),
+            stack.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -2),
         ])
 
         if let headerAccessory {
             stack.addArrangedSubview(headerAccessory)
             headerAccessory.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-            let divider = makeInsetDivider()
-            stack.addArrangedSubview(divider)
-            divider.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            let sep = makeSeparator()
+            stack.addArrangedSubview(sep)
+            sep.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
 
         for (groupIdx, group) in groups.enumerated() {
             if groupIdx > 0 {
-                let divider = makeInsetDivider(topSpacing: UISpacing.sm, bottomSpacing: UISpacing.xs)
-                stack.addArrangedSubview(divider)
-                divider.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+                let sep = makeSeparator()
+                stack.addArrangedSubview(sep)
+                sep.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             }
             if let headerText = group.header {
                 let headerContainer = NSView()
                 headerContainer.translatesAutoresizingMaskIntoConstraints = false
-                let headerLabel = PaletteTextField(
-                    text: headerText,
-                    font: UITypography.groupHeader,
-                    palette: palette,
-                    colorResolver: { $0.groupHeaderText.nsColor }
-                )
-                paletteUpdatables.append(headerLabel)
+                let headerLabel = NSTextField(labelWithString: headerText)
+                headerLabel.font = .systemFont(ofSize: 11.5, weight: .semibold)
+                headerLabel.textColor = .secondaryLabelColor
+                headerLabel.translatesAutoresizingMaskIntoConstraints = false
                 headerContainer.addSubview(headerLabel)
                 NSLayoutConstraint.activate([
-                    headerContainer.heightAnchor.constraint(equalToConstant: 36),
-                    headerLabel.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor, constant: UISpacing.xl),
-                    headerLabel.bottomAnchor.constraint(equalTo: headerContainer.bottomAnchor, constant: -UISpacing.xs),
+                    headerContainer.heightAnchor.constraint(equalToConstant: 32),
+                    headerLabel.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor, constant: 16),
+                    headerLabel.bottomAnchor.constraint(equalTo: headerContainer.bottomAnchor, constant: -4),
                 ])
                 stack.addArrangedSubview(headerContainer)
                 headerContainer.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
@@ -336,11 +122,11 @@ final class SettingsFormBuilder {
 
             for (rowIdx, row) in group.rows.enumerated() {
                 if rowIdx > 0 {
-                    let divider = makeInsetDivider()
-                    stack.addArrangedSubview(divider)
-                    divider.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-                    if let settingsRow = row as? SettingsRowContainerView {
-                        settingsRow.precedingDivider = divider
+                    let sep = makeSeparator(inset: 16)
+                    stack.addArrangedSubview(sep)
+                    sep.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+                    if let settingsRow = row as? NativeSettingsRowView {
+                        settingsRow.precedingDivider = sep
                     }
                 }
                 stack.addArrangedSubview(row)
@@ -348,21 +134,27 @@ final class SettingsFormBuilder {
             }
         }
 
-        detailStack.addArrangedSubview(card)
-        card.widthAnchor.constraint(equalTo: detailStack.widthAnchor).isActive = true
+        detailStack.addArrangedSubview(box)
+        box.widthAnchor.constraint(equalTo: detailStack.widthAnchor).isActive = true
     }
 
-    private func makeInsetDivider(topSpacing: CGFloat = 0, bottomSpacing: CGFloat = 0) -> SettingsInsetDividerView {
-        let divider = SettingsInsetDividerView(
-            palette: palette,
-            topSpacing: topSpacing,
-            bottomSpacing: bottomSpacing
-        )
-        paletteUpdatables.append(divider)
-        return divider
+    private func makeSeparator(inset: CGFloat = 0) -> NSView {
+        let container = NSView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+        let sep = NSBox()
+        sep.boxType = .separator
+        sep.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(sep)
+        NSLayoutConstraint.activate([
+            container.heightAnchor.constraint(equalToConstant: 1),
+            sep.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: inset),
+            sep.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -inset),
+            sep.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+        ])
+        return container
     }
 
-    // MARK: - Control Row Builders
+    // MARK: - Native Control Row Builders
 
     func makeToggleRow(
         title: String,
@@ -370,26 +162,25 @@ final class SettingsFormBuilder {
         helpTooltip: String? = nil,
         isOn: Bool,
         onToggle: @escaping (Bool) -> Void
-    ) -> SettingsRowContainerView {
-        let toggle = ToggleSwitch(isOn: isOn, accessibilityLabel: title, onToggle: onToggle)
+    ) -> NativeSettingsRowView {
+        let toggle = NativeSettingsSwitch(isOn: isOn, accessibilityLabel: title, onToggle: onToggle)
         return makeControlRow(title: title, subtitle: subtitle, helpTooltip: helpTooltip, control: toggle)
     }
 
-    func makeCapsulePopUpRow(
+    func makePopUpRow(
         title: String,
         subtitle: String,
         helpTooltip: String? = nil,
         options: [String],
         selectedIndex: Int,
         onSelectIndex: @escaping (Int) -> Void
-    ) -> SettingsRowContainerView {
-        let popup = CapsulePopUpView(
+    ) -> NativeSettingsRowView {
+        let popup = NativeSettingsPopUp(
             titles: options,
             selectedIndex: selectedIndex,
-            palette: palette,
+            accessibilityLabel: title,
             onSelectIndex: onSelectIndex
         )
-        popup.setAccessibilityLabel(title)
         return makeControlRow(title: title, subtitle: subtitle, helpTooltip: helpTooltip, control: popup)
     }
 
@@ -400,11 +191,11 @@ final class SettingsFormBuilder {
         options: [String],
         selectedIndex: Int,
         onSelectIndex: @escaping (Int) -> Void
-    ) -> (row: SettingsRowContainerView, subtitleLabel: NSTextField) {
-        let seg = SegmentedPillControl(
+    ) -> (row: NativeSettingsRowView, subtitleLabel: NSTextField) {
+        let seg = NativeSettingsSegmentedControl(
             titles: options,
             selectedIndex: selectedIndex,
-            palette: palette,
+            accessibilityLabel: title,
             onSelectIndex: onSelectIndex
         )
         return makeControlRowWithSubtitleRef(
@@ -422,7 +213,7 @@ final class SettingsFormBuilder {
         options: [String],
         selectedIndex: Int,
         onSelectIndex: @escaping (Int) -> Void
-    ) -> SettingsRowContainerView {
+    ) -> NativeSettingsRowView {
         makeSegmentedRowWithSubtitleRef(
             title: title,
             subtitle: subtitle,
@@ -441,15 +232,14 @@ final class SettingsFormBuilder {
         selectedValue: Double,
         formatValue: @escaping (Double) -> String,
         onChange: @escaping (Double) -> Void
-    ) -> SettingsRowContainerView {
-        let slider = SteppedSliderControl(
+    ) -> NativeSettingsRowView {
+        let slider = NativeSettingsSteppedSlider(
             values: values,
             selectedValue: selectedValue,
             formatValue: formatValue,
-            palette: palette,
+            accessibilityLabel: title,
             onChange: onChange
         )
-        slider.setAccessibilityLabel(title)
         return makeControlRow(title: title, subtitle: subtitle, helpTooltip: helpTooltip, control: slider)
     }
 
@@ -458,7 +248,7 @@ final class SettingsFormBuilder {
         subtitle: String,
         helpTooltip: String? = nil,
         control: NSView
-    ) -> SettingsRowContainerView {
+    ) -> NativeSettingsRowView {
         makeControlRowWithSubtitleRef(
             title: title,
             subtitle: subtitle,
@@ -472,43 +262,37 @@ final class SettingsFormBuilder {
         subtitle: String,
         helpTooltip: String? = nil,
         control: NSView,
-        leadingInset: CGFloat = UISpacing.xl,
+        leadingInset: CGFloat = 16,
         extraSearchText: String? = nil,
         registerInFormBuilder: Bool = true
-    ) -> (row: SettingsRowContainerView, subtitleLabel: NSTextField) {
+    ) -> (row: NativeSettingsRowView, subtitleLabel: NSTextField) {
         let searchableText = [title, subtitle, extraSearchText]
             .compactMap { $0 }
             .joined(separator: " ")
         let isMatch = !activeSearchQuery.isEmpty && searchableText.lowercased().contains(activeSearchQuery)
-        let row = SettingsRowContainerView(
-            palette: palette,
-            isSearchMatch: isMatch,
-            searchableText: searchableText
-        )
+        let row = NativeSettingsRowView(isSearchMatch: isMatch, searchableText: searchableText)
 
         let titleRow = NSStackView()
         titleRow.orientation = .horizontal
         titleRow.alignment = .centerY
-        titleRow.spacing = UISpacing.sm
+        titleRow.spacing = 6
         titleRow.translatesAutoresizingMaskIntoConstraints = false
 
         let titleLabel = NSTextField(labelWithString: title)
-        titleLabel.font = UITypography.rowTitle
-        titleLabel.textColor = palette.primaryText.nsColor
+        titleLabel.font = .systemFont(ofSize: 13, weight: .regular)
+        titleLabel.textColor = .labelColor
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleRow.addArrangedSubview(titleLabel)
 
         if let helpTooltip {
-            let helpBtn = HelpBadgeButton(helpText: helpTooltip, palette: palette)
-            row.registerPaletteChild(helpBtn)
-            titleRow.addArrangedSubview(helpBtn)
+            titleRow.addArrangedSubview(NativeSettingsHelpButton(helpText: helpTooltip))
         }
 
         let subtitleLabel = NSTextField(wrappingLabelWithString: subtitle)
-        subtitleLabel.font = UITypography.rowSubtitle
-        subtitleLabel.textColor = palette.secondaryText.nsColor
+        subtitleLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
+        subtitleLabel.textColor = .secondaryLabelColor
         subtitleLabel.maximumNumberOfLines = 2
         subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -516,47 +300,30 @@ final class SettingsFormBuilder {
         control.translatesAutoresizingMaskIntoConstraints = false
         control.setContentHuggingPriority(.required, for: .horizontal)
         control.setContentCompressionResistancePriority(.required, for: .horizontal)
-        registerPaletteDescendants(in: control, into: row)
-
-        row.onPaletteUpdate = { [weak titleLabel, weak subtitleLabel] nextPalette in
-            titleLabel?.textColor = nextPalette.primaryText.nsColor
-            subtitleLabel?.textColor = nextPalette.secondaryText.nsColor
-        }
 
         row.addSubview(titleRow)
         row.addSubview(subtitleLabel)
         row.addSubview(control)
 
         NSLayoutConstraint.activate([
-            row.heightAnchor.constraint(greaterThanOrEqualToConstant: 62),
+            row.heightAnchor.constraint(greaterThanOrEqualToConstant: 56),
 
-            titleRow.topAnchor.constraint(equalTo: row.topAnchor, constant: 13),
+            titleRow.topAnchor.constraint(equalTo: row.topAnchor, constant: 11),
             titleRow.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: leadingInset),
-            titleRow.trailingAnchor.constraint(lessThanOrEqualTo: control.leadingAnchor, constant: -UISpacing.xl),
+            titleRow.trailingAnchor.constraint(lessThanOrEqualTo: control.leadingAnchor, constant: -14),
 
-            subtitleLabel.topAnchor.constraint(equalTo: titleRow.bottomAnchor, constant: 3),
+            subtitleLabel.topAnchor.constraint(equalTo: titleRow.bottomAnchor, constant: 2),
             subtitleLabel.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: leadingInset),
-            subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: control.leadingAnchor, constant: -UISpacing.xl),
-            subtitleLabel.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -13),
+            subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: control.leadingAnchor, constant: -14),
+            subtitleLabel.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -11),
 
-            control.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -UISpacing.xl),
+            control.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -16),
             control.centerYAnchor.constraint(equalTo: row.centerYAnchor),
         ])
 
         if registerInFormBuilder {
-            paletteUpdatables.append(row)
             searchableRows.append(row)
         }
         return (row, subtitleLabel)
-    }
-
-    private func registerPaletteDescendants(in view: NSView, into row: SettingsRowContainerView) {
-        if let updatable = view as? any PaletteUpdatable {
-            row.registerPaletteChild(updatable)
-            return
-        }
-        for subview in view.subviews {
-            registerPaletteDescendants(in: subview, into: row)
-        }
     }
 }
