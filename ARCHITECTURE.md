@@ -33,7 +33,7 @@ ln -sf "$PWD/build/Mewty.app/Contents/Resources/mew" "$HOME/.local/bin/mew"
 
 ### 2.1 单实例共享 `TerminalController`
 
-- 通过本地 git submodule `Vendor/libghostty-spm` 引入 `GhosttyTerminal` 与 `GhosttyKit`：
+- 通过 SwiftPM 远程依赖 [`mintmilk/libghostty-spm`](https://github.com/mintmilk/libghostty-spm)（由其 GitHub Actions 直接从上游 Ghostty 构建，仅 macOS arm64；版本由 `Package.resolved` 锁定，用 `swift package update libghostty-spm` 升级）引入 `GhosttyTerminal` 与 `GhosttyKit`：
   - `GhosttyTerminal`：提供 AppKit 原生 `AppTerminalView`（Metal 渲染、`DisplayLink`、`NSTextInputClient` IME、剪贴板、`.exec` PTY、内置 `terminfo` 与 Shell Integration），以及 `foregroundPid`（`tcgetpgrp`）和 `ttyName`。
   - `GhosttyKit`：底层 C API，用于预检、报错行剔除与运行时有效值读回验证。
 - 全应用仅持有一个共享 `TerminalController`（单 `ghostty_app_t`）。失活 Tab 调用 `setSurfaceVisible(false)` 停帧但继续排空后台 PTY；激活 Tab 立即恢复渲染并聚焦。
@@ -58,8 +58,6 @@ mewty/
 ├── Package.swift                       # SwiftPM: MewtyCore (lib), Mewty (app), MewtyTests
 ├── ARCHITECTURE.md
 ├── spec.md
-├── Vendor/
-│   └── libghostty-spm/                 # git submodule (GhosttyTerminal + GhosttyKit)
 ├── scripts/
 │   ├── bundle-app.sh                   # 编译、组装并 Ad-hoc 签名 build/Mewty.app
 │   ├── mew                             # 命令行启动器（打入 Mewty.app/Contents/Resources/mew）

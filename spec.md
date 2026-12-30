@@ -4,7 +4,7 @@
 
 Mewty 是一款基于 `libghostty` 的 macOS 14+ 原生极简多 Agent 终端（纯 Swift 6 + AppKit），聚焦于在一个轻量终端中同时运行和导航多个 Coding Agent（`claude`、`pi`、`agy`）及普通 Shell 会话。
 
-- **纯原生实现**：Swift 6 + AppKit + `Vendor/libghostty-spm`（全局单 `TerminalController`，隐藏 Tab / 遮挡窗口停帧），禁止 Electron / WebView / 私有 API / 高频轮询。
+- **纯原生实现**：Swift 6 + AppKit + `mintmilk/libghostty-spm`（全局单 `TerminalController`，隐藏 Tab / 遮挡窗口停帧），禁止 Electron / WebView / 私有 API / 高频轮询。
 - **严格只读观测**：仅通过 Darwin `libproc`、`sysctl(KERN_PROCARGS2)`、`kqueue`（`EVFILT_PROC` / `EVFILT_VNODE`）与只读 SQLite 观测进程与日志，不安装 Hook、不启监听服务、不改动任何第三方 Agent 或 Ghostty 配置。
 - **性能目标**：常驻内存 `< 60 MB`，空闲 CPU `≈ 0%`。
 

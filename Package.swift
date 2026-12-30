@@ -11,7 +11,7 @@ let package = Package(
         .executable(name: "Mewty", targets: ["Mewty"]),
     ],
     dependencies: [
-        .package(path: "Vendor/libghostty-spm"),
+        .package(url: "https://github.com/mintmilk/libghostty-spm.git", from: "1.0.3"),
     ],
     targets: [
         .target(
