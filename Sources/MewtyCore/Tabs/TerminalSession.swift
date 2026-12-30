@@ -82,7 +82,7 @@ public final class TerminalSession: TabSessionProviding {
         var changed = false
         var subagentsChanged = false
         var statusOutcome: AgentStatusTransitionOutcome?
-        var shouldStartScreenMonitor = false
+        var clearMainBanner = false
     }
 
     private var activeLogBatch: PendingLogBatch?
@@ -201,15 +201,15 @@ public final class TerminalSession: TabSessionProviding {
         }
         logFollower.onStatus = { [weak self] signal in
             guard let self, !self.hasExited, self.agentKind != .shell else { return }
-            if signal != .idle(.replayedCompletion) {
+            if self.activeLogBatch?.origin != .initialReplay {
                 self.run.lastLogStatusAt = .now
             }
             let outcome = self.stateMachine.applyTelemetry(signal, from: .log, context: self.attention)
             if self.activeLogBatch != nil {
-                if outcome.changed { self.activeLogBatch?.changed = true }
-                self.activeLogBatch?.statusOutcome = outcome
-                if self.status == .running && !outcome.shouldStopScreenTurnMonitor {
-                    self.activeLogBatch?.shouldStartScreenMonitor = true
+                if outcome.shouldClearDeliveredNotification { self.activeLogBatch?.clearMainBanner = true }
+                if outcome.changed {
+                    self.activeLogBatch?.changed = true
+                    self.activeLogBatch?.statusOutcome = outcome
                 }
             } else {
                 self.handleTransitionOutcome(outcome, notifyChange: true)
@@ -497,6 +497,7 @@ public final class TerminalSession: TabSessionProviding {
             && inspection.agentPID != nil
             && trackedAgentPID != inspection.agentPID
 
+        let isNewAgent = trackedAgentPID == nil || hasReplacedAgent
         var changed = beginRunIfNeeded(for: inspection, hasReplacedAgent: hasReplacedAgent)
         run.wasLaunchedToResume = inspection.isResumingSession
         changed = run.adoptSessionID(inspection.resumedSessionID) || changed
@@ -514,7 +515,10 @@ public final class TerminalSession: TabSessionProviding {
         if hasReplacedAgent, settings.values.autoDiscoverTranscriptPrompts, isMissingTranscript {
             scheduleForegroundInspection(.agentStarting)
         }
-        return readScreenStatus() || changed
+        if isNewAgent, status != .waitingInput {
+            screenMonitor.start(afterMs: 0, isQuickProbe: false)
+        }
+        return changed
     }
 
     /// Starts a run for an agent that has just appeared, clearing what the shell or another agent left.
@@ -615,20 +619,6 @@ public final class TerminalSession: TabSessionProviding {
             return false
         }
         return true
-    }
-
-    /// Reads the status off the screen when no signal of the terminal speaks for the agent.
-    private func readScreenStatus() -> Bool {
-        guard stateMachine.authority == .none, let inferred = inferStatusFromScreen() else { return false }
-        let changed = applyTelemetry(
-            StatusSignal(inferred, idleReason: .cancelled),
-            from: .inferred,
-            notifyChange: false
-        )
-        if status == .running {
-            screenMonitor.start(afterMs: 900, isQuickProbe: false)
-        }
-        return changed
     }
 
     // MARK: - Ending an Agent Run
@@ -895,10 +885,13 @@ public final class TerminalSession: TabSessionProviding {
 
         // Commit side effects strictly from final batch state: main-tab slot and subagent slots
         // are reconciled independently, followed by a single coalesced `onChange`.
+        if batch.clearMainBanner && batch.statusOutcome?.shouldClearDeliveredNotification != true {
+            alerts.withdrawMain()
+        }
         if let outcome = batch.statusOutcome {
             handleTransitionOutcome(outcome, notifyChange: false)
         }
-        if batch.shouldStartScreenMonitor && status == .running {
+        if batch.origin == .liveLog && status == .running && !stateMachine.hasProgressOwnership {
             screenMonitor.start(afterMs: 900, isQuickProbe: false)
         }
         if batch.subagentsChanged {

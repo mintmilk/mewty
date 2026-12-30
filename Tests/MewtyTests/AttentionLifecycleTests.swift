@@ -24,6 +24,26 @@ struct AttentionLifecycleTests {
         tracker.apply(updates.map { .updated($0) }, origin: .liveLog)
     }
 
+    @Test("Cancelling after an unread completion clears both green dot and unread alert")
+    func cancelClearsUnreadCompletion() {
+        let bg = AttentionContext(
+            isTabSelected: false, isAppActive: false,
+            notifyWhenWaitingInput: true, notifyWhenCompleted: true
+        )
+        var machine = AgentSessionStateMachine(agentKind: .pi, status: .idle)
+        _ = machine.applyTelemetry(.running, from: .log, context: bg)
+        let done = machine.applyTelemetry(.idle(.completed), from: .log, context: bg)
+        #expect(done.notificationTrigger == .completed(message: nil))
+        #expect(machine.hasCompletedTurn)
+        #expect(machine.hasUnreadNotification)
+
+        let cancelled = machine.applyTelemetry(.idle(.cancelled), from: .log, context: bg)
+        #expect(cancelled.changed)
+        #expect(cancelled.shouldClearDeliveredNotification)
+        #expect(!machine.hasCompletedTurn)
+        #expect(!machine.hasUnreadNotification)
+    }
+
     // MARK: - Subagent failures
 
     @Test("A subagent failure survives a repeated finish, clears when it runs again, and asks again if it fails again")
@@ -252,7 +272,7 @@ struct AttentionLifecycleTests {
 
         // 3. Replayed completion restores `hasCompletedTurn` silently without unread or alerts.
         var replayed = AgentSessionStateMachine(agentKind: .claude, status: .idle)
-        let replayOutcome = replayed.applyTelemetry(.idle(.replayedCompletion), from: .log, context: bg)
+        let replayOutcome = replayed.applyTelemetry(.idle(.replayed(completed: true)), from: .log, context: bg)
         #expect(replayOutcome.changed == true)
         #expect(replayOutcome.notificationTrigger == nil)
         #expect(replayed.hasCompletedTurn == true)

@@ -80,7 +80,7 @@ struct SubagentStateTests {
         func main(_ line: String) -> AgentStatus? {
             let batch = AgentLogBatch(parser.parseMainTranscriptLine(line), origin: .liveLog)
             tracker.apply(batch.subagentEvents, origin: .liveLog)
-            return batch.status?.status
+            return batch.statuses.last?.status
         }
         func child(_ line: String) {
             let events = adapter.parseSubagentTranscriptLine(line, subagentID: "sub", transcriptPath: "/h/brain/sub/log")

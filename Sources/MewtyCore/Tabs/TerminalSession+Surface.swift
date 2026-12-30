@@ -75,22 +75,19 @@ extension TerminalSession: TerminalSurfaceBellDelegate {
         guard !hasExited else { return }
 
         if agentKind != .shell {
-            if !stateMachine.hasProgressOwnership,
-               let inferred = inferStatusFromScreen(),
-               inferred == .waitingInput || inferred == .idle
-            {
-                let didChange = applyTelemetry(
-                    StatusSignal(inferred),
-                    from: .inferred,
-                    notification: inferred == .waitingInput ? "Waiting for input" : nil
-                )
-                if didChange || inferred == .idle {
+            guard status != .waitingInput, !hasFailedRequest else { return }
+            if !stateMachine.hasProgressOwnership, let inferred = inferStatusFromScreen() {
+                if inferred == .idle {
+                    // A bell is not a dismissal. Let the monitor confirm an idle screen.
+                    if status == .running {
+                        screenMonitor.start(afterMs: 0, isQuickProbe: false)
+                    }
                     return
                 }
-            }
-
-            if status == .waitingInput {
-                return
+                if inferred == .waitingInput {
+                    applyTelemetry(.waitingInput, from: .inferred, notification: "Waiting for input")
+                    return
+                }
             }
 
             if !stateMachine.hasProgressOwnership && status == .running {

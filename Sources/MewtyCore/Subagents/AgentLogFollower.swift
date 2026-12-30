@@ -7,10 +7,7 @@ struct AgentLogBatch: Sendable {
     let origin: LogEventOrigin
     private(set) var prompts: [PromptHistoryEntry] = []
     private(set) var subagentEvents: [SubagentEvent] = []
-    private(set) var status: StatusSignal?
-    /// `true` when an initial transcript replay found positive evidence of a prior completed turn
-    /// (distinct from prompt-only or cancelled turns) so completion state can be restored silently.
-    private(set) var replayedCompletedTurn = false
+    private(set) var statuses: [StatusSignal] = []
     private(set) var title: String?
 
     init(_ events: [LogStreamEvent] = [], origin: LogEventOrigin) {
@@ -19,7 +16,17 @@ struct AgentLogBatch: Sendable {
     }
 
     var isEmpty: Bool {
-        prompts.isEmpty && subagentEvents.isEmpty && status == nil && !replayedCompletedTurn && title == nil
+        prompts.isEmpty && subagentEvents.isEmpty && statuses.isEmpty && title == nil
+    }
+
+    private mutating func record(_ signal: StatusSignal) {
+        if origin == .initialReplay {
+            // Replay spans multiple reads. Only the last known turn matters, even across reads.
+            let result = StatusSignal.idle(.replayed(completed: signal == .idle(.completed)))
+            if statuses.last != result { statuses = [result] }
+        } else if statuses.last != signal {
+            statuses.append(signal)
+        }
     }
 
     /// Resolves subagent log paths on disk, so call this off the main thread where possible.
@@ -28,28 +35,15 @@ struct AgentLogBatch: Sendable {
             switch event {
             case let .userPrompt(prompt):
                 prompts.append(prompt)
+                record(.running)
             case let .sessionStatus(newStatus):
-                if origin == .liveLog {
-                    status = switch newStatus {
-                    case .running: .running
-                    case .waitingInput: .waitingInput
-                    case .idle: .idle(.completed)
-                    }
-                } else if newStatus == .idle {
-                    replayedCompletedTurn = true
-                }
+                record(StatusSignal(newStatus))
             case .sessionTurnCancelled:
-                if origin == .liveLog {
-                    status = .idle(.cancelled)
-                }
+                record(.idle(.cancelled))
             case .sessionRequestFailed:
-                if origin == .liveLog {
-                    status = .idle(.requestFailed)
-                }
+                record(.idle(.requestFailed))
             case .sessionStoppedOnError:
-                if origin == .liveLog {
-                    status = .idle(.stoppedOnError)
-                }
+                record(.idle(.stoppedOnError))
             case let .sessionTitle(newTitle):
                 title = newTitle
             case var .subagentUpsert(update):
@@ -228,10 +222,8 @@ public final class AgentLogFollower {
                     self.readLogsWrittenSinceFinishing(batch.subagentEvents)
                 }
             }
-            if let status = batch.status {
+            for status in batch.statuses {
                 self.onStatus?(status)
-            } else if batch.replayedCompletedTurn {
-                self.onStatus?(.idle(.replayedCompletion))
             }
             if let title = batch.title {
                 self.onTitle?(title, batch.origin)

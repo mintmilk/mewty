@@ -145,7 +145,7 @@ struct StatusSignalPriorityTests {
         let parser = ClaudeLogAdapter().makeSessionParser(mainTranscriptPath: "/logs/s.jsonl")
         func lastSignal(_ lines: String...) -> StatusSignal? {
             let events = lines.flatMap { parser.parseMainTranscriptLine($0) }
-            return AgentLogBatch(events, origin: .liveLog).status
+            return AgentLogBatch(events, origin: .liveLog).statuses.last
         }
         let rejection = #"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"The user doesn't want to proceed with this tool use."}]}}"#
         let marker = #"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}}"#
@@ -319,6 +319,20 @@ struct StatusSignalPriorityTests {
         #expect(machine.authority == .titleSpinner)
         title("Fix parser")
         #expect(machine.status == .idle)
+    }
+
+    @Test("A Pi failure arriving before the spinner cannot be dismissed by a pending Return probe")
+    func earlyPiFailure() async throws {
+        let session = makeSession(.pi, showing: FakeScreen("Error\n──────────────────────"))
+        defer { session.terminate() }
+        session.terminalView.onSubmitReturnKey?()
+        session.logFollower.receive(AgentLogBatch([.sessionRequestFailed], origin: .liveLog))
+        #expect(session.status == .running)
+        try await Task.sleep(for: .milliseconds(450))
+        #expect(session.status == .running)
+        #expect(!session.hasCompletedTurn)
+        log(.idle, in: session)
+        #expect(session.hasCompletedTurn)
     }
 
     @Test("Pi request failure stays running across retries, alerts once on final stop, cancels on Esc, and clears red dot on any key")

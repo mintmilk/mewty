@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import GhosttyTerminal
@@ -130,6 +131,100 @@ final class AgentRunTests {
         inspect(session, finds: .agy, pid: firstPID, transcript: try makeTranscript("late"))
         beginTurn()
         #expect(!session.inspections.isPending)
+    }
+
+    @Test("Foreground checks and bells cannot dismiss a logged error or bypass retry confirmation, while Esc and retry still work")
+    func inspectionsPreserveErrors() async throws {
+        let escape = try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "\u{1B}",
+            charactersIgnoringModifiers: "\u{1B}", isARepeat: false, keyCode: KeyCode.escape
+        ))
+        for kind in [AgentKind.claude, .pi] {
+            for checkCount in [0, 1, 3] {
+                let session = TerminalSession(
+                    profile: TabLaunchProfile(agentKind: kind, command: "/bin/cat"),
+                    settings: settings, presenter: presenter, isAppActiveProvider: { false },
+                    screenTextProvider: { "❯ " }
+                )
+                defer { session.terminate() }
+                inspect(session, finds: kind, pid: firstPID)
+                session.logFollower.receive(AgentLogBatch([
+                    .sessionStatus(.running), kind == .claude ? .sessionStoppedOnError : .sessionRequestFailed,
+                ], origin: .liveLog))
+                let clears = presenter.clearMainCount
+                for _ in 0 ..< checkCount {
+                    inspect(session, finds: kind, pid: firstPID)
+                    session.terminalDidRingBell()
+                }
+                if kind == .claude {
+                    #expect(session.status == .waitingInput)
+                    #expect(session.hasUnreadNotification)
+                    #expect(session.latestNotification == AgentSessionStateMachine.stoppedOnErrorNote)
+                } else {
+                    #expect(session.status == .running)
+                }
+                #expect(presenter.clearMainCount == clears)
+
+                if kind == .pi && checkCount == 1 {
+                    // Control 1: Pi auto-retry succeeds.
+                    session.logFollower.receive(AgentLogBatch([.sessionStatus(.idle)], origin: .liveLog))
+                    #expect(session.status == .idle)
+                    #expect(session.hasCompletedTurn)
+                    #expect(session.hasUnreadNotification)
+                } else if checkCount == 3 {
+                    // Control 2: user actually presses Esc -> cancels cleanly without marking green.
+                    session.terminalView.onPostKeyDown?(escape)
+                    for _ in 0 ..< 40 where session.status != .idle {
+                        try await Task.sleep(for: .milliseconds(25))
+                    }
+                    #expect(session.status == .idle)
+                    #expect(!session.hasCompletedTurn)
+                    #expect(!session.hasUnreadNotification)
+                }
+            }
+        }
+    }
+
+    @Test("A live turn has the same result across file read boundaries and cancellation resets green")
+    func turnBoundaries() {
+        for split in [false, true] {
+            let session = makeSession(launching: .pi)
+            defer { session.terminate() }
+            var changes = 0
+            session.onChange = { _ in changes += 1 }
+            let before = presenter.notifications.count
+            let events: [LogStreamEvent] = [.sessionStatus(.running), .sessionStatus(.idle), .sessionStatus(.idle)]
+            for batch in split ? [[events[0]], Array(events.dropFirst())] : [events] {
+                session.logFollower.receive(AgentLogBatch(batch, origin: .liveLog))
+            }
+            #expect(session.hasCompletedTurn)
+            #expect(session.hasUnreadNotification)
+            #expect(presenter.notifications.count == before + 1)
+            #expect(changes == (split ? 2 : 1))
+            session.logFollower.receive(AgentLogBatch([.sessionStatus(.running), .sessionTurnCancelled], origin: .liveLog))
+            #expect(!session.hasCompletedTurn)
+            #expect(!session.hasUnreadNotification)
+            #expect(presenter.notifications.count == before + 1)
+            #expect(presenter.clearMainCount == before + 1)
+        }
+    }
+
+    @Test("Replay restores only the last turn and never emits historical notifications")
+    func replayLastTurn() {
+        let session = makeSession(launching: .claude)
+        defer { session.terminate() }
+        for last in [LogStreamEvent.sessionStoppedOnError, .sessionTurnCancelled, .sessionRequestFailed,
+                     .sessionStatus(.running), .userPrompt(PromptHistoryEntry(id: "p", text: "next"))] {
+            session.logFollower.receive(AgentLogBatch([.sessionStatus(.idle)], origin: .initialReplay))
+            #expect(session.hasCompletedTurn)
+            session.logFollower.receive(AgentLogBatch([last], origin: .initialReplay))
+            #expect(!session.hasCompletedTurn)
+            session.logFollower.receive(AgentLogBatch([.sessionStatus(.idle), last], origin: .initialReplay))
+            #expect(!session.hasCompletedTurn)
+        }
+        #expect(!session.hasUnreadNotification)
+        #expect(presenter.notifications.isEmpty)
     }
 
     @Test("Quitting an agent back to the shell forgets the whole run, and its transcript is not picked up again")

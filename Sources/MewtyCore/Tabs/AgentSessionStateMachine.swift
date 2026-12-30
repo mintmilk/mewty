@@ -92,8 +92,8 @@ public enum IdleReason: Equatable, Sendable {
     case completed
     /// Turn was interrupted or aborted (Esc / Ctrl+C / aborted stop reason); never marks completed or alerts.
     case cancelled
-    /// Initial transcript replay found evidence of a prior completed turn; restores `hasCompletedTurn` silently.
-    case replayedCompletion
+    /// Restore the last known result from history without alerting.
+    case replayed(completed: Bool)
     /// The log reported a failed request, which ends the turn unless the screen shows a retry.
     case requestFailed
     /// The turn ended on a failed request. The user has to step in.
@@ -166,7 +166,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
 
     /// Whether something other than the log may currently declare the turn over.
     public var canInferTurnEnd: Bool {
-        accepts(.idle, from: .inferred)
+        accepts(.idle, from: .inferred) && (loggedTurn != .failed || pendingUserInterruption)
     }
 
     /// The log decides when a turn starts and ends. Within a turn, inferred signals may only tell
@@ -294,7 +294,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
     /// Unified reset used when returning a tab to shell or after a watched agent exits.
     @discardableResult
     public mutating func resetRun(fallbackAgentKind: AgentKind, clearOSCTitle: Bool) -> Bool {
-        var changed = false
+        var changed = hasCompletedTurn
         resetRunTelemetry()
         titleBeforeLastCommand = nil
 
@@ -571,11 +571,10 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         notification: String? = nil,
         context: AttentionContext
     ) -> AgentStatusTransitionOutcome {
-        // Initial replay of a completed turn restores completion state silently without alerting
-        // or disturbing live status/authority.
-        if rawSignal == .idle(.replayedCompletion) {
-            guard agentKind != .shell, !hasCompletedTurn else { return .noChange }
-            hasCompletedTurn = true
+        if case let .idle(.replayed(completed)) = rawSignal {
+            guard agentKind != .shell, status == .idle, loggedTurn == nil,
+                  hasCompletedTurn != completed else { return .noChange }
+            hasCompletedTurn = completed
             return AgentStatusTransitionOutcome(changed: true)
         }
 
@@ -588,7 +587,11 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
             case .idle: .finished
             }
         }
-        guard rawSignal != .idle(.requestFailed) else { return .noChange }
+        if rawSignal == .idle(.requestFailed) {
+            // A fast failure may be the first live event, even before a spinner appears.
+            guard status == .idle, accepts(.running, from: source) else { return .noChange }
+            return transitionStatus(to: .running, notification: nil, context: context)
+        }
         guard accepts(rawSignal.status, from: source) else { return .noChange }
         if rawSignal == .idle(.stoppedOnError) {
             return transitionStatus(to: .waitingInput, notification: Self.stoppedOnErrorNote, context: context)
@@ -632,6 +635,10 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         var shouldStopTracking = false
         let nonEmptyNote = (notification?.isEmpty == false) ? notification : nil
 
+        if hasCompletedTurn, signal != .idle(.completed) {
+            hasCompletedTurn = false
+            changed = true
+        }
         switch signal {
         case .running:
             pendingUserInterruption = false
@@ -690,12 +697,13 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
             }
 
             let dismissedWaiting = wasWaiting && nonEmptyNote == nil
+            let cancelledUnread = reason == .cancelled && hasUnreadNotification
             if let nonEmptyNote {
                 if latestNotification != nonEmptyNote {
                     latestNotification = nonEmptyNote
                     changed = true
                 }
-            } else if dismissedWaiting || latestNotification == Self.defaultWaitingNote {
+            } else if dismissedWaiting || cancelledUnread || latestNotification == Self.defaultWaitingNote {
                 if latestNotification != nil {
                     latestNotification = nil
                     changed = true
@@ -708,8 +716,8 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
                     hasUnreadNotification = true
                     changed = true
                 }
-            } else if dismissedWaiting {
-                // Waiting was dismissed without a new completion message: clear old unread and main banner.
+            } else if dismissedWaiting || cancelledUnread {
+                // Waiting was dismissed or turn was cancelled: clear old unread and main banner.
                 if hasUnreadNotification {
                     hasUnreadNotification = false
                     changed = true

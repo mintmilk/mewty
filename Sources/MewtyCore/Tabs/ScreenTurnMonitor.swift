@@ -62,7 +62,8 @@ final class ScreenTurnMonitor {
         try? await Task.sleep(for: .milliseconds(delay))
 
         while !Task.isCancelled {
-            guard let host, host.isScreenWorthReading else { return stop() }
+            guard let host, host.isScreenWorthReading,
+                  isQuickProbe || host.status != .waitingInput else { return stop() }
 
             // Skip screen read right in the middle of an active output burst.
             if hadOutput(within: .milliseconds(350)) {

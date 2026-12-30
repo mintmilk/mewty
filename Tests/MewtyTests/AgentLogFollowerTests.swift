@@ -397,21 +397,20 @@ struct AgentLogFollowerTests {
         #expect(tracker.nodes.isEmpty)
     }
 
-    @Test("A batch keeps the latest live status and title, and records replayed completion without setting live status")
+    @Test("A batch keeps live transitions in order and replays only the last outcome")
     func batchSorting() {
         let events: [LogStreamEvent] = [
             .sessionStatus(.running), .sessionTitle("Old"), .subagentMarkAllFinished(start), .sessionStatus(.idle), .sessionTitle("New"),
         ]
         let live = AgentLogBatch(events, origin: .liveLog)
-        #expect(live.status == .idle(.completed))
+        #expect(live.statuses == [.running, .idle(.completed)])
         #expect(live.title == "New")
         #expect(live.subagentEvents == [.allFinished(start)])
 
         let replay = AgentLogBatch(events, origin: .initialReplay)
-        #expect(replay.status == nil)
-        #expect(replay.replayedCompletedTurn == true)
-        #expect(AgentLogBatch([.sessionStatus(.running)], origin: .initialReplay).isEmpty)
-        #expect(AgentLogBatch([.sessionTurnCancelled], origin: .initialReplay).isEmpty)
+        #expect(replay.statuses == [.idle(.replayed(completed: true))])
+        let interrupted = AgentLogBatch(events + [.sessionTurnCancelled], origin: .initialReplay)
+        #expect(interrupted.statuses == [.idle(.replayed(completed: false))])
     }
 
     // MARK: - Tracking Subagents
