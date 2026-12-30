@@ -353,4 +353,29 @@ struct MainWindowControllerTests {
         #expect(controller18.resolvedColumnsLayout.showsSidebar == true)
         #expect(controller18.railView.isInboxMode == true)
     }
+
+    @Test("Menu commands reach the controller, not methods of NSWindow with the same name")
+    func menuCommandsAreNotTakenByTheWindow() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        let first = store.createTab(profile: .shell(workingDirectory: "/tmp/a"))
+        let second = store.createTab(profile: .shell(workingDirectory: "/tmp/b"))
+        let controller = MainWindowController(tabStore: store, settings: settings)
+        defer { controller.close() }
+        let window = try #require(controller.window)
+        store.selectTab(id: first.id)
+
+        #expect(window.tryToPerform(#selector(MainWindowController.selectNextTab(_:)), with: nil))
+        #expect(store.activeTabID == second.id)
+        #expect(window.tryToPerform(#selector(MainWindowController.selectPreviousTab(_:)), with: nil))
+        #expect(store.activeTabID == first.id)
+        #expect(window.tryToPerform(#selector(MainWindowController.toggleSidebar(_:)), with: nil))
+        #expect(!controller.resolvedColumnsLayout.showsSidebar)
+
+        for command in PaletteCommand.allCases {
+            #expect(!NSWindow.instancesRespond(to: command.selector), "NSWindow takes \(command.selector)")
+        }
+    }
 }

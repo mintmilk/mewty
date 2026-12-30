@@ -67,7 +67,7 @@ public enum PaletteCommand: String, CaseIterable, Equatable, Sendable {
                 shortcut: .toggleSidebar,
                 symbolName: "sidebar.left",
                 keywords: "sidebar rail hide show fullscreen zen",
-                selectorName: "toggleSidebar:",
+                selectorName: "toggleTabRail:",
                 opensSettings: false,
                 requiresActiveGroup: false
             )

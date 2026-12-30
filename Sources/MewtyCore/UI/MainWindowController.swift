@@ -824,12 +824,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         return closeConfirmation.confirms(closing: .app, with: blocking, theme: themeManager.activeTheme)
     }
 
-    @objc public func selectNextTab(_: Any?) {
+    @objc(selectNextSessionTab:) public func selectNextTab(_: Any?) {
         guard let targetID = tabStore.nextTabID() else { return }
         navigateToTarget(tabID: targetID, subagentID: nil, exitInboxIfFiltered: true, focusTerminal: false)
     }
 
-    @objc public func selectPreviousTab(_: Any?) {
+    @objc(selectPreviousSessionTab:) public func selectPreviousTab(_: Any?) {
         guard let targetID = tabStore.previousTabID() else { return }
         navigateToTarget(tabID: targetID, subagentID: nil, exitInboxIfFiltered: true, focusTerminal: false)
     }
@@ -866,7 +866,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         tabStore.toggleActiveSubagentTree()
     }
 
-    @objc public func toggleSidebar(_: Any?) {
+    // `NSWindow` has methods named `toggleSidebar:`, `selectNextTab:` and `selectPreviousTab:`, which the menu
+    // would reach before this controller.
+    @objc(toggleTabRail:) public func toggleSidebar(_: Any?) {
         isSidebarCollapsed = resolvedColumnsLayout.showsSidebar
         openedPanel = isSidebarCollapsed ? nil : (.sidebar, currentAvailableWidth)
         if isSidebarCollapsed {
