@@ -47,8 +47,9 @@ extension SettingsWindowController {
 
         // 2. Typography & Cursor with Live Preview Banner
         let fontSizes: [Double] = [11, 12, 13, 14, 15, 16, 17, 18, 20]
-        let inheritedFont = GhosttyRuntime.cachedUserConfigFontFamily
-        let inheritedSize = GhosttyRuntime.cachedUserConfigFontSize ?? GhosttyRuntime.cachedDefaultGhosttyFontSize
+        let runtime = self.runtime
+        let inheritedFont = runtime.userConfigFontFamily
+        let inheritedSize = runtime.userConfigFontSize ?? runtime.defaultGhosttyFontSize
 
         func fontFamilySubtitle(for values: MewtySettingsValues) -> String {
             let trimmed = values.fontFamily.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -65,17 +66,17 @@ extension SettingsWindowController {
             if let explicit = values.clampedFontSize {
                 return "Effective: \(Int(explicit.rounded())) pt (Mewty override)"
             }
-            if let ghosttySize = GhosttyRuntime.cachedUserConfigFontSize {
+            if let ghosttySize = runtime.userConfigFontSize {
                 return "Effective: \(Int(ghosttySize.rounded())) pt (Inherited from Ghostty)"
             }
-            return "Effective: \(Int(GhosttyRuntime.cachedDefaultGhosttyFontSize.rounded())) pt (Ghostty default)"
+            return "Effective: \(Int(runtime.defaultGhosttyFontSize.rounded())) pt (Ghostty default)"
         }
 
         formBuilder.addSubsectionHeading("Typography & Cursor", to: detailStack, topGap: true)
 
         let previewWrapper = NSView()
         previewWrapper.translatesAutoresizingMaskIntoConstraints = false
-        let preview = TypographyPreviewView(theme: theme, settings: v)
+        let preview = TypographyPreviewView(theme: theme, settings: v, runtime: runtime)
         typographyPreviewView = preview
         previewWrapper.addSubview(preview)
         NSLayoutConstraint.activate([
@@ -158,7 +159,7 @@ extension SettingsWindowController {
         inheritSizeButton.onClick = { [weak self, weak fontSizeSlider, weak inheritSizeButton] in
             guard let self else { return }
             self.updateSettings { $0.fontSize = nil }
-            let fallback = GhosttyRuntime.cachedUserConfigFontSize ?? GhosttyRuntime.cachedDefaultGhosttyFontSize
+            let fallback = runtime.userConfigFontSize ?? runtime.defaultGhosttyFontSize
             fontSizeSlider?.setSelectedValue(fallback)
             inheritSizeButton?.isHidden = true
             fontSizeSubtitleLabel?.stringValue = fontSizeSubtitle(for: self.settings.values)

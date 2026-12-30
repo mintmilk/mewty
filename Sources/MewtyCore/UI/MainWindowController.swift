@@ -99,7 +99,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         window.contentView = columnsView
         syncWindowChromeMetrics()
         bindStore()
-        updatePanels()
         applyTheme(initialTheme, syncGhostty: false)
 
         NotificationCenter.default.addObserver(
@@ -211,7 +210,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         guard nextTheme != lastAppliedTheme || nextAccessibility != lastAppliedAccessibility else {
             return
         }
-        applyTheme(nextTheme, syncGhostty: nextTheme != lastAppliedTheme)
+        applyTheme(nextTheme, syncGhostty: false)
     }
 
     @objc private func handleSettingsDidChange(_: Notification) {
@@ -220,7 +219,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             lastAppliedSettings = settings.values
             return
         }
-        runtime.applySettings(settings.values)
         applySettings()
     }
 
@@ -351,7 +349,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
 
     private func computeColumnsLayout() -> WindowColumnsLayout {
         let availableWidth = currentAvailableWidth
-        let fontSize = CGFloat(runtime.effectiveFontSize(for: settings.values).value)
+        let fontSize = tabStore.activeTerminalSession?.terminalView.fontSize.map { CGFloat($0) }
+            ?? CGFloat(runtime.effectiveFontSize(for: settings.values).value)
         let minTerminalWidth = WindowColumnsLayout.minimumTerminalWidth(forFontPointSize: fontSize)
         return WindowColumnsLayout.resolve(
             availableWidth: availableWidth,
@@ -402,6 +401,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         return widthChanged
     }
 
+    public func sessionDidChangeFontSize(_ session: TerminalSession) {
+        if session.isTabSelected, session.attachedSurface != nil, updatePanels() {
+            layOutTerminal()
+        }
+    }
+
     private func layOutTerminal() {
         window?.contentView?.layoutSubtreeIfNeeded()
         tabStore.activeTerminalSession?.terminalView.fitToSize()
@@ -446,6 +451,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
 
         if scope == .structural || scope == .activeSelection {
             stageView.sync(sessions: tabStore.terminalSessions, activeID: tabStore.activeTabID)
+            if updatePanels() { layOutTerminal() }
         }
 
         if affectsActiveTab {
@@ -762,6 +768,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     @objc public func reloadConfiguration(_: Any?) {
         settings.reloadFromDisk()
         runtime.reloadUserConfiguration(settings: settings.values, theme: themeManager.activeTheme)
+        updatePanels()
         layOutTerminal()
         renderState(scope: .tabMetadata(tabID: nil))
     }

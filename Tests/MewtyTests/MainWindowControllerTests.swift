@@ -61,6 +61,82 @@ struct MainWindowControllerTests {
         #expect(store.activeTabID == existing.id)
     }
 
+    @Test("Reopening synchronizes the runtime and a Ghostty font reload immediately updates layout and preview")
+    func reopenAndReloadFont() throws {
+        let dir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let config = dir.appendingPathComponent("config")
+        try "font-size = 13\n".write(to: config, atomically: true, encoding: .utf8)
+        let settings = MewtySettings(configFileURL: dir.appendingPathComponent("settings.json"))
+        let themes = ThemeManager(settings: settings, observeAccessibility: false)
+        let runtime = GhosttyRuntime(settings: settings, themeManager: themes, userConfigFiles: [config], homeDirectory: dir)
+        settings.update {
+            $0.fontSize = 22
+            $0.scrollbackLimitMB = 25
+            $0.showDetailsPanelOnLaunch = true
+            $0.sidebarWidth = 188
+            $0.detailsPanelWidth = 220
+        }
+        _ = themes.selectTheme(named: "ink-mist")
+        // Runtime updates independently of any open MainWindowController, before new terminals are created.
+        #expect(runtime.currentTheme == ThemeManager.inkMist)
+        #expect(runtime.readEffectiveRuntimeValues().fontSize == 22)
+        #expect(runtime.readEffectiveRuntimeValues().scrollbackLimitBytes == 25_000_000)
+        let store = TabStore(settings: settings, runtime: runtime) { StubSession(profile: $0) }
+        let controller = MainWindowController(tabStore: store, runtime: runtime, themeManager: themes, settings: settings)
+        defer { controller.close() }
+        #expect(runtime.currentTheme == ThemeManager.inkMist)
+        #expect(runtime.readEffectiveRuntimeValues().fontSize == 22)
+        settings.update { $0.fontSize = nil }
+        let window = try #require(controller.window)
+        window.setContentSize(NSSize(width: 800, height: 600))
+        controller.windowDidResize(Notification(name: NSWindow.didResizeNotification, object: window))
+        #expect(controller.resolvedColumnsLayout.showsDetails)
+        let preferences = SettingsWindowController(settings: settings, themeManager: themes, runtime: runtime, userDefaults: MemoryDefaults())
+        defer { preferences.close() }
+        preferences.selectSection(.appearance)
+        let content = try #require(preferences.window?.contentView)
+        #expect(labels(in: content).contains { $0.contains("13 pt") })
+        try "font-size = 20\n".write(to: config, atomically: true, encoding: .utf8)
+        controller.reloadConfiguration(nil)
+        #expect(!controller.resolvedColumnsLayout.showsDetails)
+        #expect(controller.prefersDetailsPanelVisible)
+        preferences.syncPendingStateIfNeeded()
+        #expect(labels(in: content).contains { $0.contains("20 pt") })
+    }
+
+    @Test("Zoom follows the selected surface as tabs change")
+    func zoomedTabLayout() throws {
+        let dir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = MewtySettings(configFileURL: dir.appendingPathComponent("settings.json"))
+        settings.update {
+            $0.fontSize = 13
+            $0.showDetailsPanelOnLaunch = true
+            $0.sidebarWidth = 188
+            $0.detailsPanelWidth = 220
+        }
+        let runtime = GhosttyRuntime(settings: settings, userConfigFiles: [], homeDirectory: dir)
+        let store = TabStore(settings: settings, runtime: runtime)
+        let profile = TabLaunchProfile(agentKind: .shell, command: "/bin/cat", workingDirectory: dir.path)
+        let normal = store.createTab(profile: profile)
+        let zoomed = try #require(store.createTab(profile: profile) as? TerminalSession)
+        let controller = MainWindowController(tabStore: store, runtime: runtime, settings: settings)
+        defer { controller.close() }
+        let window = try #require(controller.window)
+        window.setContentSize(NSSize(width: 800, height: 600))
+        controller.windowDidResize(Notification(name: NSWindow.didResizeNotification, object: window))
+        #expect(controller.resolvedColumnsLayout.showsDetails)
+        #expect(zoomed.terminalView.performBindingAction("set_font_size:20"))
+        #expect(!controller.resolvedColumnsLayout.showsDetails)
+        store.selectTab(id: normal.id)
+        #expect(controller.resolvedColumnsLayout.showsDetails)
+        store.selectTab(id: zoomed.id)
+        #expect(!controller.resolvedColumnsLayout.showsDetails)
+        controller.resetFontSize(nil)
+        #expect(controller.resolvedColumnsLayout.showsDetails)
+    }
+
     @Test("Reloading the configuration applies a width edited on disk")
     func reloadedSidebarWidth() throws {
         let tempDir = try makeTemporaryDirectory()

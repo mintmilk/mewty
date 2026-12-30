@@ -8,7 +8,10 @@ public final class TypographyPreviewView: NSView {
     private var theme: MewtyTheme
     private var settingsValues: MewtySettingsValues
 
-    public init(theme: MewtyTheme, settings: MewtySettingsValues) {
+    private let runtime: GhosttyRuntime
+
+    public init(theme: MewtyTheme, settings: MewtySettingsValues, runtime: GhosttyRuntime = .shared) {
+        self.runtime = runtime
         self.theme = theme
         self.settingsValues = settings
         super.init(frame: .zero)
@@ -60,10 +63,10 @@ public final class TypographyPreviewView: NSView {
         let padX: CGFloat = 16
         let padY: CGFloat = 14
 
-        let inheritedSize = GhosttyRuntime.cachedUserConfigFontSize ?? GhosttyRuntime.cachedDefaultGhosttyFontSize
+        let inheritedSize = runtime.userConfigFontSize ?? runtime.defaultGhosttyFontSize
         let font = settingsValues.resolveTerminalFont(
             clampedTo: 10 ... 20,
-            fallbackFontFamily: GhosttyRuntime.cachedUserConfigFontFamily,
+            fallbackFontFamily: runtime.userConfigFontFamily,
             fallbackFontSize: CGFloat(inheritedSize)
         )
         let fontSize = font.pointSize
@@ -107,12 +110,12 @@ public final class TypographyPreviewView: NSView {
 
         let customName = settingsValues.fontFamily.trimmingCharacters(in: .whitespacesAndNewlines)
         let fontLabel = customName.isEmpty
-            ? (GhosttyRuntime.cachedUserConfigFontFamily ?? font.familyName ?? "System Mono")
+            ? (runtime.userConfigFontFamily ?? font.familyName ?? "System Mono")
             : customName
         let effectiveSize = settingsValues.clampedFontSize ?? inheritedSize
         let sizeSource = settingsValues.clampedFontSize != nil
             ? "Mewty"
-            : (GhosttyRuntime.cachedUserConfigFontSize != nil ? "Ghostty" : "Default")
+            : (runtime.userConfigFontSize != nil ? "Ghostty" : "Default")
         let metaText = "\(fontLabel) · \(Int(effectiveSize.rounded()))pt (\(sizeSource))"
         let metaAttr = NSAttributedString(
             string: metaText,

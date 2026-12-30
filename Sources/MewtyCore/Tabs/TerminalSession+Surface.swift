@@ -4,6 +4,12 @@ import GhosttyTerminal
 // What the program in the terminal says and asks for. Where the surface and its commands begin and end is
 // handled next to the state it concerns, in `TerminalSession`.
 
+extension TerminalSession: TerminalSurfaceFontSizeDelegate {
+    public func terminalDidChangeFontSize(_: Float) {
+        presenter?.sessionDidChangeFontSize(self)
+    }
+}
+
 extension TerminalSession: TerminalSurfaceScrollbarDelegate {
     public func terminalDidUpdateScrollbar(_ scrollbar: TerminalScrollbar) {
         let previous = lastScrollbar

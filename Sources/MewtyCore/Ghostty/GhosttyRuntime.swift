@@ -14,12 +14,7 @@ public final class GhosttyRuntime {
 
     public static var shared: GhosttyRuntime { _shared }
 
-    /// Lightweight mirrors of the loaded Ghostty user-config font family & size so overlays and
-    /// Settings previews can show real inherited values without forcing `GhosttyRuntime.shared`
-    /// initialization in pure UI tests.
-    public private(set) static var cachedUserConfigFontFamily: String?
-    public private(set) static var cachedUserConfigFontSize: Double?
-    public private(set) static var cachedDefaultGhosttyFontSize: Double = MewtySettingsValues.defaultFallbackFontSize
+    static let inheritedFontDidChange = Notification.Name("MewtyInheritedFontDidChange")
 
     private static let logger = Logger(subsystem: "dev.mewty.terminal", category: "GhosttyRuntime")
 
@@ -36,7 +31,7 @@ public final class GhosttyRuntime {
 
     private let userConfigFilesOverride: [URL]?
     private let homeDirectory: URL
-    private let updatesSharedCache: Bool
+    private nonisolated(unsafe) var observers: [any NSObjectProtocol] = []
 
     public var backgroundColor: NSColor {
         currentTheme.terminalBackground.nsColor
@@ -61,7 +56,6 @@ public final class GhosttyRuntime {
     ) {
         self.userConfigFilesOverride = userConfigFiles
         self.homeDirectory = homeDirectory
-        self.updatesSharedCache = (userConfigFiles == nil)
 
         if userConfigFiles == nil {
             Self.cleanupManagedConfigsIfSoleInstance()
@@ -108,6 +102,57 @@ public final class GhosttyRuntime {
             Self.logDroppedLines(initial.droppedLines, context: "startup")
             refreshInheritedValues(fromExpandedUserConfig: initial.expandedUserConfig)
         }
+
+        installObservers(settings: settings, themeManager: themeManager)
+    }
+
+    deinit {
+        for observer in observers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private func installObservers(settings: MewtySettings, themeManager: ThemeManager) {
+        let nc = NotificationCenter.default
+        let settingsObserver = nc.addObserver(
+            forName: .mewtySettingsDidChange,
+            object: settings,
+            queue: nil
+        ) { [weak self, weak settings] _ in
+            guard let self, let settings else { return }
+            let sync: @MainActor () -> Void = {
+                let latest = settings.values
+                guard latest != self.currentSettings else { return }
+                if latest.matchesExcludingThemePreferences(self.currentSettings) {
+                    self.currentSettings = latest
+                    return
+                }
+                self.applySettings(latest)
+            }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated(sync)
+            } else {
+                Task { @MainActor in sync() }
+            }
+        }
+        let themeObserver = nc.addObserver(
+            forName: .mewtyThemeDidChange,
+            object: themeManager,
+            queue: nil
+        ) { [weak self, weak themeManager] _ in
+            guard let self, let themeManager else { return }
+            let sync: @MainActor () -> Void = {
+                let nextTheme = themeManager.activeTheme
+                guard nextTheme != self.currentTheme else { return }
+                self.applyTheme(nextTheme)
+            }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated(sync)
+            } else {
+                Task { @MainActor in sync() }
+            }
+        }
+        observers = [settingsObserver, themeObserver]
     }
 
     /// Hot-reloads terminal colors, 16-color palette, and cursor/selection across
@@ -118,7 +163,7 @@ public final class GhosttyRuntime {
         let terminalTheme = TerminalTheme(light: cfg, dark: cfg)
         _ = controller.setTheme(terminalTheme)
         if let issue = controller.lastConfigurationIssue {
-            Self.logger.warning("Theme \(theme.name, privacy: .public) reported Ghostty diagnostic: \(issue, privacy: .public)")
+            Self.logger.warning("Theme \(theme.name, privacy: .public) reported Ghostty diagnostic: \(issue, privacy: .private)")
         }
     }
 
@@ -138,7 +183,7 @@ public final class GhosttyRuntime {
         }
 
         if let issue = controller.lastConfigurationIssue {
-            Self.logger.warning("Settings update reported Ghostty diagnostic: \(issue, privacy: .public)")
+            Self.logger.warning("Settings update reported Ghostty diagnostic: \(issue, privacy: .private)")
         }
     }
 
@@ -171,7 +216,11 @@ public final class GhosttyRuntime {
             currentTheme = updatedTheme
         }
 
+        let oldFont = (userConfigFontFamily, userConfigFontSize)
         let ok = loadMergedAndSanitizedConfig(context: "reload")
+        if oldFont != (userConfigFontFamily, userConfigFontSize) {
+            NotificationCenter.default.post(name: Self.inheritedFontDidChange, object: self)
+        }
 
         let overrides = currentSettings.makeGhosttyOverrides()
         if overrides != controller.terminalConfiguration {
@@ -208,7 +257,7 @@ public final class GhosttyRuntime {
 
         if let issue = controller.lastConfigurationIssue {
             Self.logger.warning(
-                "Ghostty config had diagnostics during \(context, privacy: .public); sanitizing offending lines: \(issue, privacy: .public)"
+                "Ghostty config had diagnostics during \(context, privacy: .public); sanitizing offending lines: \(issue, privacy: .private)"
             )
         }
 
@@ -231,17 +280,15 @@ public final class GhosttyRuntime {
             let loc = [dropped.sourceFile?.lastPathComponent, dropped.lineNumber.map { ":\($0)" }]
                 .compactMap { $0 }
                 .joined()
-            logger.notice(
-                "Dropped incompatible Ghostty config line (\(context, privacy: .public) \(loc, privacy: .public)): \(dropped.line, privacy: .public) -> \(dropped.diagnostics.joined(separator: "; "), privacy: .public)"
-            )
+            let key = GhosttyConfigLoader.parseKeyValueLine(dropped.line)?.key ?? "unknown"
+            logger.notice("Dropped Ghostty option \(key, privacy: .public) in \(loc, privacy: .public) during \(context, privacy: .public)")
         }
     }
 
     /// Reads inherited `font-family` and `font-size` from the exact sanitized, pre-expanded user
     /// config using real `libghostty` so Settings UI & preview match runtime truth.
     private func refreshInheritedValues(fromExpandedUserConfig expandedUserConfig: String) {
-        let parsedFont = GhosttyConfigLoader.extractFontFamily(from: expandedUserConfig)
-        userConfigFontFamily = parsedFont
+        userConfigFontFamily = GhosttyConfigLoader.extractFontFamily(from: expandedUserConfig)
 
         if Self.configExplicitlySetsFontSize(expandedUserConfig),
            let effectiveSize = GhosttyConfigLoader.readEffectiveValues(from: expandedUserConfig).fontSize
@@ -249,12 +296,6 @@ public final class GhosttyRuntime {
             userConfigFontSize = Double(effectiveSize)
         } else {
             userConfigFontSize = nil
-        }
-
-        if updatesSharedCache {
-            Self.cachedUserConfigFontFamily = userConfigFontFamily
-            Self.cachedUserConfigFontSize = userConfigFontSize
-            Self.cachedDefaultGhosttyFontSize = defaultGhosttyFontSize
         }
     }
 

@@ -13,6 +13,7 @@ public protocol TerminalSessionPresenter: AnyObject {
     func sessionDidClearMainNotification(_ session: TerminalSession)
     func sessionDidClearNotifications(_ session: TerminalSession)
     func session(_ session: TerminalSession, didClearSubagentNotification subagentID: String)
+    func sessionDidChangeFontSize(_ session: TerminalSession)
     func sessionDidTerminate(_ session: TerminalSession)
 }
 
@@ -22,5 +23,6 @@ public extension TerminalSessionPresenter {
     func sessionDidClearMainNotification(_: TerminalSession) {}
     func sessionDidClearNotifications(_: TerminalSession) {}
     func session(_: TerminalSession, didClearSubagentNotification _: String) {}
+    func sessionDidChangeFontSize(_: TerminalSession) {}
     func sessionDidTerminate(_: TerminalSession) {}
 }

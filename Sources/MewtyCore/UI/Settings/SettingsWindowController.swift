@@ -11,6 +11,7 @@ import QuartzCore
 public final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSSearchFieldDelegate {
     private static let lastSectionDefaultsKey = "dev.mewty.settings.lastSection"
 
+    let runtime: GhosttyRuntime
     let themeManager: ThemeManager
     let settings: MewtySettings
     let notificationCenter: AgentNotificationCenter
@@ -62,11 +63,13 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     public init(
         settings: MewtySettings = .shared,
         themeManager: ThemeManager = .shared,
+        runtime: GhosttyRuntime = .shared,
         notificationCenter: AgentNotificationCenter = .shared,
         userDefaults: UserDefaults = .standard,
         onReloadGhosttyConfig: (() -> Void)? = nil
     ) {
         self.settings = settings
+        self.runtime = runtime
         self.themeManager = themeManager
         self.notificationCenter = notificationCenter
         self.userDefaults = userDefaults
@@ -356,11 +359,24 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             object: settings
         )
         nc.addObserver(
+            self, selector: #selector(handleInheritedFontChanged),
+            name: GhosttyRuntime.inheritedFontDidChange, object: runtime
+        )
+        nc.addObserver(
             self,
             selector: #selector(handleNotificationAuthorizationChanged),
             name: .mewtyNotificationAuthorizationDidChange,
             object: notificationCenter
         )
+    }
+
+    @objc private func handleInheritedFontChanged() {
+        guard selectedSection == .appearance else { return }
+        if isWindowActivelyShown {
+            rebuildCurrentSectionPreservingScroll()
+        } else {
+            pendingContentRefresh = true
+        }
     }
 
     @objc private func handleNotificationAuthorizationChanged() {

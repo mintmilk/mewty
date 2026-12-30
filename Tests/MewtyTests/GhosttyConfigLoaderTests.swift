@@ -471,8 +471,8 @@ struct GhosttyConfigLoaderTests {
         #expect(abs(Double(builtValues.fontSize ?? 0) - Double(refFontSize)) < 0.01)
         #expect(abs(Double(builtValues.fontSize ?? 0) - 17) < 0.01)
 
-        // Missing referenced config-file is written to OSLog even when the rest of the config loads cleanly.
-        let missingRoot = tempDir.appendingPathComponent("missing-include-root.conf")
+        // Public diagnostics identify the source and key without exposing the configured value.
+        let missingRoot = tempDir.appendingPathComponent("missing-root-\(UUID().uuidString).conf")
         let missingName = "missing-include-\(UUID().uuidString).conf"
         try """
         font-size = 14
@@ -495,9 +495,10 @@ struct GhosttyConfigLoaderTests {
         let matchingEntries = try store.getEntries(at: position).compactMap { $0 as? OSLogEntryLog }.filter {
             $0.subsystem == "dev.mewty.terminal"
                 && $0.category == "GhosttyRuntime"
-                && $0.composedMessage.contains(missingName)
+                && $0.composedMessage.contains(missingRoot.lastPathComponent)
         }
-        #expect(!matchingEntries.isEmpty)
+        #expect(matchingEntries.contains { $0.composedMessage.contains("config-file") })
+        #expect(!matchingEntries.contains { $0.composedMessage.contains(missingName) })
     }
 
     @Test("A tab starts its command although the user's Ghostty has a light and a dark theme")
