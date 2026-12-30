@@ -66,7 +66,6 @@ final class TabGroupHeaderView: HoverTrackingView {
     private let onRailAction: (TabRailAction) -> Void
 
     private var theme: MewtyTheme
-    private var displayPreferences: ChromeDisplayPreferences
 
     let pillBackgroundView = NSView()
     private let titleField = NSTextField(labelWithString: "")
@@ -99,12 +98,10 @@ final class TabGroupHeaderView: HoverTrackingView {
     init(
         groupID: UUID,
         theme: MewtyTheme,
-        displayPreferences: ChromeDisplayPreferences = .default,
         onRailAction: @escaping (TabRailAction) -> Void
     ) {
         self.groupID = groupID
         self.theme = theme
-        self.displayPreferences = displayPreferences
         self.onRailAction = onRailAction
         super.init(frame: .zero)
         setupViews()
@@ -223,8 +220,7 @@ final class TabGroupHeaderView: HoverTrackingView {
         group: TabGroup,
         memberCount: Int,
         collapsedStatus: CollapsedStatus?,
-        hasActiveMember: Bool,
-        displayPreferences: ChromeDisplayPreferences
+        hasActiveMember: Bool
     ) {
         let resolvedDotStatus = group.isCollapsed ? collapsedStatus : nil
         let signature = RenderSignature(
@@ -243,7 +239,6 @@ final class TabGroupHeaderView: HoverTrackingView {
         self.memberCount = memberCount
         self.currentCollapsedStatus = resolvedDotStatus
         self.hasActiveMember = hasActiveMember
-        self.displayPreferences = displayPreferences
 
         titleField.stringValue = group.name
         countField.stringValue = "\(memberCount)"

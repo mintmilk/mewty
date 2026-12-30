@@ -48,8 +48,7 @@ struct AgentClassifierTests {
             arguments: ["/bin/zsh", "-lic", "exec claude"]
         )
         #expect(AgentClassifier.classify(process: shellExecClaude) == nil)
-        #expect(AgentClassifier.classifyProcess(shellExecClaude) == .launchHint(.claude))
-        #expect(AgentClassifier.launchHint(for: shellExecClaude) == .claude)
+        #expect(AgentClassifier.classifyProcess(shellExecClaude) == nil)
     }
 
     @Test("Classifies Pi and Agy binaries/scripts while treating env and npx as launch hints")
@@ -87,7 +86,6 @@ struct AgentClassifierTests {
             arguments: ["env", "DEBUG=1", "pi", "--model", "sonnet"]
         )
         #expect(AgentClassifier.classify(process: envWrapped) == nil)
-        #expect(AgentClassifier.classifyProcess(envWrapped) == .launchHint(.pi))
 
         let npxWrapped = ProcessDescriptor(
             pid: 207,
@@ -95,7 +93,6 @@ struct AgentClassifierTests {
             arguments: ["npx", "-y", "@anthropic-ai/claude-code"]
         )
         #expect(AgentClassifier.classify(process: npxWrapped) == nil)
-        #expect(AgentClassifier.classifyProcess(npxWrapped) == .launchHint(.claude))
     }
 
     @Test("Rejects plain shells, unrelated tools mentioning agent names, and Mewty itself")
@@ -216,7 +213,6 @@ struct AgentClassifierTests {
 
         // Runtime `--` separates runtime flags from script path, leaving agent flags after script.
         #expect(AgentClassifier.isResumingSession(arguments: ["node", "--", "/opt/claude.js", "--resume"]) == true)
-        #expect(AgentClassifier.isResumingSession(arguments: ["npx", "-y", "@anthropic-ai/claude-code", "--resume"]) == true)
         #expect(AgentClassifier.isResumingSession(arguments: ["claude", "resume", "abc"]) == false)
     }
 
@@ -235,7 +231,6 @@ struct AgentClassifierTests {
             for wrapperArgs in [["npx", "\(name)@latest"], ["sh", "-c", "cd /w && \(name) -c"]] {
                 let desc = ProcessDescriptor(pid: 1, arguments: wrapperArgs)
                 #expect(AgentClassifier.classify(process: desc) == nil)
-                #expect(AgentClassifier.launchHint(for: desc) == kind)
             }
         }
     }
@@ -370,23 +365,12 @@ struct AgentClassifierTests {
             #expect(nodeInfo.resumedSessionID == "node-sess")
         }
 
-        // 6. `sh -c` whose child has NOT spawned yet returns launchHint only (never binds sh PID).
-        let pendingSh = try spawn("/bin/sh", ["-c", "sleep 10; \"\(fakeClaude.path)\""])
-        defer { killTree(pendingSh) }
-        let pendingInfo = try #require(await waitForInspection(pid: pendingSh.processIdentifier) {
-            $0.launchHint == .claude
-        })
-        #expect(pendingInfo.detectedAgent == nil)
-        #expect(pendingInfo.agentPID == nil)
-        #expect(pendingInfo.launchHint == .claude)
-
         // 7. `sh -c` mentioning `claude` only in grep arguments produces neither agent nor launchHint.
         let grepSh = try spawn("/bin/sh", ["-c", "grep claude /dev/null; sleep 10"])
         defer { killTree(grepSh) }
         let grepInfo = try #require(ProcessInspector.inspectForeground(pgidOrPID: grepSh.processIdentifier))
         #expect(grepInfo.detectedAgent == nil)
         #expect(grepInfo.agentPID == nil)
-        #expect(grepInfo.launchHint == nil)
     }
 
     @Test("Derives project name from Git root, home tilde, or directory basename")
@@ -512,11 +496,9 @@ struct AgentClassifierTests {
         // Outer shell `-c` wrappers provide launch hints rather than claiming to be the real agent process.
         let envInShell = ProcessDescriptor(pid: 11, ppid: 1, executablePath: "/bin/sh", processName: "sh", arguments: ["sh", "-c", "env -u FOO claude"])
         #expect(AgentClassifier.classify(process: envInShell) == nil)
-        #expect(AgentClassifier.launchHint(for: envInShell) == .claude)
 
         let chainedShell = ProcessDescriptor(pid: 12, ppid: 1, executablePath: "/bin/sh", processName: "sh", arguments: ["sh", "-c", "cd /repo && claude --resume abc"])
         #expect(AgentClassifier.classify(process: chainedShell) == nil)
-        #expect(AgentClassifier.launchHint(for: chainedShell) == .claude)
         // Whitespace in resume query is rejected as a session ID.
         #expect(AgentClassifier.resumedSessionID(arguments: ["claude", "--resume", "fix login bug"]) == nil)
     }

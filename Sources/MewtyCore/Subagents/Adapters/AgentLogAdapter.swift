@@ -4,7 +4,6 @@ import Foundation
 public struct SubagentUpdate: Equatable, Sendable {
     public let id: String
     public let aliasIDs: [String]
-    public let parentID: String?
     public let name: String?
     public let task: String?
     public let activity: String?
@@ -16,7 +15,6 @@ public struct SubagentUpdate: Equatable, Sendable {
     public init(
         id: String,
         aliasIDs: [String] = [],
-        parentID: String? = nil,
         name: String? = nil,
         task: String? = nil,
         activity: String? = nil,
@@ -26,7 +24,6 @@ public struct SubagentUpdate: Equatable, Sendable {
     ) {
         self.id = id
         self.aliasIDs = aliasIDs
-        self.parentID = parentID
         self.name = name
         self.task = task
         self.activity = activity
@@ -38,7 +35,6 @@ public struct SubagentUpdate: Equatable, Sendable {
     public static func started(
         id: String,
         aliasIDs: [String] = [],
-        parentID: String? = nil,
         name: String? = nil,
         task: String? = nil,
         activity: String? = nil,
@@ -48,7 +44,6 @@ public struct SubagentUpdate: Equatable, Sendable {
         SubagentUpdate(
             id: id,
             aliasIDs: aliasIDs,
-            parentID: parentID,
             name: name,
             task: task,
             activity: activity,
@@ -61,7 +56,6 @@ public struct SubagentUpdate: Equatable, Sendable {
     public static func activity(
         id: String,
         aliasIDs: [String] = [],
-        parentID: String? = nil,
         name: String? = nil,
         task: String? = nil,
         activity: String? = nil,
@@ -71,7 +65,6 @@ public struct SubagentUpdate: Equatable, Sendable {
         SubagentUpdate(
             id: id,
             aliasIDs: aliasIDs,
-            parentID: parentID,
             name: name,
             task: task,
             activity: activity,
@@ -84,7 +77,6 @@ public struct SubagentUpdate: Equatable, Sendable {
     public static func waitingInput(
         id: String,
         aliasIDs: [String] = [],
-        parentID: String? = nil,
         name: String? = nil,
         task: String? = nil,
         activity: String? = "Waiting for input",
@@ -94,7 +86,6 @@ public struct SubagentUpdate: Equatable, Sendable {
         SubagentUpdate(
             id: id,
             aliasIDs: aliasIDs,
-            parentID: parentID,
             name: name,
             task: task,
             activity: activity,
@@ -107,7 +98,6 @@ public struct SubagentUpdate: Equatable, Sendable {
     public static func finished(
         id: String,
         aliasIDs: [String] = [],
-        parentID: String? = nil,
         name: String? = nil,
         task: String? = nil,
         activity: String? = nil,
@@ -118,7 +108,6 @@ public struct SubagentUpdate: Equatable, Sendable {
         SubagentUpdate(
             id: id,
             aliasIDs: aliasIDs,
-            parentID: parentID,
             name: name,
             task: task,
             activity: activity,
@@ -442,13 +431,5 @@ public enum AdapterJSON {
 
     public static func extractXMLTag(_ tag: String, from text: String) -> String? {
         StringSanitizers.extractXMLTag(tag, from: text)
-    }
-
-    public static func normalizePath(_ path: String) -> String {
-        PathUtils.normalize(path)
-    }
-
-    public static func canonicalPath(_ path: String) -> String {
-        PathUtils.canonicalPath(path)
     }
 }

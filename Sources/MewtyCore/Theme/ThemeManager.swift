@@ -223,9 +223,6 @@ public final class ThemeManager {
                 activeForeground: foreground,
                 hoverBackground: MewtyColor.white.withAlpha(0.055),
                 cornerRadius: 6,
-                indicator: .none,
-                indicatorColor: accent,
-                indicatorSize: 3,
                 activeWeight: 500
             )
         )
@@ -324,9 +321,6 @@ public final class ThemeManager {
                 activeBorder: nil,
                 hoverBackground: hoverBg,
                 cornerRadius: 6,
-                indicator: .none,
-                indicatorColor: accent,
-                indicatorSize: 3,
                 activeWeight: 600
             )
         )

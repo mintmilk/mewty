@@ -251,17 +251,14 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
     private lazy var rowPool = StackRowPool<QuickSwitcherRowView>(in: resultsStack)
     private var theme: MewtyTheme
     private var accessibilityOptions: AccessibilityDisplayOptions = .current
-    private var displayPreferences: ChromeDisplayPreferences
     private var hasAppliedInitialTheme = false
     private var isDismissing = false
     private weak var parentWindow: NSWindow?
 
     public init(
-        theme: MewtyTheme = ThemeManager.shared.activeTheme,
-        displayPreferences: ChromeDisplayPreferences = .default
+        theme: MewtyTheme = ThemeManager.shared.activeTheme
     ) {
         self.theme = theme
-        self.displayPreferences = displayPreferences
         self.panel = PaletteFloatingPanel(
             contentRect: NSRect(x: 0, y: 0, width: Self.panelWidth, height: 390),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -440,11 +437,6 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
         for row in rowPool.rows {
             row.applyTheme(theme)
         }
-    }
-
-    public func applyDisplayPreferences(_ preferences: ChromeDisplayPreferences) {
-        guard displayPreferences != preferences else { return }
-        displayPreferences = preferences
     }
 
     /// Refreshes the open palette's item list in place when tabs/subagents change underneath it,

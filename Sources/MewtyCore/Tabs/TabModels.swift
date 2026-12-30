@@ -171,7 +171,6 @@ public enum DetailsPanelTab: String, CaseIterable, Equatable, Sendable {
 
 public struct SubagentNode: Identifiable, Equatable, Sendable {
     public let id: String
-    public var parentID: String?
     public var name: String
     public var task: String?
     public var activity: String?
@@ -184,7 +183,6 @@ public struct SubagentNode: Identifiable, Equatable, Sendable {
 
     public init(
         id: String,
-        parentID: String? = nil,
         name: String,
         task: String? = nil,
         activity: String? = nil,
@@ -195,7 +193,6 @@ public struct SubagentNode: Identifiable, Equatable, Sendable {
         finishedAt: Date? = nil
     ) {
         self.id = id
-        self.parentID = parentID
         self.name = name
         self.task = task
         self.activity = activity
@@ -228,45 +225,9 @@ public struct SubagentNode: Identifiable, Equatable, Sendable {
     }
 }
 
-/// Flattened display item representing one node in a tab's `Main Agent -> Subagent` tree.
-public struct SubagentTreeItem: Equatable, Sendable {
-    public let node: SubagentNode
-    public let depth: Int
-    public let isLastSibling: Bool
-
-    public init(node: SubagentNode, depth: Int, isLastSibling: Bool) {
-        self.node = node
-        self.depth = depth
-        self.isLastSibling = isLastSibling
-    }
-}
-
 public extension Array where Element == SubagentNode {
-    /// Produces a stable single-level chronological list of subagents under the main agent
-    /// (all supported adapters emit flat subagents with `parentID == nil`), deduplicating by `id`
-    /// while remaining resilient to any legacy or cyclic `parentID` fields.
-    func flattenedTreeItems(maxDepth _: Int = 3) -> [SubagentTreeItem] {
-        guard !isEmpty else { return [] }
-
-        var uniqueByID: [String: SubagentNode] = [:]
-        uniqueByID.reserveCapacity(count)
-        for node in self {
-            uniqueByID[node.id] = node
-        }
-
-        let sorted = uniqueByID.values.sorted { lhs, rhs in
-            if lhs.startedAt != rhs.startedAt { return lhs.startedAt < rhs.startedAt }
-            return lhs.id < rhs.id
-        }
-
-        return sorted.enumerated().map { index, node in
-            SubagentTreeItem(
-                node: node,
-                depth: 0,
-                isLastSibling: index == sorted.count - 1
-            )
-        }
-    }
+    /// In the order they were started.
+    var inOrder: [SubagentNode] { sorted { ($0.startedAt, $0.id) < ($1.startedAt, $1.id) } }
 }
 
 public struct TabLaunchProfile: Equatable, Sendable {
@@ -556,19 +517,6 @@ public enum TabAttention {
     public static func isNeededByTabItself(status: AgentStatus, hasUnreadNotification: Bool) -> Bool {
         status == .waitingInput || hasUnreadNotification
     }
-
-    public static func isNeeded(
-        status: AgentStatus,
-        hasUnreadNotification: Bool,
-        subagents: [SubagentNode]
-    ) -> Bool {
-        evaluate(
-            status: status,
-            latestNotification: nil,
-            hasUnreadNotification: hasUnreadNotification,
-            subagents: subagents
-        ) != nil
-    }
 }
 
 /// Immutable UI snapshot rendered by `TabRailView`, `DetailsPanelView`, and `QuickSwitcherPanel`.
@@ -624,11 +572,6 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
     /// Whether this tab or any of its subagents is actively running.
     public var isRunningOrActive: Bool {
         status == .running || subagents.contains(where: \.isActive)
-    }
-
-    /// Whether this tab holds an agent that has confirmed a completed turn and now rests.
-    public var isCompletedAgent: Bool {
-        agentKind != .shell && hasCompletedTurn && !isRunningOrActive && !isWaitingForIntervention
     }
 
     public init(

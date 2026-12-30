@@ -26,29 +26,6 @@ struct GhosttyConfigLoaderTests {
         ])
     }
 
-    @Test("Normalizes relative config-file includes including optional '?' prefix and quotes")
-    func normalizesRelativeIncludes() {
-        let baseDir = URL(fileURLWithPath: "/Users/tester/.config/ghostty", isDirectory: true)
-        let input = """
-        font-size = 14
-        config-file = themes/otty.conf
-        config-file = ?local-overrides
-        config-file = "sub dir/spaced.conf"
-        config-file = /abs/path/theme
-        config-file = ~/my-theme
-        """
-
-        let output = GhosttyConfigLoader.normalizeRelativeIncludes(in: input, relativeTo: baseDir)
-        let lines = output.components(separatedBy: "\n")
-
-        #expect(lines[0] == "font-size = 14")
-        #expect(lines[1] == "config-file = /Users/tester/.config/ghostty/themes/otty.conf")
-        #expect(lines[2] == "config-file = ?/Users/tester/.config/ghostty/local-overrides")
-        #expect(lines[3] == "config-file = \"/Users/tester/.config/ghostty/sub dir/spaced.conf\"")
-        #expect(lines[4] == "config-file = /abs/path/theme")
-        #expect(lines[5] == "config-file = ~/my-theme")
-    }
-
     @Test("Merges minimal baseDefaults before user config and targeted unbinds after without removed Ghostty keys")
     func mergesConfigOrderAndUnbinds() {
         let userFile = URL(fileURLWithPath: "/Users/tester/Library/Application Support/com.mitchellh.ghostty/config.ghostty")
@@ -234,7 +211,6 @@ struct GhosttyConfigLoaderTests {
         #expect(initial.fontSize == 19)
         #expect(runtime.effectiveFontSize(for: settings.values).value == 19)
         #expect(runtime.effectiveFontSize(for: settings.values).source == .ghosttyConfig)
-        #expect(runtime.effectiveFontFamily(for: settings.values) == ("Menlo", .ghosttyConfig))
 
         // Mewty independent blink (true) & scrollback (10 MB) win over external config (false, 1 MB)!
         #expect(initial.cursorBlink == true)
@@ -324,10 +300,6 @@ struct GhosttyConfigLoaderTests {
             for (i, line) in lines.enumerated() where line.contains("bad-single") {
                 diags.append("check.conf:\(i + 1): unknown field: bad-single")
             }
-            if snippet.contains("good-a") && snippet.contains("conflict-with-a") {
-                // Intentionally emit a diagnostic WITHOUT a line number for cross-line conflict!
-                diags.append("cross-line conflict between good-a and conflict-with-a")
-            }
             return diags
         }
 
@@ -340,12 +312,9 @@ struct GhosttyConfigLoaderTests {
         #expect(result.mergedConfig.contains("good-a = 1"))
         #expect(result.mergedConfig.contains("good-b = 2"))
         #expect(!result.mergedConfig.contains("bad-single"))
-        #expect(!result.mergedConfig.contains("conflict-with-a"))
-        #expect(result.droppedLines.count == 2)
+        #expect(result.droppedLines.count == 1)
         #expect(result.droppedLines[0].sourceFile == sourceB)
         #expect(result.droppedLines[0].lineNumber == 7)
-        #expect(result.droppedLines[1].sourceFile == sourceB)
-        #expect(result.droppedLines[1].lineNumber == 9)
 
         // Pure targeted line-number case completes in just 2 validator calls (initial + verify)!
         var fastCalls = 0
@@ -456,4 +425,5 @@ struct GhosttyConfigLoaderTests {
         """
         #expect(GhosttyConfigLoader.extractFontFamily(from: resetThenMulti) == "Berkeley Mono")
     }
+
 }

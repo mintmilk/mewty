@@ -127,7 +127,7 @@ struct PromptHistoryTests {
         let longCJK = PromptHistoryEntry(
             id: "cjk-1",
             text: "目前的prompt的显示机制是什么，感觉不够优雅，cd等命令也显示出来了，另外我打了一半的prompt也会出现，点击prompt也不会高亮跳转",
-            source: .transcript,
+
             agentKind: .agy
         )
         let needles = longCJK.searchNeedles
@@ -152,7 +152,7 @@ struct PromptHistoryTests {
             id: "tr-1",
             text: "目前的prompt的显示机制是什么",
             timestamp: now,
-            source: .transcript,
+
             anchorRow: nil,
             agentKind: .claude
         )
@@ -164,14 +164,13 @@ struct PromptHistoryTests {
             id: "tr-1",
             text: "目前的prompt的显示机制是什么",
             timestamp: now.addingTimeInterval(0.1),
-            source: .transcript,
+
             anchorRow: 125,
             agentKind: .claude
         )
         _ = controller.merge([terminalDup])
         #expect(controller.entries.count == 1)
         #expect(controller.entries[0].id == "tr-1")
-        #expect(controller.entries[0].source == .transcript)
     }
 
     @Test("Prompts dropped from a full history do not come back when the log is read again")
@@ -179,7 +178,7 @@ struct PromptHistoryTests {
     func droppedPromptsStayAway() {
         let controller = PromptHistoryController()
         let prompts = (0 ..< 1500).map {
-            PromptHistoryEntry(id: "p-\($0)", text: "Prompt \($0)", source: .transcript, agentKind: .claude)
+            PromptHistoryEntry(id: "p-\($0)", text: "Prompt \($0)", agentKind: .claude)
         }
         for start in stride(from: 0, to: prompts.count, by: 50) {
             controller.merge(Array(prompts[start ..< start + 50]))
@@ -257,26 +256,26 @@ struct PromptHistoryTests {
         let pAlpha = PromptHistoryEntry(
             id: "p-alpha",
             text: "PROMPT_ALPHA_START: 逐项检查目前的所有实现",
-            source: .transcript,
+
             anchorRow: 999, // intentionally stale/bottom anchorRow to prove search+highlight runs instead of blind scrollToRow!
             agentKind: .claude
         )
         let pRepeat1 = PromptHistoryEntry(
             id: "p-rep-1",
             text: "REPEAT_TOKEN: 继续",
-            source: .transcript,
+
             agentKind: .claude
         )
         let pWrapped = PromptHistoryEntry(
             id: "p-wrapped",
             text: "很长的中文提示词被窄框折断第一段后面的文字在终端中被折到了下一行边框里",
-            source: .transcript,
+
             agentKind: .claude
         )
         let pRepeat2 = PromptHistoryEntry(
             id: "p-rep-2",
             text: "REPEAT_TOKEN: 继续",
-            source: .transcript,
+
             agentKind: .claude
         )
         #expect(session.mergePromptEntries([pAlpha, pRepeat1, pWrapped, pRepeat2]) == true)
@@ -583,7 +582,7 @@ struct PromptHistoryTests {
             id: "ansi",
             text: "\u{1B}[32mhello\u{1B}[0m \u{1B}]0;title\u{07}world\u{08}!",
             timestamp: Date(timeIntervalSince1970: 1_700_000_000),
-            source: .transcript,
+
             agentKind: .claude
         )
         #expect(ansiPrompt.preview == "hello world!")

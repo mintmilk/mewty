@@ -51,7 +51,6 @@ public final class StageHeaderView: WindowDragHeaderView {
     }
 
     private var theme: MewtyTheme
-    private var displayPreferences: ChromeDisplayPreferences
     private var chromeLayout = WindowChromeMetrics.Layout()
     private var isLeftSidebarCollapsed = false
     private var isDetailsPanelVisible = false
@@ -75,11 +74,9 @@ public final class StageHeaderView: WindowDragHeaderView {
     private var rightButtonCenterYConstraint: NSLayoutConstraint?
 
     public init(
-        theme: MewtyTheme,
-        displayPreferences: ChromeDisplayPreferences = .default
+        theme: MewtyTheme
     ) {
         self.theme = theme
-        self.displayPreferences = displayPreferences
         self.showLeftSidebarButton = IconButton(
             symbolName: "sidebar.left",
             accessibilityDescription: "Show Sidebar",
@@ -226,10 +223,6 @@ public final class StageHeaderView: WindowDragHeaderView {
         updateButtonVisibility(animated: true)
     }
 
-    public func applyDisplayPreferences(_ preferences: ChromeDisplayPreferences) {
-        displayPreferences = preferences
-    }
-
     public func update(snapshot: TabSnapshot?) {
         currentSnapshot = snapshot
         guard let snapshot else {
@@ -343,17 +336,14 @@ public final class TerminalStageView: NSView {
     private var mountedViews: [UUID: MewtyTerminalView] = [:]
     private var activeTabID: UUID?
     private var currentTheme: MewtyTheme?
-    private var displayPreferences: ChromeDisplayPreferences
     private weak var observedWindow: NSWindow?
     public private(set) var isWindowOccluded: Bool = false
 
     public init(
         frame frameRect: NSRect = .zero,
-        theme: MewtyTheme = ThemeManager.shared.activeTheme,
-        displayPreferences: ChromeDisplayPreferences = .default
+        theme: MewtyTheme = ThemeManager.shared.activeTheme
     ) {
-        self.displayPreferences = displayPreferences
-        self.headerView = StageHeaderView(theme: theme, displayPreferences: displayPreferences)
+        self.headerView = StageHeaderView(theme: theme)
         super.init(frame: frameRect)
         wantsLayer = true
         setAccessibilityIdentifier("terminalStage.container")
@@ -411,12 +401,6 @@ public final class TerminalStageView: NSView {
 
     public func updateHeader(snapshot: TabSnapshot?) {
         headerView.update(snapshot: snapshot)
-    }
-
-    public func applyDisplayPreferences(_ preferences: ChromeDisplayPreferences) {
-        guard displayPreferences != preferences else { return }
-        displayPreferences = preferences
-        headerView.applyDisplayPreferences(preferences)
     }
 
     public func applyTheme(_ theme: MewtyTheme) {

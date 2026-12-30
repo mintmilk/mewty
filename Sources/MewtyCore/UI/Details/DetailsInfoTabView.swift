@@ -348,22 +348,16 @@ private final class DetailsSubagentRowView: HoverTrackingView {
     }
 
     func configure(
-        item: SubagentTreeItem,
+        node: SubagentNode,
         tabID: UUID,
         isSelected: Bool,
         theme: MewtyTheme
     ) {
-        let node = item.node
         self.tabID = tabID
         self.subagentID = node.id
         self.currentNode = node
         self.isSelectedRow = isSelected
         self.theme = theme
-
-        let indent = 6.0 + CGFloat(min(max(item.depth, 0), 3)) * 10.0
-        if dotLeadingConstraint.constant != indent {
-            dotLeadingConstraint.constant = indent
-        }
 
         nameLabel.stringValue = node.name
         nameLabel.font = UITypography.caption(weight: (node.isActive || isSelected) ? .medium : .regular)
@@ -560,7 +554,6 @@ public final class DetailsInfoTabView: NSView {
     public private(set) var isTechnicalDetailsExpanded: Bool = false
 
     private var theme: MewtyTheme
-    private var displayPreferences: ChromeDisplayPreferences
 
     private let scrollView = NSScrollView()
     private let documentView = FlippedView()
@@ -588,12 +581,9 @@ public final class DetailsInfoTabView: NSView {
     private var currentProcesses: [ProcessDescriptor] = []
 
     public init(
-        theme: MewtyTheme = ThemeManager.shared.activeTheme,
-        settings: MewtySettings = .shared,
-        displayPreferences: ChromeDisplayPreferences? = nil
+        theme: MewtyTheme = ThemeManager.shared.activeTheme
     ) {
         self.theme = theme
-        self.displayPreferences = displayPreferences ?? ChromeDisplayPreferences(from: settings.values)
         self.directoryRow = DetailsDirectoryRowView(theme: theme)
         self.technicalHeader = DetailsDisclosureHeaderView(title: "SESSION & PROCESSES", theme: theme)
         self.ttyRow = DetailsKeyValueRow(theme: theme)
@@ -731,11 +721,6 @@ public final class DetailsInfoTabView: NSView {
         onTechnicalDetailsExpansionChanged?(expanded)
     }
 
-    public func applyDisplayPreferences(_ preferences: ChromeDisplayPreferences) {
-        guard displayPreferences != preferences else { return }
-        displayPreferences = preferences
-    }
-
     public func applyTheme(_ theme: MewtyTheme) {
         self.theme = theme
 
@@ -814,18 +799,18 @@ public final class DetailsInfoTabView: NSView {
         subagentsSection.setTitle(title)
         subagentsSection.isHidden = false
 
-        subagentRows.show(snapshot.subagents.flattenedTreeItems()) {
+        subagentRows.show(snapshot.subagents.inOrder) {
             let row = DetailsSubagentRowView(theme: theme)
             row.onAction = { [weak self, weak row] in
                 guard let tabID = row?.tabID, let subID = row?.subagentID else { return }
                 self?.onSelectSubagent?(tabID, subID)
             }
             return row
-        } configure: { row, item in
+        } configure: { row, node in
             row.configure(
-                item: item,
+                node: node,
                 tabID: snapshot.id,
-                isSelected: snapshot.selectedSubagentID == item.node.id,
+                isSelected: snapshot.selectedSubagentID == node.id,
                 theme: theme
             )
         }

@@ -180,16 +180,6 @@ struct AlertLedger {
         return hadAny
     }
 
-    /// Compatibility alias used by unit tests.
-    mutating func recordDelivery() {
-        recordMainDelivery()
-    }
-
-    /// Compatibility alias used by unit tests.
-    mutating func withdrawBanners() -> Bool {
-        withdrawMainBanner()
-    }
-
     // MARK: - Subagent Alerts
 
     /// Drops subagents that stopped asking for attention and returns the ones whose banner is now stale.

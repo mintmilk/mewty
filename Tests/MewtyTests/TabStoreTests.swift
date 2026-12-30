@@ -133,7 +133,7 @@ struct TabStoreTests {
         let b = store.createTab(profile: .shell(workingDirectory: "/b")) as! StubSession
 
         // Prompt and waiting alert arrive for background tab A via read-only transcript/telemetry.
-        let entry = PromptHistoryEntry(text: "Inspect Otty docs", source: .transcript, agentKind: .claude)
+        let entry = PromptHistoryEntry(text: "Inspect Otty docs", agentKind: .claude)
         a.promptHistory.append(entry)
         a.status = .waitingInput
         a.hasUnreadNotification = true

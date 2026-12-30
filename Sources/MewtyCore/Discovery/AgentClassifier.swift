@@ -38,19 +38,9 @@ public enum AgentClassifier {
         "sh", "dash", "bash", "zsh", "fish", "nu", "ksh", "csh", "tcsh",
     ]
 
-    private static let maxRecursionDepth = 8
-
     private static let scriptRuntimes: Set<String> = [
         "node", "nodejs", "bun", "deno", "tsx", "ts-node",
         "python", "python3",
-    ]
-
-    private static let packageRunners: Set<String> = [
-        "npx", "pnpx", "uvx",
-    ]
-
-    private static let subcommandRunners: Set<String> = [
-        "pnpm", "yarn", "npm", "uv",
     ]
 
     private static let ignoredHelpers: Set<String> = [
@@ -64,22 +54,6 @@ public enum AgentClassifier {
         "-r", "--require", "--import", "--loader", "--experimental-loader",
         "--preload", "--conditions", "-C", "--cwd", "--env-file",
         "--config", "-c", "--inspect", "--inspect-brk",
-    ]
-
-    /// Flags accepted by package runners (`npx`, `pnpx`, `uvx`) whose value is a package spec.
-    private static let packageSpecFlags: Set<String> = [
-        "-p", "--package", "--from", "--with",
-    ]
-
-    private static let packageSpecEqualsPrefixes: [String] = [
-        "--package=", "--from=", "--with=",
-    ]
-
-    /// Flags accepted by package/subcommand runners whose value is NOT the command to run.
-    private static let runnerFlagsTakingNonPackageValue: Set<String> = [
-        "-C", "--dir", "--directory", "--cwd", "--prefix", "--project",
-        "--python", "--python-preference", "--index-url", "--extra-index-url",
-        "--config-file", "--cache-dir", "--env-file", "--registry",
     ]
 
     private static let agents: [(kind: AgentKind, descriptor: AgentDescriptor)] =
@@ -109,16 +83,6 @@ public enum AgentClassifier {
         /// A shell directly running an executable agent script file (e.g. `#!/bin/sh` shim,
         /// never `sh -c`). Lower priority than `.agent` so any real binary/runtime child wins.
         case scriptWrapper(AgentKind)
-        /// An outer launcher (`sh -c`, `env`, `npx`/`pnpm`/`uvx`) that only provides a launch hint;
-        /// never bind PID, environment, CWD, or exit-watching to this process.
-        case launchHint(AgentKind)
-
-        public var kind: AgentKind {
-            switch self {
-            case let .agent(kind), let .scriptWrapper(kind), let .launchHint(kind):
-                kind
-            }
-        }
     }
 
     /// Result of parsing a coding agent invocation's resume/continue flags in a single pass.
@@ -218,11 +182,9 @@ public enum AgentClassifier {
                     return ResumeInvocationInfo(isResuming: false, sessionID: nil, isExactSessionID: false)
                 }
                 agentArgs = scriptInvocation.agentArguments
-            } else if let unwrapped = unwrapNonShellLauncher(
-                launcher: base,
-                arguments: Array(arguments.dropFirst()),
-                depth: 0
-            ) {
+            } else if scriptRuntimes.contains(base),
+                      let unwrapped = unwrapRuntimeArguments(launcher: base, arguments: Array(arguments.dropFirst()))
+            {
                 agentArgs = unwrapped.agentArguments
             } else {
                 agentArgs = Array(arguments.dropFirst())
@@ -329,11 +291,7 @@ public enum AgentClassifier {
         else {
             return true
         }
-        return launcher == "env"
-            || scriptRuntimes.contains(launcher)
-            || packageRunners.contains(launcher)
-            || subcommandRunners.contains(launcher)
-            || knownShells.contains(launcher)
+        return scriptRuntimes.contains(launcher) || knownShells.contains(launcher)
     }
 
     /// Classifies a process descriptor, distinguishing real agent processes (direct binaries,
@@ -380,9 +338,10 @@ public enum AgentClassifier {
 
         let remainingArgs = Array(process.arguments.dropFirst())
         if knownShells.contains(launcher) {
-            return classifyShellArguments(remainingArgs)
+            return unwrapDirectShellScript(remainingArgs)?.classification
         }
-        return unwrapNonShellLauncher(launcher: launcher, arguments: remainingArgs, depth: 0)?.classification
+        guard scriptRuntimes.contains(launcher) else { return nil }
+        return unwrapRuntimeArguments(launcher: launcher, arguments: remainingArgs)?.classification
     }
 
     /// Classifies a single process descriptor as a real running coding agent, or returns `nil`
@@ -391,18 +350,9 @@ public enum AgentClassifier {
         switch classifyProcess(process) {
         case let .agent(kind), let .scriptWrapper(kind):
             kind
-        case .launchHint, nil:
+        case nil:
             nil
         }
-    }
-
-    /// Returns the agent kind hinted by an outer launcher process (`sh -c`, `env`, `npx`, etc.),
-    /// or `nil` for real agent processes and unrelated commands.
-    public static func launchHint(for process: ProcessDescriptor) -> AgentKind? {
-        if case let .launchHint(kind) = classifyProcess(process) {
-            return kind
-        }
-        return nil
     }
 
     /// Computes the concise project label displayed in the tab rail:
@@ -475,84 +425,6 @@ public enum AgentClassifier {
 
     // MARK: - Unified Launcher Unwrapping Helpers
 
-    private static func unwrapNonShellLauncher(
-        launcher: String,
-        arguments: [String],
-        depth: Int
-    ) -> UnwrappedInvocation? {
-        guard depth < maxRecursionDepth else { return nil }
-
-        if launcher == "env" {
-            return unwrapEnvArguments(arguments, depth: depth + 1)
-        }
-        if scriptRuntimes.contains(launcher) {
-            return unwrapRuntimeArguments(launcher: launcher, arguments: arguments)
-        }
-        if packageRunners.contains(launcher) {
-            return unwrapPackageRunnerArguments(arguments)
-        }
-        if subcommandRunners.contains(launcher) {
-            return unwrapSubcommandRunnerArguments(arguments)
-        }
-        return nil
-    }
-
-    private static func unwrapEnvArguments(_ arguments: [String], depth: Int) -> UnwrappedInvocation? {
-        guard depth < maxRecursionDepth else { return nil }
-
-        var idx = 0
-        while idx < arguments.count {
-            let arg = arguments[idx]
-            if arg == "--" {
-                idx += 1
-                break
-            }
-            if arg == "-S" {
-                guard idx + 1 < arguments.count else { return nil }
-                let hint = launchHintFromShellCommand(arguments[idx + 1])
-                return UnwrappedInvocation(
-                    classification: hint.map(ProcessClassification.launchHint),
-                    agentArguments: []
-                )
-            }
-            if arg == "-u" || arg == "--unset" || arg == "-C" || arg == "--chdir" {
-                idx += 2
-                continue
-            }
-            if arg.hasPrefix("-") {
-                idx += 1
-                continue
-            }
-            if arg.contains("=") && !arg.hasPrefix("/") && !arg.hasPrefix(".") {
-                idx += 1
-                continue
-            }
-            break
-        }
-        guard idx < arguments.count else { return nil }
-        let target = arguments[idx]
-        let rest = Array(arguments.dropFirst(idx + 1))
-        if let match = matchCommandToken(target) {
-            return UnwrappedInvocation(classification: .launchHint(match), agentArguments: rest)
-        }
-        if let targetBase = normalizedBasename(target) {
-            if knownShells.contains(targetBase) {
-                let kind = classifyShellArguments(rest)?.kind
-                return UnwrappedInvocation(
-                    classification: kind.map(ProcessClassification.launchHint),
-                    agentArguments: []
-                )
-            }
-            if let nested = unwrapNonShellLauncher(launcher: targetBase, arguments: rest, depth: depth + 1) {
-                return UnwrappedInvocation(
-                    classification: nested.classification.map { .launchHint($0.kind) },
-                    agentArguments: nested.agentArguments
-                )
-            }
-        }
-        return UnwrappedInvocation(classification: nil, agentArguments: rest)
-    }
-
     private static func unwrapRuntimeArguments(launcher: String, arguments: [String]) -> UnwrappedInvocation? {
         var idx = 0
         // `bun run <script>` or `deno run <script>`
@@ -592,111 +464,6 @@ public enum AgentClassifier {
         )
     }
 
-    private static func unwrapPackageRunnerArguments(_ arguments: [String]) -> UnwrappedInvocation? {
-        var idx = 0
-        var matchedFromSpec: AgentKind?
-
-        while idx < arguments.count {
-            let arg = arguments[idx]
-            if arg == "--" {
-                idx += 1
-                break
-            }
-            if packageSpecFlags.contains(arg) {
-                if idx + 1 < arguments.count, matchedFromSpec == nil {
-                    matchedFromSpec = matchPackageOrCommand(arguments[idx + 1])
-                }
-                idx += 2
-                continue
-            }
-            if let equalsPrefix = packageSpecEqualsPrefixes.first(where: { arg.hasPrefix($0) }) {
-                let value = String(arg.dropFirst(equalsPrefix.count))
-                if matchedFromSpec == nil {
-                    matchedFromSpec = matchPackageOrCommand(value)
-                }
-                idx += 1
-                continue
-            }
-            if runnerFlagsTakingNonPackageValue.contains(arg) {
-                idx += 2
-                continue
-            }
-            if arg.hasPrefix("-") {
-                idx += 1
-                continue
-            }
-            break
-        }
-
-        if idx < arguments.count {
-            let target = arguments[idx]
-            let rest = Array(arguments.dropFirst(idx + 1))
-            let kind = matchedFromSpec ?? matchPackageOrCommand(target)
-            return UnwrappedInvocation(
-                classification: kind.map(ProcessClassification.launchHint),
-                agentArguments: rest
-            )
-        }
-        if let matchedFromSpec {
-            return UnwrappedInvocation(classification: .launchHint(matchedFromSpec), agentArguments: [])
-        }
-        return nil
-    }
-
-    private static func unwrapSubcommandRunnerArguments(_ arguments: [String]) -> UnwrappedInvocation? {
-        var idx = 0
-        while idx < arguments.count {
-            let arg = arguments[idx]
-            if runnerFlagsTakingNonPackageValue.contains(arg) {
-                idx += 2
-                continue
-            }
-            if arg.hasPrefix("-") {
-                idx += 1
-                continue
-            }
-            break
-        }
-        guard idx < arguments.count else { return nil }
-        let subcommand = arguments[idx].lowercased()
-        if subcommand == "tool", idx + 1 < arguments.count, arguments[idx + 1].lowercased() == "run" {
-            return unwrapPackageRunnerArguments(Array(arguments.dropFirst(idx + 2)))
-        }
-        guard subcommand == "exec" || subcommand == "dlx" || subcommand == "run" else {
-            return nil
-        }
-        return unwrapPackageRunnerArguments(Array(arguments.dropFirst(idx + 1)))
-    }
-
-    /// Distinguishes a direct executable script (`/bin/sh /path/to/pi ...`, returned as
-    /// `.scriptWrapper`) from a `sh -c "..."` wrapper (only a `.launchHint`).
-    private static func classifyShellArguments(_ arguments: [String]) -> ProcessClassification? {
-        if let directScript = unwrapDirectShellScript(arguments) {
-            return directScript.classification
-        }
-        var idx = 0
-        while idx < arguments.count {
-            let arg = arguments[idx]
-            if arg == "--" {
-                break
-            }
-            if arg == "-o" || arg == "+o" || arg == "-O" || arg == "+O" {
-                idx += 2
-                continue
-            }
-            if arg == "-c" || (arg.hasPrefix("-") && !arg.hasPrefix("--") && arg.contains("c")) {
-                guard idx + 1 < arguments.count else { return nil }
-                return launchHintFromShellCommand(arguments[idx + 1]).map(ProcessClassification.launchHint)
-            }
-            if arg.hasPrefix("-") || arg.hasPrefix("+") {
-                idx += 1
-                continue
-            }
-            break
-        }
-        return nil
-    }
-
     /// Parses `/bin/sh [flags] <script-path> [script-args...]` (excluding `-c` command strings).
     private static func unwrapDirectShellScript(_ arguments: [String]) -> UnwrappedInvocation? {
         var idx = 0
@@ -726,43 +493,6 @@ public enum AgentClassifier {
             classification: matchScriptArgument(script).map(ProcessClassification.scriptWrapper),
             agentArguments: rest
         )
-    }
-
-    /// Lightweight launch-hint check for `sh -c "<command>"` / `env -S "<command>"`:
-    /// inspects command-position words without full shell syntax parsing, so arguments to
-    /// unrelated tools (`sh -c "grep claude README.md"`) never match.
-    private static func launchHintFromShellCommand(_ command: String) -> AgentKind? {
-        let separators = CharacterSet(charactersIn: ";|&\n\r")
-        let quoteChars = CharacterSet(charactersIn: "\"'")
-        for segment in command.components(separatedBy: separators) {
-            let tokens = segment
-                .split(whereSeparator: \.isWhitespace)
-                .map { String($0).trimmingCharacters(in: quoteChars) }
-                .filter { !$0.isEmpty }
-            var idx = 0
-            while idx < tokens.count {
-                let token = tokens[idx]
-                if token == "exec" || token == "command"
-                    || (token.contains("=") && !token.hasPrefix("/") && !token.hasPrefix("."))
-                {
-                    idx += 1
-                    continue
-                }
-                break
-            }
-            guard idx < tokens.count else { continue }
-            let head = tokens[idx]
-            let rest = Array(tokens.dropFirst(idx + 1))
-            if let match = matchCommandToken(head) {
-                return match
-            }
-            if let base = normalizedBasename(head),
-               let nested = unwrapNonShellLauncher(launcher: base, arguments: rest, depth: 1)?.classification
-            {
-                return nested.kind
-            }
-        }
-        return nil
     }
 
     // MARK: - Token & Path Matchers
@@ -799,33 +529,6 @@ public enum AgentClassifier {
             }
         }
         return nil
-    }
-
-    private static func matchCommandToken(_ token: String) -> AgentKind? {
-        if let match = matchManagedPath(token) {
-            return match
-        }
-        if let base = normalizedBasename(token), let match = matchDirectBinaryName(base) {
-            return match
-        }
-        return nil
-    }
-
-    private static func matchPackageOrCommand(_ rawToken: String) -> AgentKind? {
-        // Protect `@` inside filesystem paths (e.g. `/Users/me/work@2/script`).
-        if rawToken.hasPrefix("/") || rawToken.hasPrefix("./") || rawToken.hasPrefix("../") || rawToken.hasPrefix("~/") {
-            return matchCommandToken(rawToken)
-        }
-
-        // Strip version suffix like `@anthropic-ai/claude-code@1.2.3`,
-        // ensuring `@` appears after any `/` scope separator.
-        var package = rawToken[...]
-        if let version = package.lastIndex(of: "@"), version > package.startIndex,
-           !package[version...].contains("/")
-        {
-            package = package[..<version]
-        }
-        return matchCommandToken(String(package))
     }
 
     private static func normalizedBasename(_ path: String?) -> String? {

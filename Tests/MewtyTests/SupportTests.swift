@@ -229,7 +229,7 @@ struct SupportTests {
             window.contentView?.layoutSubtreeIfNeeded()
 
             // Hidden Details panel must record 0 updates during 50 background ticks!
-            let detailsBefore = controller.detailsPanelView.updateCallCount
+            let detailsBefore = controller.detailsPanelView.contentFlushGeneration
             let elapsedHidden = clock.measure {
                 for tick in 0 ..< 50 {
                     let target = sessions[tick % tabCount]
@@ -237,7 +237,7 @@ struct SupportTests {
                     target.onChange?(target)
                 }
             }
-            let detailsDeltaHidden = controller.detailsPanelView.updateCallCount - detailsBefore
+            let detailsDeltaHidden = controller.detailsPanelView.contentFlushGeneration - detailsBefore
             #expect(detailsDeltaHidden == 0)
 
             // Now show Details -> Prompts (200 entries) and send 50 unrelated status ticks on active tab.

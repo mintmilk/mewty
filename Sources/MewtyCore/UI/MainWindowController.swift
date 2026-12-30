@@ -67,18 +67,13 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
 
         let initialTheme = themeManager.activeTheme
         let initialSettings = settings.values
-        let initialDisplayPrefs = ChromeDisplayPreferences(from: initialSettings)
         self.lastAppliedTheme = initialTheme
         self.lastAppliedAccessibility = themeManager.accessibilityDisplayOptions
         self.lastAppliedSettings = initialSettings
 
-        self.railView = TabRailView(theme: initialTheme, displayPreferences: initialDisplayPrefs)
-        self.stageView = TerminalStageView(theme: initialTheme, displayPreferences: initialDisplayPrefs)
-        self.detailsPanelView = DetailsPanelView(
-            theme: initialTheme,
-            settings: settings,
-            displayPreferences: initialDisplayPrefs
-        )
+        self.railView = TabRailView(theme: initialTheme, displayPreferences: ChromeDisplayPreferences(from: initialSettings))
+        self.stageView = TerminalStageView(theme: initialTheme)
+        self.detailsPanelView = DetailsPanelView(theme: initialTheme)
         self.columnsView = WindowColumnsView(sidebar: railView, stage: stageView, details: detailsPanelView)
         self.isSidebarCollapsed = !initialSettings.showSidebarOnLaunch
         self.isDetailsPanelVisible = initialSettings.showDetailsPanelOnLaunch
@@ -224,16 +219,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         lastAppliedSettings = values
 
         syncDockBadge()
-        let displayPreferences = ChromeDisplayPreferences(from: values)
-        railView.applyDisplayPreferences(displayPreferences)
-        stageView.applyDisplayPreferences(displayPreferences)
-        detailsPanelView.applyDisplayPreferences(displayPreferences)
-        quickSwitcherPanel?.applyDisplayPreferences(displayPreferences)
+        railView.applyDisplayPreferences(ChromeDisplayPreferences(from: values))
 
         if values.allowProgramsToSetTitle != previous.allowProgramsToSetTitle {
             renderState(scope: .tabMetadata(tabID: nil))
-        } else if displayPreferences != ChromeDisplayPreferences(from: previous) {
-            refreshDetailsPanel(activeSnapshot: tabStore.activeSnapshot, forceProcessRefresh: false)
         }
         if updatePanels() {
             layOutTerminal()
@@ -665,10 +654,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     }
 
     private func makeQuickSwitcherPanel() -> QuickSwitcherPanel {
-        let palette = QuickSwitcherPanel(
-            theme: themeManager.activeTheme,
-            displayPreferences: ChromeDisplayPreferences(from: lastAppliedSettings)
-        )
+        let palette = QuickSwitcherPanel(theme: themeManager.activeTheme)
         palette.onSelectAction = { [weak self] action in
             self?.executeQuickSwitcherAction(action)
         }

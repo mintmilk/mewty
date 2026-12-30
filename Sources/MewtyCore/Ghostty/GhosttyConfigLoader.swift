@@ -39,14 +39,6 @@ public enum GhosttyValueSource: Equatable, Sendable {
     case mewtyOverride
     case ghosttyConfig
     case ghosttyDefault
-
-    public var displayLabel: String {
-        switch self {
-        case .mewtyOverride: "Mewty"
-        case .ghosttyConfig: "Ghostty"
-        case .ghosttyDefault: "Default"
-        }
-    }
 }
 
 /// Real resolved values read back from a finalized `ghostty_config_t`.
@@ -202,12 +194,9 @@ public enum GhosttyConfigLoader {
             sourceLines.append(GhosttyConfigSourceLine(text: line))
         }
 
-        let merged = sourceLines.map(\.text).joined(separator: "\n") + "\n"
-        let expandedUser = userLines.isEmpty ? "" : (userLines.map(\.text).joined(separator: "\n") + "\n")
-
         return GhosttyConfigBuildResult(
-            mergedConfig: merged,
-            expandedUserConfig: expandedUser,
+            mergedConfig: text(of: sourceLines),
+            expandedUserConfig: text(of: userLines),
             loadedUserFiles: loadedFiles,
             sourceLines: sourceLines,
             droppedLines: droppedLines
@@ -255,34 +244,8 @@ public enum GhosttyConfigLoader {
         return rawValue.isEmpty ? .reset : .include(path: rawValue, optional: optional)
     }
 
-    /// Rewrites relative `config-file = ...` entries to absolute paths.
-    public static func normalizeRelativeIncludes(in contents: String, relativeTo directory: URL) -> String {
-        contents
-            .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
-            .map { rawLine -> String in
-                let line = String(rawLine)
-                guard case let .include(rawPath, optional) = parseConfigFileDirective(line) else {
-                    return line
-                }
-                guard !rawPath.hasPrefix("/"), !rawPath.hasPrefix("~") else {
-                    return line
-                }
-                let resolved = directory.appendingPathComponent(rawPath).standardizedFileURL.path
-                let needsQuotes = resolved.contains(where: \.isWhitespace) || resolved.contains("\"")
-                let formattedPath = needsQuotes
-                    ? "\"\(resolved.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\""
-                    : resolved
-                return "config-file = \(optional ? "?" : "")\(formattedPath)"
-            }
-            .joined(separator: "\n")
-    }
-
-    /// Filters out only lines that produce Ghostty config diagnostics while keeping every valid
-    /// user preference intact and preserving original source file & line numbers.
-    ///
-    /// Fast-paths reliably reported line numbers first, then re-validates, falling back to
-    /// divide-and-conquer + incremental cross-line pruning when diagnostics omit line numbers
-    /// or involve cross-line / nested conflicts.
+    /// Drops the lines Ghostty reports a problem with and keeps all others, along with the file and
+    /// line they came from.
     public static func sanitize(
         configText: String,
         loadedUserFiles: [URL] = [],
@@ -342,14 +305,6 @@ public enum GhosttyConfigLoader {
             }
         }
         return families.first
-    }
-
-    /// Validates a Ghostty config snippet via the `GhosttyKit` C API.
-    /// Must only be called after `ghostty_init` (e.g. after `TerminalController` initialization).
-    public static func validateWithGhostty(_ configText: String) -> [String] {
-        let session = ValidationSession()
-        defer { session.cleanup() }
-        return session.validate(configText)
     }
 
     /// Reads back real finalized Ghostty config values from `libghostty` (`ghostty_config_get`),
@@ -446,77 +401,9 @@ public enum GhosttyConfigLoader {
         return latest
     }
 
-    /// Extracts the last valid finite `scrollback-limit` / `scrollback-limit-bytes` value in bytes from
-    /// finalized config text (returns `nil` when unset or `unlimited`).
-    public static func extractScrollbackLimitBytes(from configText: String) -> UInt? {
-        guard case let .bytes(bytes) = extractScrollbackSetting(from: configText) else {
-            return nil
-        }
-        return bytes
-    }
-
     /// Reads back Ghostty's built-in default values (empty config finalized by `libghostty`).
     public static func readGhosttyDefaultValues() -> GhosttyEffectiveConfigValues {
         readEffectiveValues(from: "")
-    }
-
-    /// Checks via real `libghostty` whether an action string (e.g. `"clear_screen"`,
-    /// `"increase_font_size:1"`, `"copy_to_clipboard"`) currently has a keybind trigger in `configText`.
-    public static func hasActionBinding(_ action: String, in configText: String) -> Bool {
-        withFinalizedConfig(configText) { cfg in
-            let trigger = action.withCString { cStr in
-                ghostty_config_trigger(cfg, cStr, UInt(action.utf8.count))
-            }
-            switch trigger.tag {
-            case GHOSTTY_TRIGGER_PHYSICAL:
-                return trigger.key.physical != GHOSTTY_KEY_UNIDENTIFIED
-            case GHOSTTY_TRIGGER_UNICODE:
-                return trigger.key.unicode != 0
-            case GHOSTTY_TRIGGER_CATCH_ALL:
-                return true
-            default:
-                return false
-            }
-        } ?? false
-    }
-
-    /// Checks via real `libghostty` whether a character codepoint + modifiers (and optional macOS
-    /// hardware keycode) is bound in `configText`.
-    public static func isCodepointBound(
-        _ scalar: UnicodeScalar,
-        mods: ghostty_input_mods_e,
-        keycode: UInt32 = 0,
-        in configText: String
-    ) -> Bool {
-        withFinalizedConfig(configText) { cfg in
-            var event = ghostty_input_key_s()
-            event.action = GHOSTTY_ACTION_PRESS
-            event.mods = mods
-            event.consumed_mods = GHOSTTY_MODS_NONE
-            event.keycode = keycode
-            event.text = nil
-            event.unshifted_codepoint = scalar.value
-            event.composing = false
-            return ghostty_config_key_is_binding(cfg, event)
-        } ?? false
-    }
-
-    private static func withFinalizedConfig<T>(
-        _ configText: String,
-        body: (ghostty_config_t) -> T
-    ) -> T? {
-        let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("mewty-cfg-inspect-\(UUID().uuidString)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-        let fileURL = tmpDir.appendingPathComponent("config")
-        try? configText.write(to: fileURL, atomically: false, encoding: .utf8)
-
-        guard let rawConfig = ghostty_config_new() else { return nil }
-        defer { ghostty_config_free(rawConfig) }
-        ghostty_config_load_file(rawConfig, fileURL.path)
-        ghostty_config_finalize(rawConfig)
-        return body(rawConfig)
     }
 
     private static func readConfigField<T>(
@@ -720,7 +607,7 @@ public enum GhosttyConfigLoader {
         }
     }
 
-    // MARK: - Targeted Line-Number Pruning + Divide-and-Conquer Fallback
+    // MARK: - Dropping What Ghostty Rejects
 
     private static func sanitizeWithValidator(
         configText: String,
@@ -730,114 +617,47 @@ public enum GhosttyConfigLoader {
         expandedUserConfig: String,
         validate: (String) -> [String]
     ) -> GhosttyConfigBuildResult {
-        let initialDiagnostics = validate(configText)
-        guard !initialDiagnostics.isEmpty else {
-            return GhosttyConfigBuildResult(
-                mergedConfig: configText,
-                expandedUserConfig: expandedUserConfig,
-                loadedUserFiles: loadedUserFiles,
-                sourceLines: sourceLines,
-                droppedLines: priorDroppedLines
-            )
-        }
-
-        var lines = configText
-            .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
-            .map(String.init)
-        if lines.last == "", lines.count == sourceLines.count + 1 {
-            lines.removeLast()
-        }
-        let effectiveSourceLines: [GhosttyConfigSourceLine] = (sourceLines.count == lines.count)
+        var lines = configText.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+        if lines.last == "" { lines.removeLast() }
+        var kept = sourceLines.count == lines.count
             ? sourceLines
-            : lines.enumerated().map { GhosttyConfigSourceLine(text: $0.element, sourceFile: nil, lineNumber: $0.offset + 1) }
+            : lines.enumerated().map { GhosttyConfigSourceLine(text: $0.element, lineNumber: $0.offset + 1) }
+        var dropped: [GhosttyDroppedConfigLine] = []
 
-        var activeIndices: [Int] = []
-        activeIndices.reserveCapacity(lines.count)
-        for (idx, line) in lines.enumerated() {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if !trimmed.isEmpty && !trimmed.hasPrefix("#") {
-                activeIndices.append(idx)
+        // Dropping a line may bring up the next problem, so check again until there is none left.
+        while true {
+            let diagnostics = validate(text(of: kept))
+            var reported = extractReportedLineNumbers(from: diagnostics, totalLineCount: kept.count)
+            // An unusable theme is the one problem Ghostty reports without a line number.
+            if reported.isEmpty, diagnostics.contains(where: { $0.contains("theme") }),
+               let index = kept.lastIndex(where: { $0.text.contains(/^\s*theme\s*=/) })
+            {
+                reported[index] = diagnostics
             }
-        }
+            guard !reported.isEmpty else { break }
 
-        var remainingIndices = activeIndices
-        var offending: [(index: Int, diagnostics: [String])] = []
-        var currentDiagnostics = initialDiagnostics
-
-        // Fast path: when diagnostics report exact 1-based line numbers against the current snippet,
-        // drop those exact lines directly and re-validate before falling back to divide-and-conquer.
-        let targetedLineMap = extractReportedLineNumbers(from: currentDiagnostics, totalLineCount: lines.count)
-        if !targetedLineMap.isEmpty {
-            let activeSet = Set(remainingIndices)
-            let directBad = targetedLineMap.keys.sorted().filter { activeSet.contains($0) }
-            if !directBad.isEmpty {
-                for idx in directBad {
-                    offending.append((idx, targetedLineMap[idx] ?? currentDiagnostics))
-                }
-                let badSet = Set(directBad)
-                remainingIndices.removeAll { badSet.contains($0) }
-                currentDiagnostics = remainingIndices.isEmpty
-                    ? []
-                    : validate(configSnippet(for: remainingIndices, in: lines))
+            for (index, diagnostics) in reported.sorted(by: { $0.key < $1.key }) {
+                dropped.append(GhosttyDroppedConfigLine(
+                    line: kept[index].text,
+                    sourceFile: kept[index].sourceFile,
+                    lineNumber: kept[index].lineNumber,
+                    diagnostics: diagnostics
+                ))
             }
+            kept = kept.enumerated().filter { reported[$0.offset] == nil }.map(\.element)
         }
-
-        // Fallback: divide-and-conquer + incremental cross-line conflict pruning for diagnostics
-        // without line numbers, cross-line conflicts, or remaining nested errors.
-        while !currentDiagnostics.isEmpty && !remainingIndices.isEmpty {
-            let newlyDropped = findOffendingLines(
-                in: remainingIndices,
-                lines: lines,
-                knownDiagnostics: currentDiagnostics,
-                validate: validate
-            )
-            guard !newlyDropped.isEmpty else { break }
-
-            offending.append(contentsOf: newlyDropped)
-            let newlyDroppedSet = Set(newlyDropped.map(\.index))
-            remainingIndices.removeAll { newlyDroppedSet.contains($0) }
-
-            guard !remainingIndices.isEmpty else { break }
-            currentDiagnostics = validate(configSnippet(for: remainingIndices, in: lines))
-        }
-
-        offending.sort { $0.index < $1.index }
-
-        let droppedIndexSet = Set(offending.map(\.index))
-        let newlyDropped = offending.map { item -> GhosttyDroppedConfigLine in
-            let meta = effectiveSourceLines[item.index]
-            return GhosttyDroppedConfigLine(
-                line: lines[item.index],
-                sourceFile: meta.sourceFile,
-                lineNumber: meta.lineNumber,
-                diagnostics: item.diagnostics
-            )
-        }
-
-        var keptLines: [String] = []
-        var keptSourceLines: [GhosttyConfigSourceLine] = []
-        keptLines.reserveCapacity(lines.count - droppedIndexSet.count)
-        keptSourceLines.reserveCapacity(lines.count - droppedIndexSet.count)
-        for (idx, line) in lines.enumerated() where !droppedIndexSet.contains(idx) {
-            keptLines.append(line)
-            keptSourceLines.append(effectiveSourceLines[idx])
-        }
-
-        var rebuilt = keptLines.joined(separator: "\n")
-        if !rebuilt.hasSuffix("\n") {
-            rebuilt.append("\n")
-        }
-
-        let rebuiltUserLines = keptSourceLines.filter { $0.sourceFile != nil }.map(\.text)
-        let rebuiltExpandedUser = rebuiltUserLines.isEmpty ? "" : (rebuiltUserLines.joined(separator: "\n") + "\n")
 
         return GhosttyConfigBuildResult(
-            mergedConfig: rebuilt,
-            expandedUserConfig: rebuiltExpandedUser,
+            mergedConfig: text(of: kept),
+            expandedUserConfig: dropped.isEmpty ? expandedUserConfig : text(of: kept.filter { $0.sourceFile != nil }),
             loadedUserFiles: loadedUserFiles,
-            sourceLines: keptSourceLines,
-            droppedLines: priorDroppedLines + newlyDropped
+            sourceLines: kept,
+            droppedLines: priorDroppedLines + dropped
         )
+    }
+
+    private static func text(of lines: [GhosttyConfigSourceLine]) -> String {
+        lines.isEmpty ? "" : lines.map(\.text).joined(separator: "\n") + "\n"
     }
 
     /// Extracts reliable 0-based line indices from diagnostic strings like
@@ -860,66 +680,6 @@ public enum GhosttyConfigLoader {
             }
         }
         return result
-    }
-
-    private static func findOffendingLines(
-        in indices: [Int],
-        lines: [String],
-        knownDiagnostics: [String]? = nil,
-        validate: (String) -> [String]
-    ) -> [(index: Int, diagnostics: [String])] {
-        guard !indices.isEmpty else { return [] }
-        let diagnostics = knownDiagnostics ?? validate(configSnippet(for: indices, in: lines))
-        guard !diagnostics.isEmpty else { return [] }
-
-        if indices.count == 1 {
-            return [(indices[0], diagnostics)]
-        }
-
-        let mid = indices.count / 2
-        let left = Array(indices[..<mid])
-        let right = Array(indices[mid...])
-
-        let leftDiagnostics = validate(configSnippet(for: left, in: lines))
-        let rightDiagnostics = validate(configSnippet(for: right, in: lines))
-
-        if leftDiagnostics.isEmpty && rightDiagnostics.isEmpty {
-            var accepted: [String] = []
-            var conflicting: [(index: Int, diagnostics: [String])] = []
-            for idx in indices {
-                let candidate = (accepted + [lines[idx]]).joined(separator: "\n") + "\n"
-                let candidateDiagnostics = validate(candidate)
-                if candidateDiagnostics.isEmpty {
-                    accepted.append(lines[idx])
-                } else {
-                    conflicting.append((idx, candidateDiagnostics))
-                }
-            }
-            return conflicting
-        }
-
-        var bad: [(index: Int, diagnostics: [String])] = []
-        if !leftDiagnostics.isEmpty {
-            bad.append(contentsOf: findOffendingLines(
-                in: left,
-                lines: lines,
-                knownDiagnostics: leftDiagnostics,
-                validate: validate
-            ))
-        }
-        if !rightDiagnostics.isEmpty {
-            bad.append(contentsOf: findOffendingLines(
-                in: right,
-                lines: lines,
-                knownDiagnostics: rightDiagnostics,
-                validate: validate
-            ))
-        }
-        return bad
-    }
-
-    private static func configSnippet(for indices: [Int], in lines: [String]) -> String {
-        indices.map { lines[$0] }.joined(separator: "\n") + "\n"
     }
 
     /// Reuses a single temporary directory and config file across all `GhosttyKit` validation

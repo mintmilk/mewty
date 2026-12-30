@@ -157,25 +157,6 @@ public extension MewtyTheme {
         }
     }
 
-    /// Status dot `NSColor` using the theme's semantic tokens.
-    func statusColor(for status: AgentStatus) -> NSColor {
-        dotColor(for: status).nsColor
-    }
-
-    /// Tab-aware status dot `NSColor` respecting `hasCompletedTurn`.
-    func statusColor(
-        for status: AgentStatus,
-        agentKind: AgentKind,
-        hasCompletedTurn: Bool = false
-    ) -> NSColor {
-        dotColor(for: status, agentKind: agentKind, hasCompletedTurn: hasCompletedTurn).nsColor
-    }
-
-    /// Subagent status dot `NSColor`.
-    func subagentStatusColor(for state: SubagentState) -> NSColor {
-        subagentDotColor(for: state).nsColor
-    }
-
     /// Builds a solid Ghostty `TerminalConfiguration` applying this theme's terminal colors,
     /// 16-color ANSI palette, cursor, and selection (`background-opacity = 1` always).
     func makeGhosttyConfiguration() -> TerminalConfiguration {

@@ -23,10 +23,10 @@ struct DetailsPanelTests {
 
         let t0 = Date(timeIntervalSince1970: 1_700_000_000)
         let prompts = [
-            PromptHistoryEntry(id: "p1", text: "逐项检查一下目前的所有实现，是否还有不够优雅的地方", timestamp: t0, source: .transcript, agentKind: .agy),
-            PromptHistoryEntry(id: "p2", text: "test", timestamp: t0 + 60, source: .transcript, agentKind: .agy),
-            PromptHistoryEntry(id: "p3", text: "另外还有个bug，现在的subagent会显示所有会话的subagent，和我们只显示对应subagent的初衷违背", timestamp: t0 + 120, source: .transcript, agentKind: .agy),
-            PromptHistoryEntry(id: "p4", text: "按照L1就行", timestamp: t0 + 180, source: .transcript, agentKind: .agy),
+            PromptHistoryEntry(id: "p1", text: "逐项检查一下目前的所有实现，是否还有不够优雅的地方", timestamp: t0, agentKind: .agy),
+            PromptHistoryEntry(id: "p2", text: "test", timestamp: t0 + 60, agentKind: .agy),
+            PromptHistoryEntry(id: "p3", text: "另外还有个bug，现在的subagent会显示所有会话的subagent，和我们只显示对应subagent的初衷违背", timestamp: t0 + 120, agentKind: .agy),
+            PromptHistoryEntry(id: "p4", text: "按照L1就行", timestamp: t0 + 180, agentKind: .agy),
         ]
         let snapWithBranch = TabSnapshot(
             id: UUID(),

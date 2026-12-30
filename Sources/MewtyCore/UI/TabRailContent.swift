@@ -13,20 +13,20 @@ struct TabRailContent {
         /// - `position`: Counts all tabs from 1, listed or not.
         /// - `subagentCount`: How many of its subagents would be listed if they are shown.
         case tab(TabSnapshot, position: Int, subagentCount: Int, showsSubagents: Bool)
-        case subagent(SubagentTreeItem, of: TabSnapshot)
+        case subagent(SubagentNode, isLast: Bool, of: TabSnapshot)
 
         var id: EntryID {
             switch self {
             case let .groupHeader(group, _): .groupHeader(group.id)
             case let .tab(tab, _, _, _): .tab(tab.id)
-            case let .subagent(item, tab): .subagent(tabID: tab.id, subagentID: item.node.id)
+            case let .subagent(node, _, tab): .subagent(tabID: tab.id, subagentID: node.id)
             }
         }
 
         fileprivate var groupID: UUID? {
             switch self {
             case let .groupHeader(group, _): group.id
-            case let .tab(tab, _, _, _), let .subagent(_, tab): tab.group?.id
+            case let .tab(tab, _, _, _), let .subagent(_, _, tab): tab.group?.id
             }
         }
     }
@@ -63,7 +63,8 @@ struct TabRailContent {
                 showsSubagents: showsSubagents
             ))
             if showsSubagents {
-                entries += subagents.flattenedTreeItems().map { .subagent($0, of: tab) }
+                let nodes = subagents.inOrder
+                entries += nodes.map { .subagent($0, isLast: $0.id == nodes.last?.id, of: tab) }
             }
         }
     }

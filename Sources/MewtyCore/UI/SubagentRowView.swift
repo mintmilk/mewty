@@ -14,7 +14,6 @@ final class SubagentRowView: HoverTrackingView {
         let activity: String?
         let state: SubagentState
         let transcriptPath: String?
-        let depth: Int
         let isLastSibling: Bool
         let isSelected: Bool
         let isParentTreeExpanded: Bool
@@ -29,7 +28,6 @@ final class SubagentRowView: HoverTrackingView {
     private let fileExistsCheck: (String) -> Bool
 
     private var theme: MewtyTheme
-    private var displayPreferences: ChromeDisplayPreferences
 
     let pillBackgroundView = NSView()
     private let verticalGuide = NSView()
@@ -41,20 +39,18 @@ final class SubagentRowView: HoverTrackingView {
     private var guideBottomToCenterConstraint: NSLayoutConstraint?
     private var guideBottomToEdgeConstraint: NSLayoutConstraint?
 
-    private var currentItem: SubagentTreeItem?
+    private var currentNode: SubagentNode?
     private var lastRenderSignature: RenderSignature?
     private var isSelectedRow = false
     private var isParentTreeExpanded = true
 
     var presentContextMenu: (NSMenu, NSEvent, NSView) -> Void = { NSMenu.popUpContextMenu($0, with: $1, for: $2) }
     var statusDotView: StatusDotView { dotView }
-    var labelTextField: NSTextField { labelField }
 
     init(
         parentTabID: UUID,
         subagentID: String,
         theme: MewtyTheme,
-        displayPreferences: ChromeDisplayPreferences = .default,
         onRailAction: @escaping (TabRailAction) -> Void,
         onCopyTranscriptPath: @escaping (String) -> Void = { path in
             NSPasteboard.general.clearContents()
@@ -70,7 +66,6 @@ final class SubagentRowView: HoverTrackingView {
         self.parentTabID = parentTabID
         self.subagentID = subagentID
         self.theme = theme
-        self.displayPreferences = displayPreferences
         self.onRailAction = onRailAction
         self.onCopyTranscriptPath = onCopyTranscriptPath
         self.onRevealTranscriptInFinder = onRevealTranscriptInFinder
@@ -162,12 +157,11 @@ final class SubagentRowView: HoverTrackingView {
     }
 
     func configure(
-        item: SubagentTreeItem,
+        node: SubagentNode,
+        isLast: Bool,
         isSelected: Bool = false,
-        isParentTreeExpanded: Bool = true,
-        displayPreferences: ChromeDisplayPreferences = .default
+        isParentTreeExpanded: Bool = true
     ) {
-        let node = item.node
         let signature = RenderSignature(
             themeID: theme.id,
             subagentID: node.id,
@@ -176,24 +170,19 @@ final class SubagentRowView: HoverTrackingView {
             activity: node.activity,
             state: node.state,
             transcriptPath: node.transcriptPath,
-            depth: item.depth,
-            isLastSibling: item.isLastSibling,
+            isLastSibling: isLast,
             isSelected: isSelected,
             isParentTreeExpanded: isParentTreeExpanded
         )
         guard signature != lastRenderSignature else { return }
         lastRenderSignature = signature
 
-        currentItem = item
+        currentNode = node
         isSelectedRow = isSelected
         self.isParentTreeExpanded = isParentTreeExpanded
-        self.displayPreferences = displayPreferences
 
-        let indent = 12.5 + CGFloat(min(max(item.depth, 0), 3)) * 10.0
-        guideLeadingConstraint?.constant = indent
-
-        guideBottomToCenterConstraint?.isActive = item.isLastSibling
-        guideBottomToEdgeConstraint?.isActive = !item.isLastSibling
+        guideBottomToCenterConstraint?.isActive = isLast
+        guideBottomToEdgeConstraint?.isActive = !isLast
 
         toolTip = Self.tooltipText(for: node)
         setAccessibilityLabel(Self.accessibilityDescription(for: node, isSelected: isSelected))
@@ -225,7 +214,7 @@ final class SubagentRowView: HoverTrackingView {
         verticalGuide.layer?.backgroundColor = guideColor
         horizontalTick.layer?.backgroundColor = guideColor
 
-        guard let node = currentItem?.node else { return }
+        guard let node = currentNode else { return }
 
         dotView.configure(
             subagentState: node.state,
@@ -376,7 +365,7 @@ final class SubagentRowView: HoverTrackingView {
             menu.addItem(collapseItem)
         }
 
-        if let path = currentItem?.node.transcriptPath, !path.isEmpty {
+        if let path = currentNode?.transcriptPath, !path.isEmpty {
             menu.addItem(.separator())
             let copyItem = NSMenuItem(
                 title: "Copy Transcript Path",
@@ -414,12 +403,12 @@ final class SubagentRowView: HoverTrackingView {
     }
 
     @objc private func handleCopyTranscriptPath() {
-        guard let path = currentItem?.node.transcriptPath, !path.isEmpty else { return }
+        guard let path = currentNode?.transcriptPath, !path.isEmpty else { return }
         onCopyTranscriptPath(path)
     }
 
     @objc private func handleRevealTranscript() {
-        guard let path = currentItem?.node.transcriptPath, !path.isEmpty else { return }
+        guard let path = currentNode?.transcriptPath, !path.isEmpty else { return }
         onRevealTranscriptInFinder(path)
     }
 }

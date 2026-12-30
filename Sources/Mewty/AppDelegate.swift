@@ -1,11 +1,8 @@
 import AppKit
-import OSLog
 import MewtyCore
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private static let logger = Logger(subsystem: "dev.mewty.terminal", category: "AppDelegate")
-
     private let settings: MewtySettings = .shared
     private let themeManager: ThemeManager = .shared
 

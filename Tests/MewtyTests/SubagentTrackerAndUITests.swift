@@ -298,15 +298,12 @@ struct SubagentTrackerAndUITests {
         let t0 = Date(timeIntervalSince1970: 1000)
         stub.subagents = [
             SubagentNode(id: "root-1", name: "Explore", task: "Inspect libghostty", state: .running, startedAt: t0, updatedAt: t0),
-            SubagentNode(id: "child-1", parentID: "root-1", name: "Grep", task: "Find C APIs", state: .waitingInput, startedAt: t0 + 1, updatedAt: t0 + 1),
+            SubagentNode(id: "child-1", name: "Grep", task: "Find C APIs", state: .waitingInput, startedAt: t0 + 1, updatedAt: t0 + 1),
             SubagentNode(id: "root-2", name: "Reviewer", task: "Check memory footprint", state: .done, startedAt: t0 + 2, updatedAt: t0 + 2),
         ]
 
         // Verify single-level chronological ordering under main agent (all adapters emit flat subagents).
-        let tree = stub.subagents.flattenedTreeItems()
-        #expect(tree.map(\.node.id) == ["root-1", "child-1", "root-2"])
-        #expect(tree.map(\.depth) == [0, 0, 0])
-        #expect(tree.map(\.isLastSibling) == [false, false, true])
+        #expect(stub.subagents.inOrder.map(\.id) == ["root-1", "child-1", "root-2"])
 
         let store = TabStore { _ in stub }
         let controller = MainWindowController(tabStore: store)

@@ -38,7 +38,6 @@ enum PromptRecord {
                 ?? derivedID(agentKind: agentKind, text: text, timestamp: timestamp),
             text: text,
             timestamp: timestamp ?? Date(),
-            source: .transcript,
             anchorRow: nil,
             agentKind: agentKind
         )

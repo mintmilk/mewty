@@ -26,10 +26,6 @@ struct ThemeTests {
         #expect(MewtyColor(parsing: "none") == nil)
         #expect(MewtyColor(parsing: "auto") == nil)
 
-        let brightCyan = try #require(MewtyColor(parsing: "#88C0D0"))
-        #expect(brightCyan.contrastingLabelColor.relativeLuminance < 0.1)
-        let deepIndigo = try #require(MewtyColor(parsing: "#1E293B"))
-        #expect(deepIndigo.contrastingLabelColor.hexRGB == "#ffffff")
     }
 
     @Test("Exactly two dark themes exist: One Dark (solid default) and Ink Mist (exact palette, ANSI 0..15, and >= 4.5:1 contrast)")
@@ -75,7 +71,6 @@ struct ThemeTests {
         #expect(ink.tabActiveBackground.hexRGB == "#36434d")
         #expect(ink.tabHoverBackground.hexRGB == "#2c363e")
         #expect(ink.tabCornerRadius == 6)
-        #expect(ink.tabIndicator == .none)
         #expect(ink.tabActiveWeight >= 600)
         #expect(ink.danger.hexRGB == "#f19a92")
         #expect(ink.warning.hexRGB == "#eac483")

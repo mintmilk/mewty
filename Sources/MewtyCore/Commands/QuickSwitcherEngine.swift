@@ -364,8 +364,7 @@ public enum QuickSwitcherSearchEngine {
                 action: .selectTab(snapshot.id)
             ))
 
-            for treeItem in snapshot.subagents.flattenedTreeItems() {
-                let sub = treeItem.node
+            for sub in snapshot.subagents.inOrder {
                 let subStatusTag = switch sub.state {
                 case .running: "running working active"
                 case .waitingInput: "waiting attention needs attention input"

@@ -555,12 +555,6 @@ public final class TabStore {
         selectTab(id: sessions[index - 1].id)
     }
 
-    /// Selects the last open tab (Ghostty `super+9 = last_tab`).
-    public func selectLastTab() {
-        guard let last = sessions.last else { return }
-        selectTab(id: last.id)
-    }
-
     /// Ghostty-aligned `⌘1`–`⌘9` tab shortcut handler:
     /// `1...8` selects the exact 1-based tab slot; `9` jumps to the last tab (`last_tab`).
     public func selectTabShortcut(slot: Int) {

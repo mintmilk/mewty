@@ -1632,9 +1632,6 @@ struct TabInteractionsTests {
                     activeBorder: nil,
                     hoverBackground: base.tabs.hoverBackground,
                     cornerRadius: base.tabs.cornerRadius,
-                    indicator: base.tabs.indicator,
-                    indicatorColor: base.tabs.indicatorColor,
-                    indicatorSize: base.tabs.indicatorSize,
                     activeWeight: base.tabs.activeWeight
                 )
             )

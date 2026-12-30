@@ -43,18 +43,6 @@ public final class GhosttyRuntime {
         currentTheme.terminalBackground.nsColor
     }
 
-    /// Effective font family and where it came from (Mewty override, user Ghostty config, or Ghostty default).
-    public func effectiveFontFamily(for settings: MewtySettingsValues) -> (value: String, source: GhosttyValueSource) {
-        let explicit = settings.fontFamily.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !explicit.isEmpty {
-            return (explicit, .mewtyOverride)
-        }
-        if let inherited = userConfigFontFamily, !inherited.isEmpty {
-            return (inherited, .ghosttyConfig)
-        }
-        return ("System Mono", .ghosttyDefault)
-    }
-
     /// Effective font size and where it came from (never spoofing local default 13 as an inherited Ghostty value).
     public func effectiveFontSize(for settings: MewtySettingsValues) -> (value: Double, source: GhosttyValueSource) {
         if let explicit = settings.clampedFontSize {
@@ -64,11 +52,6 @@ public final class GhosttyRuntime {
             return (inherited, .ghosttyConfig)
         }
         return (defaultGhosttyFontSize, .ghosttyDefault)
-    }
-
-    /// Reads real finalized Ghostty runtime values directly from the controller's active rendered config.
-    public func readEffectiveRuntimeValues() -> GhosttyEffectiveConfigValues {
-        GhosttyConfigLoader.readEffectiveValues(from: controller.renderedConfig)
     }
 
     internal init(

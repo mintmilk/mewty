@@ -82,11 +82,6 @@ public struct MewtyColor: Hashable, Sendable {
         return (l1 + 0.05) / (l2 + 0.05)
     }
 
-    /// Returns `.white` or `.black`, whichever achieves higher WCAG contrast against `self`.
-    public var contrastingLabelColor: MewtyColor {
-        contrastRatio(with: .white) >= contrastRatio(with: .black) ? .white : .black
-    }
-
     public func withAlpha(_ newAlpha: Double) -> MewtyColor {
         MewtyColor(red: red, green: green, blue: blue, alpha: newAlpha)
     }
@@ -98,17 +93,6 @@ public struct MewtyColor: Hashable, Sendable {
             green: green + (other.green - green) * t,
             blue: blue + (other.blue - blue) * t,
             alpha: alpha + (other.alpha - alpha) * t
-        )
-    }
-
-    /// Alpha-composites `self` over an opaque `backdrop` color (sRGB source-over).
-    public func composited(over backdrop: MewtyColor) -> MewtyColor {
-        let a = alpha
-        return MewtyColor(
-            red: red * a + backdrop.red * (1.0 - a),
-            green: green * a + backdrop.green * (1.0 - a),
-            blue: blue * a + backdrop.blue * (1.0 - a),
-            alpha: 1.0
         )
     }
 
@@ -235,11 +219,6 @@ public struct MewtyColor: Hashable, Sendable {
     }
 }
 
-public enum MewtyTabIndicator: String, Hashable, Sendable {
-    case none
-    case bar
-}
-
 // MARK: - Theme-Driven Surface Material System
 
 /// Declares whether a theme's auxiliary chrome surfaces render solid or behind-window frosted glass.
@@ -289,10 +268,6 @@ public struct AccessibilityDisplayOptions: Equatable, Sendable {
 public enum ResolvedSurfaceMaterial: Equatable, Sendable {
     case solid(background: MewtyColor)
     case frostedGlass(region: ChromeMaterialRegion, tint: MewtyColor)
-
-    public var isFrostedGlass: Bool {
-        if case .frostedGlass = self { true } else { false }
-    }
 }
 
 /// Complete resolved theme driving Ghostty terminal colors, AppKit chrome surfaces,
@@ -420,9 +395,6 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
         public let activeBorder: MewtyColor?
         public let hoverBackground: MewtyColor
         public let cornerRadius: CGFloat
-        public let indicator: MewtyTabIndicator
-        public let indicatorColor: MewtyColor
-        public let indicatorSize: CGFloat
         public let activeWeight: Int
 
         public init(
@@ -432,9 +404,6 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
             activeBorder: MewtyColor? = nil,
             hoverBackground: MewtyColor,
             cornerRadius: CGFloat = 6,
-            indicator: MewtyTabIndicator = .none,
-            indicatorColor: MewtyColor,
-            indicatorSize: CGFloat = 3,
             activeWeight: Int = 500
         ) {
             self.foreground = foreground
@@ -443,9 +412,6 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
             self.activeBorder = activeBorder
             self.hoverBackground = hoverBackground
             self.cornerRadius = cornerRadius
-            self.indicator = indicator
-            self.indicatorColor = indicatorColor
-            self.indicatorSize = indicatorSize
             self.activeWeight = activeWeight
         }
     }
@@ -541,28 +507,17 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
     public var secondary: MewtyColor { semantic.secondary }
     public var tertiary: MewtyColor { semantic.tertiary }
     public var neutralDot: MewtyColor { semantic.neutralDot }
-    public var primaryText: MewtyColor { semantic.foreground }
-    public var secondaryText: MewtyColor { semantic.secondary }
-    public var tertiaryText: MewtyColor { semantic.tertiary }
     public var accent: MewtyColor { semantic.accent }
     public var success: MewtyColor { semantic.success }
     public var warning: MewtyColor { semantic.warning }
     public var danger: MewtyColor { semantic.danger }
-    public var statusRunning: MewtyColor { semantic.warning }
-    public var statusWaiting: MewtyColor { semantic.danger }
-    public var statusIdle: MewtyColor { semantic.success }
 
     public var tabForeground: MewtyColor { tabs.foreground }
     public var tabActiveBackground: MewtyColor { tabs.activeBackground }
     public var tabActiveForeground: MewtyColor { tabs.activeForeground }
-    public var tabActiveText: MewtyColor { tabs.activeForeground }
-    public var tabInactiveText: MewtyColor { tabs.foreground }
     public var tabActiveBorder: MewtyColor? { tabs.activeBorder }
     public var tabHoverBackground: MewtyColor { tabs.hoverBackground }
     public var tabCornerRadius: CGFloat { tabs.cornerRadius }
-    public var tabIndicator: MewtyTabIndicator { tabs.indicator }
-    public var tabIndicatorColor: MewtyColor { tabs.indicatorColor }
-    public var tabIndicatorSize: CGFloat { tabs.indicatorSize }
     public var tabActiveWeight: Int { tabs.activeWeight }
 
     // MARK: - Semantic Status Dot Colors
@@ -598,11 +553,5 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
             agentKind: agentKind,
             hasCompletedTurn: hasCompletedTurn
         ))
-    }
-
-    /// Unified subagent status dot color shared across the left rail, details inspector,
-    /// and command palette.
-    public func subagentDotColor(for state: SubagentState) -> MewtyColor {
-        dotColor(for: StatusDotPresentation.forSubagent(state))
     }
 }

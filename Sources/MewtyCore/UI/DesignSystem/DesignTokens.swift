@@ -7,16 +7,12 @@ import Foundation
 /// chrome sidebars, details panels, overlays, and the Command Palette.
 @MainActor
 public enum UITypography {
-    public static var pageTitle: NSFont { .systemFont(ofSize: 26, weight: .bold) }
-    public static var sectionTitle: NSFont { .systemFont(ofSize: 14, weight: .semibold) }
     public static var panelHeader: NSFont { .systemFont(ofSize: 12.5, weight: .medium) }
 
     public static var rowTitle: NSFont { .systemFont(ofSize: 13.5, weight: .regular) }
     public static func rowTitle(weight: NSFont.Weight) -> NSFont {
         .systemFont(ofSize: 13.5, weight: weight)
     }
-
-    public static var rowSubtitle: NSFont { .systemFont(ofSize: 12, weight: .regular) }
 
     public static var compactRowTitle: NSFont { .systemFont(ofSize: 12.5, weight: .regular) }
     public static func compactRowTitle(weight: NSFont.Weight) -> NSFont {
@@ -52,7 +48,6 @@ public enum UITypography {
         .monospacedDigitSystemFont(ofSize: 10, weight: weight)
     }
 
-    public static var monoDigitBadge: NSFont { .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium) }
     public static var monoRow: NSFont { .monospacedSystemFont(ofSize: 12, weight: .regular) }
 
     public static var searchInput: NSFont { .systemFont(ofSize: 13, weight: .regular) }
@@ -67,7 +62,6 @@ public enum UIRadius: Sendable {
     public static let md: CGFloat = 8
     public static let lg: CGFloat = 10
     public static let xl: CGFloat = 12
-    public static let card: CGFloat = 14
 
     /// Exact pill radius for a fixed-height capsule (`height / 2`).
     public static func pill(forHeight height: CGFloat) -> CGFloat {

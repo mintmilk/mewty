@@ -46,7 +46,6 @@ final class AgentRunTests {
     private func inspect(
         _ session: TerminalSession,
         finds agentKind: AgentKind?,
-        launchHint: AgentKind? = nil,
         pid: pid_t? = nil,
         startedAt: Date? = nil,
         transcript: String? = nil,
@@ -63,7 +62,6 @@ final class AgentRunTests {
                     foregroundPID: firstPID,
                     workingDirectory: nil,
                     detectedAgent: agentKind,
-                    launchHint: launchHint,
                     agentPID: pid,
                     agentStartTime: startedAt,
                     isResumingSession: resumedSessionID != nil,
@@ -335,25 +333,6 @@ final class AgentRunTests {
             #expect(session.agentTitle == "Title From B")
             #expect(session.promptHistory.count == 1)
         }
-    }
-
-    @Test("Launch hint waits with bounded retry without binding wrapper PID and preserves early progress")
-    func launchHintWaitsWithoutBindingWrapperPID() {
-        let session = makeSession(launching: .shell)
-        defer { session.terminate() }
-
-        session.terminalDidReportProgress(state: .indeterminate, percent: nil)
-        inspect(session, finds: nil, launchHint: .claude)
-
-        #expect(session.agentKind == .shell)
-        #expect(session.trackedAgentPID == nil)
-        #expect(session.inspections.isPending)
-
-        // Once the real child agent appears, early progress promotes cleanly.
-        inspect(session, finds: .claude, pid: firstPID)
-        #expect(session.agentKind == .claude)
-        #expect(session.trackedAgentPID == firstPID)
-        #expect(session.status == .running)
     }
 
     @Test("Pi session recovers retired A on exact resume and re-checks live occupancy on MainActor")

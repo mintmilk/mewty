@@ -51,23 +51,8 @@ public final class ProcessExitWatcher {
             }
         }
         source = processSource
+        // Also delivered if the process is already gone.
         processSource.resume()
-
-        // Guard against the race where `pid` already exited right before kqueue attached:
-        // cancel the dead source immediately while delivering `onExit` asynchronously on MainActor.
-        if !ProcessInspector.isProcessAlive(pid: pid) {
-            if let active = source {
-                source = nil
-                active.cancel()
-            }
-            Task { @MainActor [weak self] in
-                guard let self, self.generation == expectedGeneration else { return }
-                let exitedPID = pid
-                let handler = self.onExitHandler
-                self.stop()
-                handler?(exitedPID)
-            }
-        }
     }
 
     public func stop() {

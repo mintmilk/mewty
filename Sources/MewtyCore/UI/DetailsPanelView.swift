@@ -78,8 +78,6 @@ private final class DetailsTabButton: HoverTrackingView {
 ///    filtering, clear button, and single-click scrollback quick jump.
 @MainActor
 public final class DetailsPanelView: NSView {
-    public static let defaultWidth: CGFloat = 220
-
     public var onHidePanel: (() -> Void)?
     public var onRequestFocusTerminal: (() -> Void)? {
         didSet { promptsTabView.onRequestFocusTerminal = onRequestFocusTerminal }
@@ -118,7 +116,6 @@ public final class DetailsPanelView: NSView {
     private var appliedTheme: MewtyTheme?
     private var accessibilityOptions: AccessibilityDisplayOptions = .current
     private var appliedAccessibility: AccessibilityDisplayOptions?
-    private var displayPreferences: ChromeDisplayPreferences
 
     let materialBackdrop = ChromeMaterialBackdropView(region: .details)
     private let dragHeader = WindowDragHeaderView()
@@ -132,7 +129,6 @@ public final class DetailsPanelView: NSView {
     private var needsRefreshWhenVisible: Bool = false
     private var needsThemeSyncWhenVisible: Bool = false
     private(set) var contentFlushGeneration: UInt64 = 0
-    var updateCallCount: UInt64 { contentFlushGeneration }
 
     private var dragHeaderHeightConstraint: NSLayoutConstraint?
     private var tabStackCenterYConstraint: NSLayoutConstraint?
@@ -140,13 +136,9 @@ public final class DetailsPanelView: NSView {
     private let hover = HoverReveal()
 
     public init(
-        theme: MewtyTheme = ThemeManager.shared.activeTheme,
-        settings: MewtySettings = .shared,
-        displayPreferences: ChromeDisplayPreferences? = nil
+        theme: MewtyTheme = ThemeManager.shared.activeTheme
     ) {
-        let resolvedPrefs = displayPreferences ?? ChromeDisplayPreferences(from: settings.values)
         self.theme = theme
-        self.displayPreferences = resolvedPrefs
         self.infoTabButton = DetailsTabButton(title: "Info", theme: theme)
         self.promptsTabButton = DetailsTabButton(title: "Prompts", theme: theme)
         self.hideButton = IconButton(
@@ -154,7 +146,7 @@ public final class DetailsPanelView: NSView {
             accessibilityDescription: "Hide Details Panel",
             theme: theme
         )
-        self.infoTabView = DetailsInfoTabView(theme: theme, settings: settings, displayPreferences: resolvedPrefs)
+        self.infoTabView = DetailsInfoTabView(theme: theme)
         self.promptsTabView = DetailsPromptsTabView(theme: theme)
 
         super.init(frame: .zero)
@@ -269,15 +261,6 @@ public final class DetailsPanelView: NSView {
         dragHeaderHeightConstraint?.constant = layout.headerHeight
         tabStackCenterYConstraint?.constant = layout.trafficLightCenterY
         hideButtonCenterYConstraint?.constant = layout.trafficLightCenterY
-    }
-
-    public func applyDisplayPreferences(_ preferences: ChromeDisplayPreferences) {
-        guard displayPreferences != preferences else { return }
-        displayPreferences = preferences
-        infoTabView.applyDisplayPreferences(preferences)
-        if !isEffectivelyVisible {
-            needsRefreshWhenVisible = true
-        }
     }
 
     public func applyTheme(

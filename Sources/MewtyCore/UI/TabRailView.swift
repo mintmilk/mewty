@@ -427,7 +427,6 @@ public final class TabRailView: NSView {
             TabGroupHeaderView(
                 groupID: groupID,
                 theme: theme,
-                displayPreferences: displayPreferences,
                 onRailAction: onRailAction
             )
         case let .tab(tabID):
@@ -437,7 +436,6 @@ public final class TabRailView: NSView {
                 parentTabID: tabID,
                 subagentID: subagentID,
                 theme: theme,
-                displayPreferences: displayPreferences,
                 onRailAction: onRailAction
             )
         }
@@ -452,8 +450,7 @@ public final class TabRailView: NSView {
                 group: group,
                 memberCount: members.count,
                 collapsedStatus: TabGroupHeaderView.collapsedStatus(for: members),
-                hasActiveMember: members.contains(where: \.isActive),
-                displayPreferences: displayPreferences
+                hasActiveMember: members.contains(where: \.isActive)
             )
             return false
         case let .tab(tab, position, subagentCount, showsSubagents):
@@ -467,12 +464,12 @@ public final class TabRailView: NSView {
                 effectiveSubagentExpanded: showsSubagents,
                 displayPreferences: displayPreferences
             ) == true
-        case let .subagent(item, tab):
+        case let .subagent(node, isLast, tab):
             (row as? SubagentRowView)?.configure(
-                item: item,
-                isSelected: tab.selectedSubagentID == item.node.id,
-                isParentTreeExpanded: tab.isSubagentTreeExpanded,
-                displayPreferences: displayPreferences
+                node: node,
+                isLast: isLast,
+                isSelected: tab.selectedSubagentID == node.id,
+                isParentTreeExpanded: tab.isSubagentTreeExpanded
             )
             return false
         }

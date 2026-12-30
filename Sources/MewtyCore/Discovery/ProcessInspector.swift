@@ -23,9 +23,6 @@ public struct ForegroundInspection: Equatable, Sendable {
     public let foregroundPID: pid_t
     public let workingDirectory: String?
     public let detectedAgent: AgentKind?
-    /// Non-nil when an outer wrapper (`sh -c`, `env`, `npx`, etc.) hints an agent is starting
-    /// even though no real agent child process has appeared yet.
-    public let launchHint: AgentKind?
     public let agentPID: pid_t?
     public let agentStartTime: Date?
     /// Those of `AgentDescriptor.directoryVariables` that the agent's process has. `nil` if they
@@ -40,7 +37,6 @@ public struct ForegroundInspection: Equatable, Sendable {
         foregroundPID: pid_t,
         workingDirectory: String?,
         detectedAgent: AgentKind?,
-        launchHint: AgentKind? = nil,
         agentPID: pid_t?,
         agentStartTime: Date? = nil,
         agentEnvironment: [String: String]? = nil,
@@ -52,7 +48,6 @@ public struct ForegroundInspection: Equatable, Sendable {
         self.foregroundPID = foregroundPID
         self.workingDirectory = workingDirectory
         self.detectedAgent = detectedAgent
-        self.launchHint = launchHint
         self.agentPID = agentPID
         self.agentStartTime = agentStartTime
         self.agentEnvironment = agentEnvironment
@@ -108,7 +103,6 @@ public enum ProcessInspector {
         var foregroundDescriptors: [ProcessDescriptor] = []
         var matchedAgent: (kind: AgentKind, process: ProcessDescriptor)?
         var fallbackScriptAgent: (kind: AgentKind, process: ProcessDescriptor)?
-        var launchHint: AgentKind?
 
         var head = 0
         while head < queue.count && visited.count < maxVisitedProcesses {
@@ -136,10 +130,6 @@ public enum ProcessInspector {
             case let .scriptWrapper(kind):
                 if fallbackScriptAgent == nil {
                     fallbackScriptAgent = (kind, descriptor)
-                }
-            case let .launchHint(kind):
-                if launchHint == nil {
-                    launchHint = kind
                 }
             case nil:
                 break
@@ -190,10 +180,6 @@ public enum ProcessInspector {
                 case let .scriptWrapper(kind):
                     if fallbackScriptAgent == nil {
                         fallbackScriptAgent = (kind, ancestorDesc)
-                    }
-                case let .launchHint(kind):
-                    if launchHint == nil {
-                        launchHint = kind
                     }
                 case nil:
                     break
@@ -263,7 +249,6 @@ public enum ProcessInspector {
             foregroundPID: primaryProcess.pid,
             workingDirectory: preferredCwd,
             detectedAgent: matchedAgent?.kind,
-            launchHint: matchedAgent == nil ? launchHint : nil,
             agentPID: matchedAgent?.process.pid,
             agentStartTime: matchedAgent?.process.startTime,
             agentEnvironment: matchedAgent.flatMap {

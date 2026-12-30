@@ -146,7 +146,6 @@ public final class PromptHistoryController {
                 if entry.text.count > existing.text.count {
                     existing.text = entry.text
                     existing.preview = entry.preview
-                    existing.source = entry.source
                     entries[idx] = existing
                     primaryNeedleCacheByID.removeValue(forKey: existing.id)
                     changed = true

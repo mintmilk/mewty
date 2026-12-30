@@ -76,8 +76,6 @@ public final class TerminalSession: TabSessionProviding {
     private var pendingEarlyProgress: (state: TerminalProgressState, at: ContinuousClock.Instant)?
     /// Monotonic epoch incremented on process/conversation resets so stale in-flight probes are rejected.
     private(set) var probeEpoch: UInt64 = 0
-    /// Foreground launcher PID for which a bounded launch-hint wait was already started.
-    private var launchHintRetryPID: pid_t?
 
     private struct PendingLogBatch {
         let origin: LogEventOrigin
@@ -471,26 +469,10 @@ public final class TerminalSession: TabSessionProviding {
         }
 
         if let detectedAgent = inspection.detectedAgent {
-            launchHintRetryPID = nil
             if trackAgent(detectedAgent, found: inspection, result: result, isFinalDiscoveryAttempt: isFinalDiscoveryAttempt) {
                 changed = true
             }
-        } else if inspection.launchHint != nil {
-            // An outer wrapper (`sh -c`, `env`, `npx`) is starting an agent whose real child
-            // process has not appeared yet. Never bind PID/env to the wrapper; wait with a
-            // bounded retry while keeping early progress signals intact.
-            if let watchedPID = trackedAgentPID, !result.isWatchedAgentAlive {
-                handleWatchedAgentExit(pid: watchedPID)
-                return
-            }
-            if launchHintRetryPID != inspection.foregroundPID,
-               isFinalDiscoveryAttempt || !inspections.isPending
-            {
-                launchHintRetryPID = inspection.foregroundPID
-                scheduleForegroundInspection(.agentStarting)
-            }
         } else {
-            launchHintRetryPID = nil
             pendingEarlyProgress = nil
             if let watchedPID = trackedAgentPID, !result.isWatchedAgentAlive {
                 handleWatchedAgentExit(pid: watchedPID)
