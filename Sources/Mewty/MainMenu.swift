@@ -57,7 +57,8 @@ enum MainMenu {
     static func make(settings: MewtySettings = .shared) -> (menu: NSMenu, delegate: MainMenuDelegate) {
         let menu = NSMenu()
         let delegate = MainMenuDelegate(settings: settings)
-        configureApp(menu.submenu("Mewty"))
+        let appName = AboutWindow.appName()
+        configureApp(menu.submenu(appName), appName: appName)
         configureTabs(menu.submenu("Tabs"), delegate: delegate)
         configureEdit(menu.submenu("Edit"))
         configureView(menu.submenu("View"), delegate: delegate)
@@ -75,7 +76,7 @@ enum MainMenu {
         return (menu, delegate)
     }
 
-    private static func configureApp(_ menu: NSMenu) {
+    private static func configureApp(_ menu: NSMenu, appName: String) {
         menu.command(AboutWindow.menuTitle, #selector(AppDelegate.showAbout(_:)))
         menu.addItem(.separator())
         menu.command("Settings…", #selector(AppDelegate.openGeneralSettings(_:)), .openSettings)
@@ -83,11 +84,11 @@ enum MainMenu {
         menu.addItem(.separator())
         NSApp.servicesMenu = menu.submenu("Services")
         menu.addItem(.separator())
-        menu.command("Hide Mewty", #selector(NSApplication.hide(_:)), KeyCombination("h"))
+        menu.command("Hide \(appName)", #selector(NSApplication.hide(_:)), KeyCombination("h"))
         menu.command("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), KeyCombination("h", [.command, .option]))
         menu.command("Show All", #selector(NSApplication.unhideAllApplications(_:)))
         menu.addItem(.separator())
-        menu.command("Quit Mewty", #selector(NSApplication.terminate(_:)), .quit)
+        menu.command("Quit \(appName)", #selector(NSApplication.terminate(_:)), .quit)
     }
 
     private static func configureTabs(_ menu: NSMenu, delegate: MainMenuDelegate) {

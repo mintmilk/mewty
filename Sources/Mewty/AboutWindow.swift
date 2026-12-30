@@ -2,16 +2,28 @@ import AppKit
 
 @MainActor
 final class AboutWindow: NSWindow {
-    static let menuTitle = "About Mewty"
+    static func appName(in bundle: Bundle = .main) -> String {
+        if let display = bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String, !display.isEmpty {
+            return display
+        }
+        #if DEBUG
+            return "Mewty Dev"
+        #else
+            return "Mewty"
+        #endif
+    }
+
+    static var menuTitle: String { "About \(appName())" }
 
     init(bundle: Bundle = .main) {
+        let displayName = Self.appName(in: bundle)
         super.init(
             contentRect: NSRect(x: 0, y: 0, width: 344, height: 272),
             styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
-        title = Self.menuTitle
+        title = "About \(displayName)"
         titleVisibility = .hidden
         titlebarAppearsTransparent = true
         isMovableByWindowBackground = true
@@ -24,7 +36,7 @@ final class AboutWindow: NSWindow {
         icon.imageScaling = .scaleProportionallyUpOrDown
         icon.setAccessibilityElement(false)
 
-        let name = NSTextField(labelWithString: "Mewty")
+        let name = NSTextField(labelWithString: displayName)
         name.font = .systemFont(ofSize: 26, weight: .bold)
         let nickname = NSTextField(labelWithString: "喵缇")
         nickname.font = .systemFont(ofSize: 15, weight: .medium)

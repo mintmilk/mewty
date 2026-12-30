@@ -1,6 +1,6 @@
 # Mewty — Architecture
 
-运行 `./scripts/bundle-app.sh` 构建应用，使用 `open build/Mewty.app` 启动；运行 `./scripts/test.sh` 执行全部 Swift Testing 单元测试与 Release 构建。应用标识为 `dev.mewty.terminal`，用户配置保存在 `~/.config/mewty/settings.json`。
+运行 `./scripts/bundle-app.sh` 构建调试版 `build/Mewty Dev.app`（`dev.mewty.terminal.dev`），运行 `./scripts/bundle-app.sh install` 构建并安装正式版到 `/Applications/Mewty.app`（`dev.mewty.terminal`）；运行 `./scripts/test.sh` 执行全部 Swift Testing 单元测试与 Release 构建。两个版本共用 `~/.config/mewty/settings.json`。
 
 构建后可将应用自带的 `mew` 命令链接到 `PATH`（在项目根目录执行一次即可）：
 
@@ -19,7 +19,7 @@ ln -sf "$PWD/build/Mewty.app/Contents/Resources/mew" "$HOME/.local/bin/mew"
 
 | 维度 | 事实 / 约束 | 架构决策 |
 | --- | --- | --- |
-| 编译工具链 | Apple Swift 6.2 + CommandLineTools（无 `Xcode.app` / `zig`） | 纯 SwiftPM (`Package.swift`) + `scripts/bundle-app.sh` 组装并 Ad-hoc 签名 `build/Mewty.app` |
+| 编译工具链 | Apple Swift 6.2 + CommandLineTools（无 `Xcode.app` / `zig`） | 纯 SwiftPM (`Package.swift`) + `scripts/bundle-app.sh` 组装并 Ad-hoc 签名 `build/Mewty Dev.app` / `/Applications/Mewty.app` |
 | UI 栈 | 纯原生 AppKit + 系统语义色（Settings） | 主窗口、左栏、精简 Details（`Info` + `Prompts`）、单一 Settings 窗口（`AppDelegate` 唯一持有）、`⌘⇧P` 命令面板全 AppKit，无 WebView / 私有 API |
 | 主题与材质 | **恰好两款暗色主题** | 保留纯色 **One Dark**（默认与回退）；原创 **Ink Mist（墨雾）** 是唯一使用原生 `NSVisualEffectView` 毛玻璃的主题（仅主窗口左栏、Details、设置侧栏、命令面板，且响应“减少透明度 / 增强对比度”自动回退实色）；两款主题下终端 Metal 画布均恒为实色 `background-opacity = 1` |
 | Agent 观测原则 | **严格只读、零侵入** | 绝不安装 Hook、不启监听服务、不写 `~/.claude` / `~/.pi` / `~/.gemini`，不注入 `MEWTY_*` 环境变量；启动时主动清理继承自外部终端的污染变量 |
@@ -59,7 +59,7 @@ mewty/
 ├── ARCHITECTURE.md
 ├── spec.md
 ├── scripts/
-│   ├── bundle-app.sh                   # 编译、组装并 Ad-hoc 签名 build/Mewty.app
+│   ├── bundle-app.sh                   # 编译、组装并 Ad-hoc 签名 debug（Mewty Dev.app）/ release / install（/Applications/Mewty.app）
 │   ├── mew                             # 命令行启动器（打入 Mewty.app/Contents/Resources/mew）
 │   └── test.sh                         # 运行 Swift Testing 测试套件；不带参数时同步编译 Release
 ├── Resources/

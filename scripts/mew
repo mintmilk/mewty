@@ -16,5 +16,13 @@ fi
 
 # Resolve the PATH symlink to the bundled launcher or the source checkout.
 app=${0:A:h:h:h}
-[[ $app == *.app ]] || app=${0:A:h:h}/build/Mewty.app
+if [[ $app != *.app ]]; then
+    if [[ -d ${0:A:h:h}/build/Mewty.app ]]; then
+        app=${0:A:h:h}/build/Mewty.app
+    elif [[ -d "${0:A:h:h}/build/Mewty Dev.app" ]]; then
+        app="${0:A:h:h}/build/Mewty Dev.app"
+    else
+        app=/Applications/Mewty.app
+    fi
+fi
 exec /usr/bin/open -a "$app" "${dir:A}"
