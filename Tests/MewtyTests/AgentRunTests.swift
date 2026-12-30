@@ -252,6 +252,7 @@ final class AgentRunTests {
         #expect(!session.hasUnreadNotification)
         #expect(session.latestNotification == nil)
         #expect(session.subagents.isEmpty)
+        #expect(session.promptHistory.isEmpty)
         #expect(session.logFollower.transcriptPath == nil)
         #expect(presenter.clearCount == clearsBefore + 1)
 
@@ -314,9 +315,26 @@ final class AgentRunTests {
         inspect(session, finds: .claude, pid: firstPID, current: .at(path: first, sessionID: "first"))
         #expect(session.transcriptPath == first)
 
+        makeBusy(session)
+        session.logFollower.receive(AgentLogBatch([.sessionTitle("Old session")], origin: .liveLog))
         settings.update { $0.autoDiscoverTranscriptPrompts = false }
         inspect(session, finds: .claude, pid: firstPID, current: .at(path: second, sessionID: "second"))
         #expect(session.transcriptPath == first)
+        session.syncTranscriptDiscoverySetting()
+        let pausedEpoch = session.probeEpoch
+        settings.update { $0.autoDiscoverTranscriptPrompts = true }
+        session.syncTranscriptDiscoverySetting()
+        #expect(session.inspections.isPending)
+        #expect(session.logFollower.transcriptPath == nil)
+        inspect(session, finds: .claude, pid: firstPID, transcript: first, probeEpoch: pausedEpoch)
+        #expect(session.transcriptPath == nil)
+        inspect(session, finds: .claude, pid: firstPID, current: .at(path: second, sessionID: "second"))
+        #expect(session.logFollower.transcriptPath == second)
+        #expect(session.sessionID == "second")
+        #expect(session.agentTitle == nil)
+        #expect(session.latestNotification == nil)
+        #expect(session.status == .idle)
+        #expect(!session.hasUnreadNotification)
     }
 
     @Test("Same-PID switch A (waiting approval) -> B (notWrittenYet) -> B replay -> late A keeps B clean and rejects A")

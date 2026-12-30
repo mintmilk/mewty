@@ -2,18 +2,17 @@ import Foundation
 
 /// Finds a session's log for agents that keep one directory of `.jsonl` files per project.
 enum TranscriptFileSearch {
-    private static let maxAge: TimeInterval = 60 * 60 * 24 * 7
-
     /// - Parameter projectDirectory: Where the agent keeps the logs of a working directory.
     static func find(for context: TranscriptDiscoveryContext, in projectDirectory: (String) -> URL) -> URL? {
         let sessionID = context.sessionID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let filter = TranscriptFilter(context, maxAge: maxAge)
+        let filter = TranscriptFilter(context)
         let spellings = PathUtils.spellings(of: context.workingDirectory)
 
         // Exact session IDs may recover a file this tab previously left (`retiredTranscriptPaths`),
         // must never steal one occupied by another tab/process, and must NEVER fall back to
         // heuristic guessing when missing or occupied.
-        if !sessionID.isEmpty, context.isExactSessionID {
+        if context.isExactSessionID {
+            guard !sessionID.isEmpty else { return nil }
             for workingDirectory in spellings {
                 let directory = projectDirectory(workingDirectory)
                 if let exact = transcript(of: sessionID, in: directory, filter: filter) {
@@ -58,8 +57,8 @@ enum TranscriptFileSearch {
             let isNamedAfterSession = name == sessionID
                 || name.hasSuffix("-\(sessionID)")
                 || name.contains("-\(sessionID)-")
-                // Pi names a log `<time>_<id>` and accepts the beginning of the ID.
-                || name.contains("_\(sessionID)")
+                // Pi names a log `<time>_<id>`.
+                || name.hasSuffix("_\(sessionID)")
             return isNamedAfterSession && TranscriptFilter.dates(of: url) != nil && !filter.isOccupied(url)
         }.max { modified($0) < modified($1) }
     }
@@ -68,7 +67,7 @@ enum TranscriptFileSearch {
         TranscriptFilter.dates(of: url)?.modified ?? .distantPast
     }
 
-    private static func logs(in directory: URL) -> [URL] {
+    static func logs(in directory: URL) -> [URL] {
         let files = try? FileManager.default.contentsOfDirectory(
             at: directory,
             includingPropertiesForKeys: Array(TranscriptFilter.resourceKeys),
@@ -90,7 +89,7 @@ struct TranscriptFilter {
     private var retired: Set<String>
 
     /// - Parameter maxAge: How long ago a log may have been written, unless an older session is resumed.
-    init(_ context: TranscriptDiscoveryContext, maxAge: TimeInterval) {
+    init(_ context: TranscriptDiscoveryContext, maxAge: TimeInterval = 60 * 60 * 24 * 7) {
         oldestModification = max(
             context.isResuming ? .distantPast : Date().addingTimeInterval(-maxAge),
             context.minimumModificationDate ?? .distantPast

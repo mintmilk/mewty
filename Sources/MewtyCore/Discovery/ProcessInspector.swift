@@ -31,6 +31,9 @@ public struct ForegroundInspection: Equatable, Sendable {
     public let isResumingSession: Bool
     /// Confirmed exact session ID from CLI flags, when present.
     public let resumedSessionID: String?
+    public let resumedSessionPath: String?
+    /// `true` when the CLI named a specific target (path, ID, or `--session`/`--session-id` flag).
+    public let hasExplicitSessionTarget: Bool
     public let foregroundProcess: ProcessDescriptor?
 
     public init(
@@ -42,6 +45,8 @@ public struct ForegroundInspection: Equatable, Sendable {
         agentEnvironment: [String: String]? = nil,
         isResumingSession: Bool = false,
         resumedSessionID: String? = nil,
+        resumedSessionPath: String? = nil,
+        hasExplicitSessionTarget: Bool? = nil,
         foregroundProcess: ProcessDescriptor?
     ) {
         self.foregroundPID = foregroundPID
@@ -52,6 +57,8 @@ public struct ForegroundInspection: Equatable, Sendable {
         self.agentEnvironment = agentEnvironment
         self.isResumingSession = isResumingSession
         self.resumedSessionID = resumedSessionID
+        self.resumedSessionPath = resumedSessionPath
+        self.hasExplicitSessionTarget = hasExplicitSessionTarget ?? (resumedSessionID != nil || resumedSessionPath != nil)
         self.foregroundProcess = foregroundProcess
     }
 }
@@ -195,8 +202,7 @@ public enum ProcessInspector {
         // Lazily resolve authoritative CWD only for the matched agent / primary process.
         let primaryCwd = workingDirectory(pid: rawPrimary.pid)
         let agentCwd: String?
-        let isResumingSession: Bool
-        let resumedSessionID: String?
+        let resumeInfo: AgentClassifier.ResumeInvocationInfo?
         var primaryArgs = rawPrimary.arguments
         if let matched = matchedAgent {
             let agentPID = matched.process.pid
@@ -207,13 +213,10 @@ public enum ProcessInspector {
             if agentPID == rawPrimary.pid && primaryArgs.isEmpty {
                 primaryArgs = agentArgs
             }
-            let resumeInfo = AgentClassifier.parseResumeInfo(arguments: agentArgs)
-            isResumingSession = resumeInfo.isResuming
-            resumedSessionID = resumeInfo.sessionID
+            resumeInfo = AgentClassifier.parseResumeInfo(arguments: agentArgs)
         } else {
             agentCwd = nil
-            isResumingSession = false
-            resumedSessionID = nil
+            resumeInfo = nil
         }
 
         var preferredCwd = agentCwd ?? primaryCwd
@@ -249,8 +252,10 @@ public enum ProcessInspector {
             agentEnvironment: matchedAgent.flatMap {
                 environment(pid: $0.process.pid, names: AgentDescriptor.directoryVariables)
             },
-            isResumingSession: isResumingSession,
-            resumedSessionID: resumedSessionID,
+            isResumingSession: resumeInfo?.isResuming ?? false,
+            resumedSessionID: resumeInfo?.sessionID,
+            resumedSessionPath: matchedAgent?.kind == .pi ? resumeInfo?.sessionPath : nil,
+            hasExplicitSessionTarget: resumeInfo?.hasExplicitSessionTarget ?? false,
             foregroundProcess: primaryProcess
         )
     }

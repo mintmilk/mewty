@@ -280,6 +280,43 @@ struct TranscriptDiscoveryTests {
             == .at(path: convB, sessionID: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"))
     }
 
+    @Test("Pi explicit paths and unrecognized explicit targets never fall back to a more recent project log")
+    func piSessionPaths() throws {
+        let cwd = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: cwd) }
+        let project = cwd.appendingPathComponent("sessions/\(PiLogAdapter.projectDirectoryName(for: cwd.path))")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        let a = cwd.appendingPathComponent("my session.jsonl")
+        let customExt = cwd.appendingPathComponent("custom-log")
+        let b = project.appendingPathComponent("newer.jsonl")
+        try "{}\n".write(to: b, atomically: true, encoding: .utf8)
+        func find(_ arguments: [String], occupied: Set<String> = []) -> String? {
+            let parsed = AgentClassifier.parseResumeInfo(arguments: ["pi"] + arguments)
+            let context = TranscriptDiscoveryContext(
+                workingDirectory: cwd.path,
+                sessionID: parsed.sessionID,
+                sessionPath: parsed.sessionPath,
+                isExactSessionID: parsed.hasExplicitSessionTarget,
+                agentDirectory: cwd,
+                occupiedTranscriptPaths: occupied,
+                isResuming: parsed.isResuming
+            )
+            return PiLogAdapter().discoverLatestTranscript(context: context).map { PathUtils.canonicalPath($0.path) }
+        }
+        // Missing explicit path, empty explicit target, or invalid space-containing non-path target must never guess B.
+        #expect(find(["--session", a.path]) == nil)
+        #expect(find(["--session", "my session"]) == nil)
+        #expect(find(["--session="]) == nil)
+        #expect(find(["--session", ".."]) == nil)
+        try "{}\n".write(to: a, atomically: true, encoding: .utf8)
+        try "{}\n".write(to: customExt, atomically: true, encoding: .utf8)
+        for path in [a.path, "./my session.jsonl", "my session.jsonl"] {
+            #expect(find(["--session", path]) == PathUtils.canonicalPath(a.path))
+            #expect(find(["--session=\(path)"], occupied: [a.path]) == nil)
+        }
+        #expect(find(["--session", "./custom-log"]) == PathUtils.canonicalPath(customExt.path))
+    }
+
     @Test("pi --session with an 8-character ID prefix finds the matching log even with newer sessions, and missing ID returns nil")
     func piSessionIDPrefixFindsMatchingLogAndMissingIDReturnsNil() throws {
         let tempDir = try makeTemporaryDirectory()
@@ -323,5 +360,24 @@ struct TranscriptDiscoveryTests {
             isResuming: true
         ))
         #expect(missing == nil)
+
+        let other = projectDir.appendingPathComponent("2026-12-30T11-00-00Z_a1b2c3d4-2222.jsonl")
+        try "{}\n".write(to: other, atomically: true, encoding: .utf8)
+        for occupied: Set<String> in [[], [targetLog.path]] {
+            let ambiguous = adapter.discoverLatestTranscript(context: TranscriptDiscoveryContext(
+                workingDirectory: workspace, sessionID: parsed.sessionID, agentDirectory: piDir,
+                occupiedTranscriptPaths: occupied, isResuming: true
+            ))
+            #expect(ambiguous == nil)
+        }
+
+        // Exact ID match still wins unambiguously over another session sharing it as a prefix.
+        let exactLog = projectDir.appendingPathComponent("2026-12-30T12-00-00Z_a1b2c3d4.jsonl")
+        try "{}\n".write(to: exactLog, atomically: true, encoding: .utf8)
+        let exactMatch = adapter.discoverLatestTranscript(context: TranscriptDiscoveryContext(
+            workingDirectory: workspace, sessionID: "a1b2c3d4", isExactSessionID: true,
+            agentDirectory: piDir, isResuming: true
+        ))
+        #expect(exactMatch.map { PathUtils.canonicalPath($0.path) } == PathUtils.canonicalPath(exactLog.path))
     }
 }

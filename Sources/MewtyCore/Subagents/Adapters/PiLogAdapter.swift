@@ -92,17 +92,54 @@ public struct PiLogAdapter: AgentLogAdapter {
     }
 
     public func discoverLatestTranscript(context: TranscriptDiscoveryContext) -> URL? {
-        TranscriptFileSearch.find(for: context) { workingDirectory in
+        func directory(_ cwd: String) -> URL {
             context.agentDirectory
                 .appendingPathComponent("sessions", isDirectory: true)
-                .appendingPathComponent(Self.projectDirectoryName(for: workingDirectory), isDirectory: true)
+                .appendingPathComponent(Self.projectDirectoryName(for: cwd), isDirectory: true)
         }
+
+        let target: URL
+        if let path = context.sessionPath {
+            let expanded = PathUtils.expandTilde(path)
+            guard !expanded.isEmpty else { return nil }
+            let cwd = URL(fileURLWithPath: context.workingDirectory, isDirectory: true)
+            target = URL(fileURLWithPath: expanded, relativeTo: cwd).standardizedFileURL
+            guard TranscriptFilter.dates(of: target) != nil else { return nil }
+        } else if context.isExactSessionID {
+            guard let prefix = context.sessionID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !prefix.isEmpty
+            else { return nil }
+            // Resolve the ID/prefix before checking ownership. An occupied match still makes a prefix ambiguous.
+            var seenCanonicalPaths = Set<String>()
+            let candidates = PathUtils.spellings(of: context.workingDirectory)
+                .flatMap { TranscriptFileSearch.logs(in: directory($0)) }
+                .filter { url in
+                    let canonical = PathUtils.canonicalPath(url.path)
+                    guard !canonical.isEmpty, seenCanonicalPaths.insert(canonical).inserted else { return false }
+                    return TranscriptFilter.dates(of: url) != nil
+                }
+            let exactMatches = candidates.filter { sessionID(forMainTranscriptPath: $0.path) == prefix }
+            if exactMatches.count == 1, let match = exactMatches.first {
+                target = match
+            } else if exactMatches.count > 1 {
+                return nil
+            } else {
+                let prefixMatches = candidates.filter {
+                    sessionID(forMainTranscriptPath: $0.path)?.hasPrefix(prefix) == true
+                }
+                guard prefixMatches.count == 1, let match = prefixMatches.first else { return nil }
+                target = match
+            }
+        } else {
+            return TranscriptFileSearch.find(for: context, in: directory)
+        }
+        return TranscriptFilter(context).isOccupied(target) ? nil : target
     }
 
     /// Pi names a log `<time>_<session ID>.jsonl`.
     public func sessionID(forMainTranscriptPath mainPath: String) -> String? {
         let name = URL(fileURLWithPath: mainPath).deletingPathExtension().lastPathComponent
-        let id = name.trimmingPrefix(#/\d{4}-\d{2}-\d{2}T[^_]*_/#)
+        let id = name.trimmingPrefix(#/\d{4}-\d{2}-\d{2}(?:T[^_]*)?_/#)
         return id.isEmpty ? nil : String(id)
     }
 

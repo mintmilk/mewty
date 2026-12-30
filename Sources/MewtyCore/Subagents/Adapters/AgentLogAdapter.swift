@@ -154,6 +154,7 @@ public enum LogStreamEvent: Equatable, Sendable {
 public struct TranscriptDiscoveryContext: Equatable, Sendable {
     public var workingDirectory: String
     public var sessionID: String?
+    public var sessionPath: String?
     /// `true` when `sessionID` is a confirmed exact identifier (never guess another log if missing
     /// or occupied); `false` when `sessionID` is absent or only a fuzzy search hint.
     public var isExactSessionID: Bool
@@ -180,6 +181,7 @@ public struct TranscriptDiscoveryContext: Equatable, Sendable {
     public init(
         workingDirectory: String,
         sessionID: String? = nil,
+        sessionPath: String? = nil,
         isExactSessionID: Bool? = nil,
         agentDirectory: URL,
         agentPID: pid_t? = nil,
@@ -191,6 +193,7 @@ public struct TranscriptDiscoveryContext: Equatable, Sendable {
     ) {
         self.workingDirectory = workingDirectory
         self.sessionID = sessionID
+        self.sessionPath = sessionPath
         self.isExactSessionID = isExactSessionID ?? (sessionID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
         self.agentDirectory = agentDirectory
         self.agentPID = agentPID

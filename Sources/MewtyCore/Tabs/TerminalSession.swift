@@ -273,6 +273,7 @@ public final class TerminalSession: TabSessionProviding {
     func syncTranscriptDiscoverySetting(notify: Bool) -> Bool {
         guard !hasExited else { return false }
         if !settings.values.autoDiscoverTranscriptPrompts {
+            probeEpoch &+= 1
             stateMachine.forgetLoggedTurn()
             logFollower.stop()
             inspections.cancel()
@@ -284,19 +285,24 @@ public final class TerminalSession: TabSessionProviding {
             return deactivatedSubagents
         }
 
-        guard agentKind != .shell || transcriptPath != nil else { return false }
-        if let knownPath = transcriptPath {
-            if logFollower.transcriptPath == nil {
-                // Re-enabling after deactivation: replay from disk cleanly to recover live subagent
-                // activity while `origin == .initialReplay` prevents re-sending old notifications.
-                logFollower.reset()
-                startTranscriptWatcherIfNeeded(path: knownPath, agentKind: agentKind)
-            }
-        } else if isMissingTranscript {
-            run.transcriptSearch = .forced
-            scheduleForegroundInspection(.logDiscoveryEnabled)
+        guard agentKind != .shell, logFollower.transcriptPath == nil else { return false }
+        // The same process may have switched conversations while tracking was off.
+        // Keep live terminal signals, but rediscover the log before replaying any history.
+        let hadTranscript = transcriptPath != nil || sessionID != nil
+        if hadTranscript {
+            probeEpoch &+= 1
+            let previousID = sessionID
+            let previousPath = transcriptPath
+            run.detachTranscript()
+            run.sessionIDBeforePause = previousID
+            run.transcriptPathBeforePause = previousPath
+            _ = promptController.reset(in: terminalView, surface: attachedSurface)
+            logFollower.reset()
         }
-        return false
+        run.transcriptSearch = .forced
+        scheduleForegroundInspection(.logDiscoveryEnabled)
+        if hadTranscript && notify { onChange?(self) }
+        return hadTranscript
     }
 
     public func markNotificationsRead() {
@@ -500,7 +506,10 @@ public final class TerminalSession: TabSessionProviding {
         let isNewAgent = trackedAgentPID == nil || hasReplacedAgent
         var changed = beginRunIfNeeded(for: inspection, hasReplacedAgent: hasReplacedAgent)
         run.wasLaunchedToResume = inspection.isResumingSession
-        changed = run.adoptSessionID(inspection.resumedSessionID) || changed
+        changed = run.adoptSessionID(
+            inspection.resumedSessionID,
+            hasExplicitTarget: inspection.hasExplicitSessionTarget
+        ) || changed
         changed = stateMachine.setAgentKind(detectedAgent) || changed
         changed = applySignalsFromBeforeDetection(of: detectedAgent) || changed
 
@@ -595,6 +604,22 @@ public final class TerminalSession: TabSessionProviding {
                 if run.hasExactSessionID && !isExact {
                     return changed
                 }
+                let changedConversationAfterPause: Bool = if let previous = run.sessionIDBeforePause {
+                    if let next = AgentLogAdapterRegistry.adapter(for: detectedAgent)?.sessionID(forMainTranscriptPath: path) {
+                        previous != next && !next.hasPrefix(previous)
+                    } else if let prevPath = run.transcriptPathBeforePause {
+                        PathUtils.canonicalPath(prevPath) != path
+                    } else {
+                        false
+                    }
+                } else if let prevPath = run.transcriptPathBeforePause {
+                    PathUtils.canonicalPath(prevPath) != path
+                } else {
+                    false
+                }
+                if changedConversationAfterPause {
+                    switchConversation(toSessionID: nil, isRecorded: false)
+                }
                 retiredTranscriptPaths.remove(path)
                 run.attachTranscript(path: path, agentKind: detectedAgent, isExact: isExact)
                 startTranscriptWatcherIfNeeded(path: path, agentKind: detectedAgent)
@@ -639,7 +664,8 @@ public final class TerminalSession: TabSessionProviding {
     /// retains B's ID; re-confirming the same session changes nothing.
     private func followRecordedPendingConversation(sessionID newSessionID: String) -> Bool {
         guard settings.values.autoDiscoverTranscriptPrompts, !newSessionID.isEmpty else { return false }
-        let isDifferentConversation = (sessionID != newSessionID) && (sessionID != nil || transcriptPath != nil)
+        let previousID = run.sessionIDBeforePause ?? sessionID
+        let isDifferentConversation = previousID != newSessionID && (previousID != nil || transcriptPath != nil)
         if isDifferentConversation {
             switchConversation(toSessionID: newSessionID, isRecorded: true)
             scheduleForegroundInspection(.logExpected)
@@ -659,8 +685,10 @@ public final class TerminalSession: TabSessionProviding {
         guard settings.values.autoDiscoverTranscriptPrompts, !path.isEmpty else { return false }
 
         let isOccupiedByOtherTab = claimedTranscriptPathsProvider?(id).contains(path) == true
-        let isDifferentConversation = (transcriptPath != nil && transcriptPath != path)
-            || (sessionID != nil && sessionID != newSessionID)
+        let previousID = run.sessionIDBeforePause ?? sessionID
+        let previousPath = (run.transcriptPathBeforePause ?? transcriptPath).map { PathUtils.canonicalPath($0) }
+        let isDifferentConversation = (previousPath != nil && previousPath != path)
+            || (previousID != nil && previousID != newSessionID)
 
         if isOccupiedByOtherTab {
             // The process genuinely moved to a different conversation that another tab currently
@@ -731,6 +759,7 @@ public final class TerminalSession: TabSessionProviding {
             clearOSCTitle: clearOSCTitle
         )
         if fallbackAgentKind == .shell {
+            changed = promptController.reset(in: terminalView, surface: attachedSurface) || changed
             if !subagentTracker.nodes.isEmpty {
                 changed = true
             }

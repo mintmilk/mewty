@@ -96,17 +96,15 @@ struct TerminalSessionTests {
         let promptLine = #"{"type":"user","uuid":"p1","timestamp":"2026-12-30T09:59:00Z","message":{"role":"user","content":"Audit the repo"}}"#
         try ([promptLine, launchLine].joined(separator: "\n") + "\n").write(to: logA, atomically: true, encoding: .utf8)
 
-        tabA.applyForegroundInspection(
-            ForegroundProbe.Result(
-                inspection: ForegroundInspection(foregroundPID: getpid(), workingDirectory: nil, detectedAgent: .claude, agentPID: getpid(), foregroundProcess: nil),
-                isWatchedAgentAlive: true,
-                workingDirectory: nil,
-                project: nil,
-                discoveredTranscriptPath: logA.path,
-                didAttemptTranscriptDiscovery: true
-            ),
-            triggeredByCommandFinished: false
+        let observed = ForegroundProbe.Result(
+            inspection: ForegroundInspection(foregroundPID: getpid(), workingDirectory: nil, detectedAgent: .claude, agentPID: getpid(), foregroundProcess: nil),
+            isWatchedAgentAlive: true,
+            workingDirectory: nil,
+            project: nil,
+            discoveredTranscriptPath: logA.path,
+            didAttemptTranscriptDiscovery: true
         )
+        tabA.applyForegroundInspection(observed, triggeredByCommandFinished: false)
         for _ in 0 ..< 100 where tabA.subagents.isEmpty || tabA.promptHistory.isEmpty {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -161,6 +159,9 @@ struct TerminalSessionTests {
         // Re-enabling Track Session Transcripts recovers live subagent activity from disk WITHOUT re-sending old alerts.
         let notifCountBeforeReenable = presenter.notifications.count
         settings.update { $0.autoDiscoverTranscriptPrompts = true }
+        #expect(tabA.logFollower.transcriptPath == nil)
+        #expect(tabA.inspections.isPending)
+        tabA.applyForegroundInspection(observed, triggeredByCommandFinished: false)
         for _ in 0 ..< 150 where !tabA.subagents.contains(where: { $0.id == "sub-live" && $0.isActive }) {
             try await Task.sleep(for: .milliseconds(10))
         }

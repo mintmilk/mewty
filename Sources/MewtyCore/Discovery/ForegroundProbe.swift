@@ -76,6 +76,9 @@ struct ForegroundProbe: Sendable {
             } else if let cliID = inspection.resumedSessionID {
                 effectiveSessionID = cliID
                 effectiveIsExact = true
+            } else if inspection.hasExplicitSessionTarget {
+                effectiveSessionID = nil
+                effectiveIsExact = true
             } else {
                 effectiveSessionID = existingSessionID
                 effectiveIsExact = existingHasExactSessionID
@@ -84,6 +87,7 @@ struct ForegroundProbe: Sendable {
             let context = TranscriptDiscoveryContext(
                 workingDirectory: usableDirectory ?? currentWorkingDirectory,
                 sessionID: effectiveSessionID,
+                sessionPath: inspection.resumedSessionPath,
                 isExactSessionID: effectiveIsExact,
                 agentDirectory: inspection.agentEnvironment.map(descriptor.directory(ofAgentWith:))
                     ?? descriptor.directory(settings: settings),
@@ -98,7 +102,7 @@ struct ForegroundProbe: Sendable {
             if findsTranscript, currentTranscript == .unknown {
                 if let found = adapter.discoverLatestTranscript(context: context) {
                     discoveredPath = found.path
-                    discoveredIsExact = effectiveIsExact && effectiveSessionID != nil
+                    discoveredIsExact = context.sessionPath != nil || (effectiveIsExact && effectiveSessionID != nil)
                 }
             }
         }

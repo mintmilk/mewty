@@ -245,6 +245,7 @@ public final class TabStore {
     /// Returns canonical transcript paths already bound to other open tabs so transcript
     /// discovery never steals a transcript owned by another tab.
     public func claimedTranscriptPaths(excludingTabID: UUID) -> Set<String> {
+        guard settings.values.autoDiscoverTranscriptPrompts else { return [] }
         var claimed = Set<String>()
         for session in sessions where session.id != excludingTabID {
             if let path = session.transcriptPath, !path.isEmpty {

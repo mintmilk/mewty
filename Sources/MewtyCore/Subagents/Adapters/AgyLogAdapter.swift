@@ -116,7 +116,8 @@ public struct AgyLogAdapter: AgentLogAdapter {
         // Tier 0: Exact conversation ID match (from CLI `-r <uuid>` / `--conversation <id>`).
         // May recover a file this tab previously left, must never steal one occupied by another
         // tab or process, and must NEVER fall back to directory/time guessing if missing or occupied.
-        if context.isExactSessionID, let explicitID = Self.validatedConversationID(context.sessionID) {
+        if context.isExactSessionID {
+            guard let explicitID = Self.validatedConversationID(context.sessionID) else { return nil }
             let direct = Self.transcriptURL(forConversationID: explicitID, agyHome: agyHome)
             if FileManager.default.fileExists(atPath: direct.path), !filter.isOccupied(direct) {
                 return direct

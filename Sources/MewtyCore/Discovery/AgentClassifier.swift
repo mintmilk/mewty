@@ -91,10 +91,22 @@ public enum AgentClassifier {
     public struct ResumeInvocationInfo: Equatable, Sendable {
         public let isResuming: Bool
         public let sessionID: String?
+        public let sessionPath: String?
+        /// `true` when the CLI explicitly targeted a specific session (`--session`, `--session-id`,
+        /// `--conversation`, `--conversation-id`, or a UUID passed to `--resume`/`-r`). When `true`,
+        /// transcript discovery must never fall back to guessing an unrelated recent log.
+        public let hasExplicitSessionTarget: Bool
 
-        public init(isResuming: Bool, sessionID: String?) {
+        public init(
+            isResuming: Bool,
+            sessionID: String?,
+            sessionPath: String? = nil,
+            hasExplicitSessionTarget: Bool? = nil
+        ) {
             self.isResuming = isResuming
             self.sessionID = sessionID
+            self.sessionPath = sessionPath
+            self.hasExplicitSessionTarget = hasExplicitSessionTarget ?? (sessionID != nil || sessionPath != nil)
         }
     }
 
@@ -131,6 +143,7 @@ public enum AgentClassifier {
         "--max-turns", "--system-prompt", "--append-system-prompt",
         "--agent", "--agents", "--mcp-config", "--add-dir",
         "--provider", "--tools", "--allowedtools", "--disallowedtools",
+        "--session-dir",
     ]
 
     private struct UnwrappedInvocation {
@@ -203,6 +216,25 @@ public enum AgentClassifier {
 
         var isResuming = false
         var extractedID: String?
+        var sessionPath: String?
+        var hasExplicitTarget = false
+
+        func readTarget(_ candidate: String, flag: SessionFlag, name: String) {
+            if flag.alwaysExactID {
+                hasExplicitTarget = true
+            }
+            guard extractedID == nil, sessionPath == nil else { return }
+            if name == "--session",
+               candidate.contains("/") || candidate.contains("\\") || candidate.lowercased().hasSuffix(".jsonl")
+            {
+                sessionPath = candidate
+                hasExplicitTarget = true
+            } else if let id = validSessionID(candidate), flag.alwaysExactID || isUUID(id) {
+                extractedID = id
+                hasExplicitTarget = true
+            }
+        }
+
         var idx = 0
 
         while idx < agentArgs.count {
@@ -213,15 +245,14 @@ public enum AgentClassifier {
             let lower = arg.lowercased()
             if let flag = sessionFlags[lower] {
                 isResuming = isResuming || flag.resumes
+                if flag.alwaysExactID {
+                    hasExplicitTarget = true
+                }
                 idx += 1
                 if flag.takesID, idx < agentArgs.count {
                     let candidate = agentArgs[idx]
                     if !candidate.hasPrefix("-") {
-                        if extractedID == nil, let id = validSessionID(candidate),
-                           flag.alwaysExactID || isUUID(id)
-                        {
-                            extractedID = id
-                        }
+                        readTarget(candidate, flag: flag, name: lower)
                         idx += 1
                     }
                 }
@@ -231,11 +262,12 @@ public enum AgentClassifier {
                let flag = sessionFlags[arg[..<equals].lowercased()]
             {
                 isResuming = isResuming || flag.resumes
-                if flag.takesID, extractedID == nil {
+                if flag.alwaysExactID {
+                    hasExplicitTarget = true
+                }
+                if flag.takesID {
                     let value = String(arg[arg.index(after: equals)...])
-                    if let id = validSessionID(value), flag.alwaysExactID || isUUID(id) {
-                        extractedID = id
-                    }
+                    readTarget(value, flag: flag, name: arg[..<equals].lowercased())
                 }
                 idx += 1
                 continue
@@ -246,7 +278,12 @@ public enum AgentClassifier {
             }
             idx += 1
         }
-        return ResumeInvocationInfo(isResuming: isResuming, sessionID: extractedID)
+        return ResumeInvocationInfo(
+            isResuming: isResuming,
+            sessionID: extractedID,
+            sessionPath: sessionPath,
+            hasExplicitSessionTarget: hasExplicitTarget
+        )
     }
 
     /// Returns `true` if a coding agent's CLI `arguments` explicitly resume or continue an older

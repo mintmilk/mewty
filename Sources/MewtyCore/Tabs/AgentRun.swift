@@ -13,6 +13,9 @@ struct AgentRun {
     var lastLogStatusAt: ContinuousClock.Instant?
 
     private(set) var sessionID: String?
+    /// Comparison only. A paused identity must never influence which file discovery picks.
+    var sessionIDBeforePause: String?
+    var transcriptPathBeforePause: String?
     /// `true` when `sessionID` is an authoritative or explicit exact ID (so heuristic guessing
     /// must never substitute another log if the target file is missing or occupied).
     private(set) var hasExactSessionID = false
@@ -28,12 +31,18 @@ struct AgentRun {
 
     /// Returns whether the session ID changed.
     @discardableResult
-    mutating func adoptSessionID(_ id: String?) -> Bool {
-        guard !isTranscriptRecorded, let id, !id.isEmpty else { return false }
-        let changed = (id != sessionID) || !hasExactSessionID
-        sessionID = id
-        hasExactSessionID = true
-        return changed
+    mutating func adoptSessionID(_ id: String?, hasExplicitTarget: Bool = false) -> Bool {
+        guard !isTranscriptRecorded else { return false }
+        if let id, !id.isEmpty {
+            let changed = (id != sessionID) || !hasExactSessionID
+            sessionID = id
+            hasExactSessionID = true
+            return changed
+        }
+        if hasExplicitTarget, !hasExactSessionID {
+            hasExactSessionID = true
+        }
+        return false
     }
 
     mutating func attachTranscript(
@@ -44,6 +53,8 @@ struct AgentRun {
         isExact: Bool = false
     ) {
         transcriptPath = path
+        sessionIDBeforePause = nil
+        transcriptPathBeforePause = nil
         isTranscriptRecorded = isRecorded
         if let explicitID, !explicitID.isEmpty {
             sessionID = explicitID
@@ -61,6 +72,8 @@ struct AgentRun {
     /// Transitions the same process to a newly known conversation (even before its file exists).
     mutating func switchConversation(toSessionID newSessionID: String?, isRecorded: Bool) {
         transcriptPath = nil
+        sessionIDBeforePause = nil
+        transcriptPathBeforePause = nil
         isTranscriptRecorded = isRecorded
         sessionID = newSessionID
         hasExactSessionID = (newSessionID?.isEmpty == false)
@@ -75,6 +88,8 @@ struct AgentRun {
     /// Lets go of the current conversation so another one can be found.
     mutating func detachTranscript() {
         transcriptPath = nil
+        sessionIDBeforePause = nil
+        transcriptPathBeforePause = nil
         isTranscriptRecorded = false
         sessionID = nil
         hasExactSessionID = false
