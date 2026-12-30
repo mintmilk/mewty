@@ -145,7 +145,7 @@ public final class ChromeMaterialBackdropView: NSView {
 public extension MewtyTheme {
     /// Makes the system's own controls match the theme.
     var appearance: NSAppearance? {
-        NSAppearance(named: isDark ? .darkAqua : .aqua)
+        NSAppearance(named: .darkAqua)
     }
 
     var activeTabNSFontWeight: NSFont.Weight {

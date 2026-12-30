@@ -223,7 +223,7 @@ struct AttentionLifecycleTests {
         #expect(dismissed.hasUnreadNotification == true)
         #expect(dismissed.latestNotification == "Approve rm -rf?")
 
-        let dismissOutcome = dismissed.applyTelemetry(.idle(.waitingDismissed), context: bg)
+        let dismissOutcome = dismissed.applyTelemetry(.idle(.cancelled), context: bg)
         #expect(dismissed.status == .idle)
         #expect(dismissed.latestNotification == nil)
         #expect(dismissed.hasUnreadNotification == false)

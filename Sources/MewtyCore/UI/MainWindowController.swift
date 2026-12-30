@@ -497,14 +497,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             tabStore.selectTab(id: tabID, markRead: false)
         }
 
-        if exitInboxIfFiltered,
-           railView.isInboxMode,
-           !railView.containsVisibleEntry(tabID: tabID, subagentID: resolvedSubagentID)
-        {
-            railView.setInboxMode(false)
-        }
-
-        railView.revealEntry(tabID: tabID, subagentID: resolvedSubagentID)
+        revealInRail(tabID: tabID, subagentID: resolvedSubagentID, exitInboxIfFiltered: exitInboxIfFiltered)
 
         tabStore.acknowledgeTabRead(tabID: tabID)
         syncDockBadge()
@@ -514,14 +507,21 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         return true
     }
 
+    private func revealInRail(tabID: UUID, subagentID: String? = nil, exitInboxIfFiltered: Bool = true) {
+        if exitInboxIfFiltered,
+           railView.isInboxMode,
+           !railView.containsVisibleEntry(tabID: tabID, subagentID: subagentID)
+        {
+            railView.setInboxMode(false)
+        }
+        railView.revealEntry(tabID: tabID, subagentID: subagentID)
+    }
+
     /// Creates a tab, exits Inbox filter if the new tab would be hidden, scrolls it into view, and focuses it.
     @discardableResult
     private func createAndRevealTab(profile: TabLaunchProfile) -> any TabSessionProviding {
         let created = tabStore.createTab(profile: profile)
-        if railView.isInboxMode, !railView.containsVisibleEntry(tabID: created.id) {
-            railView.setInboxMode(false)
-        }
-        railView.revealEntry(tabID: created.id)
+        revealInRail(tabID: created.id)
         stageView.focusActiveTerminal()
         return created
     }
@@ -531,10 +531,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         guard !profiles.isEmpty else { return }
         tabStore.launchProfiles(profiles)
         if let activeID = tabStore.activeTabID {
-            if railView.isInboxMode, !railView.containsVisibleEntry(tabID: activeID) {
-                railView.setInboxMode(false)
-            }
-            railView.revealEntry(tabID: activeID)
+            revealInRail(tabID: activeID)
         }
         stageView.focusActiveTerminal()
     }

@@ -188,8 +188,7 @@ public final class ThemeManager {
             metadata: .init(
                 id: "one-dark",
                 name: defaultThemeName,
-                description: "Balanced slate dark palette with crisp solid surfaces.",
-                isDark: true
+                description: "Balanced slate dark palette with crisp solid surfaces."
             ),
             material: .solid,
             terminal: .init(
@@ -277,8 +276,7 @@ public final class ThemeManager {
             metadata: .init(
                 id: "ink-mist",
                 name: inkMistThemeName,
-                description: "Quiet ink-paper dark surface with translucent frosted chrome.",
-                isDark: true
+                description: "Quiet ink-paper dark surface with translucent frosted chrome."
             ),
             material: .frostedGlass(
                 tint: glassTint,

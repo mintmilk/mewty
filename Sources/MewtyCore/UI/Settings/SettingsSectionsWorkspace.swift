@@ -29,7 +29,6 @@ final class AgentsSectionBinder {
     var directoryRows: [AgentKind: DirectoryRowRefs] = [:]
     var onIntegrationsApplied: (() -> Void)?
 
-    private var inspectionGeneration: UInt64 = 0
     private var inspectionTask: Task<Void, Never>?
 
     deinit {
@@ -37,7 +36,6 @@ final class AgentsSectionBinder {
     }
 
     func cancelPendingInspection() {
-        inspectionGeneration &+= 1
         inspectionTask?.cancel()
         inspectionTask = nil
     }
@@ -53,17 +51,12 @@ final class AgentsSectionBinder {
 
         refreshDirectorySubtitles(values: values)
 
-        inspectionGeneration &+= 1
-        let generation = inspectionGeneration
         inspectionTask?.cancel()
         inspectionTask = Task { @MainActor [weak self] in
             let integrations = await Task.detached(priority: .utility) {
                 AgentIntegrationSnapshot.inspectAll(settings: values)
             }.value
-            guard !Task.isCancelled,
-                  let self,
-                  self.inspectionGeneration == generation
-            else { return }
+            guard !Task.isCancelled, let self else { return }
             self.inspectionTask = nil
             self.applyIntegrations(integrations, values: values)
         }
@@ -74,7 +67,6 @@ final class AgentsSectionBinder {
             let selectedKind = values.resolvedDefaultAgent
             let selectedSnapshot = integrations.first { $0.agentKind == selectedKind }
             defaultAgentSubtitleLabel.stringValue = Self.defaultAgentSubtitle(
-                for: selectedKind,
                 snapshot: selectedSnapshot
             )
         }
@@ -187,7 +179,6 @@ final class AgentsSectionBinder {
     }
 
     static func defaultAgentSubtitle(
-        for _: AgentKind,
         snapshot: AgentIntegrationSnapshot?
     ) -> String {
         if let snapshot, !snapshot.isCLIInstalled {
@@ -259,63 +250,53 @@ extension SettingsWindowController {
         formBuilder.addSubsectionHeading("Workspace Chrome", to: detailStack)
         formBuilder.addCard(
             to: detailStack,
-            groups: [
-                (
-                    header: "Sidebars",
-                    rows: [
-                        formBuilder.makeToggleRow(
-                            title: "Show Left Tabs Rail on Launch",
-                            subtitle: "Start new windows with the conversation tabs rail visible (\(Shortcut.toggleSidebar))",
-                            isOn: v.showSidebarOnLaunch
-                        ) { [weak self] on in
-                            self?.updateSettings { $0.showSidebarOnLaunch = on }
-                        },
-                        formBuilder.makeToggleRow(
-                            title: "Show Right Details Panel on Launch",
-                            subtitle: "Start new windows with Info & Prompts panel expanded (\(Shortcut.toggleDetailsPanel))",
-                            isOn: v.showDetailsPanelOnLaunch
-                        ) { [weak self] on in
-                            self?.updateSettings { $0.showDetailsPanelOnLaunch = on }
-                        },
-                        formBuilder.makeSliderRow(
-                            title: "Left Sidebar Width",
-                            subtitle: "Width of the collapsible conversation tabs rail",
-                            values: sidebarWidths,
-                            selectedValue: v.sidebarWidth,
-                            formatValue: { "\(Int($0)) pt" }
-                        ) { [weak self] val in
-                            self?.updateSettings { $0.sidebarWidth = val }
-                        },
-                        formBuilder.makeSliderRow(
-                            title: "Details Panel Width",
-                            subtitle: "Width of the right-hand Info & Prompts inspector",
-                            values: detailsWidths,
-                            selectedValue: v.detailsPanelWidth,
-                            formatValue: { "\(Int($0)) pt" }
-                        ) { [weak self] val in
-                            self?.updateSettings { $0.detailsPanelWidth = val }
-                        },
-                    ]
-                ),
-                (
-                    header: "Tabs",
-                    rows: [
-                        formBuilder.makeToggleRow(
-                            title: "Show Tab Shortcut Numbers",
-                            subtitle: "Display 1–9 index badges on the right side of each tab row",
-                            isOn: v.showTabShortcutNumbers
-                        ) { [weak self] on in
-                            self?.updateSettings { $0.showTabShortcutNumbers = on }
-                        },
-                        formBuilder.makeToggleRow(
-                            title: "Programs Can Set the Title",
-                            subtitle: "Allow shell programs (OSC 2) to override the Git project name in tabs (coding agent titles always sync)",
-                            isOn: v.allowProgramsToSetTitle
-                        ) { [weak self] on in
-                            self?.updateSettings { $0.allowProgramsToSetTitle = on }
-                        },
-                    ]
-                ),
+            rows: [
+                formBuilder.makeToggleRow(
+                    title: "Show Left Tabs Rail on Launch",
+                    subtitle: "Start new windows with the conversation tabs rail visible (\(Shortcut.toggleSidebar))",
+                    isOn: v.showSidebarOnLaunch
+                ) { [weak self] on in
+                    self?.updateSettings { $0.showSidebarOnLaunch = on }
+                },
+                formBuilder.makeToggleRow(
+                    title: "Show Right Details Panel on Launch",
+                    subtitle: "Start new windows with Info & Prompts panel expanded (\(Shortcut.toggleDetailsPanel))",
+                    isOn: v.showDetailsPanelOnLaunch
+                ) { [weak self] on in
+                    self?.updateSettings { $0.showDetailsPanelOnLaunch = on }
+                },
+                formBuilder.makeSliderRow(
+                    title: "Left Sidebar Width",
+                    subtitle: "Width of the collapsible conversation tabs rail",
+                    values: sidebarWidths,
+                    selectedValue: v.sidebarWidth,
+                    formatValue: { "\(Int($0)) pt" }
+                ) { [weak self] val in
+                    self?.updateSettings { $0.sidebarWidth = val }
+                },
+                formBuilder.makeSliderRow(
+                    title: "Details Panel Width",
+                    subtitle: "Width of the right-hand Info & Prompts inspector",
+                    values: detailsWidths,
+                    selectedValue: v.detailsPanelWidth,
+                    formatValue: { "\(Int($0)) pt" }
+                ) { [weak self] val in
+                    self?.updateSettings { $0.detailsPanelWidth = val }
+                },
+                formBuilder.makeToggleRow(
+                    title: "Show Tab Shortcut Numbers",
+                    subtitle: "Display 1–9 index badges on the right side of each tab row",
+                    isOn: v.showTabShortcutNumbers
+                ) { [weak self] on in
+                    self?.updateSettings { $0.showTabShortcutNumbers = on }
+                },
+                formBuilder.makeToggleRow(
+                    title: "Programs Can Set the Title",
+                    subtitle: "Allow shell programs (OSC 2) to override the Git project name in tabs (coding agent titles always sync)",
+                    isOn: v.allowProgramsToSetTitle
+                ) { [weak self] on in
+                    self?.updateSettings { $0.allowProgramsToSetTitle = on }
+                },
             ]
         )
     }
@@ -350,7 +331,7 @@ extension SettingsWindowController {
         let selectedAgent = v.resolvedDefaultAgent
         let (defaultAgentRow, defaultAgentSubtitle) = formBuilder.makeSegmentedRowWithSubtitleRef(
             title: "Default Coding Agent",
-            subtitle: AgentsSectionBinder.defaultAgentSubtitle(for: selectedAgent, snapshot: nil),
+            subtitle: AgentsSectionBinder.defaultAgentSubtitle(snapshot: nil),
             options: agentKinds.map(\.displayTitle),
             selectedIndex: agentKinds.firstIndex(of: selectedAgent) ?? 0
         ) { [weak self] idx in
@@ -362,24 +343,15 @@ extension SettingsWindowController {
 
         formBuilder.addCard(
             to: detailStack,
-            groups: [
-                (
-                    header: "Launch",
-                    rows: [defaultAgentRow]
-                ),
-                (
-                    header: "Power",
-                    rows: [
-                        formBuilder.makeToggleRow(
-                            title: "Prevent Sleep While Working",
-                            subtitle: "Keep Mac awake automatically while any coding agent tab is working",
-                            helpTooltip: "Holds a lightweight macOS idleSystemSleepDisabled activity assertion strictly while an agent tab is active.",
-                            isOn: v.preventSleepWhileProcessing
-                        ) { [weak self] on in
-                            self?.updateSettings { $0.preventSleepWhileProcessing = on }
-                        },
-                    ]
-                ),
+            rows: [
+                defaultAgentRow,
+                formBuilder.makeToggleRow(
+                    title: "Prevent Sleep While Working",
+                    subtitle: "Keep Mac awake automatically while any coding agent tab is working",
+                    isOn: v.preventSleepWhileProcessing
+                ) { [weak self] on in
+                    self?.updateSettings { $0.preventSleepWhileProcessing = on }
+                },
             ]
         )
 
@@ -436,54 +408,44 @@ extension SettingsWindowController {
 
         formBuilder.addCard(
             to: detailStack,
-            groups: [
-                (
-                    header: "Triggers",
-                    rows: [
-                        formBuilder.makeToggleRow(
-                            title: "Notify When Intervention Needed",
-                            subtitle: "Alert when an unfocused agent requires input, approval, or reports an error",
-                            isOn: v.notifyWhenWaitingInput
-                        ) { [weak self] on in
-                            guard let self else { return }
-                            self.updateSettings { $0.notifyWhenWaitingInput = on }
-                            if on {
-                                self.notificationCenter.bootstrapIfNeeded()
-                            }
-                        },
-                        formBuilder.makeToggleRow(
-                            title: "Notify When Task Completes",
-                            subtitle: "Notify when an unfocused coding agent finishes its current turn",
-                            isOn: v.notifyWhenCompleted
-                        ) { [weak self] on in
-                            guard let self else { return }
-                            self.updateSettings { $0.notifyWhenCompleted = on }
-                            if on {
-                                self.notificationCenter.bootstrapIfNeeded()
-                            }
-                        },
-                    ]
-                ),
-                (
-                    header: "Delivery",
-                    rows: [
-                        formBuilder.makeToggleRow(
-                            title: "Play Sound",
-                            subtitle: "Play a subtle alert sound with agent notifications",
-                            isOn: v.notificationSoundEnabled
-                        ) { [weak self] on in
-                            self?.updateSettings { $0.notificationSoundEnabled = on }
-                        },
-                        formBuilder.makeToggleRow(
-                            title: "Show Dock Badge",
-                            subtitle: "Display the count of tabs needing attention on the Mewty Dock icon",
-                            isOn: v.showDockBadge
-                        ) { [weak self] on in
-                            self?.updateSettings { $0.showDockBadge = on }
-                        },
-                        macOSBannerRow,
-                    ]
-                ),
+            rows: [
+                formBuilder.makeToggleRow(
+                    title: "Notify When Intervention Needed",
+                    subtitle: "Alert when an unfocused agent requires input, approval, or reports an error",
+                    isOn: v.notifyWhenWaitingInput
+                ) { [weak self] on in
+                    guard let self else { return }
+                    self.updateSettings { $0.notifyWhenWaitingInput = on }
+                    if on {
+                        self.notificationCenter.bootstrapIfNeeded()
+                    }
+                },
+                formBuilder.makeToggleRow(
+                    title: "Notify When Task Completes",
+                    subtitle: "Notify when an unfocused coding agent finishes its current turn",
+                    isOn: v.notifyWhenCompleted
+                ) { [weak self] on in
+                    guard let self else { return }
+                    self.updateSettings { $0.notifyWhenCompleted = on }
+                    if on {
+                        self.notificationCenter.bootstrapIfNeeded()
+                    }
+                },
+                formBuilder.makeToggleRow(
+                    title: "Play Sound",
+                    subtitle: "Play a subtle alert sound with agent notifications",
+                    isOn: v.notificationSoundEnabled
+                ) { [weak self] on in
+                    self?.updateSettings { $0.notificationSoundEnabled = on }
+                },
+                formBuilder.makeToggleRow(
+                    title: "Show Dock Badge",
+                    subtitle: "Display the count of tabs needing attention on the Mewty Dock icon",
+                    isOn: v.showDockBadge
+                ) { [weak self] on in
+                    self?.updateSettings { $0.showDockBadge = on }
+                },
+                macOSBannerRow,
             ]
         )
 
@@ -491,22 +453,16 @@ extension SettingsWindowController {
         formBuilder.addSubsectionHeading("Session Tracking", to: detailStack, topGap: true)
         formBuilder.addCard(
             to: detailStack,
-            groups: [
-                (
-                    header: nil,
-                    rows: [
-                        formBuilder.makeToggleRow(
-                            title: "Track Session Transcripts",
-                            subtitle: "Read local agent logs incrementally via kqueue (zero polling, never modifies agent files)",
-                            helpTooltip: "Watches local JSONL transcripts read-only to populate prompt history, subagent trees, and live status.",
-                            isOn: v.autoDiscoverTranscriptPrompts
-                        ) { [weak self] on in
-                            guard let self else { return }
-                            self.updateSettings { $0.autoDiscoverTranscriptPrompts = on }
-                            self.agentsSectionBinder?.refreshInPlaceAsync(settings: self.settings.values)
-                        },
-                    ]
-                ),
+            rows: [
+                formBuilder.makeToggleRow(
+                    title: "Track Session Transcripts",
+                    subtitle: "Read local agent logs incrementally via kqueue (zero polling, never modifies agent files)",
+                    isOn: v.autoDiscoverTranscriptPrompts
+                ) { [weak self] on in
+                    guard let self else { return }
+                    self.updateSettings { $0.autoDiscoverTranscriptPrompts = on }
+                    self.agentsSectionBinder?.refreshInPlaceAsync(settings: self.settings.values)
+                },
             ]
         )
 
@@ -517,12 +473,7 @@ extension SettingsWindowController {
         }
         formBuilder.addCard(
             to: detailStack,
-            groups: [
-                (
-                    header: nil,
-                    rows: integrationRows
-                ),
-            ]
+            rows: integrationRows
         )
 
         binder.refreshInPlaceAsync(settings: v)
@@ -702,22 +653,19 @@ extension SettingsWindowController {
     // 6. SHORTCUTS & ADVANCED
     func buildAdvancedSection() {
         let groups = SettingsShortcutsRegistry.groups(settings: settings.values)
-        formBuilder.addSubsectionHeading("Shortcuts", to: detailStack)
-        formBuilder.addCard(
-            to: detailStack,
-            groups: groups.map { group in
-                (
-                    header: group.title,
-                    rows: group.entries.map { entry in
-                        formBuilder.makeControlRow(
-                            title: entry.title,
-                            subtitle: entry.subtitle,
-                            control: KeycapGroupView(shortcut: entry.shortcut)
-                        )
-                    }
-                )
-            }
-        )
+        for (index, group) in groups.enumerated() {
+            formBuilder.addSubsectionHeading(group.title, to: detailStack, topGap: index > 0)
+            formBuilder.addCard(
+                to: detailStack,
+                rows: group.entries.map { entry in
+                    formBuilder.makeControlRow(
+                        title: entry.title,
+                        subtitle: entry.subtitle,
+                        control: KeycapGroupView(shortcut: entry.shortcut)
+                    )
+                }
+            )
+        }
 
         let revealConfigBtn = NativeSettingsButton(title: "Reveal", controlSize: .small) { [weak self] in
             self?.actionCoordinator.revealSettingsFile()
@@ -764,20 +712,11 @@ extension SettingsWindowController {
         formBuilder.addSubsectionHeading("Files & Diagnostics", to: detailStack, topGap: true)
         formBuilder.addCard(
             to: detailStack,
-            groups: [
-                (
-                    header: "Configuration & Storage",
-                    rows: configRows
-                ),
-                (
-                    header: "Maintenance",
-                    rows: [
-                        formBuilder.makeControlRow(
-                            title: "Reset All Settings",
-                            subtitle: "Restore default values across all settings categories",
-                            control: resetBtn
-                        ),
-                    ]
+            rows: configRows + [
+                formBuilder.makeControlRow(
+                    title: "Reset All Settings",
+                    subtitle: "Restore default values across all settings categories",
+                    control: resetBtn
                 ),
             ]
         )

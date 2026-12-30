@@ -600,8 +600,8 @@ open class WindowDragHeaderView: NSView {
 
 // MARK: - Unified Status Dot Indicator
 
-/// Shared 3-state status dot supporting `.glowDot`, `.minimalDot`, and `.accentBar`
-/// rendering across the tab rail, subagent tree, stage header, and Settings diagnostics.
+/// Shared ~6 pt semantic status dot (`StatusDotTone`) rendered across the tab rail,
+/// collapsed group headers, subagent rows, Details panel, and Command Palette.
 ///
 /// Active `.running` dots animate with a slow, GPU-composited CoreAnimation breath
 /// (`3.6s` full cycle, respecting Reduce Motion and window attachment).

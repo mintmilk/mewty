@@ -391,11 +391,9 @@ public final class TabRailView: NSView {
     }
 
     private func updateAttentionIndicatorColors() {
-        let dotColor: MewtyColor = hasWaitingAttention
-            ? theme.danger.withAlpha(0.96)
-            : theme.success.withAlpha(theme.isDark ? 0.92 : 0.94)
-        idleAttentionDot.configure(color: dotColor.nsColor)
-        inboxButton.badgeColor = dotColor
+        let tone: StatusDotTone = hasWaitingAttention ? .attention : .completed
+        idleAttentionDot.configure(tone: tone, theme: theme)
+        inboxButton.badgeColor = theme.dotColor(for: tone)
     }
 
     private func renderRows() {

@@ -91,8 +91,7 @@ final class ScreenTurnMonitor {
                     isQuickProbe = false
                 }
                 if isQuickProbe {
-                    let reason: IdleReason = (host.status == .waitingInput) ? .waitingDismissed : .cancelled
-                    host.applyScreenSignal(.idle(reason))
+                    host.applyScreenSignal(.idle(.cancelled))
                 } else {
                     host.endTurn(ifConfirmedBy: &idleConfirmation)
                 }

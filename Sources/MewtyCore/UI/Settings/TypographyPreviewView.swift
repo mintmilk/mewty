@@ -118,7 +118,7 @@ public final class TypographyPreviewView: NSView {
             string: metaText,
             attributes: [
                 .font: UITypography.microLabel,
-                .foregroundColor: (theme.isDark ? MewtyColor.white : MewtyColor.black).withAlpha(0.45).nsColor,
+                .foregroundColor: MewtyColor.white.withAlpha(0.45).nsColor,
             ]
         )
         let metaSize = metaAttr.size()

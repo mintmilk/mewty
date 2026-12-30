@@ -1621,7 +1621,7 @@ struct TabInteractionsTests {
         do {
             let base = ThemeManager.inkMist
             let brightActiveTheme = MewtyTheme(
-                metadata: .init(id: "bright-test", name: "Bright Test", isDark: false),
+                metadata: .init(id: "bright-test", name: "Bright Test"),
                 terminal: base.terminal,
                 chrome: base.chrome,
                 semantic: base.semantic,

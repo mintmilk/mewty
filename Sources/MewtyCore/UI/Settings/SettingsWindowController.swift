@@ -56,8 +56,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     private(set) var rebuildCount: Int = 0
     private var pendingContentRefresh = false
     private var pendingThemeSync = false
-    private var hasBeenPresented = false
-    private var isObservingNotifications = false
     private var lastObservedSettings: MewtySettingsValues
     var notificationAuthRefreshTask: Task<Void, Never>?
 
@@ -129,46 +127,30 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     // MARK: - Presentation & Navigation
 
     public func present(section: SettingsSection? = nil, relativeTo parentWindow: NSWindow? = nil) {
-        if window?.delegate == nil {
-            window?.delegate = self
-        }
-        if !isObservingNotifications {
-            installObservers()
-        }
-
-        let wasHiddenOrMiniaturized = !isWindowActivelyShown
-        let settingsStale = (settings.values != lastObservedSettings)
-        let shouldForceRebuildOnReopen = (hasBeenPresented && wasHiddenOrMiniaturized) || settingsStale
+        let needsRebuild = pendingContentRefresh || settings.values != lastObservedSettings
         var didRebuildAgents = false
 
         if let section {
             let willRebuild = (selectedSection != section)
                 || detailStack.arrangedSubviews.isEmpty
-                || shouldForceRebuildOnReopen
-                || pendingContentRefresh
+                || needsRebuild
             selectSection(
                 section,
                 persist: true,
-                forceRebuild: shouldForceRebuildOnReopen || pendingContentRefresh
+                forceRebuild: needsRebuild
             )
             didRebuildAgents = willRebuild && section == .agents
             pendingContentRefresh = false
-        } else if pendingContentRefresh || settingsStale {
+        } else if needsRebuild {
             rebuildCurrentSectionPreservingScroll()
             didRebuildAgents = (selectedSection == .agents)
             pendingContentRefresh = false
-        } else if shouldForceRebuildOnReopen, selectedSection == .agents {
-            agentsSectionBinder?.refreshInPlaceAsync(
-                settings: settings.values,
-                notificationAuthState: notificationCenter.authorizationState
-            )
         }
 
         if selectedSection == .agents, !didRebuildAgents {
             refreshNotificationAuthorizationAsync()
         }
 
-        hasBeenPresented = true
         syncPendingThemeIfNeeded()
 
         if let window {
@@ -235,7 +217,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         notificationAuthRefreshTask = nil
         agentsSectionBinder?.cancelPendingInspection()
         NotificationCenter.default.removeObserver(self)
-        isObservingNotifications = false
         window?.delegate = nil
         let handler = onWindowDidClose
         onWindowDidClose = nil
@@ -360,8 +341,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     // MARK: - Observers (Zero Background Rebuilds When Closed or Minimized)
 
     private func installObservers() {
-        guard !isObservingNotifications else { return }
-        isObservingNotifications = true
         let nc = NotificationCenter.default
         nc.addObserver(
             self,

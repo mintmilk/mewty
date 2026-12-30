@@ -78,6 +78,7 @@ private final class DetailsTabButton: HoverTrackingView {
 ///    filtering, clear button, and single-click scrollback quick jump.
 @MainActor
 public final class DetailsPanelView: NSView {
+
     public var onHidePanel: (() -> Void)?
     public var onRequestFocusTerminal: (() -> Void)? {
         didSet { promptsTabView.onRequestFocusTerminal = onRequestFocusTerminal }
@@ -127,7 +128,6 @@ public final class DetailsPanelView: NSView {
     private var currentProcesses: [ProcessDescriptor] = []
     private var isPanelVisible: Bool = true
     private var needsRefreshWhenVisible: Bool = false
-    private var needsThemeSyncWhenVisible: Bool = false
     private(set) var contentFlushGeneration: UInt64 = 0
 
     private var dragHeaderHeightConstraint: NSLayoutConstraint?
@@ -269,10 +269,7 @@ public final class DetailsPanelView: NSView {
     ) {
         self.theme = theme
         self.accessibilityOptions = accessibility
-        guard isEffectivelyVisible else {
-            needsThemeSyncWhenVisible = true
-            return
-        }
+        guard isEffectivelyVisible else { return }
         applyThemeNow(theme)
     }
 
@@ -280,9 +277,7 @@ public final class DetailsPanelView: NSView {
     /// or becomes visible again.
     public func syncPendingUpdatesIfVisible() {
         guard isEffectivelyVisible else { return }
-        if needsThemeSyncWhenVisible || appliedTheme != theme || appliedAccessibility != accessibilityOptions {
-            applyThemeNow(theme)
-        }
+        syncThemeIfNeeded()
         if needsRefreshWhenVisible {
             needsRefreshWhenVisible = false
             flushContentUpdate()
@@ -319,9 +314,7 @@ public final class DetailsPanelView: NSView {
             needsRefreshWhenVisible = true
             return
         }
-        if needsThemeSyncWhenVisible || appliedTheme != theme {
-            applyThemeNow(theme)
-        }
+        syncThemeIfNeeded()
         if contentFlushGeneration == flushBeforeCallback {
             flushContentUpdate()
         }
@@ -336,19 +329,22 @@ public final class DetailsPanelView: NSView {
             return
         }
 
-        if needsThemeSyncWhenVisible || appliedTheme != theme {
-            applyThemeNow(theme)
-        }
+        syncThemeIfNeeded()
         needsRefreshWhenVisible = false
         flushContentUpdate()
     }
 
     // MARK: - Visibility & Content Flush
 
+    private func syncThemeIfNeeded() {
+        if appliedTheme != theme || appliedAccessibility != accessibilityOptions {
+            applyThemeNow(theme)
+        }
+    }
+
     private func applyThemeNow(_ theme: MewtyTheme) {
         appliedTheme = theme
         appliedAccessibility = accessibilityOptions
-        needsThemeSyncWhenVisible = false
         materialBackdrop.apply(theme: theme, accessibility: accessibilityOptions)
         CATransaction.withoutActions {
             layer?.backgroundColor = NSColor.clear.cgColor
@@ -375,9 +371,7 @@ public final class DetailsPanelView: NSView {
             needsRefreshWhenVisible = true
             return
         }
-        if needsThemeSyncWhenVisible || appliedTheme != theme {
-            applyThemeNow(theme)
-        }
+        syncThemeIfNeeded()
         if !wasVisible || needsRefreshWhenVisible {
             needsRefreshWhenVisible = false
             flushContentUpdate()

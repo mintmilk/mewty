@@ -279,22 +279,19 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
         public let author: String?
         public let description: String?
         public let sourcePath: String?
-        public let isDark: Bool
 
         public init(
             id: String,
             name: String,
             author: String? = nil,
             description: String? = nil,
-            sourcePath: String? = nil,
-            isDark: Bool
+            sourcePath: String? = nil
         ) {
             self.id = id
             self.name = name
             self.author = author
             self.description = description
             self.sourcePath = sourcePath
-            self.isDark = isDark
         }
     }
 
@@ -482,7 +479,6 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
     public var author: String? { metadata.author }
     public var description: String? { metadata.description }
     public var sourcePath: String? { metadata.sourcePath }
-    public var isDark: Bool { metadata.isDark }
 
     public var terminalBackground: MewtyColor { terminal.background }
     public var terminalForeground: MewtyColor { terminal.foreground }

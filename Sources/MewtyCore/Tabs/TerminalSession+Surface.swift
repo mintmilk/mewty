@@ -79,11 +79,8 @@ extension TerminalSession: TerminalSurfaceBellDelegate {
                let inferred = inferStatusFromScreen(),
                inferred == .waitingInput || inferred == .idle
             {
-                let signal: StatusSignal = inferred == .waitingInput
-                    ? .waitingInput
-                    : (status == .waitingInput ? .idle(.waitingDismissed) : .idle(.completed))
                 let didChange = applyTelemetry(
-                    signal,
+                    screenSignal(for: inferred),
                     from: .inferred,
                     notification: inferred == .waitingInput ? "Waiting for input" : nil
                 )

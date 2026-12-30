@@ -12,7 +12,7 @@ public enum SignalAuthority: Int, Comparable, Equatable, Sendable {
     }
 }
 
-/// Where a status passed to `applyTelemetryStatus` came from.
+/// Where a status passed to `applyTelemetry` came from.
 public enum TelemetrySource: Equatable, Sendable {
     /// The agent's session log, which records when turns start and end but not approval prompts.
     case log
@@ -90,8 +90,6 @@ public enum IdleReason: Equatable, Sendable {
     case completed
     /// Turn was interrupted or aborted (Esc / Ctrl+C / aborted stop reason); never marks completed or alerts.
     case cancelled
-    /// A pending waiting/approval prompt was dismissed without completing a turn; clears waiting note and unread.
-    case waitingDismissed
     /// Initial transcript replay found evidence of a prior completed turn; restores `hasCompletedTurn` silently.
     case replayedCompletion
     /// The log reported a failed request, which ends the turn unless the screen shows a retry.
@@ -606,9 +604,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         case .waitingInput:
             .waitingInput
         case .idle:
-            if status == .waitingInput {
-                .idle(.waitingDismissed)
-            } else if pendingUserInterruption {
+            if status == .waitingInput || pendingUserInterruption {
                 .idle(.cancelled)
             } else {
                 .idle(.completed)
@@ -670,12 +666,6 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
                 shouldRequestAttention = !context.isAppActive
             }
 
-        case .idle(.replayedCompletion):
-            if agentKind != .shell && !hasCompletedTurn {
-                hasCompletedTurn = true
-                changed = true
-            }
-
         case let .idle(reason):
             pendingUserInterruption = false
             shouldStopTracking = true
@@ -692,7 +682,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
                 changed = true
             }
 
-            let dismissedWaiting = (wasWaiting || reason == .waitingDismissed) && nonEmptyNote == nil
+            let dismissedWaiting = wasWaiting && nonEmptyNote == nil
             if let nonEmptyNote {
                 if latestNotification != nonEmptyNote {
                     latestNotification = nonEmptyNote

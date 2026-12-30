@@ -91,9 +91,7 @@ final class InlineRenameController: NSObject, NSTextFieldDelegate {
 
     func applyTheme(_ theme: MewtyTheme) {
         textField.textColor = theme.foreground.nsColor
-        containerView.layer?.backgroundColor = (theme.isDark
-            ? MewtyColor.black.withAlpha(0.32)
-            : MewtyColor.white.withAlpha(0.92)).cgColor
+        containerView.layer?.backgroundColor = MewtyColor.black.withAlpha(0.32).cgColor
         containerView.layer?.borderColor = theme.accent.withAlpha(0.85).cgColor
     }
 

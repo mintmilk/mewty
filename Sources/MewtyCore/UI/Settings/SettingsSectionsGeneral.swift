@@ -11,33 +11,28 @@ extension SettingsWindowController {
         formBuilder.addSubsectionHeading("Application", to: detailStack)
         formBuilder.addCard(
             to: detailStack,
-            groups: [
-                (
-                    header: "Startup & Closing",
-                    rows: [
-                        formBuilder.makeToggleRow(
-                            title: "Quit When Last Window Closes",
-                            subtitle: "Exit Mewty automatically after closing the final terminal window",
-                            isOn: v.quitWhenLastWindowClosed
-                        ) { [weak self] on in
-                            self?.updateSettings { $0.quitWhenLastWindowClosed = on }
-                        },
-                        formBuilder.makeToggleRow(
-                            title: "Confirm Before Closing Active Tabs",
-                            subtitle: "Ask for confirmation when closing tabs, windows, or quitting with an active coding agent",
-                            isOn: v.confirmBeforeClosingActiveTabs
-                        ) { [weak self] on in
-                            self?.updateSettings { $0.confirmBeforeClosingActiveTabs = on }
-                        },
-                        formBuilder.makeToggleRow(
-                            title: "Ignore Idle Coding Agents",
-                            subtitle: "Skip confirmation when Claude, Pi, or Agy is idle with no active subagents",
-                            isOn: v.ignoreIdleAgentsOnClose
-                        ) { [weak self] on in
-                            self?.updateSettings { $0.ignoreIdleAgentsOnClose = on }
-                        },
-                    ]
-                ),
+            rows: [
+                formBuilder.makeToggleRow(
+                    title: "Quit When Last Window Closes",
+                    subtitle: "Exit Mewty automatically after closing the final terminal window",
+                    isOn: v.quitWhenLastWindowClosed
+                ) { [weak self] on in
+                    self?.updateSettings { $0.quitWhenLastWindowClosed = on }
+                },
+                formBuilder.makeToggleRow(
+                    title: "Confirm Before Closing Active Tabs",
+                    subtitle: "Ask for confirmation when closing tabs, windows, or quitting with an active coding agent",
+                    isOn: v.confirmBeforeClosingActiveTabs
+                ) { [weak self] on in
+                    self?.updateSettings { $0.confirmBeforeClosingActiveTabs = on }
+                },
+                formBuilder.makeToggleRow(
+                    title: "Ignore Idle Coding Agents",
+                    subtitle: "Skip confirmation when Claude, Pi, or Agy is idle with no active subagents",
+                    isOn: v.ignoreIdleAgentsOnClose
+                ) { [weak self] on in
+                    self?.updateSettings { $0.ignoreIdleAgentsOnClose = on }
+                },
             ]
         )
     }
@@ -129,29 +124,20 @@ extension SettingsWindowController {
         formBuilder.addSubsectionHeading("Environment", to: detailStack)
         formBuilder.addCard(
             to: detailStack,
-            groups: [
-                (
-                    header: "Session Startup",
-                    rows: startupRows
+            rows: startupRows + [
+                formBuilder.makeControlRow(
+                    title: "Scrollback Limit",
+                    subtitle: "Managed independently by Mewty (applies to newly created terminals)",
+                    control: scrollbackControls
                 ),
-                (
-                    header: "Terminal Behavior",
-                    rows: [
-                        formBuilder.makeControlRow(
-                            title: "Scrollback Limit",
-                            subtitle: "Managed independently by Mewty (applies to newly created terminals)",
-                            control: scrollbackControls
-                        ),
-                        formBuilder.makeSegmentedRow(
-                            title: "Prompt Jump Highlight",
-                            subtitle: "Duration matched scrollback text stays highlighted after jumping",
-                            options: ["1.5 s", "2.2 s", "3.5 s"],
-                            selectedIndex: highlightDurations.firstIndex(where: { abs($0 - v.promptJumpHighlightSeconds) < 0.1 }) ?? 1
-                        ) { [weak self] idx in
-                            self?.updateSettings { $0.promptJumpHighlightSeconds = highlightDurations[idx] }
-                        },
-                    ]
-                ),
+                formBuilder.makeSegmentedRow(
+                    title: "Prompt Jump Highlight",
+                    subtitle: "Duration matched scrollback text stays highlighted after jumping",
+                    options: ["1.5 s", "2.2 s", "3.5 s"],
+                    selectedIndex: highlightDurations.firstIndex(where: { abs($0 - v.promptJumpHighlightSeconds) < 0.1 }) ?? 1
+                ) { [weak self] idx in
+                    self?.updateSettings { $0.promptJumpHighlightSeconds = highlightDurations[idx] }
+                },
             ]
         )
     }

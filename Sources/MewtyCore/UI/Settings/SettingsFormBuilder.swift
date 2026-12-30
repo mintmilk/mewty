@@ -72,7 +72,7 @@ final class SettingsFormBuilder {
     func addCard(
         to detailStack: NSStackView,
         headerAccessory: NSView? = nil,
-        groups: [(header: String?, rows: [NSView])]
+        rows: [NSView]
     ) {
         let box = makeGroupBox()
         let stack = NSStackView()
@@ -97,41 +97,17 @@ final class SettingsFormBuilder {
             sep.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
 
-        for (groupIdx, group) in groups.enumerated() {
-            if groupIdx > 0 {
-                let sep = makeSeparator()
+        for (rowIdx, row) in rows.enumerated() {
+            if rowIdx > 0 {
+                let sep = makeSeparator(inset: 16)
                 stack.addArrangedSubview(sep)
                 sep.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-            }
-            if let headerText = group.header {
-                let headerContainer = NSView()
-                headerContainer.translatesAutoresizingMaskIntoConstraints = false
-                let headerLabel = NSTextField(labelWithString: headerText)
-                headerLabel.font = .systemFont(ofSize: 11.5, weight: .semibold)
-                headerLabel.textColor = .secondaryLabelColor
-                headerLabel.translatesAutoresizingMaskIntoConstraints = false
-                headerContainer.addSubview(headerLabel)
-                NSLayoutConstraint.activate([
-                    headerContainer.heightAnchor.constraint(equalToConstant: 32),
-                    headerLabel.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor, constant: 16),
-                    headerLabel.bottomAnchor.constraint(equalTo: headerContainer.bottomAnchor, constant: -4),
-                ])
-                stack.addArrangedSubview(headerContainer)
-                headerContainer.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-            }
-
-            for (rowIdx, row) in group.rows.enumerated() {
-                if rowIdx > 0 {
-                    let sep = makeSeparator(inset: 16)
-                    stack.addArrangedSubview(sep)
-                    sep.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-                    if let settingsRow = row as? NativeSettingsRowView {
-                        settingsRow.precedingDivider = sep
-                    }
+                if let settingsRow = row as? NativeSettingsRowView {
+                    settingsRow.precedingDivider = sep
                 }
-                stack.addArrangedSubview(row)
-                row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             }
+            stack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
 
         detailStack.addArrangedSubview(box)
@@ -159,18 +135,16 @@ final class SettingsFormBuilder {
     func makeToggleRow(
         title: String,
         subtitle: String,
-        helpTooltip: String? = nil,
         isOn: Bool,
         onToggle: @escaping (Bool) -> Void
     ) -> NativeSettingsRowView {
         let toggle = NativeSettingsSwitch(isOn: isOn, accessibilityLabel: title, onToggle: onToggle)
-        return makeControlRow(title: title, subtitle: subtitle, helpTooltip: helpTooltip, control: toggle)
+        return makeControlRow(title: title, subtitle: subtitle, control: toggle)
     }
 
     func makePopUpRow(
         title: String,
         subtitle: String,
-        helpTooltip: String? = nil,
         options: [String],
         selectedIndex: Int,
         onSelectIndex: @escaping (Int) -> Void
@@ -181,13 +155,12 @@ final class SettingsFormBuilder {
             accessibilityLabel: title,
             onSelectIndex: onSelectIndex
         )
-        return makeControlRow(title: title, subtitle: subtitle, helpTooltip: helpTooltip, control: popup)
+        return makeControlRow(title: title, subtitle: subtitle, control: popup)
     }
 
     func makeSegmentedRowWithSubtitleRef(
         title: String,
         subtitle: String,
-        helpTooltip: String? = nil,
         options: [String],
         selectedIndex: Int,
         onSelectIndex: @escaping (Int) -> Void
@@ -201,7 +174,6 @@ final class SettingsFormBuilder {
         return makeControlRowWithSubtitleRef(
             title: title,
             subtitle: subtitle,
-            helpTooltip: helpTooltip,
             control: seg
         )
     }
@@ -209,7 +181,6 @@ final class SettingsFormBuilder {
     func makeSegmentedRow(
         title: String,
         subtitle: String,
-        helpTooltip: String? = nil,
         options: [String],
         selectedIndex: Int,
         onSelectIndex: @escaping (Int) -> Void
@@ -217,7 +188,6 @@ final class SettingsFormBuilder {
         makeSegmentedRowWithSubtitleRef(
             title: title,
             subtitle: subtitle,
-            helpTooltip: helpTooltip,
             options: options,
             selectedIndex: selectedIndex,
             onSelectIndex: onSelectIndex
@@ -227,7 +197,6 @@ final class SettingsFormBuilder {
     func makeSliderRow(
         title: String,
         subtitle: String,
-        helpTooltip: String? = nil,
         values: [Double],
         selectedValue: Double,
         formatValue: @escaping (Double) -> String,
@@ -240,19 +209,17 @@ final class SettingsFormBuilder {
             accessibilityLabel: title,
             onChange: onChange
         )
-        return makeControlRow(title: title, subtitle: subtitle, helpTooltip: helpTooltip, control: slider)
+        return makeControlRow(title: title, subtitle: subtitle, control: slider)
     }
 
     func makeControlRow(
         title: String,
         subtitle: String,
-        helpTooltip: String? = nil,
         control: NSView
     ) -> NativeSettingsRowView {
         makeControlRowWithSubtitleRef(
             title: title,
             subtitle: subtitle,
-            helpTooltip: helpTooltip,
             control: control
         ).row
     }
@@ -260,7 +227,6 @@ final class SettingsFormBuilder {
     func makeControlRowWithSubtitleRef(
         title: String,
         subtitle: String,
-        helpTooltip: String? = nil,
         control: NSView,
         leadingInset: CGFloat = 16,
         extraSearchText: String? = nil,
@@ -272,23 +238,12 @@ final class SettingsFormBuilder {
         let isMatch = !activeSearchQuery.isEmpty && searchableText.lowercased().contains(activeSearchQuery)
         let row = NativeSettingsRowView(isSearchMatch: isMatch, searchableText: searchableText)
 
-        let titleRow = NSStackView()
-        titleRow.orientation = .horizontal
-        titleRow.alignment = .centerY
-        titleRow.spacing = 6
-        titleRow.translatesAutoresizingMaskIntoConstraints = false
-
         let titleLabel = NSTextField(labelWithString: title)
         titleLabel.font = .systemFont(ofSize: 13, weight: .regular)
         titleLabel.textColor = .labelColor
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        titleRow.addArrangedSubview(titleLabel)
-
-        if let helpTooltip {
-            titleRow.addArrangedSubview(NativeSettingsHelpButton(helpText: helpTooltip))
-        }
 
         let subtitleLabel = NSTextField(wrappingLabelWithString: subtitle)
         subtitleLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
@@ -301,18 +256,18 @@ final class SettingsFormBuilder {
         control.setContentHuggingPriority(.required, for: .horizontal)
         control.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        row.addSubview(titleRow)
+        row.addSubview(titleLabel)
         row.addSubview(subtitleLabel)
         row.addSubview(control)
 
         NSLayoutConstraint.activate([
             row.heightAnchor.constraint(greaterThanOrEqualToConstant: 56),
 
-            titleRow.topAnchor.constraint(equalTo: row.topAnchor, constant: 11),
-            titleRow.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: leadingInset),
-            titleRow.trailingAnchor.constraint(lessThanOrEqualTo: control.leadingAnchor, constant: -14),
+            titleLabel.topAnchor.constraint(equalTo: row.topAnchor, constant: 11),
+            titleLabel.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: leadingInset),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: control.leadingAnchor, constant: -14),
 
-            subtitleLabel.topAnchor.constraint(equalTo: titleRow.bottomAnchor, constant: 2),
+            subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
             subtitleLabel.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: leadingInset),
             subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: control.leadingAnchor, constant: -14),
             subtitleLabel.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -11),

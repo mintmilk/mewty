@@ -387,62 +387,6 @@ public final class NativeSettingsSteppedSlider: NSView {
     }
 }
 
-/// Native macOS help button (`bezelStyle = .helpButton`) showing an `NSPopover` on click.
-@MainActor
-final class NativeSettingsHelpButton: NSButton {
-    private let helpText: String
-    private var popover: NSPopover?
-
-    init(helpText: String) {
-        self.helpText = helpText
-        super.init(frame: .zero)
-        bezelStyle = .helpButton
-        title = ""
-        controlSize = .small
-        toolTip = helpText
-        translatesAutoresizingMaskIntoConstraints = false
-        setAccessibilityLabel("Help")
-        setAccessibilityHelp(helpText)
-        target = self
-        action = #selector(toggleHelpPopover)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    @objc private func toggleHelpPopover() {
-        if let popover, popover.isShown {
-            popover.performClose(self)
-            return
-        }
-        let label = NSTextField(wrappingLabelWithString: helpText)
-        label.font = .systemFont(ofSize: 12)
-        label.textColor = .labelColor
-        label.preferredMaxLayoutWidth = 240
-        label.translatesAutoresizingMaskIntoConstraints = false
-
-        let container = NSView()
-        container.addSubview(label)
-        NSLayoutConstraint.activate([
-            label.topAnchor.constraint(equalTo: container.topAnchor, constant: 10),
-            label.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -10),
-            label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12),
-            label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
-            label.widthAnchor.constraint(lessThanOrEqualToConstant: 240),
-        ])
-
-        let vc = NSViewController()
-        vc.view = container
-        let pop = NSPopover()
-        pop.behavior = .transient
-        pop.contentViewController = vc
-        popover = pop
-        pop.show(relativeTo: bounds, of: self, preferredEdge: .maxY)
-    }
-}
-
 // MARK: - Semantic Status Badge
 
 enum SettingsStatusTone: Equatable, Sendable {

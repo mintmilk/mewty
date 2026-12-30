@@ -42,12 +42,7 @@ extension SettingsWindowController {
 
         formBuilder.addCard(
             to: detailStack,
-            groups: [
-                (
-                    header: nil,
-                    rows: [themeRow]
-                ),
-            ]
+            rows: [themeRow]
         )
 
         // 2. Typography & Cursor with Live Preview Banner
@@ -214,20 +209,13 @@ extension SettingsWindowController {
         formBuilder.addCard(
             to: detailStack,
             headerAccessory: previewWrapper,
-            groups: [
-                (
-                    header: "Font",
-                    rows: [fontFamilyRow, fontSizeRow]
-                ),
-                (
-                    header: "Cursor",
-                    rows: [
-                        formBuilder.makeControlRow(
-                            title: "Cursor Blink",
-                            subtitle: "Managed independently by Mewty",
-                            control: blinkControls
-                        ),
-                    ]
+            rows: [
+                fontFamilyRow,
+                fontSizeRow,
+                formBuilder.makeControlRow(
+                    title: "Cursor Blink",
+                    subtitle: "Managed independently by Mewty",
+                    control: blinkControls
                 ),
             ]
         )

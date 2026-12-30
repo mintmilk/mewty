@@ -29,19 +29,13 @@ enum TabGroupColorDotRenderer {
 ///   highlighting with `tabActiveBackground` / `tabActiveBorder` when the active tab lives inside the collapsed group.
 @MainActor
 final class TabGroupHeaderView: HoverTrackingView {
-    enum CollapsedStatus: Equatable {
-        case waiting
-        case running
-        case unreadCompleted
-    }
-
     private struct RenderSignature: Equatable {
         let themeID: String
         let name: String
         let color: TabGroupColor
         let isCollapsed: Bool
         let memberCount: Int
-        let collapsedStatus: CollapsedStatus?
+        let collapsedStatus: StatusDotTone?
         let hasActiveMember: Bool
     }
 
@@ -49,15 +43,15 @@ final class TabGroupHeaderView: HoverTrackingView {
 
     /// Resolves the highest-priority collapsed status dot for a group's member tabs using
     /// `TabSnapshot`'s existing `isWaitingForIntervention`, `isRunningOrActive`, and `hasUnreadNotification`.
-    static func collapsedStatus(for members: [TabSnapshot]) -> CollapsedStatus? {
+    static func collapsedStatus(for members: [TabSnapshot]) -> StatusDotTone? {
         if members.contains(where: \.isWaitingForIntervention) {
-            return .waiting
+            return .attention
         }
         if members.contains(where: \.isRunningOrActive) {
             return .running
         }
         if members.contains(where: \.hasUnreadNotification) {
-            return .unreadCompleted
+            return .completed
         }
         return nil
     }
@@ -83,7 +77,7 @@ final class TabGroupHeaderView: HoverTrackingView {
 
     private var currentGroup: TabGroup?
     private var memberCount = 0
-    private var currentCollapsedStatus: CollapsedStatus?
+    private var currentCollapsedStatus: StatusDotTone?
     private var hasActiveMember = false
     private var lastRenderSignature: RenderSignature?
 
@@ -219,7 +213,7 @@ final class TabGroupHeaderView: HoverTrackingView {
     func configure(
         group: TabGroup,
         memberCount: Int,
-        collapsedStatus: CollapsedStatus?,
+        collapsedStatus: StatusDotTone?,
         hasActiveMember: Bool
     ) {
         let resolvedDotStatus = group.isCollapsed ? collapsedStatus : nil
@@ -300,15 +294,8 @@ final class TabGroupHeaderView: HoverTrackingView {
 
         renameController.applyTheme(theme)
 
-        if isCollapsed, let status = currentCollapsedStatus {
-            switch status {
-            case .waiting:
-                statusDot.configure(tone: .attention, theme: theme)
-            case .running:
-                statusDot.configure(tone: .running, theme: theme)
-            case .unreadCompleted:
-                statusDot.configure(tone: .completed, theme: theme)
-            }
+        if isCollapsed, let tone = currentCollapsedStatus {
+            statusDot.configure(tone: tone, theme: theme)
         } else {
             statusDot.configure(color: .clear, breathing: false)
         }

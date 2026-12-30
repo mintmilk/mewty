@@ -282,21 +282,13 @@ public enum TabGroupColor: String, CaseIterable, Equatable, Hashable, Sendable {
     public func color(for theme: MewtyTheme) -> MewtyColor {
         switch self {
         case .blue:
-            theme.isDark
-                ? MewtyColor(r8: 0x82, g8: 0xB6, b8: 0xEC)
-                : MewtyColor(r8: 0x2E, g8: 0x66, b8: 0x9C)
+            MewtyColor(r8: 0x82, g8: 0xB6, b8: 0xEC)
         case .violet:
-            theme.isDark
-                ? MewtyColor(r8: 0xB5, g8: 0xA5, b8: 0xE8)
-                : MewtyColor(r8: 0x68, g8: 0x56, b8: 0x98)
+            MewtyColor(r8: 0xB5, g8: 0xA5, b8: 0xE8)
         case .teal:
-            theme.isDark
-                ? MewtyColor(r8: 0x5D, g8: 0xC3, b8: 0xC9)
-                : MewtyColor(r8: 0x00, g8: 0x74, b8: 0x7B)
+            MewtyColor(r8: 0x5D, g8: 0xC3, b8: 0xC9)
         case .pink:
-            theme.isDark
-                ? MewtyColor(r8: 0xD5, g8: 0x9B, b8: 0xCB)
-                : MewtyColor(r8: 0x85, g8: 0x4B, b8: 0x7E)
+            MewtyColor(r8: 0xD5, g8: 0x9B, b8: 0xCB)
         case .gray:
             theme.secondary
         }

@@ -417,12 +417,15 @@ public final class TerminalSession: TabSessionProviding {
         guard let inferred = AgentStatusTelemetry.classifyScreenTail(screenTail, agentKind: agentKind) else {
             return false
         }
-        let signal: StatusSignal = switch inferred {
+        return applyTelemetry(screenSignal(for: inferred), from: .inferred)
+    }
+
+    func screenSignal(for inferred: AgentStatus, idleReason: IdleReason = .completed) -> StatusSignal {
+        switch inferred {
         case .running: .running
         case .waitingInput: .waitingInput
-        case .idle: status == .waitingInput ? .idle(.waitingDismissed) : .idle(.completed)
+        case .idle: .idle(idleReason)
         }
-        return applyTelemetry(signal, from: .inferred)
     }
 
     private func makeForegroundProbe(foregroundPID: pid_t) -> ForegroundProbe {
@@ -633,12 +636,11 @@ public final class TerminalSession: TabSessionProviding {
     /// Reads the status off the screen when no signal of the terminal speaks for the agent.
     private func readScreenStatus() -> Bool {
         guard stateMachine.authority == .none, let inferred = inferStatusFromScreen() else { return false }
-        let signal: StatusSignal = switch inferred {
-        case .running: .running
-        case .waitingInput: .waitingInput
-        case .idle: status == .waitingInput ? .idle(.waitingDismissed) : .idle(.cancelled)
-        }
-        let changed = applyTelemetry(signal, from: .inferred, notifyChange: false)
+        let changed = applyTelemetry(
+            screenSignal(for: inferred, idleReason: .cancelled),
+            from: .inferred,
+            notifyChange: false
+        )
         if status == .running {
             screenMonitor.start(afterMs: 900, isQuickProbe: false)
         }

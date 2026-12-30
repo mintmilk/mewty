@@ -416,9 +416,7 @@ private final class TabCloseButton: TabRowAccessoryButton {
 
     override func updateAppearance() {
         let activeTint = isActiveRow ? theme.tabActiveForeground : theme.foreground
-        let useLightOverlay = isActiveRow
-            ? (theme.tabActiveForeground.relativeLuminance > 0.5)
-            : theme.isDark
+        let useLightOverlay = !isActiveRow || (theme.tabActiveForeground.relativeLuminance > 0.5)
         let overlayBase = useLightOverlay ? MewtyColor.white : MewtyColor.black
 
         if isPressed {
@@ -852,8 +850,8 @@ final class TabRowView: HoverTrackingView {
             heightChanged = applyRowHeightLayout(twoLines: nextShowsTwoLines)
         }
 
-        toolTip = TabRowFormatter.tooltipText(for: snapshot)
-        setAccessibilityLabel(TabRowFormatter.accessibilityDescription(for: snapshot, isInboxMode: isInboxMode))
+        toolTip = tooltip
+        setAccessibilityLabel(accessibilityLabel)
         performAppearanceUpdate()
         return heightChanged
     }

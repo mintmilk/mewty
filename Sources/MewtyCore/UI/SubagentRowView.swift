@@ -191,9 +191,9 @@ final class SubagentRowView: HoverTrackingView {
 
     override func updateAppearance() {
         if isSelectedRow {
-            pillBackgroundView.layer?.backgroundColor = theme.accent.withAlpha(theme.isDark ? 0.18 : 0.14).cgColor
+            pillBackgroundView.layer?.backgroundColor = theme.accent.withAlpha(0.18).cgColor
             pillBackgroundView.layer?.borderWidth = 1
-            pillBackgroundView.layer?.borderColor = theme.accent.withAlpha(theme.isDark ? 0.36 : 0.28).cgColor
+            pillBackgroundView.layer?.borderColor = theme.accent.withAlpha(0.36).cgColor
         } else if isPressed {
             pillBackgroundView.layer?.backgroundColor = theme.tabActiveBackground
                 .withAlpha(max(0.08, theme.tabActiveBackground.alpha * 0.72))
@@ -210,7 +210,7 @@ final class SubagentRowView: HoverTrackingView {
             pillBackgroundView.layer?.borderColor = nil
         }
 
-        let guideColor = (isSelectedRow ? theme.accent.withAlpha(0.55) : theme.tertiary.withAlpha(theme.isDark ? 0.28 : 0.30)).cgColor
+        let guideColor = (isSelectedRow ? theme.accent.withAlpha(0.55) : theme.tertiary.withAlpha(0.28)).cgColor
         verticalGuide.layer?.backgroundColor = guideColor
         horizontalTick.layer?.backgroundColor = guideColor
 

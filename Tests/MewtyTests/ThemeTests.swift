@@ -35,7 +35,7 @@ struct ThemeTests {
         #expect(themes.count == 2)
         #expect(themes.map(\.id) == ["one-dark", "ink-mist"])
         #expect(themes.map(\.name) == ["One Dark", "Ink Mist"])
-        #expect(themes.allSatisfy { $0.isDark })
+        #expect(themes.allSatisfy { $0.appearance?.name == .darkAqua })
 
         // 1. One Dark preserves existing solid colors & ANSI 0..15 order.
         let oneDark = ThemeManager.fallbackOneDark

@@ -145,8 +145,7 @@ public final class GhosttyRuntime {
     }
 
     public func syncColorSchemeWithSystem() {
-        let scheme: TerminalColorScheme = currentTheme.isDark ? .dark : .light
-        controller.setColorScheme(scheme)
+        controller.setColorScheme(.dark)
     }
 
     /// Removes generated Ghostty config files in `TerminalController.managedConfigDirectory`

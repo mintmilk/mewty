@@ -168,33 +168,11 @@ final class PromptHistoryRowView: HoverTrackingView {
 
 @MainActor
 public final class DetailsPromptsTabView: NSView {
-    /// Lightweight O(N)-hash / zero-allocation diff fingerprint so unchanged prompt lists
-    /// never rebuild filtered arrays or per-prompt structs on unrelated tab metadata ticks.
     private struct RenderedSignature: Equatable {
         let tabID: UUID
         let query: String
         let selectedPromptID: String?
-        let promptCount: Int
-        let contentDigest: Int
-
-        init(
-            tabID: UUID,
-            query: String,
-            selectedPromptID: String?,
-            prompts: [PromptHistoryEntry]
-        ) {
-            self.tabID = tabID
-            self.query = query
-            self.selectedPromptID = selectedPromptID
-            self.promptCount = prompts.count
-            var hasher = Hasher()
-            for entry in prompts {
-                hasher.combine(entry.id)
-                hasher.combine(entry.preview)
-                hasher.combine(entry.timestamp.timeIntervalSinceReferenceDate.bitPattern)
-            }
-            self.contentDigest = hasher.finalize()
-        }
+        let prompts: [PromptHistoryEntry]
     }
 
     public var onJumpToPrompt: ((UUID, String) -> Void)?
