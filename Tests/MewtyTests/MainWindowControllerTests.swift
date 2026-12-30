@@ -47,7 +47,7 @@ struct MainWindowControllerTests {
         #expect(!stage.headerView.subviews.contains { $0.frame.height == 1 && $0.frame.width > 100 })
     }
 
-    @Test("⌘9 with 30 tabs at 360pt window height scrolls the last tab into visible rail bounds and background updates preserve scroll")
+    @Test("⌘⇧[ from the first of 30 tabs at 360pt window height scrolls the last tab into visible rail bounds and background updates preserve scroll")
     func lastTabShortcutScrollsIntoVisibleRailAt360ptHeight() throws {
         let tempDir = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -65,8 +65,8 @@ struct MainWindowControllerTests {
         window.layoutIfNeeded()
         window.contentView?.layoutSubtreeIfNeeded()
 
-        // Jump to last tab (⌘9) -> must select tab 30 AND scroll it into the rail's visible rect!
-        controller.selectTabShortcut(slot: 9)
+        // The tab before the first one is the last -> must select tab 30 AND scroll it into the rail's visible rect!
+        controller.selectPreviousTab(nil)
         window.contentView?.layoutSubtreeIfNeeded()
 
         let lastSession = try #require(sessions.last)
@@ -376,6 +376,28 @@ struct MainWindowControllerTests {
 
         for command in PaletteCommand.allCases {
             #expect(!NSWindow.instancesRespond(to: command.selector), "NSWindow takes \(command.selector)")
+        }
+    }
+
+    @Test("The number on a tab is the shortcut that goes to it, and tabs after the ninth have none")
+    func tabNumbersAreTheirShortcuts() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        for i in 1 ... 12 { store.createTab(profile: .shell(workingDirectory: "/tmp/tab-\(i)")) }
+        let controller = MainWindowController(tabStore: store, settings: settings)
+        defer { controller.close() }
+        let hints = QuickSwitcherSearchEngine.buildCatalog(snapshots: store.snapshots).filter { $0.category == .tab }.map(\.shortcutHint)
+
+        for (index, session) in store.sessions.enumerated() {
+            let slot = index + 1, hasShortcut = slot <= 9
+            #expect(controller.railView.rowViewsByID[session.id]?.indexTextField.stringValue == (hasShortcut ? "\(slot)" : ""))
+            #expect(hints[index] == (hasShortcut ? "⌘\(slot)" : nil))
+            if hasShortcut {
+                controller.selectTabShortcut(slot: slot)
+                #expect(store.activeTabID == session.id)
+            }
         }
     }
 }

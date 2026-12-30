@@ -314,15 +314,7 @@ public enum QuickSwitcherSearchEngine {
         var items: [QuickSwitcherItem] = []
 
         for (index, snapshot) in snapshots.enumerated() {
-            let slotHint: String?
-            if index < 8 {
-                slotHint = KeyCombination.goToTab(index + 1).description
-            } else if index == snapshots.count - 1 {
-                slotHint = KeyCombination.goToTab(9).description
-            } else {
-                slotHint = nil
-            }
-
+            let slot = index + 1
             let tabTone = StatusDotPresentation.forTab(snapshot)
             let statusTag: String = switch tabTone {
             case .attention: "waiting attention needs attention input"
@@ -359,7 +351,7 @@ public enum QuickSwitcherSearchEngine {
                 indicator: .tab(tabTone),
                 needsAttention: tabNeedsAttentionItself,
                 attentionPriority: tabAttentionPriority,
-                shortcutHint: slotHint,
+                shortcutHint: KeyCombination.tabSlots.contains(slot) ? KeyCombination.goToTab(slot).description : nil,
                 keywords: "\(snapshot.projectName) \(snapshot.agentTitle ?? "") \(snapshot.agentKind.displayName) \(snapshot.agentKind.displayTitle) \(snapshot.workingDirectory) \(snapshot.gitBranch ?? "") \(statusTag) \(snapshot.latestNotification ?? "")",
                 action: .selectTab(snapshot.id)
             ))

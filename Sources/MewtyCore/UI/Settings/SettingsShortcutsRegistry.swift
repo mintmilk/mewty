@@ -66,14 +66,9 @@ public enum SettingsShortcutsRegistry {
                         shortcuts: .closeTab, .closeWindow
                     ),
                     ShortcutEntry(
-                        title: "Switch Tab 1–8",
-                        subtitle: "Jump directly to tab 1 through 8",
-                        shortcut: "\(KeyCombination.goToTab(1)) – \(KeyCombination.goToTab(8))"
-                    ),
-                    ShortcutEntry(
-                        title: "Last Tab",
-                        subtitle: "Jump directly to the last tab (Ghostty last_tab)",
-                        shortcut: "\(KeyCombination.goToTab(9))"
+                        title: "Switch Tab 1–9",
+                        subtitle: "Jump directly to tab 1 through 9",
+                        shortcut: "\(KeyCombination.goToTab(1)) – \(KeyCombination.goToTab(9))"
                     ),
                     ShortcutEntry(
                         title: "Previous / Next Tab",

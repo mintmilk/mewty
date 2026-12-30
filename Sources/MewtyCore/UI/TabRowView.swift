@@ -4,20 +4,9 @@ import QuartzCore
 
 /// Pure formatting & presentation helpers extracted from `TabRowView`.
 enum TabRowFormatter {
-    static func shortcutBadge(
-        oneBasedIndex: Int,
-        totalCount: Int,
-        showNumbers: Bool,
-        isInboxMode: Bool
-    ) -> String {
-        guard showNumbers, !isInboxMode, oneBasedIndex >= 1 else { return "" }
-        if oneBasedIndex <= 8 {
-            return "\(oneBasedIndex)"
-        }
-        if totalCount >= 9 && oneBasedIndex == totalCount {
-            return "9"
-        }
-        return ""
+    /// The number of the shortcut that goes to the tab. Only the first nine tabs have one.
+    static func shortcutBadge(oneBasedIndex: Int, showNumbers: Bool, isInboxMode: Bool) -> String {
+        showNumbers && !isInboxMode && KeyCombination.tabSlots.contains(oneBasedIndex) ? "\(oneBasedIndex)" : ""
     }
 
     /// Centralized group project-name deduplication rule:
@@ -721,25 +710,10 @@ final class TabRowView: HoverTrackingView {
         performAppearanceUpdate()
     }
 
-    static func shortcutBadge(
-        oneBasedIndex: Int,
-        totalCount: Int,
-        showNumbers: Bool,
-        isInboxMode: Bool
-    ) -> String {
-        TabRowFormatter.shortcutBadge(
-            oneBasedIndex: oneBasedIndex,
-            totalCount: totalCount,
-            showNumbers: showNumbers,
-            isInboxMode: isInboxMode
-        )
-    }
-
     @discardableResult
     func configure(
         snapshot: TabSnapshot,
         index oneBasedIndex: Int,
-        totalCount: Int = 9,
         isInboxMode: Bool = false,
         availableGroups: [TabGroup] = [],
         displayableSubagentCount: Int? = nil,
@@ -762,7 +736,6 @@ final class TabRowView: HoverTrackingView {
 
         let badge = TabRowFormatter.shortcutBadge(
             oneBasedIndex: oneBasedIndex,
-            totalCount: totalCount,
             showNumbers: displayPreferences.showTabShortcutNumbers,
             isInboxMode: isInboxMode
         )

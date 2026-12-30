@@ -522,13 +522,9 @@ public final class TabStore {
         public let subagentID: String?
     }
 
-    /// Resolves the target tab ID for `⌘1`–`⌘9` (`1...8` exact 1-based slot; `9` = last tab).
+    /// The tab that `⌘1`–`⌘9` go to, which is the one that shows the number.
     public func tabID(forShortcutSlot slot: Int) -> UUID? {
-        if slot == 9 {
-            return sessions.last?.id
-        }
-        guard slot >= 1, slot <= sessions.count else { return nil }
-        return sessions[slot - 1].id
+        sessions.indices.contains(slot - 1) ? sessions[slot - 1].id : nil
     }
 
     /// Resolves the next tab ID when cycling forward.
@@ -549,14 +545,6 @@ public final class TabStore {
         return sessions[(currentIndex - 1 + sessions.count) % sessions.count].id
     }
 
-    /// 1-based index selection (`1...sessions.count`).
-    public func selectTab(atOneBasedIndex index: Int) {
-        guard index >= 1, index <= sessions.count else { return }
-        selectTab(id: sessions[index - 1].id)
-    }
-
-    /// Ghostty-aligned `⌘1`–`⌘9` tab shortcut handler:
-    /// `1...8` selects the exact 1-based tab slot; `9` jumps to the last tab (`last_tab`).
     public func selectTabShortcut(slot: Int) {
         guard let targetID = tabID(forShortcutSlot: slot) else { return }
         selectTab(id: targetID)

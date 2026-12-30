@@ -60,15 +60,14 @@ struct CommandPaletteAndShortcutsTests {
         #expect(GhosttyRuntime.shared.controller.lastConfigurationIssue == nil)
     }
 
-    // MARK: - 2. Ghostty ⌘1–8 + ⌘9 Last Tab & ⌘⇧U Waiting Subagent Jump
+    // MARK: - 2. ⌘1–9 & ⌘⇧U Waiting Subagent Jump
 
-    @Test("selectTabShortcut implements Ghostty goto_tab:1..8 and ⌘9 last_tab, and ⌘⇧U finds waiting subagents")
+    @Test("⌘1–9 go to the first nine tabs, and ⌘⇧U finds waiting subagents")
     @MainActor
     func ghosttyTabSlotShortcutsAndWaitingSubagentJump() {
         let store = TabStore { StubSession(profile: $0) }
         let created = (1 ... 10).map { store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/tab-\($0)")) as! StubSession }
 
-        // ⌘1 -> Tab 1, ⌘8 -> Tab 8, ⌘9 -> Tab 10 (last_tab, matching Ghostty!)
         store.selectTabShortcut(slot: 1)
         #expect(store.activeTabID == created[0].id)
 
@@ -76,7 +75,7 @@ struct CommandPaletteAndShortcutsTests {
         #expect(store.activeTabID == created[7].id)
 
         store.selectTabShortcut(slot: 9)
-        #expect(store.activeTabID == created[9].id)
+        #expect(store.activeTabID == created[8].id)
 
         // Tab 4 is `.running` itself, but hosts a `.waitingInput` subagent -> `⌘⇧U` jumps right to it!
         created[3].status = .running
@@ -377,7 +376,7 @@ struct CommandPaletteAndShortcutsTests {
 
         let listed = SettingsShortcutsRegistry.groups(settings: MewtySettingsValues()).flatMap(\.entries).map(\.shortcut)
         #expect(listed == [
-            "⌘⇧P", "⌘T / ⌘N", "⌘⇧T", "⌘W / ⌘⇧W", "⌘1 – ⌘8", "⌘9", "⌘⇧[ / ⌘⇧]", "⌃⇥ / ⌃⇧⇥", "⌘⇧U",
+            "⌘⇧P", "⌘T / ⌘N", "⌘⇧T", "⌘W / ⌘⇧W", "⌘1 – ⌘9", "⌘⇧[ / ⌘⇧]", "⌃⇥ / ⌃⇧⇥", "⌘⇧U",
             "⌘K", "⌘= / ⌘- / ⌘0", "⌘↑ / ⌘↓", "⌘⇧,", "⌘⌃F",
             "⌘\\", "⌘⇧E", "⌘⇧I", "⌘⇧R", "⌘,",
         ])

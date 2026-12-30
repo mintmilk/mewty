@@ -146,7 +146,7 @@ mewty/
 | `⌘T` / `⌘N` | New Tab | 单主窗口下 `⌘N` 为 `⌘T` 兼容别名，共用目录策略与分组继承 |
 | `⌘⇧T` | New Default Agent Tab | 启动默认 Coding Agent 标签 |
 | `⌘W` / `⌘⇧W` | Close Tab / Close Window | 关闭当前标签 / 窗口（遵循活跃关闭确认） |
-| `⌘1`–`⌘8` / `⌘9` | Switch Tab / Last Tab | 跳转第 1–8 个标签 / 最后一个标签（并滚动露出） |
+| `⌘1`–`⌘9` | Switch Tab | 跳转标有该数字的标签（前 9 个，并滚动露出） |
 | `⌘⇧[` / `⌘⇧]` / `⌃⇥` / `⌃⇧⇥` | Previous / Next Tab | 循环切换标签 |
 | `⌘⇧P` | Command Palette | 模糊搜索标签、子任务、启动项与命令（`!` Needs Attention、`>` Commands） |
 | `⌘⇧U` | Next Tab Needing Attention | 按优先级跳转下一个待处理标签或子任务 |

@@ -109,8 +109,7 @@ enum MainMenu {
         menu.paletteCommand(.nextWaitingTab)
         let jump = menu.submenu("Go to Tab")
         for slot in KeyCombination.tabSlots {
-            let title = slot == 9 ? "Last Tab" : "Tab \(slot)"
-            jump.command(title, #selector(MainWindowController.selectTabByMenuItem(_:)), .goToTab(slot)).tag = slot
+            jump.command("Tab \(slot)", #selector(MainWindowController.selectTabByMenuItem(_:)), .goToTab(slot)).tag = slot
         }
         let group = menu.submenu("Group")
         group.delegate = delegate

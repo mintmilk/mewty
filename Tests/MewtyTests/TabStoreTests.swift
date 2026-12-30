@@ -57,7 +57,7 @@ struct TabStoreTests {
         let b = store.createTab(profile: .shell(workingDirectory: "/b"))
         let c = store.createTab(profile: .shell(workingDirectory: "/c"))
 
-        store.selectTab(atOneBasedIndex: 1)
+        store.selectTabShortcut(slot: 1)
         #expect(store.activeTabID == a.id)
 
         store.selectPreviousTab()
@@ -66,11 +66,11 @@ struct TabStoreTests {
         store.selectNextTab()
         #expect(store.activeTabID == a.id)
 
-        store.selectTab(atOneBasedIndex: 2)
+        store.selectTabShortcut(slot: 2)
         #expect(store.activeTabID == b.id)
 
         // Out-of-bounds selection is a no-op.
-        store.selectTab(atOneBasedIndex: 9)
+        store.selectTabShortcut(slot: 9)
         #expect(store.activeTabID == b.id)
     }
 

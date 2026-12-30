@@ -79,7 +79,7 @@ public struct KeyCombination: Equatable, Sendable {
         self.modifiers = modifiers
     }
 
-    /// Goes to one of the first eight tabs, or with 9 to the last one.
+    /// Goes to one of the first nine tabs.
     public static func goToTab(_ slot: Int) -> KeyCombination {
         KeyCombination("\(slot)")
     }

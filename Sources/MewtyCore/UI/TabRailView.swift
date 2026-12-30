@@ -455,7 +455,6 @@ public final class TabRailView: NSView {
             return (row as? TabRowView)?.configure(
                 snapshot: tab,
                 index: position,
-                totalCount: latestSnapshots.count,
                 isInboxMode: content.isInbox,
                 availableGroups: content.groups,
                 displayableSubagentCount: subagentCount,
