@@ -90,6 +90,9 @@ public struct AgentStatusTransitionOutcome: Equatable, Sendable {
 public enum IdleReason: Equatable, Sendable {
     /// Normal completion of a running turn (marks `hasCompletedTurn` and may alert when unfocused).
     case completed
+    /// Main agent's turn yielded while background scripts or subagents are still running.
+    /// Transitions cleanly out of `.running` without marking green completed or firing completion alerts.
+    case waitingInBackground
     /// Turn was interrupted or aborted (Esc / Ctrl+C / aborted stop reason); never marks completed or alerts.
     case cancelled
     /// Restore the last known result from history without alerting.
@@ -143,6 +146,12 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
     public private(set) var latestNotification: String?
     public private(set) var hasUnreadNotification: Bool
     public private(set) var hasCompletedTurn: Bool
+    /// `true` when the latest OSC 0/2 title carried an attention marker (e.g. Agy `⚑ 1 needs you`).
+    /// Used so clearing `⚑` back to a plain title exits `.waitingInput` immediately.
+    public private(set) var hasTitleAttention: Bool
+    /// `true` when the current `.waitingInput` came explicitly from the session log (`ask_question`),
+    /// so unrelated screen output does not override it.
+    public private(set) var isWaitingFromLog: Bool
     /// Set on Esc / Ctrl+C so an immediately following inferred `.idle` is treated as `.cancelled`.
     private var pendingUserInterruption: Bool
 
@@ -157,6 +166,8 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         self.latestNotification = nil
         self.hasUnreadNotification = false
         self.hasCompletedTurn = false
+        self.hasTitleAttention = false
+        self.isWaitingFromLog = false
         self.pendingUserInterruption = false
     }
 
@@ -209,6 +220,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
     /// A submitted prompt may start a turn before the log mentions it.
     public mutating func noteUserSubmission() {
         pendingUserInterruption = false
+        isWaitingFromLog = false
         if loggedTurn != .open {
             loggedTurn = nil
         }
@@ -217,6 +229,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
     /// Esc or Ctrl+C may end a turn without the log ever saying so, and never counts as completion.
     public mutating func noteUserInterruption() {
         pendingUserInterruption = true
+        isWaitingFromLog = false
         if loggedTurn == .open {
             loggedTurn = nil
         }
@@ -225,6 +238,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
     /// Stops trusting what the log last said, because it is no longer being read or went silent.
     public mutating func forgetLoggedTurn() {
         loggedTurn = nil
+        isWaitingFromLog = false
     }
 
     /// Clears signal ownership and turn history, so an agent that was just identified starts fresh.
@@ -232,6 +246,8 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         authority = .none
         loggedTurn = nil
         hasCompletedTurn = false
+        hasTitleAttention = false
+        isWaitingFromLog = false
         pendingUserInterruption = false
     }
 
@@ -336,7 +352,8 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
     /// A `.remove` with no progress to end is ignored rather than overriding another signal.
     public mutating func applyProgressReport(
         state: TerminalProgressState,
-        context: AttentionContext
+        context: AttentionContext,
+        suppressCompletion: Bool = false
     ) -> AgentStatusTransitionOutcome {
         guard agentKind != .shell else { return .noChange }
 
@@ -346,9 +363,10 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         } else if authority < .progressOSC94 {
             authority = .progressOSC94
         }
+        hasTitleAttention = false
 
         let nextStatus = AgentStatusTelemetry.status(forProgressState: state)
-        let signal = resolveSignal(for: nextStatus)
+        let signal = resolveSignal(for: nextStatus, suppressCompletion: suppressCompletion)
         let note: String? = (state == .error) ? "Agent reported an error" : endNote(for: nextStatus)
         let result = transitionStatus(
             to: signal,
@@ -369,7 +387,8 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
     public mutating func applyTitle(
         _ rawTitle: String,
         allowShellProgramsToSetTitle: Bool,
-        context: AttentionContext
+        context: AttentionContext,
+        suppressCompletion: Bool = false
     ) -> AgentStatusTransitionOutcome {
         let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .noChange }
@@ -396,7 +415,8 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         return applyTitleTelemetry(
             trimmed,
             context: context,
-            priorChanged: changed
+            priorChanged: changed,
+            suppressCompletion: suppressCompletion
         )
     }
 
@@ -433,12 +453,60 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         )
     }
 
+    /// Updates only `oscTitle` and sanitized `agentTitle` without changing status (used while
+    /// debouncing a transient `⚑` attention title so auto-approved edits do not flash red).
+    @discardableResult
+    public mutating func applyTitleMetadataOnly(
+        _ rawTitle: String,
+        allowShellProgramsToSetTitle: Bool
+    ) -> Bool {
+        let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let titleChanged = (oscTitle != trimmed)
+        let needsAgentTitleRestore = (agentKind != .shell && agentTitle == nil)
+        guard titleChanged || needsAgentTitleRestore else { return false }
+        oscTitle = trimmed
+
+        var changed = (titleChanged && agentKind == .shell && allowShellProgramsToSetTitle)
+        if agentKind != .shell {
+            if let nextAgentTitle = AgentStatusTelemetry.sanitizedAgentTitle(trimmed, agentKind: agentKind),
+               agentTitle != nextAgentTitle
+            {
+                agentTitle = nextAgentTitle
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    /// Commits a previously debounced OSC 0/2 attention title (`⚑ 1 needs you`) after it survived
+    /// the debounce window without being auto-cleared.
+    public mutating func applyDeferredTitleAttention(
+        context: AttentionContext
+    ) -> AgentStatusTransitionOutcome {
+        guard agentKind != .shell, !hasProgressOwnership else { return .noChange }
+        if authority == .titleSpinner {
+            authority = .none
+        }
+        hasTitleAttention = true
+        return transitionStatus(
+            to: .waitingInput,
+            notification: nil,
+            context: context
+        )
+    }
+
     private mutating func applyTitleTelemetry(
         _ title: String,
         context: AttentionContext,
-        priorChanged: Bool
+        priorChanged: Bool,
+        suppressCompletion: Bool = false
     ) -> AgentStatusTransitionOutcome {
-        let signal = AgentStatusTelemetry.classifyTitle(title, previouslyHadSpinner: authority == .titleSpinner)
+        let signal = AgentStatusTelemetry.classifyTitle(
+            title,
+            previouslyHadSpinner: authority == .titleSpinner,
+            previouslyHadAttention: hasTitleAttention
+        )
         if signal.hasActiveSpinner {
             if authority < .titleSpinner {
                 authority = .titleSpinner
@@ -446,13 +514,33 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         } else if authority == .titleSpinner {
             authority = .none
         }
+        hasTitleAttention = signal.hasAttentionMarker
+
+        if signal.clearedAttention, signal.status == nil {
+            guard status == .waitingInput, loggedTurn != .stoppedOnError, !isWaitingFromLog else {
+                return AgentStatusTransitionOutcome(changed: priorChanged)
+            }
+            let recovered: StatusSignal = (loggedTurn == .open) ? .running : .idle(.cancelled)
+            let result = transitionStatus(
+                to: recovered,
+                notification: nil,
+                context: context
+            )
+            return AgentStatusTransitionOutcome(
+                changed: priorChanged || result.changed,
+                shouldRequestUserAttention: result.shouldRequestUserAttention,
+                notificationTrigger: result.notificationTrigger,
+                shouldClearDeliveredNotification: result.shouldClearDeliveredNotification,
+                shouldStopScreenTurnMonitor: result.shouldStopScreenTurnMonitor
+            )
+        }
 
         guard let nextStatus = signal.status else {
             return AgentStatusTransitionOutcome(changed: priorChanged)
         }
 
         let result = transitionStatus(
-            to: resolveSignal(for: nextStatus),
+            to: resolveSignal(for: nextStatus, suppressCompletion: suppressCompletion),
             notification: endNote(for: nextStatus),
             context: context
         )
@@ -586,6 +674,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
             case .idle(.stoppedOnError): .stoppedOnError
             case .idle: .finished
             }
+            isWaitingFromLog = (rawSignal == .waitingInput)
         }
         if rawSignal == .idle(.requestFailed) {
             // A fast failure may be the first live event, even before a spinner appears.
@@ -612,9 +701,14 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
 
     // MARK: - Single Unified Status Transition Reducer
 
-    private func resolveSignal(for nextStatus: AgentStatus) -> StatusSignal {
+    private func resolveSignal(for nextStatus: AgentStatus, suppressCompletion: Bool = false) -> StatusSignal {
         if endNote(for: nextStatus) != nil { return .waitingInput }
-        return StatusSignal(nextStatus, idleReason: pendingUserInterruption ? .cancelled : .completed)
+        if nextStatus == .idle {
+            if pendingUserInterruption { return .idle(.cancelled) }
+            if suppressCompletion { return .idle(.waitingInBackground) }
+            return .idle(.completed)
+        }
+        return StatusSignal(nextStatus)
     }
 
     /// What to say when a spinner or progress bar goes away after the log told of an error.
@@ -642,6 +736,8 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         switch signal {
         case .running:
             pendingUserInterruption = false
+            hasTitleAttention = false
+            isWaitingFromLog = false
             shouldClearDelivered = true
             if status != .running {
                 status = .running
@@ -682,6 +778,8 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
 
         case let .idle(reason):
             pendingUserInterruption = false
+            hasTitleAttention = false
+            isWaitingFromLog = false
             shouldStopTracking = true
             let wasRunning = (status == .running)
             let wasWaiting = (status == .waitingInput)

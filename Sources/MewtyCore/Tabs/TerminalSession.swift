@@ -9,6 +9,7 @@ import GhosttyTerminal
 public final class TerminalSession: TabSessionProviding {
     private static let exitDiscoverySuppressionSeconds: TimeInterval = 3.0
     private static let earlyProgressPromotionWindow: Duration = .seconds(2)
+    static let defaultTitleAttentionDebounce: Duration = .milliseconds(400)
 
     public let id: UUID
     public let terminalView: MewtyTerminalView
@@ -41,6 +42,19 @@ public final class TerminalSession: TabSessionProviding {
     public var hasCompletedTurn: Bool { stateMachine.hasCompletedTurn }
     public var promptHistory: [PromptHistoryEntry] { promptController.entries }
     public var subagents: [SubagentNode] { subagentTracker.nodes }
+    public private(set) var activeBackgroundTasks: [BackgroundTaskInfo] = []
+
+    var hasActiveBackgroundWork: Bool {
+        !activeBackgroundTasks.isEmpty || subagentTracker.nodes.contains(where: \.isActive)
+    }
+
+    /// When transcript tracking is active for a coding agent with a log adapter, the session log
+    /// is the sole authority for turn completion and completion notifications — screen heuristics
+    /// must never overrule the log or emit completion alerts.
+    private var usesLogForCompletionAuthority: Bool {
+        settings.values.autoDiscoverTranscriptPrompts
+            && AgentLogAdapterRegistry.adapter(for: agentKind) != nil
+    }
 
     public var isSubagentTreeExpanded: Bool {
         get { subagentTracker.isExpanded }
@@ -89,6 +103,8 @@ public final class TerminalSession: TabSessionProviding {
 
     let inspections = RetrySchedule()
     let screenMonitor = ScreenTurnMonitor()
+    var titleAttentionDebounceDuration: Duration = TerminalSession.defaultTitleAttentionDebounce
+    private var pendingTitleAttentionTask: Task<Void, Never>?
 
     var attention: AttentionContext {
         AttentionContext(
@@ -199,11 +215,21 @@ public final class TerminalSession: TabSessionProviding {
                 self.recordBatchOrEmitChange()
             }
         }
-        logFollower.onStatus = { [weak self] signal in
+        logFollower.onBackgroundTasks = { [weak self] events, _ in
+            guard let self, !self.hasExited else { return }
+            if self.applyBackgroundTaskEvents(events) {
+                self.recordBatchOrEmitChange()
+            }
+        }
+        logFollower.onStatus = { [weak self] rawSignal in
             guard let self, !self.hasExited, self.agentKind != .shell else { return }
             if self.activeLogBatch?.origin != .initialReplay {
                 self.run.lastLogStatusAt = .now
             }
+            if rawSignal != .waitingInput {
+                self.cancelPendingTitleAttention()
+            }
+            let signal = self.resolveBackgroundAwareLogSignal(rawSignal)
             let outcome = self.stateMachine.applyTelemetry(signal, from: .log, context: self.attention)
             if self.activeLogBatch != nil {
                 if outcome.shouldClearDeliveredNotification { self.activeLogBatch?.clearMainBanner = true }
@@ -249,6 +275,7 @@ public final class TerminalSession: TabSessionProviding {
 
     private func cleanupResources() {
         hasExited = true
+        cancelPendingTitleAttention()
         alerts.reset()
         presenter?.sessionDidTerminate(self)
         cancelPendingInspections()
@@ -278,11 +305,13 @@ public final class TerminalSession: TabSessionProviding {
             logFollower.stop()
             inspections.cancel()
             let deactivatedSubagents = subagentTracker.deactivateLiveStates()
+            let clearedBackgroundTasks = clearBackgroundTasks()
             alerts.clearAllSubagentNotifications()
-            if deactivatedSubagents && notify {
+            let changed = deactivatedSubagents || clearedBackgroundTasks
+            if changed && notify {
                 onChange?(self)
             }
-            return deactivatedSubagents
+            return changed
         }
 
         guard agentKind != .shell, logFollower.transcriptPath == nil else { return false }
@@ -297,6 +326,7 @@ public final class TerminalSession: TabSessionProviding {
             run.sessionIDBeforePause = previousID
             run.transcriptPathBeforePause = previousPath
             _ = promptController.reset(in: terminalView, surface: attachedSurface)
+            _ = clearBackgroundTasks()
             logFollower.reset()
         }
         run.transcriptSearch = .forced
@@ -413,7 +443,12 @@ public final class TerminalSession: TabSessionProviding {
         guard let inferred = AgentStatusTelemetry.classifyScreenTail(screenTail, agentKind: agentKind) else {
             return false
         }
-        return applyTelemetry(StatusSignal(inferred), from: .inferred)
+        let signal: StatusSignal = if inferred == .idle, usesLogForCompletionAuthority {
+            .idle(.cancelled)
+        } else {
+            StatusSignal(inferred)
+        }
+        return applyTelemetry(signal, from: .inferred)
     }
 
     private func makeForegroundProbe(foregroundPID: pid_t) -> ForegroundProbe {
@@ -650,10 +685,12 @@ public final class TerminalSession: TabSessionProviding {
     /// Callers decide what happens to the status, prompts, and subagents it leaves behind.
     private func endCurrentRun() {
         probeEpoch &+= 1
+        cancelPendingTitleAttention()
         retireCurrentTranscriptPath()
         screenMonitor.stop()
         alerts.withdrawAll()
         alerts.reset()
+        _ = clearBackgroundTasks()
         run = AgentRun()
     }
 
@@ -718,9 +755,11 @@ public final class TerminalSession: TabSessionProviding {
     /// terminal, custom tab title, group, PID exit-watcher, and any subsequent signals from B.
     private func switchConversation(toSessionID newSessionID: String?, isRecorded: Bool) {
         probeEpoch &+= 1
+        cancelPendingTitleAttention()
         retireCurrentTranscriptPath()
         cancelPendingInspections()
         _ = promptController.reset(in: terminalView, surface: attachedSurface)
+        _ = clearBackgroundTasks()
         logFollower.reset()
         alerts.withdrawAll()
         alerts.reset()
@@ -768,6 +807,9 @@ public final class TerminalSession: TabSessionProviding {
                 changed = true
             }
         }
+        if clearBackgroundTasks() {
+            changed = true
+        }
         return changed
     }
 
@@ -810,6 +852,7 @@ public final class TerminalSession: TabSessionProviding {
         if agentKind == .shell {
             stateMachine.recordTitleBeforeCommand()
         } else {
+            cancelPendingTitleAttention()
             var changed = markAttentionSeen()
             let wasStoppedOnError = hasFailedRequest && status == .waitingInput
             stateMachine.noteUserSubmission()
@@ -868,6 +911,7 @@ public final class TerminalSession: TabSessionProviding {
 
     private func handlePostKeyDown(_ event: NSEvent) {
         guard !hasExited, agentKind != .shell else { return }
+        cancelPendingTitleAttention()
 
         if hasUnreadNotification {
             markNotificationsRead()
@@ -899,6 +943,86 @@ public final class TerminalSession: TabSessionProviding {
     private func cancelPendingInspections() {
         inspections.cancel()
         screenMonitor.stop()
+    }
+
+    // MARK: - Background Tasks & Debounced Title Attention
+
+    private func resolveBackgroundAwareLogSignal(_ signal: StatusSignal) -> StatusSignal {
+        guard hasActiveBackgroundWork else { return signal }
+        switch signal {
+        case .idle(.completed):
+            return .idle(.waitingInBackground)
+        case .idle(.replayed(completed: true)):
+            return .idle(.replayed(completed: false))
+        default:
+            return signal
+        }
+    }
+
+    @discardableResult
+    private func applyBackgroundTaskEvents(_ events: [BackgroundTaskEvent]) -> Bool {
+        let previous = activeBackgroundTasks
+        for event in events {
+            switch event {
+            case let .updated(update):
+                if update.isFinished {
+                    activeBackgroundTasks.removeAll { $0.id == update.id }
+                } else if let idx = activeBackgroundTasks.firstIndex(where: { $0.id == update.id }) {
+                    if let summary = update.summary, !summary.isEmpty {
+                        activeBackgroundTasks[idx].summary = summary
+                    }
+                } else {
+                    activeBackgroundTasks.append(BackgroundTaskInfo(
+                        id: update.id,
+                        summary: update.summary,
+                        startedAt: update.timestamp
+                    ))
+                }
+
+            case let .syncActive(liveTasks, _):
+                let existingByID = Dictionary(uniqueKeysWithValues: activeBackgroundTasks.map { ($0.id, $0) })
+                activeBackgroundTasks = liveTasks.map { update in
+                    if var existing = existingByID[update.id] {
+                        if let summary = update.summary, !summary.isEmpty {
+                            existing.summary = summary
+                        }
+                        return existing
+                    }
+                    return BackgroundTaskInfo(
+                        id: update.id,
+                        summary: update.summary,
+                        startedAt: update.timestamp
+                    )
+                }
+            }
+        }
+        return activeBackgroundTasks != previous
+    }
+
+    @discardableResult
+    private func clearBackgroundTasks() -> Bool {
+        guard !activeBackgroundTasks.isEmpty else { return false }
+        activeBackgroundTasks.removeAll()
+        return true
+    }
+
+    func scheduleDeferredTitleAttention() {
+        pendingTitleAttentionTask?.cancel()
+        let delay = titleAttentionDebounceDuration
+        pendingTitleAttentionTask = Task { @MainActor [weak self] in
+            if delay > .zero {
+                try? await Task.sleep(for: delay)
+            }
+            guard !Task.isCancelled, let self, !self.hasExited else { return }
+            self.pendingTitleAttentionTask = nil
+            let outcome = self.stateMachine.applyDeferredTitleAttention(context: self.attention)
+            self.handleTransitionOutcome(outcome, notifyChange: true)
+        }
+    }
+
+    func cancelPendingTitleAttention() {
+        pendingTitleAttentionTask?.cancel()
+        pendingTitleAttentionTask = nil
     }
 
     // MARK: - Internal Helpers
@@ -1018,17 +1142,23 @@ extension TerminalSession: ScreenTurnMonitorHost {
     }
 
     func endTurn(ifConfirmedBy confirmation: inout ScreenIdleConfirmation) {
-        guard stateMachine.authority == .none, confirmation.confirm(
-            isTurnOpenInLog: stateMachine.loggedTurn == .open,
-            lastLogStatusAt: run.lastLogStatusAt
-        ) else { return }
+        guard stateMachine.authority == .none,
+              stateMachine.loggedTurn != .open,
+              confirmation.confirm(
+                  isTurnOpenInLog: false,
+                  lastLogStatusAt: run.lastLogStatusAt
+              )
+        else { return }
         guard !hasFailedRequest else {
             // Remembered until the next prompt, so that any key press counts as having seen it.
             applyTelemetry(.waitingInput, from: .inferred, notification: AgentSessionStateMachine.stoppedOnErrorNote)
             return
         }
-        stateMachine.forgetLoggedTurn()
-        applyScreenSignal(.idle(.completed))
+        if usesLogForCompletionAuthority {
+            applyScreenSignal(.idle(.cancelled))
+        } else {
+            applyScreenSignal(.idle(hasActiveBackgroundWork ? .waitingInBackground : .completed))
+        }
     }
 }
 
@@ -1042,6 +1172,7 @@ extension TerminalSession: TerminalSurfaceLifecycleDelegate {
 
     public func terminalDidDetachSurface() {
         attachedSurface = nil
+        cancelPendingTitleAttention()
         cancelPendingInspections()
         promptController.cancelTasks()
         exitWatcher.stop()
@@ -1061,13 +1192,18 @@ extension TerminalSession: TerminalSurfaceCommandFinishedDelegate {
 extension TerminalSession: TerminalSurfaceProgressReportDelegate {
     public func terminalDidReportProgress(state: TerminalProgressState, percent _: Int?) {
         guard !hasExited else { return }
+        cancelPendingTitleAttention()
         inspectForegroundAfterSignal(.progressReported)
         guard agentKind != .shell else {
             pendingEarlyProgress = (state, ContinuousClock.now)
             return
         }
 
-        let outcome = stateMachine.applyProgressReport(state: state, context: attention)
+        let outcome = stateMachine.applyProgressReport(
+            state: state,
+            context: attention,
+            suppressCompletion: hasActiveBackgroundWork
+        )
         handleTransitionOutcome(outcome, notifyChange: true)
     }
 }

@@ -547,4 +547,37 @@ struct AgentLogFollowerTests {
         #expect(node.state == .done)
         #expect(node.activity == "Done")
     }
+
+    @Test("Finished subagents stay visible briefly in the rail, then hide while preserving history, and reappear if resumed")
+    func finishedSubagentsFadeOutFromRail() async throws {
+        let tracker = SubagentTracker(autoCollapseDelaySeconds: 0.05, finishedRailRetentionSeconds: 0.08)
+
+        // 1. Live completion stays visible briefly, then marks `hiddenInRail = true` while keeping `nodes` intact.
+        tracker.apply([.updated(.started(id: "sub-1", name: "Worker", timestamp: start))], origin: .liveLog)
+        #expect(tracker.nodes.first?.hiddenInRail == false)
+
+        tracker.apply([.updated(.finished(id: "sub-1", timestamp: start + 5))], origin: .liveLog)
+        #expect(tracker.nodes.first?.state == .done)
+        #expect(tracker.nodes.first?.hiddenInRail == false)
+
+        try await waitUntil { tracker.nodes.first?.hiddenInRail == true }
+        #expect(tracker.nodes.count == 1)
+
+        // 2. Resuming the hidden finished subagent restores it to the rail immediately.
+        tracker.apply([.updated(.started(id: "sub-1", timestamp: start + 10))], origin: .liveLog)
+        #expect(tracker.nodes.first?.state == .running)
+        #expect(tracker.nodes.first?.hiddenInRail == false)
+
+        // 3. Initial replay hides already-finished subagents immediately without lingering in the rail.
+        tracker.apply([.updated(.finished(id: "old-sub", timestamp: start - 10))], origin: .initialReplay)
+        #expect(tracker.nodes.first { $0.id == "old-sub" }?.hiddenInRail == true)
+
+        // 4. Unseen errors stay visible until acknowledged, then fade out after the retention window.
+        tracker.apply([.updated(.finished(id: "err-sub", isError: true, timestamp: start + 12))], origin: .liveLog)
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(tracker.nodes.first { $0.id == "err-sub" }?.hiddenInRail == false)
+
+        #expect(tracker.acknowledgeErrors() == true)
+        try await waitUntil { tracker.nodes.first { $0.id == "err-sub" }?.hiddenInRail == true }
+    }
 }

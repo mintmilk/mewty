@@ -285,6 +285,138 @@ private final class DetailsKeyValueRow: NSView {
     }
 }
 
+// MARK: - Click-to-Copy Key / Value Row (Full Session ID Copy + Copied Badge)
+
+@MainActor
+final class DetailsCopyableKeyValueRow: HoverTrackingView {
+    var onCopyValue: ((String) -> Void)?
+
+    private var theme: MewtyTheme
+    private(set) var fullValue: String = ""
+    private var copyMenuTitle: String = "Copy"
+
+    private let keyField = NSTextField(labelWithString: "")
+    private let valueField = NSTextField(labelWithString: "")
+    private let copiedBadge = NSTextField(labelWithString: "Copied")
+    private nonisolated(unsafe) var copiedResetTask: Task<Void, Never>?
+
+    var isCopiedBadgeVisible: Bool { !copiedBadge.isHidden }
+
+    deinit {
+        copiedResetTask?.cancel()
+    }
+
+    init(copyMenuTitle: String = "Copy", theme: MewtyTheme) {
+        self.copyMenuTitle = copyMenuTitle
+        self.theme = theme
+        super.init(frame: .zero)
+
+        tracksOutsideKeyWindow = true
+        isInteractive = true
+        layer?.cornerRadius = UIRadius.xs
+        translatesAutoresizingMaskIntoConstraints = false
+
+        keyField.font = UITypography.monoCaption(weight: .regular)
+        keyField.setContentHuggingPriority(.required, for: .horizontal)
+        keyField.setContentCompressionResistancePriority(.required, for: .horizontal)
+        keyField.translatesAutoresizingMaskIntoConstraints = false
+
+        valueField.font = UITypography.monoRow
+        valueField.lineBreakMode = .byTruncatingTail
+        valueField.maximumNumberOfLines = 1
+        valueField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        valueField.translatesAutoresizingMaskIntoConstraints = false
+
+        copiedBadge.font = UITypography.badge
+        copiedBadge.isHidden = true
+        copiedBadge.setContentHuggingPriority(.required, for: .horizontal)
+        copiedBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
+        copiedBadge.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(keyField)
+        addSubview(valueField)
+        addSubview(copiedBadge)
+
+        NSLayoutConstraint.activate([
+            keyField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            keyField.centerYAnchor.constraint(equalTo: valueField.centerYAnchor),
+
+            valueField.leadingAnchor.constraint(equalTo: keyField.trailingAnchor, constant: 6),
+            valueField.trailingAnchor.constraint(lessThanOrEqualTo: copiedBadge.leadingAnchor, constant: -6),
+            valueField.topAnchor.constraint(equalTo: topAnchor, constant: 3),
+            valueField.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -3),
+
+            copiedBadge.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            copiedBadge.centerYAnchor.constraint(equalTo: valueField.centerYAnchor),
+        ])
+
+        onAction = { [weak self] in
+            self?.triggerCopy()
+        }
+
+        performAppearanceUpdate()
+    }
+
+    func configure(key: String, displayValue: String, fullValue: String, theme: MewtyTheme) {
+        self.fullValue = fullValue
+        self.theme = theme
+        if keyField.stringValue != key {
+            keyField.stringValue = key
+        }
+        if valueField.stringValue != displayValue {
+            valueField.stringValue = displayValue
+        }
+        let tip = "\(fullValue)\nClick to copy"
+        if toolTip != tip {
+            toolTip = tip
+        }
+        setAccessibilityLabel("\(key) \(fullValue)")
+        performAppearanceUpdate()
+    }
+
+    func applyTheme(_ theme: MewtyTheme) {
+        self.theme = theme
+        performAppearanceUpdate()
+    }
+
+    override func updateAppearance() {
+        let highlighted = isHovered || isPressed
+        layer?.backgroundColor = highlighted ? theme.tabHoverBackground.cgColor : NSColor.clear.cgColor
+        keyField.textColor = highlighted ? theme.foreground.withAlpha(0.76).nsColor : theme.secondary.nsColor
+        valueField.textColor = highlighted ? theme.foreground.nsColor : theme.foreground.withAlpha(0.84).nsColor
+        copiedBadge.textColor = theme.success.nsColor
+    }
+
+    func buildContextMenu() -> NSMenu {
+        let menu = NSMenu(title: copyMenuTitle)
+        let copyItem = NSMenuItem(title: copyMenuTitle, action: #selector(handleCopyMenuItem), keyEquivalent: "")
+        copyItem.target = self
+        menu.addItem(copyItem)
+        return menu
+    }
+
+    override func menu(for _: NSEvent) -> NSMenu? {
+        guard !fullValue.isEmpty else { return nil }
+        return buildContextMenu()
+    }
+
+    func triggerCopy() {
+        guard !fullValue.isEmpty else { return }
+        onCopyValue?(fullValue)
+        copiedBadge.isHidden = false
+        copiedResetTask?.cancel()
+        copiedResetTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(1.2))
+            guard !Task.isCancelled else { return }
+            self?.copiedBadge.isHidden = true
+        }
+    }
+
+    @objc private func handleCopyMenuItem() {
+        triggerCopy()
+    }
+}
+
 // MARK: - Clickable Pooled Subagent Row (L1 Jump + Selected Highlight)
 
 @MainActor
@@ -547,6 +679,10 @@ public final class DetailsInfoTabView: NSView {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(path, forType: .string)
     }
+    public var copySessionIDHandler: (String) -> Void = { sessionID in
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(sessionID, forType: .string)
+    }
     public var openDirectoryHandler: (String) -> Void = { path in
         _ = WorkingDirectoryOpener.openInVSCodeOrFinder(path: path)
     }
@@ -568,12 +704,17 @@ public final class DetailsInfoTabView: NSView {
     private let subagentsStack = NSStackView()
     private lazy var subagentRows = StackRowPool<DetailsSubagentRowView>(in: subagentsStack)
 
+    // 2b. Background tasks (only when active)
+    private let backgroundTasksSection = DetailsSectionView(title: "BACKGROUND TASKS", spacing: 4)
+    private let backgroundTasksStack = NSStackView()
+    private lazy var backgroundTaskRows = StackRowPool<DetailsKeyValueRow>(in: backgroundTasksStack)
+
     // 3. Technical Details (on-demand collapsible: TTY, Session ID, Processes)
     private let technicalSection = NSStackView()
     private let technicalHeader: DetailsDisclosureHeaderView
     private let technicalContent = NSStackView()
     private let ttyRow: DetailsKeyValueRow
-    private let sessionIDRow: DetailsKeyValueRow
+    let sessionIDRow: DetailsCopyableKeyValueRow
     private let processesStack = NSStackView()
     private lazy var processRows = StackRowPool<DetailsKeyValueRow>(in: processesStack)
 
@@ -587,7 +728,7 @@ public final class DetailsInfoTabView: NSView {
         self.directoryRow = DetailsDirectoryRowView(theme: theme)
         self.technicalHeader = DetailsDisclosureHeaderView(title: "SESSION & PROCESSES", theme: theme)
         self.ttyRow = DetailsKeyValueRow(theme: theme)
-        self.sessionIDRow = DetailsKeyValueRow(theme: theme)
+        self.sessionIDRow = DetailsCopyableKeyValueRow(copyMenuTitle: "Copy Session ID", theme: theme)
 
         super.init(frame: .zero)
         setup()
@@ -621,9 +762,10 @@ public final class DetailsInfoTabView: NSView {
 
         setupDirectorySection()
         setupSubagentsSection()
+        setupBackgroundTasksSection()
         setupTechnicalSection()
 
-        for section in [dirSection, subagentsSection, technicalSection] {
+        for section in [dirSection, subagentsSection, backgroundTasksSection, technicalSection] {
             contentStack.addArrangedSubview(section)
             section.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
             section.isHidden = true
@@ -668,6 +810,15 @@ public final class DetailsInfoTabView: NSView {
         subagentsSection.addFullWidthSubview(subagentsStack)
     }
 
+    private func setupBackgroundTasksSection() {
+        backgroundTasksStack.orientation = .vertical
+        backgroundTasksStack.alignment = .leading
+        backgroundTasksStack.detachesHiddenViews = true
+        backgroundTasksStack.spacing = 3
+        backgroundTasksStack.translatesAutoresizingMaskIntoConstraints = false
+        backgroundTasksSection.addFullWidthSubview(backgroundTasksStack)
+    }
+
     private func setupTechnicalSection() {
         technicalSection.orientation = .vertical
         technicalSection.alignment = .leading
@@ -691,6 +842,9 @@ public final class DetailsInfoTabView: NSView {
 
         ttyRow.isHidden = true
         sessionIDRow.isHidden = true
+        sessionIDRow.onCopyValue = { [weak self] sid in
+            self?.copySessionIDHandler(sid)
+        }
         technicalContent.addArrangedSubview(ttyRow)
         ttyRow.widthAnchor.constraint(equalTo: technicalContent.widthAnchor).isActive = true
         technicalContent.addArrangedSubview(sessionIDRow)
@@ -727,6 +881,7 @@ public final class DetailsInfoTabView: NSView {
         CATransaction.withoutActions {
             dirSection.applyTheme(theme)
             subagentsSection.applyTheme(theme)
+            backgroundTasksSection.applyTheme(theme)
         }
 
         directoryRow.applyTheme(theme)
@@ -735,6 +890,9 @@ public final class DetailsInfoTabView: NSView {
         sessionIDRow.applyTheme(theme)
 
         for row in subagentRows.rows {
+            row.applyTheme(theme)
+        }
+        for row in backgroundTaskRows.rows {
             row.applyTheme(theme)
         }
         for row in processRows.rows {
@@ -749,8 +907,10 @@ public final class DetailsInfoTabView: NSView {
         guard let snapshot else {
             dirSection.isHidden = true
             subagentsSection.isHidden = true
+            backgroundTasksSection.isHidden = true
             technicalSection.isHidden = true
             subagentRows.hideAll()
+            backgroundTaskRows.hideAll()
             processRows.hideAll()
             return
         }
@@ -769,6 +929,9 @@ public final class DetailsInfoTabView: NSView {
 
         // 2. Subagents
         updateSubagents(snapshot: snapshot)
+
+        // 2b. Background tasks
+        updateBackgroundTasks(snapshot: snapshot)
 
         // 3. Technical details (on-demand collapsible: TTY, Session ID, Processes)
         let hasTTY = snapshot.ttyName?.isEmpty == false
@@ -816,6 +979,24 @@ public final class DetailsInfoTabView: NSView {
         }
     }
 
+    private func updateBackgroundTasks(snapshot: TabSnapshot) {
+        if snapshot.activeBackgroundTasks.isEmpty {
+            backgroundTasksSection.isHidden = true
+            backgroundTaskRows.hideAll()
+            return
+        }
+
+        backgroundTasksSection.setTitle("BACKGROUND TASKS (\(snapshot.activeBackgroundTasks.count))")
+        backgroundTasksSection.isHidden = false
+        backgroundTaskRows.show(snapshot.activeBackgroundTasks) {
+            DetailsKeyValueRow(theme: theme)
+        } configure: { row, task in
+            let shortKey = task.id.split(separator: "/").last.map(String.init) ?? task.id
+            let label = task.summary?.isEmpty == false ? task.summary! : "Running"
+            row.configure(key: shortKey, value: label, tooltip: "\(task.id)\n\(label)", theme: theme)
+        }
+    }
+
     private func updateTechnicalRows(snapshot: TabSnapshot, processes: [ProcessDescriptor]) {
         if let tty = snapshot.ttyName, !tty.isEmpty {
             ttyRow.configure(key: "TTY", value: tty, theme: theme)
@@ -826,7 +1007,7 @@ public final class DetailsInfoTabView: NSView {
 
         if let sid = snapshot.sessionID, !sid.isEmpty {
             let shortID = sid.count > 14 ? String(sid.prefix(14)) + "…" : sid
-            sessionIDRow.configure(key: "Session", value: shortID, tooltip: sid, theme: theme)
+            sessionIDRow.configure(key: "Session", displayValue: shortID, fullValue: sid, theme: theme)
             sessionIDRow.isHidden = false
         } else {
             sessionIDRow.isHidden = true

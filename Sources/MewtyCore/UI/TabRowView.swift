@@ -335,6 +335,95 @@ private final class SubagentDisclosureButton: TabRowAccessoryButton {
     }
 }
 
+/// Whisper-quiet non-interactive count pill inside `TabRowView` shown only while the tab has
+/// active background commands or scheduled tasks (e.g. Agy background scripts).
+@MainActor
+private final class BackgroundTaskBadgeView: NSView {
+    private struct RenderSignature: Equatable {
+        let count: Int
+        let tooltip: String
+    }
+
+    private var theme: MewtyTheme
+    private let iconView = NSImageView()
+    private let countField = NSTextField(labelWithString: "")
+    private var lastSignature: RenderSignature?
+
+    init(theme: MewtyTheme) {
+        self.theme = theme
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = UIRadius.xs
+        translatesAutoresizingMaskIntoConstraints = false
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+        setAccessibilityIdentifier("tabRow.backgroundTaskBadge")
+
+        let cfg = NSImage.SymbolConfiguration(pointSize: 8.5, weight: .semibold)
+        iconView.image = NSImage(systemSymbolName: "terminal", accessibilityDescription: "Background tasks")?
+            .withSymbolConfiguration(cfg)
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+
+        countField.font = UITypography.monoCaption
+        countField.alignment = .right
+        countField.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(iconView)
+        addSubview(countField)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 18),
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 9),
+            iconView.heightAnchor.constraint(equalToConstant: 9),
+
+            countField.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 2),
+            countField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            countField.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+
+        updateAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func applyTheme(_ theme: MewtyTheme) {
+        guard self.theme != theme else { return }
+        self.theme = theme
+        updateAppearance()
+    }
+
+    func configure(tasks: [BackgroundTaskInfo]) {
+        let count = tasks.count
+        let header = "\(count) background task\(count == 1 ? "" : "s") running"
+        let lines = tasks.prefix(4).compactMap { task -> String? in
+            guard let summary = task.summary, !summary.isEmpty else { return nil }
+            return "• \(summary)"
+        }
+        let tip = lines.isEmpty ? header : ([header] + lines).joined(separator: "\n")
+        let signature = RenderSignature(count: count, tooltip: tip)
+        guard signature != lastSignature else { return }
+        lastSignature = signature
+
+        countField.stringValue = "\(count)"
+        toolTip = tip
+        setAccessibilityLabel(header)
+        updateAppearance()
+    }
+
+    private func updateAppearance() {
+        layer?.backgroundColor = theme.warning.withAlpha(0.14).cgColor
+        let tint = theme.warning.withAlpha(0.94).nsColor
+        iconView.contentTintColor = tint
+        countField.textColor = tint
+    }
+}
+
 /// Whisper-quiet hover-revealed close button (`×`) occupying `TabRowView`'s trailing badge slot.
 @MainActor
 private final class TabCloseButton: TabRowAccessoryButton {
@@ -458,6 +547,7 @@ final class TabRowView: HoverTrackingView {
         let displayableSubagentCount: Int
         let activeSubagentCount: Int
         let hasWaitingSubagent: Bool
+        let activeBackgroundTasks: [BackgroundTaskInfo]
         let tooltip: String
         let accessibilityLabel: String
     }
@@ -487,6 +577,7 @@ final class TabRowView: HoverTrackingView {
     )
     private let subtitleField = NSTextField(labelWithString: "")
     private let indexField = NSTextField(labelWithString: "")
+    private let backgroundTaskBadge: BackgroundTaskBadgeView
     private let subagentToggle: SubagentDisclosureButton
     private let closeButton: TabCloseButton
 
@@ -495,6 +586,9 @@ final class TabRowView: HoverTrackingView {
     private var titleTopConstraint: NSLayoutConstraint?
     private var titleTrailingToCloseSlotConstraint: NSLayoutConstraint?
     private var titleTrailingToToggleConstraint: NSLayoutConstraint?
+    private var titleTrailingToBgBadgeConstraint: NSLayoutConstraint?
+    private var bgBadgeTrailingToCloseSlotConstraint: NSLayoutConstraint?
+    private var bgBadgeTrailingToToggleConstraint: NSLayoutConstraint?
 
     private var currentSnapshot: TabSnapshot?
     private var availableGroups: [TabGroup] = []
@@ -505,6 +599,7 @@ final class TabRowView: HoverTrackingView {
     private var showsTwoLines = false
     private var isActive = false
     private var hasDisplayableSubagents = false
+    private var hasActiveBackgroundTasks = false
     private var effectiveSubagentExpanded = false
     private var initialRenameText = ""
     private var deferredHeightTwoLines: Bool?
@@ -517,6 +612,7 @@ final class TabRowView: HoverTrackingView {
     var isEditingTitle: Bool { renameController.isEditing }
     var subtitleTextField: NSTextField { subtitleField }
     var indexTextField: NSTextField { indexField }
+    var backgroundTaskBadgeView: NSView { backgroundTaskBadge }
     var subagentDisclosureView: NSView { subagentToggle }
     var closeButtonView: NSView { closeButton }
 
@@ -534,6 +630,7 @@ final class TabRowView: HoverTrackingView {
         self.allowsClose = allowsClose
         self.onRailAction = onRailAction
         self.onReorder = onReorder
+        self.backgroundTaskBadge = BackgroundTaskBadgeView(theme: theme)
         self.subagentToggle = SubagentDisclosureButton(theme: theme)
         self.closeButton = TabCloseButton(theme: theme)
         super.init(frame: .zero)
@@ -582,6 +679,7 @@ final class TabRowView: HoverTrackingView {
             self.subagentToggle.setPressedState(false)
             self.titleField.isHidden = true
             self.subtitleField.isHidden = true
+            self.backgroundTaskBadge.isHidden = true
             self.subagentToggle.isHidden = true
             self.closeButton.isHidden = true
             self.indexField.isHidden = true
@@ -596,6 +694,7 @@ final class TabRowView: HoverTrackingView {
             } else {
                 self.subtitleField.isHidden = !self.showsTwoLines
             }
+            self.backgroundTaskBadge.isHidden = !self.hasActiveBackgroundTasks
             self.subagentToggle.isHidden = !self.hasDisplayableSubagents
 
             if commit {
@@ -631,6 +730,8 @@ final class TabRowView: HoverTrackingView {
         indexField.translatesAutoresizingMaskIntoConstraints = false
         indexField.setAccessibilityIdentifier("tabRow.indexField")
 
+        backgroundTaskBadge.isHidden = true
+
         subagentToggle.isHidden = true
         subagentToggle.onToggle = { [weak self] in
             guard let self else { return }
@@ -652,6 +753,7 @@ final class TabRowView: HoverTrackingView {
         addSubview(renameContainerView)
         addSubview(subtitleField)
         addSubview(indexField)
+        addSubview(backgroundTaskBadge)
         addSubview(subagentToggle)
         addSubview(closeButton)
 
@@ -662,12 +764,20 @@ final class TabRowView: HoverTrackingView {
         let trailingToCloseSlot = titleField.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -4)
         let trailingToToggle = titleField.trailingAnchor.constraint(lessThanOrEqualTo: subagentToggle.leadingAnchor, constant: -4)
         trailingToToggle.isActive = false
+        let trailingToBgBadge = titleField.trailingAnchor.constraint(lessThanOrEqualTo: backgroundTaskBadge.leadingAnchor, constant: -4)
+        trailingToBgBadge.isActive = false
+        let bgToCloseSlot = backgroundTaskBadge.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -4)
+        let bgToToggle = backgroundTaskBadge.trailingAnchor.constraint(equalTo: subagentToggle.leadingAnchor, constant: -4)
+        bgToToggle.isActive = false
 
         heightConstraint = rowHeight
         titleCenterYConstraint = titleCenterY
         titleTopConstraint = titleTop
         titleTrailingToCloseSlotConstraint = trailingToCloseSlot
         titleTrailingToToggleConstraint = trailingToToggle
+        titleTrailingToBgBadgeConstraint = trailingToBgBadge
+        bgBadgeTrailingToCloseSlotConstraint = bgToCloseSlot
+        bgBadgeTrailingToToggleConstraint = bgToToggle
 
         NSLayoutConstraint.activate([
             rowHeight,
@@ -693,6 +803,9 @@ final class TabRowView: HoverTrackingView {
             subtitleField.topAnchor.constraint(equalTo: titleField.bottomAnchor, constant: 2),
             subtitleField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
 
+            bgToCloseSlot,
+            backgroundTaskBadge.centerYAnchor.constraint(equalTo: titleField.centerYAnchor),
+
             subagentToggle.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -4),
             subagentToggle.centerYAnchor.constraint(equalTo: titleField.centerYAnchor),
 
@@ -712,6 +825,7 @@ final class TabRowView: HoverTrackingView {
         CATransaction.withoutActions {
             pillBackgroundView.layer?.cornerRadius = theme.tabCornerRadius
         }
+        backgroundTaskBadge.applyTheme(theme)
         subagentToggle.applyTheme(theme)
         closeButton.applyTheme(theme)
         if let snapshot = currentSnapshot {
@@ -797,6 +911,7 @@ final class TabRowView: HoverTrackingView {
             displayableSubagentCount: subagentCount,
             activeSubagentCount: activeSubagentCount,
             hasWaitingSubagent: hasWaitingSubagent,
+            activeBackgroundTasks: snapshot.activeBackgroundTasks,
             tooltip: tooltip,
             accessibilityLabel: accessibilityLabel
         )
@@ -810,6 +925,7 @@ final class TabRowView: HoverTrackingView {
         isActive = snapshot.isActive
         self.isInboxMode = isInboxMode
         self.hasDisplayableSubagents = subagentCount > 0
+        self.hasActiveBackgroundTasks = !snapshot.activeBackgroundTasks.isEmpty
         self.effectiveSubagentExpanded = resolvedExpanded
 
         let nextShowsTwoLines = (subtitle != nil)
@@ -818,9 +934,16 @@ final class TabRowView: HoverTrackingView {
         indexField.stringValue = badge
         closeButton.setTabTitle(TabRowFormatter.primaryLineText(for: snapshot))
 
+        backgroundTaskBadge.isHidden = !hasActiveBackgroundTasks || isEditingTitle
         subagentToggle.isHidden = !hasDisplayableSubagents || isEditingTitle
-        titleTrailingToCloseSlotConstraint?.isActive = !hasDisplayableSubagents
-        titleTrailingToToggleConstraint?.isActive = hasDisplayableSubagents
+        bgBadgeTrailingToToggleConstraint?.isActive = hasDisplayableSubagents
+        bgBadgeTrailingToCloseSlotConstraint?.isActive = !hasDisplayableSubagents
+        titleTrailingToBgBadgeConstraint?.isActive = hasActiveBackgroundTasks
+        titleTrailingToToggleConstraint?.isActive = !hasActiveBackgroundTasks && hasDisplayableSubagents
+        titleTrailingToCloseSlotConstraint?.isActive = !hasActiveBackgroundTasks && !hasDisplayableSubagents
+        if hasActiveBackgroundTasks {
+            backgroundTaskBadge.configure(tasks: snapshot.activeBackgroundTasks)
+        }
         if hasDisplayableSubagents {
             subagentToggle.configure(
                 expanded: resolvedExpanded,

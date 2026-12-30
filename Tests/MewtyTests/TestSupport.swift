@@ -70,6 +70,7 @@ final class StubSession: TabSessionProviding {
     var hasCompletedTurn = false
     var isTabSelected = false
     var subagents: [SubagentNode] = []
+    var activeBackgroundTasks: [BackgroundTaskInfo] = []
     var isSubagentTreeExpanded = true
     var hasExited = false
     var onChange: ((any TabSessionProviding) -> Void)?

@@ -229,61 +229,83 @@ public enum AgentStatusTelemetry {
     public struct TitleSignal: Equatable, Sendable {
         public let status: AgentStatus?
         public let hasActiveSpinner: Bool
+        public let hasAttentionMarker: Bool
+        public let clearedAttention: Bool
 
-        public init(status: AgentStatus?, hasActiveSpinner: Bool) {
+        public init(
+            status: AgentStatus?,
+            hasActiveSpinner: Bool,
+            hasAttentionMarker: Bool = false,
+            clearedAttention: Bool = false
+        ) {
             self.status = status
             self.hasActiveSpinner = hasActiveSpinner
+            self.hasAttentionMarker = hasAttentionMarker
+            self.clearedAttention = clearedAttention
         }
     }
 
     /// Inspects an OSC 0/2 terminal title update while an agent is active.
     /// Returns `.running` for spinner glyphs or explicit status markers, `.waitingInput` for
     /// attention titles, `.idle` when transitioning off an active spinner or receiving an
-    /// explicit ready marker (`✳`), or `nil` if the title carries no status information.
+    /// explicit ready marker (`✳`), `clearedAttention: true` when transitioning off an attention
+    /// title (such as Agy's `⚑ 1 needs you`) back to a plain title, or `nil` if the title carries
+    /// no status information.
     public static func classifyTitle(
         _ rawTitle: String,
-        previouslyHadSpinner: Bool
+        previouslyHadSpinner: Bool,
+        previouslyHadAttention: Bool = false
     ) -> TitleSignal {
         let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            return TitleSignal(status: nil, hasActiveSpinner: previouslyHadSpinner)
+            return TitleSignal(
+                status: nil,
+                hasActiveSpinner: previouslyHadSpinner,
+                hasAttentionMarker: previouslyHadAttention
+            )
         }
 
         let lower = trimmed.lowercased()
 
         // Spinner glyph in leading or first 4 scalars (e.g. `⠋ Claude Code`, `[⠋]`).
         if trimmed.unicodeScalars.prefix(4).contains(where: { spinnerScalars.contains($0) }) {
-            return TitleSignal(status: .running, hasActiveSpinner: true)
+            return TitleSignal(status: .running, hasActiveSpinner: true, clearedAttention: previouslyHadAttention)
         }
 
-        // Explicit attention / waiting-for-input leading glyph (e.g. `🔔 Claude Code`).
+        // Explicit attention / waiting-for-input leading glyph (e.g. `🔔 Claude Code`, `⚑ 1 needs you`).
         if trimmed.unicodeScalars.prefix(4).contains(where: { attentionTitleScalars.contains($0) }) {
-            return TitleSignal(status: .waitingInput, hasActiveSpinner: false)
+            return TitleSignal(status: .waitingInput, hasActiveSpinner: false, hasAttentionMarker: true)
         }
 
         // Explicit ready/idle leading marker (e.g. Claude Code's `✳ Claude Code` / `✳ Fix waiting for input`).
         // Checked before attention phrases so task titles mentioning "waiting for input" after `✳`
         // do not false-trigger `.waitingInput`.
         if let firstScalar = trimmed.unicodeScalars.first, idleTitleLeadingScalars.contains(firstScalar) {
-            return TitleSignal(status: .idle, hasActiveSpinner: false)
+            return TitleSignal(status: .idle, hasActiveSpinner: false, clearedAttention: previouslyHadAttention)
         }
 
         // Explicit attention / waiting-for-input phrase in title (word-boundary & negation aware).
         if attentionTitlePhrases.contains(where: {
             StringSanitizers.containsPhrase($0, inLowercased: lower, rejectNegated: true)
         }) {
-            return TitleSignal(status: .waitingInput, hasActiveSpinner: false)
+            return TitleSignal(status: .waitingInput, hasActiveSpinner: false, hasAttentionMarker: true)
         }
 
         // Explicit bracketed / separator status markers only (do not treat generic prose titles
         // like `"Working with Swift 6"` or `"Running benchmarks"` as an active spinner).
         if workingTitleMarkers.contains(where: { lower.contains($0) }) {
-            return TitleSignal(status: .running, hasActiveSpinner: true)
+            return TitleSignal(status: .running, hasActiveSpinner: true, clearedAttention: previouslyHadAttention)
         }
 
         // Transitioning from an active spinner title back to a plain static title means idle.
         if previouslyHadSpinner {
-            return TitleSignal(status: .idle, hasActiveSpinner: false)
+            return TitleSignal(status: .idle, hasActiveSpinner: false, clearedAttention: previouslyHadAttention)
+        }
+
+        // Transitioning from an attention title (e.g. Agy `⚑ 1 needs you · ...`) back to a plain
+        // static title means the approval/question cleared.
+        if previouslyHadAttention {
+            return TitleSignal(status: nil, hasActiveSpinner: false, hasAttentionMarker: false, clearedAttention: true)
         }
 
         return TitleSignal(status: nil, hasActiveSpinner: false)
@@ -317,8 +339,9 @@ public enum AgentStatusTelemetry {
     /// Classifies the bottom TUI prompt/footer zone of an active Coding Agent's visible terminal
     /// screen when OSC 9;4 does not own the session state.
     ///
-    /// Anchors tightly to the bottom 6 meaningful (non-border) lines so assistant prose,
-    /// code blocks, or stale output higher up on screen cannot trigger false transitions.
+    /// Anchors tightly to the bottom 8 meaningful (non-border) lines so custom 2-line status lines
+    /// below the input box do not push the active working indicator out of view, while keeping
+    /// assistant prose and code blocks higher up from triggering false transitions.
     public static func classifyScreenTail(_ screenTail: String, agentKind: AgentKind) -> AgentStatus? {
         guard agentKind != .shell else { return nil }
 
@@ -330,7 +353,7 @@ public enum AgentStatusTelemetry {
 
         guard !meaningfulLines.isEmpty else { return nil }
 
-        let bottomZone = Array(meaningfulLines.suffix(6))
+        let bottomZone = Array(meaningfulLines.suffix(8))
         let bottomZoneLower = bottomZone.joined(separator: "\n").lowercased()
 
         // 1. Waiting for user approval / permission / folder trust / interactive choice.
@@ -412,6 +435,10 @@ public enum AgentStatusTelemetry {
                activityPulseScalars.contains(first),
                (trimmed.contains("…") || trimmed.contains("..."))
             {
+                return true
+            }
+            // Custom elapsed-turn status lines (e.g. `Cooking 12s…`, `Cooking 1m 05s…`).
+            if trimmed.lowercased().wholeMatch(of: /cooking\s+\d+[smhd][^\n]*(?:…|\.\.\.)/) != nil {
                 return true
             }
         }

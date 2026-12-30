@@ -2,11 +2,18 @@ import Darwin
 import Dispatch
 import Foundation
 
+/// Something the agent's files said about its background commands or timers.
+public enum BackgroundTaskEvent: Equatable, Sendable {
+    case updated(BackgroundTaskUpdate)
+    case syncActive([BackgroundTaskUpdate], Date)
+}
+
 /// What one read of an agent's files reported, sorted by who consumes it.
 struct AgentLogBatch: Sendable {
     let origin: LogEventOrigin
     private(set) var prompts: [PromptHistoryEntry] = []
     private(set) var subagentEvents: [SubagentEvent] = []
+    private(set) var backgroundTaskEvents: [BackgroundTaskEvent] = []
     private(set) var statuses: [StatusSignal] = []
     private(set) var title: String?
 
@@ -16,7 +23,11 @@ struct AgentLogBatch: Sendable {
     }
 
     var isEmpty: Bool {
-        prompts.isEmpty && subagentEvents.isEmpty && statuses.isEmpty && title == nil
+        prompts.isEmpty
+            && subagentEvents.isEmpty
+            && backgroundTaskEvents.isEmpty
+            && statuses.isEmpty
+            && title == nil
     }
 
     private mutating func record(_ signal: StatusSignal) {
@@ -52,6 +63,10 @@ struct AgentLogBatch: Sendable {
                 subagentEvents.append(.updated(update))
             case let .subagentMarkAllFinished(date):
                 subagentEvents.append(.allFinished(date))
+            case let .backgroundTaskUpsert(update):
+                backgroundTaskEvents.append(.updated(update))
+            case let .backgroundTaskSyncActive(tasks, date):
+                backgroundTaskEvents.append(.syncActive(tasks, date))
             }
         }
     }
@@ -83,6 +98,7 @@ public final class AgentLogFollower {
     public private(set) var agentKind: AgentKind = .shell
 
     public var onPrompts: (([PromptHistoryEntry]) -> Void)?
+    public var onBackgroundTasks: (([BackgroundTaskEvent], LogEventOrigin) -> Void)?
     public var onStatus: ((StatusSignal) -> Void)?
     public var onTitle: ((String, LogEventOrigin) -> Void)?
     /// Optional transaction wrapper used by `TerminalSession` to coalesce prompts, subagents,
@@ -141,6 +157,9 @@ public final class AgentLogFollower {
         stop()
         let isOtherSession = lastTranscriptPath != nil && lastTranscriptPath != path
         let forgotSubagents = isOtherSession && subagents.reset()
+        if isOtherSession {
+            onBackgroundTasks?([.syncActive([], Date())], .initialReplay)
+        }
 
         transcriptPath = path
         lastTranscriptPath = path
@@ -221,6 +240,9 @@ public final class AgentLogFollower {
                 if batch.origin == .initialReplay {
                     self.readLogsWrittenSinceFinishing(batch.subagentEvents)
                 }
+            }
+            if !batch.backgroundTaskEvents.isEmpty {
+                self.onBackgroundTasks?(batch.backgroundTaskEvents, batch.origin)
             }
             for status in batch.statuses {
                 self.onStatus?(status)

@@ -211,27 +211,64 @@ struct StatusSignalPriorityTests {
         #expect(!session.hasUnreadNotification)
     }
 
-    @Test("An idle-looking screen ends an unlogged turn after two readings, but not one the log has open")
+    @Test("Screen idle never marks completed when log tracking is enabled, defers to open logged turns, and only completes when log tracking is disabled")
     func monitorDefersToOpenLoggedTurn() async throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let logEnabledSettings = MewtySettings(configFileURL: tempDir.appendingPathComponent("log-on.json"))
+        let logDisabledSettings = MewtySettings(configFileURL: tempDir.appendingPathComponent("log-off.json"))
+        logDisabledSettings.update { $0.autoDiscoverTranscriptPrompts = false }
+
         let screen = FakeScreen(Self.idleScreen)
-        let logged = makeSession(showing: screen)
-        let unlogged = makeSession(.agy, showing: screen)
+        let presenter = PresenterSpy()
+        let logged = TerminalSession(
+            profile: TabLaunchProfile(agentKind: .claude, command: "/bin/cat"),
+            settings: logEnabledSettings,
+            presenter: presenter,
+            isAppActiveProvider: { false },
+            screenTextProvider: { screen.text }
+        )
+        let logTrackedUnopened = TerminalSession(
+            profile: TabLaunchProfile(agentKind: .agy, command: "/bin/cat"),
+            settings: logEnabledSettings,
+            presenter: presenter,
+            isAppActiveProvider: { false },
+            screenTextProvider: { screen.text }
+        )
+        let unlogged = TerminalSession(
+            profile: TabLaunchProfile(agentKind: .agy, command: "/bin/cat"),
+            settings: logDisabledSettings,
+            isAppActiveProvider: { false },
+            screenTextProvider: { screen.text }
+        )
         defer {
             logged.terminate()
+            logTrackedUnopened.terminate()
             unlogged.terminate()
         }
+        logged.isTabSelected = false
+        logTrackedUnopened.isTabSelected = false
+        unlogged.isTabSelected = false
+
         log(.running, in: logged)
+        logTrackedUnopened.applySimulatedScreenTail(Self.workingScreen)
+        logTrackedUnopened.terminalDidUpdateScrollbar(TerminalScrollbar(total: 100, offset: 60, len: 40))
         unlogged.applySimulatedScreenTail(Self.workingScreen)
-        // Output growing the scrollback is what starts the monitor when there is no log.
         unlogged.terminalDidUpdateScrollbar(TerminalScrollbar(total: 100, offset: 60, len: 40))
 
-        #expect(try await waitUntil { unlogged.status == .idle })
+        #expect(try await waitUntil { unlogged.status == .idle && logTrackedUnopened.status == .idle })
         #expect(unlogged.hasCompletedTurn)
+        // With log tracking enabled, screen idle NEVER declares `.completed` or alerts.
+        #expect(!logTrackedUnopened.hasCompletedTurn)
+        #expect(!logTrackedUnopened.hasUnreadNotification)
+        #expect(presenter.notifications.isEmpty)
+        // Open logged turn stays running regardless of idle-looking screen.
         #expect(logged.status == .running)
     }
 
-    @Test("A log that stays silent while the screen looks idle is overruled only after a long wait")
-    func silentLogIsEventuallyOverruled() {
+    @Test("An open logged turn is trusted even if the screen looks idle for a long time; unlogged turns still confirm after two readings")
+    func openLogIsTrustedWhileScreenLooksIdle() {
         let start = ContinuousClock.now
         func at(_ seconds: Int) -> ContinuousClock.Instant { start.advanced(by: .seconds(seconds)) }
 
@@ -242,20 +279,116 @@ struct StatusSignalPriorityTests {
         #expect(unloggedReadings == [false, true])
 
         var logged = ScreenIdleConfirmation()
-        let loggedReadings = [0, 20, 29, 30].map {
+        let loggedReadings = [0, 20, 30, 60, 120].map {
             logged.confirm(isTurnOpenInLog: true, lastLogStatusAt: nil, at: at($0))
         }
-        #expect(loggedReadings == [false, false, false, true])
+        #expect(loggedReadings == [false, false, false, false, false])
 
-        var recentlyLogged = ScreenIdleConfirmation()
-        let recentReadings = [0, 30, 49, 50].map {
-            recentlyLogged.confirm(isTurnOpenInLog: true, lastLogStatusAt: at(20), at: at($0))
+        // Once the open turn is released (e.g. Esc / tracking disabled), two idle readings confirm normally.
+        let afterRelease = [121, 123].map {
+            logged.confirm(isTurnOpenInLog: false, lastLogStatusAt: nil, at: at($0))
         }
-        #expect(recentReadings == [false, false, false, true])
+        #expect(afterRelease == [false, true])
+    }
 
-        logged.reset()
-        let afterReset = logged.confirm(isTurnOpenInLog: true, lastLogStatusAt: nil, at: at(90))
-        #expect(!afterReset)
+    @Test("Agy bottom screen with custom two-line Cooking statusline and always-visible prompt reads as running")
+    func agyCustomStatuslineReadsAsRunning() {
+        let screenWithCustomStatusline = """
+        Edited docs/FIGURE_DRIVEN_ANALYSIS_PLAN.md
+        ─────────────────────────────────────────────
+        ❯ 
+        ─────────────────────────────────────────────
+        Cooking 1m 12s…
+        Gemini Neon (XHigh) | Mode: accept-edits | Ctx 45.2% | 5h 10.0% (4h59m)
+        """
+        #expect(AgentStatusTelemetry.classifyScreenTail(screenWithCustomStatusline, agentKind: .agy) == .running)
+
+        let screenWithSpinnerAboveInput = """
+        ⠋ Generating edits...
+        Step 2 of 4: Sync design docs
+        ─────────────────────────────────────────────
+        ❯ 
+        ─────────────────────────────────────────────
+        Type a message...
+        Gemini Neon (XHigh) | Mode: accept-edits | Ctx 45.2%
+        """
+        #expect(AgentStatusTelemetry.classifyScreenTail(screenWithSpinnerAboveInput, agentKind: .agy) == .running)
+
+        let idleAfterDone = """
+        All edits applied.
+        ─────────────────────────────────────────────
+        ❯ 
+        ─────────────────────────────────────────────
+        Cooked for 1m 12s · done 19:12
+        Gemini Neon (XHigh) | Mode: accept-edits | Ctx 45.2%
+        """
+        #expect(AgentStatusTelemetry.classifyScreenTail(idleAfterDone, agentKind: .agy) == .idle)
+    }
+
+    @Test("Transient ⚑ attention titles are debounced on auto-approval and sustained ones recover immediately when cleared")
+    func agyTitleAttentionDebounceAndRecovery() async throws {
+        let presenter = PresenterSpy()
+        let screen = FakeScreen(Self.workingScreen)
+        let session = TerminalSession(
+            profile: TabLaunchProfile(agentKind: .agy, command: "/bin/cat"),
+            presenter: presenter,
+            isAppActiveProvider: { false },
+            screenTextProvider: { screen.text }
+        )
+        defer { session.terminate() }
+        session.isTabSelected = false
+        session.titleAttentionDebounceDuration = .milliseconds(80)
+
+        log(.running, in: session)
+        session.terminalDidChangeTitle("Antigravity CLI · Sync plan")
+        #expect(session.status == .running)
+
+        // 1. Brief ⚑ title cleared by accept-edits auto-approval within debounce window:
+        //    must NEVER turn red or send a waiting notification.
+        session.terminalDidChangeTitle("⚑ 1 needs you · Antigravity CLI · Sync plan")
+        #expect(session.status == .running)
+        try await Task.sleep(for: .milliseconds(20))
+        session.terminalDidChangeTitle("Antigravity CLI · Sync plan")
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(session.status == .running)
+        #expect(presenter.notifications.isEmpty)
+
+        // 2. Sustained ⚑ title survives debounce -> turns red and notifies;
+        //    clearing ⚑ back to a plain title immediately restores `.running` (since log turn is open)
+        //    and withdraws the main waiting banner.
+        session.terminalDidChangeTitle("⚑ 1 needs you · Antigravity CLI · Sync plan")
+        #expect(try await waitUntil { session.status == .waitingInput })
+        #expect(presenter.notifications.count == 1)
+        let clearsBefore = presenter.clearMainCount
+
+        session.terminalDidChangeTitle("Antigravity CLI · Sync plan")
+        #expect(session.status == .running)
+        #expect(session.hasUnreadNotification == false)
+        #expect(presenter.clearMainCount > clearsBefore)
+    }
+
+    @Test("A terminal bell on a visibly running screen does not force red, and live output recovers stuck inferred waiting")
+    func bellRespectsWorkingScreenAndOutputRecoversInferredWaiting() {
+        let screen = FakeScreen(Self.workingScreen)
+        let session = makeSession(.agy, showing: screen)
+        defer { session.terminate() }
+
+        log(.running, in: session)
+        session.terminalDidRingBell()
+        #expect(session.status == .running)
+
+        // If an inferred waiting prompt got stuck while the screen actually returned to working,
+        // live scrollback growth immediately restores `.running`.
+        session.applyScreenSignal(.waitingInput)
+        #expect(session.status == .waitingInput)
+        session.terminalDidUpdateScrollbar(TerminalScrollbar(total: 120, offset: 80, len: 40))
+        #expect(session.status == .running)
+
+        // Explicit logged `ask_question` waiting is NOT overridden by scrollback output.
+        log(.waitingInput, in: session)
+        #expect(session.status == .waitingInput)
+        session.terminalDidUpdateScrollbar(TerminalScrollbar(total: 125, offset: 85, len: 40))
+        #expect(session.status == .waitingInput)
     }
 
     @Test("A stronger signal still wins, and the screen cannot contradict what the log said meanwhile")

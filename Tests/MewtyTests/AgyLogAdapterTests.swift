@@ -165,4 +165,257 @@ struct AgyLogAdapterTests {
         let message = #"{"type":"USER_INPUT","content":"[Message] sender=sub-msg-1 content=Unblocked and proceeding, no clarification needed, work is still unfinished"}"#
         #expect(updates(message).first?.change == .progressed)
     }
+
+    // MARK: - Background Tasks, Stop Hooks & Option B Background Waiting
+
+    @Test("Agy background task lifecycle tracks start, list, status, kill, still-running timeout, finish, restart, and Stop hooks")
+    func backgroundTaskLifecycleAndStopHook() {
+        let localParser = AgyLogAdapter().makeSessionParser(
+            mainTranscriptPath: "/Users/dev/.gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript.jsonl"
+        )
+
+        func parse(_ record: [String: Any]) -> [LogStreamEvent] {
+            localParser.parseMainTranscriptLine(line(record))
+        }
+
+        // Reading source code that mentions the background task marker must NOT create a phantom task.
+        let fileRead = parse([
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "Created At: 2026-12-30T10:00:00Z\nCompleted At: 2026-12-30T10:00:01Z\nShowing lines 1-20\nTool is running as a background task with task id: fake/task-1",
+        ])
+        #expect(fileRead.isEmpty)
+
+        // Real background task launch.
+        let started = parse([
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "content": "Created At: 2026-12-30T10:00:00Z\nTool is running as a background task with task id: conv-1/task-100\nTask Description: wait_job.py --max-pending 15m 6421026\nTask logs are available at: file:///tmp/task-100.log",
+        ])
+        #expect(started.contains {
+            if case let .backgroundTaskUpsert(u) = $0 {
+                return u.id == "conv-1/task-100" && u.summary == "wait_job.py --max-pending 15m 6421026" && !u.isFinished
+            }
+            return false
+        })
+
+        // Intermediate "still running after 900s" notification keeps task running and wakes main turn.
+        let stillRunning = parse([
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": "[Message] timestamp=2026-12-30T10:15:00Z sender=conv-1/task-100 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 900s: wait_job.py",
+        ])
+        #expect(stillRunning.contains(.sessionStatus(.running)))
+        #expect(!stillRunning.contains { if case .backgroundTaskUpsert = $0 { return true }; return false })
+
+        // Completion message finishes task and wakes main turn.
+        let finished = parse([
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": "[Message] timestamp=2026-12-30T10:20:00Z sender=conv-1/task-100 priority=MESSAGE_PRIORITY_HIGH content=Task id \"conv-1/task-100\" finished with result:\nCommand exited with code 0.",
+        ])
+        #expect(finished.contains(.sessionStatus(.running)))
+        #expect(finished.contains {
+            if case let .backgroundTaskUpsert(u) = $0 {
+                return u.id == "conv-1/task-100" && u.isFinished
+            }
+            return false
+        })
+
+        // `manage_task(list)` syncs active list; `No background tasks` clears all.
+        let listEvents = parse([
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "Created At: 2026-12-30T10:21:00Z\nCompleted At: 2026-12-30T10:21:00Z\nYou have 1 background task(s) currently running:\n[{\"taskId\":\"conv-1/task-200\",\"toolSummary\":\"Build index\"}]",
+        ])
+        #expect(listEvents.contains {
+            if case let .backgroundTaskSyncActive(tasks, _) = $0 {
+                return tasks.count == 1 && tasks[0].id == "conv-1/task-200" && tasks[0].summary == "Build index"
+            }
+            return false
+        })
+
+        let emptyList = parse([
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "Created At: 2026-12-30T10:22:00Z\nNo background tasks are currently running.",
+        ])
+        #expect(emptyList.contains {
+            if case let .backgroundTaskSyncActive(tasks, _) = $0 { return tasks.isEmpty }
+            return false
+        })
+
+        // `manage_task(kill)` and cancelled tool result finish the task.
+        let killCall = parse([
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [["name": "manage_task", "args": ["Action": "\"kill\"", "TaskId": "\"conv-1/task-300\""]]],
+        ])
+        #expect(killCall.contains {
+            if case let .backgroundTaskUpsert(u) = $0 { return u.id == "conv-1/task-300" && u.isFinished }
+            return false
+        })
+
+        // Server restart notice clears both subagents and background tasks.
+        let restart = parse([
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": "[Message] timestamp=2026-12-30T10:25:00Z sender=system content=[Notice] All your subagents and background tasks have been stopped due to server restart.",
+        ])
+        #expect(restart.contains { if case .subagentMarkAllFinished = $0 { return true }; return false })
+        #expect(restart.contains { if case let .backgroundTaskSyncActive(tasks, _) = $0 { return tasks.isEmpty }; return false })
+
+        // Stop hook blocking termination reopens the main turn as `.running`.
+        let stopHook = parse([
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": "The following is a <SYSTEM_MESSAGE>\nStop hook blocked termination: contract drift detected",
+        ])
+        #expect(stopHook.contains(.sessionStatus(.running)))
+    }
+
+    @Test("Interim Agy reply while a background task is running waits silently without firing a premature completion alert")
+    func backgroundWaitingSuppressesPrematureCompletionAlert() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        let presenter = PresenterSpy()
+
+        let session = TerminalSession(
+            profile: TabLaunchProfile(agentKind: .agy, command: "/bin/cat"),
+            settings: settings,
+            presenter: presenter,
+            isAppActiveProvider: { false }
+        )
+        defer { session.terminate() }
+        session.isTabSelected = false
+
+        let store = TabStore(settings: settings) { _ in session }
+        _ = store.createTab(profile: TabLaunchProfile(agentKind: .agy, command: "/bin/cat"))
+        session.isTabSelected = false
+
+        let localParser = AgyLogAdapter().makeSessionParser(
+            mainTranscriptPath: "/Users/dev/.gemini/antigravity-cli/brain/conv-bg/.system_generated/logs/transcript.jsonl"
+        )
+        func feed(_ records: [String: Any]...) {
+            let events = records.flatMap { localParser.parseMainTranscriptLine(line($0)) }
+            session.logFollower.receive(AgentLogBatch(events, origin: .liveLog))
+        }
+
+        // 1. User prompt -> background script launched -> interim reply (no tool_calls, DONE).
+        feed(
+            ["type": "USER_INPUT", "status": "DONE", "content": "<USER_REQUEST>Run pipeline</USER_REQUEST>"],
+            ["type": "GENERIC", "status": "RUNNING", "content": "Created At: 2026-12-30T10:00:00Z\nTool is running as a background task with task id: conv-bg/task-10\nTask Description: wait_job.py 12345"],
+            ["type": "PLANNER_RESPONSE", "status": "DONE", "content": "Job submitted, waiting for completion."]
+        )
+
+        #expect(session.status == .idle)
+        #expect(session.activeBackgroundTasks.count == 1)
+        #expect(session.hasCompletedTurn == false)
+        #expect(session.hasUnreadNotification == false)
+        #expect(presenter.notifications.isEmpty)
+        #expect(store.shouldConfirmClosing(session: session, ignoreIdleAgents: true) == true)
+        #expect(store.isPreventingSleep == true)
+
+        // 2. Background script finishes -> wakes main agent -> final summary (no remaining background work).
+        feed(
+            ["type": "SYSTEM_MESSAGE", "status": "DONE", "content": "[Message] timestamp=2026-12-30T10:05:00Z sender=conv-bg/task-10 content=Task id \"conv-bg/task-10\" finished with result:\nCommand exited with code 0."],
+            ["type": "PLANNER_RESPONSE", "status": "DONE", "content": "All done!"]
+        )
+
+        #expect(session.activeBackgroundTasks.isEmpty)
+        #expect(session.status == .idle)
+        #expect(session.hasCompletedTurn == true)
+        #expect(session.hasUnreadNotification == true)
+        #expect(presenter.notifications.count == 1)
+        #expect(presenter.notifications.first?.trigger == .completed(message: nil))
+        #expect(store.isPreventingSleep == false)
+    }
+
+    @Test("Agy abnormal termination records map to cancellation or retryable request failure instead of stranding or false completion")
+    func abnormalTerminationRecords() async throws {
+        let localParser = AgyLogAdapter().makeSessionParser(
+            mainTranscriptPath: "/Users/dev/.gemini/antigravity-cli/brain/conv-err/.system_generated/logs/transcript.jsonl"
+        )
+        func parse(_ record: [String: Any]) -> [LogStreamEvent] {
+            localParser.parseMainTranscriptLine(line(record))
+        }
+
+        // 1. User-cancelled step (`GENERIC` status `CANCELED` or `PLANNER_RESPONSE` status `CANCELED`) -> `.sessionTurnCancelled`.
+        #expect(parse([
+            "type": "GENERIC",
+            "status": "CANCELED",
+            "content": "Created At: 2026-12-30T10:00:00Z\nCompleted At: 2026-12-30T10:00:10Z\nStep was canceled",
+        ]).contains(.sessionTurnCancelled))
+        #expect(parse([
+            "type": "PLANNER_RESPONSE",
+            "status": "CANCELED",
+            "content": "",
+        ]).contains(.sessionTurnCancelled))
+
+        // 2. API/stream errors (`ERROR_MESSAGE` and `PLANNER_RESPONSE` status `ERROR`) -> `.sessionRequestFailed`.
+        #expect(parse([
+            "type": "ERROR_MESSAGE",
+            "status": "DONE",
+            "error": "API error (attempt 1): request failed: EOF",
+            "content": "",
+        ]).contains(.sessionRequestFailed))
+        #expect(parse([
+            "type": "PLANNER_RESPONSE",
+            "status": "ERROR",
+            "error": "stream reading error: unexpected EOF",
+            "content": "",
+        ]).contains(.sessionRequestFailed))
+
+        // 3. End-to-end: cancelled step clears running without green dot or completion alert;
+        //    exhausted ERROR_MESSAGE retries turn red (`Stopped on an error`) once screen goes idle.
+        @MainActor
+        final class ScreenBox {
+            var text: String
+            init(_ text: String) { self.text = text }
+        }
+
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        let presenter = PresenterSpy()
+        let screen = ScreenBox("Cooking 5s…")
+        let session = TerminalSession(
+            profile: TabLaunchProfile(agentKind: .agy, command: "/bin/cat"),
+            settings: settings,
+            presenter: presenter,
+            isAppActiveProvider: { false },
+            screenTextProvider: { screen.text }
+        )
+        defer { session.terminate() }
+        session.isTabSelected = false
+
+        func feed(_ record: [String: Any]) {
+            session.logFollower.receive(AgentLogBatch(parse(record), origin: .liveLog))
+        }
+
+        feed(["type": "USER_INPUT", "status": "DONE", "content": "<USER_REQUEST>Run</USER_REQUEST>"])
+        #expect(session.status == .running)
+        feed(["type": "GENERIC", "status": "CANCELED", "content": "Created At: x\nStep was canceled"])
+        #expect(session.status == .idle)
+        #expect(!session.hasCompletedTurn)
+        #expect(!session.hasUnreadNotification)
+        #expect(presenter.notifications.isEmpty)
+
+        // API error that exhausts retries -> stops on idle screen -> red dot + "Stopped on an error".
+        feed(["type": "USER_INPUT", "status": "DONE", "content": "<USER_REQUEST>Retry me</USER_REQUEST>"])
+        feed(["type": "ERROR_MESSAGE", "status": "DONE", "error": "API error (attempt 4): EOF", "content": ""])
+        #expect(session.status == .running)
+        screen.text = "Error: API failed\n❯ "
+
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while session.status != .waitingInput, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(session.status == .waitingInput)
+        #expect(session.latestNotification == AgentSessionStateMachine.stoppedOnErrorNote)
+        #expect(!session.hasCompletedTurn)
+        #expect(presenter.notifications.count == 1)
+        #expect(presenter.notifications.first?.trigger == .waitingInput(message: AgentSessionStateMachine.stoppedOnErrorNote))
+    }
 }

@@ -162,6 +162,22 @@ public enum DetailsPanelTab: String, CaseIterable, Equatable, Sendable {
     case prompts
 }
 
+public struct BackgroundTaskInfo: Identifiable, Equatable, Sendable {
+    public let id: String
+    public var summary: String?
+    public var startedAt: Date
+
+    public init(
+        id: String,
+        summary: String? = nil,
+        startedAt: Date = Date()
+    ) {
+        self.id = id
+        self.summary = summary
+        self.startedAt = startedAt
+    }
+}
+
 public struct SubagentNode: Identifiable, Equatable, Sendable {
     public let id: String
     public var name: String
@@ -173,6 +189,9 @@ public struct SubagentNode: Identifiable, Equatable, Sendable {
     public var updatedAt: Date
     /// When it last finished. Kept once it is resumed, to tell records of the two runs apart.
     public var finishedAt: Date?
+    /// `true` once a finished subagent's brief post-completion grace window in the left tab rail has
+    /// expired. History remains available in Details -> Info, and unseen errors stay visible.
+    public var hiddenInRail: Bool
 
     public init(
         id: String,
@@ -183,7 +202,8 @@ public struct SubagentNode: Identifiable, Equatable, Sendable {
         transcriptPath: String? = nil,
         startedAt: Date = Date(),
         updatedAt: Date = Date(),
-        finishedAt: Date? = nil
+        finishedAt: Date? = nil,
+        hiddenInRail: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -194,6 +214,7 @@ public struct SubagentNode: Identifiable, Equatable, Sendable {
         self.startedAt = startedAt
         self.updatedAt = updatedAt
         self.finishedAt = finishedAt
+        self.hiddenInRail = hiddenInRail
     }
 
     public var isActive: Bool { !state.isFinished }
@@ -521,6 +542,7 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
     public let hasUnreadNotification: Bool
     public let hasCompletedTurn: Bool
     public let subagents: [SubagentNode]
+    public let activeBackgroundTasks: [BackgroundTaskInfo]
     public let isSubagentTreeExpanded: Bool
     public let selectedSubagentID: String?
     public let group: TabGroup?
@@ -546,13 +568,20 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
     }
 
     /// Subagents listed under this tab. In Inbox mode, shows only subagents requiring intervention.
+    /// In normal mode, shows active subagents, subagents needing attention, and recently finished
+    /// subagents still within their brief rail retention window (`!hiddenInRail`).
     public func listedSubagents(inInbox: Bool) -> [SubagentNode] {
-        inInbox ? subagents.filter(\.needsAttention) : subagents
+        if inInbox {
+            return subagents.filter(\.needsAttention)
+        }
+        return subagents.filter { $0.isActive || $0.needsAttention || !$0.hiddenInRail }
     }
 
-    /// Whether this tab or any of its subagents is actively running.
+    /// Whether this tab, any of its subagents, or any background command/timer is actively running.
     public var isRunningOrActive: Bool {
-        status == .running || subagents.contains(where: \.isActive)
+        status == .running
+            || subagents.contains(where: \.isActive)
+            || !activeBackgroundTasks.isEmpty
     }
 
     public init(
@@ -575,6 +604,7 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
         hasUnreadNotification: Bool = false,
         hasCompletedTurn: Bool = false,
         subagents: [SubagentNode],
+        activeBackgroundTasks: [BackgroundTaskInfo] = [],
         isSubagentTreeExpanded: Bool,
         selectedSubagentID: String? = nil,
         group: TabGroup? = nil,
@@ -599,6 +629,7 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
         self.hasUnreadNotification = hasUnreadNotification
         self.hasCompletedTurn = hasCompletedTurn
         self.subagents = subagents
+        self.activeBackgroundTasks = activeBackgroundTasks
         self.isSubagentTreeExpanded = isSubagentTreeExpanded
         self.selectedSubagentID = selectedSubagentID
         self.group = group
@@ -631,6 +662,7 @@ public protocol TabSessionProviding: AnyObject, Identifiable where ID == UUID {
     var hasCompletedTurn: Bool { get }
     var isTabSelected: Bool { get set }
     var subagents: [SubagentNode] { get }
+    var activeBackgroundTasks: [BackgroundTaskInfo] { get }
     var isSubagentTreeExpanded: Bool { get set }
     var hasExited: Bool { get }
     var onChange: ((any TabSessionProviding) -> Void)? { get set }
@@ -648,6 +680,8 @@ public protocol TabSessionProviding: AnyObject, Identifiable where ID == UUID {
 }
 
 public extension TabSessionProviding {
+    var activeBackgroundTasks: [BackgroundTaskInfo] { [] }
+
     func markNotificationsRead() {
         markNotificationsRead(notify: true)
     }

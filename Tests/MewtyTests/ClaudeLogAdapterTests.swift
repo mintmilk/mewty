@@ -68,4 +68,21 @@ struct ClaudeLogAdapterTests {
         let extracted = try #require(prompts(in: multiBlockClaude, of: .claude).first)
         #expect(extracted.text == "Fix the sidebar layout bug")
     }
+
+    @Test("Refusal, retryable system api_error, and blocking stop hook errors map to attention, failure, or continuation")
+    func abnormalTerminationAndStopHookBranches() {
+        let parser = ClaudeLogAdapter().makeSessionParser(mainTranscriptPath: "/tmp/proj/s1.jsonl")
+
+        let refusal = #"{"type":"assistant","timestamp":"2026-12-30T00:00:01Z","message":{"role":"assistant","stop_reason":"refusal","content":[{"type":"text","text":"Cannot comply"}]}}"#
+        #expect(parser.parseMainTranscriptLine(refusal) == [.sessionStoppedOnError])
+
+        let apiError = #"{"type":"system","subtype":"api_error","timestamp":"2026-12-30T00:00:02Z","retryAttempt":1,"maxRetries":7}"#
+        #expect(parser.parseMainTranscriptLine(apiError) == [.sessionRequestFailed])
+
+        let blockingStopHook = #"{"type":"system","subtype":"stop_hook_summary","timestamp":"2026-12-30T00:00:03Z","preventedContinuation":false,"hookErrors":["Stop verification gate caught contract drift"]}"#
+        #expect(parser.parseMainTranscriptLine(blockingStopHook) == [.sessionStatus(.running)])
+
+        let cleanStopHook = #"{"type":"system","subtype":"stop_hook_summary","timestamp":"2026-12-30T00:00:04Z","preventedContinuation":false,"hookErrors":[]}"#
+        #expect(parser.parseMainTranscriptLine(cleanStopHook).isEmpty)
+    }
 }

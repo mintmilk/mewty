@@ -492,4 +492,42 @@ struct SubagentTrackerAndUITests {
                 == [.sessionTitle("Refactor sidebar")]
         )
     }
+
+    @Test("TabRowView renders lightweight background task count badge and hides finished subagents once rail retention expires")
+    @MainActor
+    func backgroundTaskBadgeAndHiddenFinishedSubagents() throws {
+        let stub = StubSession(profile: .agent(.agy, workingDirectory: "/tmp/Mewty"))
+        stub.activeBackgroundTasks = [
+            BackgroundTaskInfo(id: "conv/task-1", summary: "wait_job.py 6421026"),
+            BackgroundTaskInfo(id: "conv/task-2", summary: "sync_stats.sh"),
+        ]
+        stub.subagents = [
+            SubagentNode(id: "done-hidden", name: "OldWorker", state: .done, hiddenInRail: true),
+        ]
+
+        let store = TabStore { _ in stub }
+        let controller = MainWindowController(tabStore: store)
+        defer { controller.close() }
+        let window = try #require(controller.window)
+        window.layoutIfNeeded()
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        // Hidden finished subagent disappears from rail rows AND hides the disclosure pill.
+        #expect(controller.railView.visibleSubagentIDs.isEmpty)
+        let row = try #require(controller.railView.rowViewsByID[stub.id])
+        #expect(row.subagentDisclosureView.isHidden == true)
+
+        // Lightweight background task badge is visible with count "2" and tooltip listing descriptions.
+        #expect(row.backgroundTaskBadgeView.isHidden == false)
+        #expect(labels(in: row.backgroundTaskBadgeView).contains("2"))
+        #expect(row.backgroundTaskBadgeView.toolTip?.contains("wait_job.py 6421026") == true)
+        #expect(!row.titleTextField.frame.intersects(row.backgroundTaskBadgeView.frame))
+        #expect(!row.backgroundTaskBadgeView.frame.intersects(row.closeButtonView.frame))
+
+        // Once background tasks finish, the lightweight badge hides cleanly.
+        stub.activeBackgroundTasks = []
+        stub.onChange?(stub)
+        window.contentView?.layoutSubtreeIfNeeded()
+        #expect(row.backgroundTaskBadgeView.isHidden == true)
+    }
 }

@@ -18,7 +18,18 @@ extension TerminalSession: TerminalSurfaceScrollbarDelegate {
         let outputDimensionsChanged = (previous == nil)
             || (scrollbar.total != previous?.total)
             || (scrollbar.len != previous?.len)
-        if outputDimensionsChanged && agentKind != .shell && status == .running && !stateMachine.hasProgressOwnership {
+        guard outputDimensionsChanged, agentKind != .shell, !stateMachine.hasProgressOwnership else {
+            return
+        }
+        if status == .running {
+            screenMonitor.noteOutput()
+            screenMonitor.start(afterMs: 600, isQuickProbe: false)
+        } else if status == .waitingInput,
+                  !hasFailedRequest,
+                  !stateMachine.isWaitingFromLog,
+                  inferStatusFromScreen() == .running
+        {
+            applyScreenSignal(.running)
             screenMonitor.noteOutput()
             screenMonitor.start(afterMs: 600, isQuickProbe: false)
         }
@@ -54,12 +65,49 @@ extension TerminalSession: TerminalSurfaceTitleDelegate {
         guard oscTitle != trimmed || (agentKind != .shell && agentTitle == nil) else { return }
 
         inspectForegroundAfterSignal(.titleChanged)
+
+        // Debounce transient OSC 0/2 attention titles (e.g. Agy `⚑ 1 needs you` during fast
+        // `accept-edits` auto-approvals) so instant auto-approvals never flash red or alert.
+        if agentKind != .shell, !stateMachine.hasProgressOwnership {
+            let preview = AgentStatusTelemetry.classifyTitle(
+                trimmed,
+                previouslyHadSpinner: stateMachine.authority == .titleSpinner,
+                previouslyHadAttention: stateMachine.hasTitleAttention
+            )
+            if preview.hasAttentionMarker, status != .waitingInput, titleAttentionDebounceDuration > .zero {
+                let metadataChanged = stateMachine.applyTitleMetadataOnly(
+                    trimmed,
+                    allowShellProgramsToSetTitle: settings.values.allowProgramsToSetTitle
+                )
+                scheduleDeferredTitleAttention()
+                if metadataChanged {
+                    onChange?(self)
+                }
+                return
+            }
+            if !preview.hasAttentionMarker {
+                cancelPendingTitleAttention()
+            }
+        } else {
+            cancelPendingTitleAttention()
+        }
+
+        let wasWaitingFromTitle = (status == .waitingInput && stateMachine.hasTitleAttention)
         let outcome = stateMachine.applyTitle(
             trimmed,
             allowShellProgramsToSetTitle: settings.values.allowProgramsToSetTitle,
-            context: attention
+            context: attention,
+            suppressCompletion: hasActiveBackgroundWork
         )
         handleTransitionOutcome(outcome, notifyChange: true)
+
+        if wasWaitingFromTitle && status != .waitingInput && !stateMachine.hasProgressOwnership {
+            if status == .running {
+                screenMonitor.start(afterMs: 900, isQuickProbe: false)
+            } else {
+                screenMonitor.start(afterMs: 180, isQuickProbe: true)
+            }
+        }
     }
 }
 
@@ -83,6 +131,13 @@ extension TerminalSession: TerminalSurfaceBellDelegate {
         if agentKind != .shell {
             guard status != .waitingInput, !hasFailedRequest else { return }
             if !stateMachine.hasProgressOwnership, let inferred = inferStatusFromScreen() {
+                if inferred == .running {
+                    // Actively working screen: do not falsely force red on a stray bell.
+                    if status == .running {
+                        screenMonitor.start(afterMs: 600, isQuickProbe: false)
+                    }
+                    return
+                }
                 if inferred == .idle {
                     // A bell is not a dismissal. Let the monitor confirm an idle screen.
                     if status == .running {

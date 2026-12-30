@@ -197,6 +197,7 @@ public final class TabStore {
             hasUnreadNotification: session.hasUnreadNotification,
             hasCompletedTurn: session.hasCompletedTurn,
             subagents: session.subagents,
+            activeBackgroundTasks: session.activeBackgroundTasks,
             isSubagentTreeExpanded: session.isSubagentTreeExpanded,
             selectedSubagentID: activeSubagentID,
             group: resolvedGroup,
@@ -385,6 +386,7 @@ public final class TabStore {
         if session.status == .running
             || session.status == .waitingInput
             || session.subagents.contains(where: \.isActive)
+            || !session.activeBackgroundTasks.isEmpty
         {
             return true
         }
@@ -406,7 +408,8 @@ public final class TabStore {
             && sessions.contains(where: { session in
                 !session.hasExited
                     && (session.status == .running
-                        || session.subagents.contains(where: { $0.state == .running }))
+                        || session.subagents.contains(where: { $0.state == .running })
+                        || !session.activeBackgroundTasks.isEmpty)
             })
         sleepAssertion.setActive(shouldPrevent, reason: "Mewty coding agent is processing")
     }

@@ -232,4 +232,53 @@ struct DetailsPanelTests {
         details.selectTab(.info)
         #expect(labels(in: details.infoTabView).contains("/tmp/beta"))
     }
+
+    @Test("Session ID row copies full untruncated UUID on click and right-click, and active background tasks render when present")
+    func sessionIDClickToCopyAndBackgroundTasksSection() throws {
+        let details = DetailsPanelView(theme: ThemeManager.fallbackOneDark)
+        details.setPanelVisible(true)
+
+        var copiedSessionID: String?
+        details.infoTabView.copySessionIDHandler = { copiedSessionID = $0 }
+
+        let fullSessionID = "df7b49cf-0e09-4d31-a2dc-cc10e7615249"
+        details.update(snapshot: TabSnapshot(
+            id: UUID(),
+            displayTitle: "gtex · agy",
+            workingDirectory: "/tmp/gtex",
+            agentKind: .agy,
+            status: .idle,
+            sessionID: fullSessionID,
+            subagents: [],
+            activeBackgroundTasks: [
+                BackgroundTaskInfo(id: "\(fullSessionID)/task-40", summary: "wait_job.py 6421026"),
+            ],
+            isSubagentTreeExpanded: false,
+            isActive: true
+        ))
+
+        details.infoTabView.setTechnicalDetailsExpanded(true)
+
+        // Displays compact truncated prefix visually, but click copies full UUID and shows Copied badge.
+        let sessionLabels = labels(in: details.infoTabView.sessionIDRow)
+        #expect(sessionLabels.contains("Session"))
+        #expect(sessionLabels.contains("df7b49cf-0e09-…"))
+        #expect(details.infoTabView.sessionIDRow.toolTip?.contains(fullSessionID) == true)
+
+        details.infoTabView.sessionIDRow.triggerCopy()
+        #expect(copiedSessionID == fullSessionID)
+        #expect(details.infoTabView.sessionIDRow.isCopiedBadgeVisible == true)
+
+        // Right-click menu also copies full UUID.
+        copiedSessionID = nil
+        let menu = details.infoTabView.sessionIDRow.buildContextMenu()
+        let copyItem = try #require(menu.items.first { $0.title == "Copy Session ID" })
+        _ = copyItem.target?.perform(copyItem.action, with: copyItem)
+        #expect(copiedSessionID == fullSessionID)
+
+        // Active background tasks appear in Info tab when running.
+        let infoLabels = labels(in: details.infoTabView)
+        #expect(infoLabels.contains("BACKGROUND TASKS (1)"))
+        #expect(infoLabels.contains("wait_job.py 6421026"))
+    }
 }

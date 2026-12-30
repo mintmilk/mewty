@@ -419,6 +419,8 @@ private final class ClaudeSessionParser: AgentSessionParser, @unchecked Sendable
             && !line.contains("\"user\"")
             && !line.contains("\"queue-operation\"")
             && !line.contains("\"progress\"")
+            && !line.contains("\"api_error\"")
+            && !line.contains("\"stop_hook_summary\"")
             && !line.contains("\"custom-title\"")
             && !line.contains("\"ai-title\"")
             && !line.contains("\"summary\"")
@@ -465,7 +467,7 @@ private final class ClaudeSessionParser: AgentSessionParser, @unchecked Sendable
                 events.append(.sessionStatus(.running))
             } else if let stopReason, ClaudeLogAdapter.terminalStopReasons.contains(stopReason) {
                 // With `tool_use`, Claude carries on after the error by itself.
-                let isError = AdapterJSON.bool(obj["isApiErrorMessage"]) == true
+                let isError = stopReason == "refusal" || AdapterJSON.bool(obj["isApiErrorMessage"]) == true
                 events.append(isError ? .sessionStoppedOnError : .sessionStatus(.idle))
             }
 
@@ -624,6 +626,21 @@ private final class ClaudeSessionParser: AgentSessionParser, @unchecked Sendable
                         timestamp: timestamp
                     )))
                 }
+            }
+
+        case "system":
+            guard AdapterJSON.bool(obj["isSidechain"]) != true else { return [] }
+            switch AdapterJSON.string(obj["subtype"]) {
+            case "api_error":
+                events.append(.sessionRequestFailed)
+            case "stop_hook_summary":
+                let hasErrors = (obj["hookErrors"] as? [Any])?.isEmpty == false
+                let prevented = AdapterJSON.bool(obj["preventedContinuation"]) == true
+                if hasErrors && !prevented {
+                    events.append(.sessionStatus(.running))
+                }
+            default:
+                break
             }
 
         case "custom-title":

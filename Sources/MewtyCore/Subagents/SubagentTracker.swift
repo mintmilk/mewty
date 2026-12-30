@@ -28,6 +28,9 @@ public final class SubagentTracker {
 
     /// Delay before collapsing the tree once every subagent finished; `0` collapses at once.
     private let autoCollapseDelaySeconds: TimeInterval
+    /// Delay before a finished subagent disappears from the left tab rail (still retained in
+    /// `nodes` for Details -> Info history); `0` hides immediately.
+    private let finishedRailRetentionSeconds: TimeInterval
     /// How many finished subagents are kept. Active ones are never dropped.
     private let maxFinishedNodes: Int
 
@@ -35,17 +38,22 @@ public final class SubagentTracker {
     /// What the user last chose by hand, which automatic expanding and collapsing respect.
     private var pinnedExpansion: Bool?
     private var autoCollapseTask: Task<Void, Never>?
+    private var hideDeadlinesByID: [String: ContinuousClock.Instant] = [:]
+    private var hideFinishedTask: Task<Void, Never>?
 
     public init(
         autoCollapseDelaySeconds: TimeInterval = 2.5,
+        finishedRailRetentionSeconds: TimeInterval = 3.0,
         maxFinishedNodes: Int = SubagentTracker.defaultMaxFinishedNodes
     ) {
         self.autoCollapseDelaySeconds = autoCollapseDelaySeconds
+        self.finishedRailRetentionSeconds = finishedRailRetentionSeconds
         self.maxFinishedNodes = max(1, maxFinishedNodes)
     }
 
     deinit {
         autoCollapseTask?.cancel()
+        hideFinishedTask?.cancel()
     }
 
     // MARK: - Changes from the Agent's Files
@@ -66,12 +74,13 @@ public final class SubagentTracker {
         case let .updated(update):
             upsert(update, origin: origin)
         case let .allFinished(date):
-            markAllFinished(at: date)
+            markAllFinished(at: date, origin: origin)
         case let .logFile(id, path, modifiedAt):
             noteLogFile(id: id, path: path, modifiedAt: modifiedAt, origin: origin)
         }
         pruneFinishedNodes()
         updateExpansion(origin: origin)
+        scheduleFinishedHidingIfNeeded()
     }
 
     private func reportingChange(_ body: () -> Void) -> Bool {
@@ -97,14 +106,16 @@ public final class SubagentTracker {
         reportingChange {
             for index in nodes.indices where nodes[index].hasUnseenError {
                 nodes[index].state = .failed(seen: true)
+                applyRailVisibility(forNodeAt: index, wasFinished: false, origin: .liveLog)
             }
+            scheduleFinishedHidingIfNeeded()
         }
     }
 
     /// Ends every subagent because the agent running them exited.
     public func finishAll() -> Bool {
         reportingChange {
-            apply(.allFinished(Date()), origin: .liveLog)
+            apply(.allFinished(Date()), origin: .initialReplay)
         }
     }
 
@@ -116,6 +127,8 @@ public final class SubagentTracker {
     public func deactivateLiveStates() -> Bool {
         reportingChange {
             cancelAutoCollapse()
+            cancelHideFinished()
+            hideDeadlinesByID.removeAll()
             for index in nodes.indices {
                 switch nodes[index].state {
                 case .running, .waitingInput:
@@ -125,6 +138,7 @@ public final class SubagentTracker {
                 case .done, .failed(seen: true):
                     break
                 }
+                nodes[index].hiddenInRail = true
             }
         }
     }
@@ -134,6 +148,8 @@ public final class SubagentTracker {
     public func reset() -> Bool {
         reportingChange {
             cancelAutoCollapse()
+            cancelHideFinished()
+            hideDeadlinesByID.removeAll()
             nodes.removeAll()
             aliasToCanonicalID.removeAll()
             pinnedExpansion = nil
@@ -147,6 +163,7 @@ public final class SubagentTracker {
         let canonicalID = resolveOrCoalesceCanonicalID(for: update)
 
         if let idx = nodes.firstIndex(where: { $0.id == canonicalID }) {
+            let wasFinishedWithoutAttention = nodes[idx].isFinished && !nodes[idx].needsAttention
             var existing = nodes[idx]
 
             if let name = update.name, !name.isEmpty, shouldReplaceName(existing: existing.name, with: name, id: canonicalID) {
@@ -181,8 +198,12 @@ public final class SubagentTracker {
                 existing.updatedAt = max(existing.updatedAt, update.timestamp)
                 nodes[idx] = existing
             }
+            applyRailVisibility(forNodeAt: idx, wasFinished: wasFinishedWithoutAttention, origin: origin)
         } else {
             let state = update.change.map(SubagentState.running.applying) ?? .running
+            let hiddenImmediately = state.isFinished
+                && !state.needsAttention
+                && (origin == .initialReplay || finishedRailRetentionSeconds <= 0)
             nodes.append(SubagentNode(
                 id: canonicalID,
                 name: update.name ?? canonicalID,
@@ -192,8 +213,14 @@ public final class SubagentTracker {
                 transcriptPath: update.transcriptPath,
                 startedAt: update.timestamp,
                 updatedAt: update.timestamp,
-                finishedAt: state.isFinished ? update.timestamp : nil
+                finishedAt: state.isFinished ? update.timestamp : nil,
+                hiddenInRail: hiddenImmediately
             ))
+            if state.isFinished && !state.needsAttention && !hiddenImmediately {
+                hideDeadlinesByID[canonicalID] = ContinuousClock.now.advanced(
+                    by: .seconds(finishedRailRetentionSeconds)
+                )
+            }
         }
     }
 
@@ -213,6 +240,8 @@ public final class SubagentTracker {
         nodes[idx].transcriptPath = path
         if isResumed(nodes[idx], fileWrittenAt: modifiedAt ?? Date(), origin: origin) {
             nodes[idx].state = .running
+            nodes[idx].hiddenInRail = false
+            hideDeadlinesByID.removeValue(forKey: nodes[idx].id)
             nodes[idx].updatedAt = max(nodes[idx].updatedAt, modifiedAt ?? Date())
         }
     }
@@ -224,11 +253,15 @@ public final class SubagentTracker {
         return date.timeIntervalSince(node.updatedAt) > Self.finishedWriteGraceSeconds
     }
 
-    private func markAllFinished(at date: Date) {
-        for index in nodes.indices where !nodes[index].isFinished {
-            nodes[index].state = .done
-            nodes[index].updatedAt = max(nodes[index].updatedAt, date)
-            nodes[index].finishedAt = max(nodes[index].finishedAt ?? date, date)
+    private func markAllFinished(at date: Date, origin: LogEventOrigin) {
+        for index in nodes.indices {
+            let wasFinishedWithoutAttention = nodes[index].isFinished && !nodes[index].needsAttention
+            if !nodes[index].isFinished {
+                nodes[index].state = .done
+                nodes[index].updatedAt = max(nodes[index].updatedAt, date)
+                nodes[index].finishedAt = max(nodes[index].finishedAt ?? date, date)
+            }
+            applyRailVisibility(forNodeAt: index, wasFinished: wasFinishedWithoutAttention, origin: origin)
         }
     }
 
@@ -285,6 +318,7 @@ public final class SubagentTracker {
                     : .merging(later: target.state, earlier: oldNode.state)
                 target.updatedAt = max(target.updatedAt, oldNode.updatedAt)
                 target.finishedAt = [target.finishedAt, oldNode.finishedAt].compactMap(\.self).max()
+                target.hiddenInRail = target.isFinished && !target.needsAttention && target.hiddenInRail && oldNode.hiddenInRail
 
                 nodes[existingNewIndex] = target
                 nodes.remove(at: oldIndex)
@@ -298,9 +332,14 @@ public final class SubagentTracker {
                     transcriptPath: oldNode.transcriptPath,
                     startedAt: oldNode.startedAt,
                     updatedAt: oldNode.updatedAt,
-                    finishedAt: oldNode.finishedAt
+                    finishedAt: oldNode.finishedAt,
+                    hiddenInRail: oldNode.hiddenInRail
                 )
             }
+        }
+
+        if let deadline = hideDeadlinesByID.removeValue(forKey: oldID) {
+            hideDeadlinesByID[newID] = min(hideDeadlinesByID[newID] ?? deadline, deadline)
         }
 
         // Remap any aliases that pointed to `oldID`.
@@ -331,6 +370,86 @@ public final class SubagentTracker {
         let removedIDs = Set(oldestFirst.prefix(finished.count - maxFinishedNodes).map(\.id))
         nodes.removeAll { removedIDs.contains($0.id) }
         aliasToCanonicalID = aliasToCanonicalID.filter { !removedIDs.contains($0.value) }
+        for id in removedIDs {
+            hideDeadlinesByID.removeValue(forKey: id)
+        }
+    }
+
+    // MARK: - Brief Finished Retention in Tab Rail
+
+    private func applyRailVisibility(forNodeAt index: Int, wasFinished: Bool, origin: LogEventOrigin) {
+        let node = nodes[index]
+        if node.isActive || node.needsAttention {
+            nodes[index].hiddenInRail = false
+            hideDeadlinesByID.removeValue(forKey: node.id)
+            return
+        }
+        if origin == .initialReplay || finishedRailRetentionSeconds <= 0 {
+            nodes[index].hiddenInRail = true
+            hideDeadlinesByID.removeValue(forKey: node.id)
+            return
+        }
+        if !wasFinished {
+            nodes[index].hiddenInRail = false
+            hideDeadlinesByID[node.id] = ContinuousClock.now.advanced(
+                by: .seconds(finishedRailRetentionSeconds)
+            )
+        } else if !node.hiddenInRail, hideDeadlinesByID[node.id] == nil {
+            hideDeadlinesByID[node.id] = ContinuousClock.now.advanced(
+                by: .seconds(finishedRailRetentionSeconds)
+            )
+        }
+    }
+
+    private func scheduleFinishedHidingIfNeeded() {
+        let eligibleIDs = Set(
+            nodes
+                .filter { $0.isFinished && !$0.needsAttention && !$0.hiddenInRail }
+                .map(\.id)
+        )
+        hideDeadlinesByID = hideDeadlinesByID.filter { eligibleIDs.contains($0.key) }
+
+        guard let nextDeadline = hideDeadlinesByID.values.min() else {
+            cancelHideFinished()
+            return
+        }
+
+        cancelHideFinished()
+        hideFinishedTask = Task { [weak self] in
+            let remaining = ContinuousClock.now.duration(to: nextDeadline)
+            if remaining > .zero {
+                try? await Task.sleep(for: remaining)
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.hideFinishedTask = nil
+            self.expireFinishedRailRetention()
+        }
+    }
+
+    private func expireFinishedRailRetention() {
+        let now = ContinuousClock.now
+        let changed = reportingChange {
+            for index in nodes.indices {
+                let id = nodes[index].id
+                guard nodes[index].isFinished,
+                      !nodes[index].needsAttention,
+                      !nodes[index].hiddenInRail,
+                      let deadline = hideDeadlinesByID[id],
+                      deadline <= now
+                else { continue }
+                nodes[index].hiddenInRail = true
+                hideDeadlinesByID.removeValue(forKey: id)
+            }
+        }
+        scheduleFinishedHidingIfNeeded()
+        if changed {
+            onChange?()
+        }
+    }
+
+    private func cancelHideFinished() {
+        hideFinishedTask?.cancel()
+        hideFinishedTask = nil
     }
 
     // MARK: - Automatic Expanding & Collapsing

@@ -59,14 +59,23 @@ public struct AgyLogAdapter: AgentLogAdapter {
         let parsed = Self.inspectPlannerResponse(obj)
 
         if parsed.toolCalls.isEmpty {
-            if parsed.status == "DONE" {
+            switch parsed.status?.uppercased() {
+            case "DONE":
                 return [.subagentUpsert(.finished(
                     id: subagentID,
                     transcriptPath: transcriptPath,
                     timestamp: timestamp
                 ))]
+            case "CANCELED", "CANCELLED", "ABORTED":
+                return [.subagentUpsert(.finished(
+                    id: subagentID,
+                    isError: false,
+                    transcriptPath: transcriptPath,
+                    timestamp: timestamp
+                ))]
+            default:
+                return []
             }
-            return []
         }
 
         if parsed.asksUser {
@@ -458,14 +467,16 @@ public struct AgyLogAdapter: AgentLogAdapter {
         let latestToolName: String?
     }
 
-    /// Whether this is something the agent is about to answer: a request, or a message from another
-    /// agent or a background task.
+    /// Whether this is something the agent is about to answer: a request, a message from another
+    /// agent or background task, or a Stop hook blocking termination so the agent keeps working.
     fileprivate static func opensTurn(_ record: [String: Any]) -> Bool {
         switch record["type"] as? String {
         case "USER_INPUT":
             true
         case "SYSTEM_MESSAGE":
-            (record["content"] as? String)?.contains("[Message]") == true
+            (record["content"] as? String).map {
+                $0.contains("[Message]") || $0.contains("Stop hook blocked")
+            } ?? false
         default:
             false
         }
@@ -658,6 +669,7 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
             || line.contains("GENERIC")
             || line.contains("USER_INPUT")
             || line.contains("SYSTEM_MESSAGE")
+            || line.contains("ERROR_MESSAGE")
             || line.contains("functionCall")
         let mayContainPrompt = line.contains("\"role\"") || line.contains("USER_REQUEST")
         guard mayContainSubagent || mayContainPrompt else { return [] }
@@ -675,8 +687,15 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
             case "PLANNER_RESPONSE":
                 events.append(contentsOf: endUnansweredInvocations(timestamp: timestamp))
                 let parsed = AgyLogAdapter.inspectPlannerResponse(obj)
-                if parsed.toolCalls.isEmpty {
-                    if parsed.status == "DONE" {
+                let upperStatus = parsed.status?.uppercased()
+                if upperStatus == "CANCELED" || upperStatus == "CANCELLED" || upperStatus == "ABORTED" {
+                    events.append(.sessionTurnCancelled)
+                } else if upperStatus == "ERROR" || upperStatus == "FAILED" {
+                    // Agy retries stream/API errors automatically before giving up; let the
+                    // screen confirm whether retrying continues or the turn stopped on error.
+                    events.append(.sessionRequestFailed)
+                } else if parsed.toolCalls.isEmpty {
+                    if upperStatus == "DONE" {
                         events.append(.sessionStatus(.idle))
                     }
                 } else {
@@ -721,6 +740,15 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
                                 }
                             }
 
+                        case "manage_task":
+                            let action = AdapterJSON.unquoteJSONString(call.args["Action"])?.lowercased()
+                            if action == "kill",
+                               let taskID = AdapterJSON.unquoteJSONString(call.args["TaskId"]),
+                               !taskID.isEmpty
+                            {
+                                events.append(.backgroundTaskUpsert(.finished(id: taskID, timestamp: timestamp)))
+                            }
+
                         default:
                             break
                         }
@@ -728,16 +756,27 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
                     events.append(.sessionStatus(parsed.asksUser ? .waitingInput : .running))
                 }
 
+            case "ERROR_MESSAGE":
+                // Written on each failed API attempt (e.g. `API error (attempt 1..4)`). Agy may
+                // retry automatically, or stop after the last attempt.
+                events.append(.sessionRequestFailed)
+
             case "GENERIC", "USER_INPUT", "SYSTEM_MESSAGE":
+                let upperStatus = AdapterJSON.string(obj["status"])?.uppercased()
                 if let content = obj["content"] as? String {
                     if type == "GENERIC" {
                         let result = Self.toolResultBody(of: content)
                         events.append(contentsOf: parseCreatedSubagents(result, timestamp: timestamp))
                         events.append(contentsOf: parseAddedSwarmWorker(result, timestamp: timestamp))
+                        events.append(contentsOf: parseBackgroundTaskToolResult(result, timestamp: timestamp))
                     }
                     events.append(contentsOf: parseGenericContent(content, timestamp: timestamp))
                 }
-                if AgyLogAdapter.opensTurn(obj) {
+                if type == "GENERIC", upperStatus == "CANCELED" || upperStatus == "CANCELLED" {
+                    // User cancelled the active tool / `ask_question` step (`Step was canceled`),
+                    // ending the turn without a subsequent `PLANNER_RESPONSE`.
+                    events.append(.sessionTurnCancelled)
+                } else if AgyLogAdapter.opensTurn(obj) {
                     events.append(.sessionStatus(.running))
                 }
 
@@ -934,6 +973,109 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
         ))]
     }
 
+    // MARK: - Background Tasks
+
+    private static let backgroundTaskStartedPrefix = "Tool is running as a background task with task id:"
+    private static let noBackgroundTasksPrefix = "No background tasks are currently running."
+    private static let backgroundTaskTerminalCues: [String] = [
+        "finished with result:",
+        "was canceled with result:",
+        "was cancelled with result:",
+        "failed with result:",
+    ]
+
+    /// Parses `GENERIC` tool outputs about Agy background scripts / timers (`run_command` async
+    /// handoff, `schedule`, and `manage_task` `list`/`status`/`kill`). Anchored strictly to the
+    /// start of the tool result body so reading source/log files mentioning these phrases never
+    /// creates phantom tasks.
+    private func parseBackgroundTaskToolResult(_ result: Substring, timestamp: Date) -> [LogStreamEvent] {
+        // 1. `Tool is running as a background task with task id: <conv>/task-<N>\nTask Description: ...`
+        if result.hasPrefix(Self.backgroundTaskStartedPrefix) {
+            let afterPrefix = result.dropFirst(Self.backgroundTaskStartedPrefix.count)
+            let rawID = afterPrefix.prefix { !$0.isNewline }.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawID.isEmpty else { return [] }
+            let description = Self.extractTaskDescription(from: afterPrefix)
+            return [.backgroundTaskUpsert(.started(
+                id: rawID,
+                summary: description,
+                timestamp: timestamp
+            ))]
+        }
+
+        // 2. `No background tasks are currently running.` (`manage_task(Action: "list")`)
+        if result.hasPrefix(Self.noBackgroundTasksPrefix) {
+            return [.backgroundTaskSyncActive([], timestamp)]
+        }
+
+        // 3. `You have N background task(s) currently running:\n[{"taskId":...,"toolSummary":...}]`
+        if result.hasPrefix("You have "),
+           let marker = result.range(of: "background task(s) currently running:")
+        {
+            let tail = result[marker.upperBound...]
+            if let extracted = Self.extractBalancedJSON(in: tail, open: "[", close: "]"),
+               let data = extracted.json.data(using: .utf8),
+               let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
+            {
+                let active: [BackgroundTaskUpdate] = array.compactMap { item in
+                    guard let taskID = AdapterJSON.string(item["taskId"]) else { return nil }
+                    let summary = AdapterJSON.compactSummary(
+                        AdapterJSON.firstString(in: item, keys: ["toolSummary", "description"]),
+                        maxLength: 72
+                    )
+                    return .started(id: taskID, summary: summary, timestamp: timestamp)
+                }
+                return [.backgroundTaskSyncActive(active, timestamp)]
+            }
+        }
+
+        // 4. `Task "<taskID>" cancelled.` / `canceled.` (`manage_task(Action: "kill")`)
+        if result.hasPrefix("Task \"") {
+            let rest = result.dropFirst("Task \"".count)
+            if let closingQuote = rest.firstIndex(of: "\"") {
+                let taskID = String(rest[..<closingQuote]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let suffix = rest[rest.index(after: closingQuote)...]
+                    .prefix { !$0.isNewline }
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                if !taskID.isEmpty, suffix.hasPrefix("cancelled") || suffix.hasPrefix("canceled") {
+                    return [.backgroundTaskUpsert(.finished(id: taskID, timestamp: timestamp))]
+                }
+            }
+        }
+
+        // 5. `Task: <taskID>\nStatus: RUNNING|DONE|...` (`manage_task(Action: "status")`)
+        if result.hasPrefix("Task: "),
+           let statusStart = result.range(of: "\nStatus:")
+        {
+            let taskID = result.dropFirst("Task: ".count)
+                .prefix { !$0.isNewline }
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawStatus = result[statusStart.upperBound...]
+                .prefix { !$0.isNewline }
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            guard !taskID.isEmpty, !rawStatus.isEmpty else { return [] }
+            switch rawStatus {
+            case "running", "pending", "in_progress":
+                return [.backgroundTaskUpsert(.started(id: taskID, timestamp: timestamp))]
+            case "done", "completed", "finished", "failed", "error", "cancelled", "canceled":
+                return [.backgroundTaskUpsert(.finished(id: taskID, timestamp: timestamp))]
+            default:
+                return []
+            }
+        }
+
+        return []
+    }
+
+    private static func extractTaskDescription(from text: Substring) -> String? {
+        guard let marker = text.range(of: "Task Description:") else { return nil }
+        let after = text[marker.upperBound...]
+        let end = after.range(of: "\nTask logs are available at:")?.lowerBound ?? after.endIndex
+        let raw = String(after[..<end])
+        return AdapterJSON.compactSummary(raw, maxLength: 72)
+    }
+
     // MARK: - Messages and Lists
 
     private func parseGenericContent(_ content: String, timestamp: Date) -> [LogStreamEvent] {
@@ -1001,18 +1143,30 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
             )))
         }
 
-        // 3. Incoming `[Message] timestamp=<date> sender=<conversationId> ... content=<text>` from a
-        //    subagent. It is handed over when this agent has time for it, by which time the subagent
-        //    may be doing something else, so what counts is when it was sent.
+        // 3. Incoming `[Message] timestamp=<date> sender=<id> ... content=<text>` from a subagent,
+        //    background task (`<conv>/task-<N>`), or system restart notice.
         if content.contains("[Message]"),
            let senderID = Self.value(after: "sender=", upTo: \.isWhitespace, in: content)
         {
-            if !senderID.contains("/task-"), knownSubagentIDs.contains(senderID) {
+            let messageBody = Self.extractMessageContentBody(from: content)
+            if senderID == "system",
+               let body = messageBody,
+               body.contains("All your subagents and background tasks have been stopped")
+            {
+                swarmGroups.removeAll()
+                swarmWorkerIDs.removeAll()
+                events.append(.subagentMarkAllFinished(timestamp))
+                events.append(.backgroundTaskSyncActive([], timestamp))
+            } else if senderID.contains("/task-") {
+                let lowerBody = (messageBody ?? content).lowercased()
+                if Self.backgroundTaskTerminalCues.contains(where: { lowerBody.contains($0) }) {
+                    events.append(.backgroundTaskUpsert(.finished(id: senderID, timestamp: timestamp)))
+                }
+            } else if knownSubagentIDs.contains(senderID) {
                 let sentAt = AdapterJSON.parseTimestamp(
                     Self.value(after: "[Message] timestamp=", upTo: \.isWhitespace, in: content)
                 )
                 let timestamp = sentAt.map { min($0, timestamp) } ?? timestamp
-                let messageBody = Self.extractMessageContentBody(from: content)
                 let bodySummary = AdapterJSON.compactSummary(messageBody, maxLength: 72)
                 let lower = (messageBody ?? content).lowercased()
 

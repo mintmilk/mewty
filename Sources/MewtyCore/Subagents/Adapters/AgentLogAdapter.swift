@@ -118,6 +118,42 @@ public struct SubagentUpdate: Equatable, Sendable {
     }
 }
 
+/// Normalized incremental update for an agent's background command / scheduled task
+/// (e.g. Agy `run_command` running asynchronously or `schedule` timers).
+public struct BackgroundTaskUpdate: Equatable, Sendable {
+    public let id: String
+    public let summary: String?
+    public let isFinished: Bool
+    public let timestamp: Date
+
+    public init(
+        id: String,
+        summary: String? = nil,
+        isFinished: Bool,
+        timestamp: Date = Date()
+    ) {
+        self.id = id
+        self.summary = summary
+        self.isFinished = isFinished
+        self.timestamp = timestamp
+    }
+
+    public static func started(
+        id: String,
+        summary: String? = nil,
+        timestamp: Date = Date()
+    ) -> BackgroundTaskUpdate {
+        BackgroundTaskUpdate(id: id, summary: summary, isFinished: false, timestamp: timestamp)
+    }
+
+    public static func finished(
+        id: String,
+        timestamp: Date = Date()
+    ) -> BackgroundTaskUpdate {
+        BackgroundTaskUpdate(id: id, summary: nil, isFinished: true, timestamp: timestamp)
+    }
+}
+
 /// Sidecar title lookup distinguishing provisional fallback previews (e.g. Agy `preview`)
 /// from final summarized/explicit session titles so monitors keep watching for upgrades.
 public struct SessionTitleLookup: Equatable, Sendable {
@@ -147,6 +183,10 @@ public enum LogStreamEvent: Equatable, Sendable {
     case sessionTitle(String)
     case subagentUpsert(SubagentUpdate)
     case subagentMarkAllFinished(Date)
+    case backgroundTaskUpsert(BackgroundTaskUpdate)
+    /// Reconciles the full set of currently running background tasks (e.g. `manage_task(list)` or
+    /// server restart). An empty array marks all previously tracked background tasks finished.
+    case backgroundTaskSyncActive([BackgroundTaskUpdate], Date)
     case userPrompt(PromptHistoryEntry)
 }
 
