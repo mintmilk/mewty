@@ -43,6 +43,9 @@ public final class TabRailView: NSView {
     let scrollView = NSScrollView()
     private let documentContainer = FlippedView()
     let stackView = LayoutNotifyingStackView()
+    /// Shows where a dragged tab goes if it is let go.
+    let dropIndicator = NSView()
+    private var drag: (tabID: UUID, pointInWindow: NSPoint)?
 
     private var dragHeaderHeightConstraint: NSLayoutConstraint?
     private var hoverToolbarCenterYConstraint: NSLayoutConstraint?
@@ -185,6 +188,11 @@ public final class TabRailView: NSView {
             self.refreshVisibleRowHoverStatesIfKey(rebuildTrackingAreas: true)
         }
         documentContainer.addSubview(stackView)
+
+        dropIndicator.wantsLayer = true
+        dropIndicator.layer?.cornerRadius = 1
+        dropIndicator.isHidden = true
+        documentContainer.addSubview(dropIndicator)
 
         let dragHeight = dragHeader.heightAnchor.constraint(equalToConstant: WindowChromeMetrics.defaultHeaderHeight)
         let toolbarCenterY = hoverToolbar.centerYAnchor.constraint(
@@ -343,6 +351,7 @@ public final class TabRailView: NSView {
         materialBackdrop.apply(theme: theme, accessibility: accessibility)
         CATransaction.withoutActions {
             layer?.backgroundColor = NSColor.clear.cgColor
+            dropIndicator.layer?.backgroundColor = theme.accent.cgColor
             inboxTitleField.textColor = theme.tertiary.nsColor
             emptyInboxLabel.textColor = theme.tertiary.nsColor
         }
@@ -414,6 +423,9 @@ public final class TabRailView: NSView {
             needsRowHoverSyncAfterLayout = true
             stackView.needsLayout = true
         }
+        if let drag {
+            dragTab(drag.tabID, to: drag.pointInWindow, isReleased: false)
+        }
     }
 
     private func makeRow(for id: TabRailContent.EntryID) -> NSView {
@@ -428,7 +440,13 @@ public final class TabRailView: NSView {
                 onRailAction: onRailAction
             )
         case let .tab(tabID):
-            TabRowView(tabID: tabID, theme: theme, displayPreferences: displayPreferences, onRailAction: onRailAction)
+            TabRowView(
+                tabID: tabID,
+                theme: theme,
+                displayPreferences: displayPreferences,
+                onRailAction: onRailAction,
+                onReorder: { [weak self] in self?.dragTab(tabID, to: $0, isReleased: $1) }
+            )
         case let .subagent(tabID, subagentID):
             SubagentRowView(
                 parentTabID: tabID,
@@ -437,6 +455,69 @@ public final class TabRailView: NSView {
                 onRailAction: onRailAction
             )
         }
+    }
+
+    // MARK: - Reordering by Drag
+
+    private func dragTab(_ tabID: UUID, to pointInWindow: NSPoint, isReleased: Bool) {
+        let target = dropTarget(forTab: tabID, at: pointInWindow)
+        endDrag()
+        if isReleased {
+            if let target {
+                onAction?(.moveTab(id: tabID, to: target.index))
+            }
+            return
+        }
+        guard !isInboxMode, let row = rows[.tab(tabID)] else { return }
+        drag = (tabID, pointInWindow)
+        row.alphaValue = 0.5
+        if let target {
+            dropIndicator.frame = NSRect(x: stackView.frame.minX, y: target.lineY - 1, width: stackView.frame.width, height: 2)
+            dropIndicator.isHidden = false
+        }
+    }
+
+    private func endDrag() {
+        if let drag {
+            rows[.tab(drag.tabID)]?.alphaValue = 1
+        }
+        drag = nil
+        dropIndicator.isHidden = true
+    }
+
+    /// Where a dragged tab goes if it is let go: past every sibling whose middle the pointer has crossed.
+    /// `nil` if it stays where it is.
+    private func dropTarget(forTab tabID: UUID, at pointInWindow: NSPoint) -> (index: Int, lineY: CGFloat)? {
+        documentContainer.layoutSubtreeIfNeeded()
+        let pointerY = documentContainer.convert(pointInWindow, from: nil).y
+        let content = TabRailContent(tabs: latestSnapshots, isInbox: isInboxMode)
+        let siblings = content.siblings(ofTab: tabID)
+        guard let current = siblings.firstIndex(where: { $0.id == tabID }) else { return nil }
+
+        let others = siblings.filter { $0.id != tabID }.map { sibling in
+            sibling.rows.compactMap(frameInDocument).reduce(NSRect.null) { $0.union($1) }
+        }
+        let index = others.filter { $0.midY < pointerY }.count
+        guard index != current else { return nil }
+
+        // The line goes in the middle of the gap, but stays close to the group that a tab cannot leave.
+        let isInGroup = latestSnapshots.first { $0.id == tabID }?.group != nil
+        let frames = content.entries.compactMap { frameInDocument($0.id) }
+        let edge: CGFloat
+        let gap: CGFloat
+        if index > current {
+            edge = others[index - 1].maxY
+            gap = (frames.map(\.minY).filter { $0 >= edge }.min() ?? edge) - edge
+        } else {
+            edge = others[index].minY
+            gap = (frames.map(\.maxY).filter { $0 <= edge }.max() ?? edge) - edge
+        }
+        let lineY = edge + (isInGroup ? min(max(gap, -2), 2) : gap) / 2
+        return (index, min(max(lineY, 1), documentContainer.bounds.height - 1))
+    }
+
+    private func frameInDocument(_ id: TabRailContent.EntryID) -> NSRect? {
+        rows[id].map { documentContainer.convert($0.bounds, from: $0) }
     }
 
     /// Returns whether the height of the row changed.

@@ -151,8 +151,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     }
 
     /// Handles `⌃⇥` and `⌃⇧⇥`, and `⌘⇧P` while the command palette itself has the keyboard.
-    private func handleKeyDown(_ event: NSEvent) -> Bool {
-        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+    func handleKeyDown(_ event: NSEvent) -> Bool {
+        // Caps Lock counts as a modifier too, but does not make it another shortcut.
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
 
         // The key code finds the physical P on keyboard layouts without Latin letters.
         let palette = Shortcut.commandPalette.keys
@@ -309,6 +310,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             copyWorkingDirectory(forTabID: id)
         case let .createGroup(tabID):
             tabStore.createGroup(forTabID: tabID)
+        case let .moveTab(id, index):
+            tabStore.moveTab(id: id, to: index)
         case let .moveTabToGroup(tabID, groupID):
             tabStore.moveTabToGroup(tabID: tabID, groupID: groupID)
         case let .removeTabFromGroup(id):

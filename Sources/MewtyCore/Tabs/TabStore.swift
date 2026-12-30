@@ -625,6 +625,30 @@ public final class TabStore {
         session.setCustomTitle(resolved)
     }
 
+    /// Moves a tab to a position among its siblings: the tabs of its group, or, outside of a group,
+    /// the other such tabs and whole groups. It never enters or leaves a group this way.
+    public func moveTab(id: UUID, to index: Int) {
+        guard sessions.contains(where: { $0.id == id }) else { return }
+        let groupID = groupIDByTab[id]
+        func sibling(of tabID: UUID) -> UUID {
+            groupID == nil ? groupIDByTab[tabID] ?? tabID : tabID
+        }
+
+        let affected = sessions.indices.filter { groupID == nil || groupIDByTab[sessions[$0].id] == groupID }
+        let members = Dictionary(grouping: affected.map { sessions[$0] }) { sibling(of: $0.id) }
+        var known = Set<UUID>()
+        let siblings = affected.map { sibling(of: sessions[$0].id) }.filter { known.insert($0).inserted }
+        var reordered = siblings.filter { $0 != id }
+        reordered.insert(id, at: min(max(index, 0), reordered.count))
+        guard reordered != siblings else { return }
+
+        for (index, session) in zip(affected, reordered.flatMap { members[$0] ?? [] }) {
+            sessions[index] = session
+        }
+        reconcileGroupOrderingAndPrune()
+        emitChange(.structural)
+    }
+
     // MARK: - Tab Groups
 
     /// Returns the group owning `tabID`, if any.

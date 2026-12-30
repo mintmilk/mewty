@@ -11,6 +11,8 @@ public enum TabRailAction: Equatable, Sendable {
     case toggleSubagentTree(UUID)
     case renameTab(id: UUID, title: String?)
     case copyWorkingDirectory(UUID)
+    /// Moves a tab among the tabs of its group, or among the groups and tabs outside of any group.
+    case moveTab(id: UUID, to: Int)
     case createGroup(tabID: UUID)
     case moveTabToGroup(tabID: UUID, groupID: UUID)
     case removeTabFromGroup(UUID)

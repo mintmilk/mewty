@@ -464,6 +464,10 @@ final class TabRowView: HoverTrackingView {
 
     let tabID: UUID
     private let onRailAction: (TabRailAction) -> Void
+    /// Told where the pointer is, in the window, while it drags the row and when it lets go.
+    private let onReorder: (_ pointInWindow: NSPoint, _ isReleased: Bool) -> Void
+    private var dragStart: NSPoint?
+    private var isReordering = false
     private let allowsClose: Bool
 
     private var theme: MewtyTheme
@@ -514,13 +518,15 @@ final class TabRowView: HoverTrackingView {
         theme: MewtyTheme,
         displayPreferences: ChromeDisplayPreferences = .default,
         allowsClose: Bool = true,
-        onRailAction: @escaping (TabRailAction) -> Void
+        onRailAction: @escaping (TabRailAction) -> Void,
+        onReorder: @escaping (_ pointInWindow: NSPoint, _ isReleased: Bool) -> Void = { _, _ in }
     ) {
         self.tabID = tabID
         self.theme = theme
         self.displayPreferences = displayPreferences
         self.allowsClose = allowsClose
         self.onRailAction = onRailAction
+        self.onReorder = onReorder
         self.subagentToggle = SubagentDisclosureButton(theme: theme)
         self.closeButton = TabCloseButton(theme: theme)
         super.init(frame: .zero)
@@ -1002,6 +1008,33 @@ final class TabRowView: HoverTrackingView {
         closeButton.setPressedState(false)
         subagentToggle.setPressedState(false)
         super.mouseDown(with: event)
+        isReordering = false
+        dragStart = isTrackingPress ? event.locationInWindow : nil
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let dragStart else { return }
+        if !isReordering {
+            guard abs(event.locationInWindow.y - dragStart.y) >= 4 else {
+                super.mouseDragged(with: event)
+                return
+            }
+            // A press that was interrupted, such as by another window, does not become a drag.
+            guard isTrackingPress else { return }
+            isReordering = true
+            setPressedState(false)
+        }
+        autoscroll(with: event)
+        onReorder(event.locationInWindow, false)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        dragStart = nil
+        if isReordering {
+            isReordering = false
+            onReorder(event.locationInWindow, true)
+        }
+        super.mouseUp(with: event)
     }
 
     override func otherMouseDown(with event: NSEvent) {

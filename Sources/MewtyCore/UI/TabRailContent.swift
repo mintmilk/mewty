@@ -23,6 +23,13 @@ struct TabRailContent {
             }
         }
 
+        fileprivate var tabID: UUID? {
+            switch self {
+            case .groupHeader: nil
+            case let .tab(tab, _, _, _), let .subagent(_, _, tab): tab.id
+            }
+        }
+
         fileprivate var groupID: UUID? {
             switch self {
             case let .groupHeader(group, _): group.id
@@ -88,6 +95,24 @@ struct TabRailContent {
                 return lhs.originalIndex < rhs.originalIndex
             }
             .map(\.tab)
+    }
+
+    /// The rows of everything a tab can trade places with, itself included, from top to bottom:
+    /// the tabs of its group, or, outside of a group, the other such tabs and whole groups.
+    func siblings(ofTab tabID: UUID) -> [(id: UUID, rows: [EntryID])] {
+        guard !isInbox, let dragged = entries.first(where: { $0.id == .tab(tabID) }) else { return [] }
+        var siblings: [(id: UUID, rows: [EntryID])] = []
+        for entry in entries {
+            guard dragged.groupID == nil || entry.groupID == dragged.groupID,
+                  let id = dragged.groupID == nil ? entry.groupID ?? entry.tabID : entry.tabID
+            else { continue }
+            if siblings.last?.id == id {
+                siblings[siblings.count - 1].rows.append(entry.id)
+            } else {
+                siblings.append((id, [entry.id]))
+            }
+        }
+        return siblings
     }
 
     /// The space between an entry and the next one.
