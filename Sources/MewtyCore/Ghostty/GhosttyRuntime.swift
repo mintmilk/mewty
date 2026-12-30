@@ -25,7 +25,6 @@ public final class GhosttyRuntime {
 
     public let controller: TerminalController
     public private(set) var loadedConfigFiles: [URL]
-    public private(set) var droppedConfigLines: [GhosttyDroppedConfigLine]
     public private(set) var userConfigFontFamily: String?
     /// Real inherited `font-size` read back from `libghostty` when user Ghostty config (or its
     /// expanded includes) sets `font-size`; `nil` when user config leaves `font-size` unset.
@@ -73,7 +72,6 @@ public final class GhosttyRuntime {
             homeDirectory: homeDirectory
         )
         loadedConfigFiles = initial.loadedUserFiles
-        droppedConfigLines = initial.droppedLines
         userConfigFontFamily = GhosttyConfigLoader.extractFontFamily(from: initial.expandedUserConfig)
         userConfigFontSize = nil
         defaultGhosttyFontSize = MewtySettingsValues.defaultFallbackFontSize
@@ -107,6 +105,7 @@ public final class GhosttyRuntime {
                 context: "startup"
             )
         } else {
+            Self.logDroppedLines(initial.droppedLines, context: "startup")
             refreshInheritedValues(fromExpandedUserConfig: initial.expandedUserConfig)
             syncColorSchemeWithSystem()
         }
@@ -208,9 +207,9 @@ public final class GhosttyRuntime {
             homeDirectory: homeDirectory
         )
         loadedConfigFiles = built.loadedUserFiles
-        droppedConfigLines = built.droppedLines
 
         if !alreadyAttempted, controller.updateConfigSource(.generated(built.mergedConfig)) {
+            Self.logDroppedLines(built.droppedLines, context: context)
             refreshInheritedValues(fromExpandedUserConfig: built.expandedUserConfig)
             syncColorSchemeWithSystem()
             return true
@@ -229,20 +228,23 @@ public final class GhosttyRuntime {
             priorDroppedLines: built.droppedLines,
             expandedUserConfig: built.expandedUserConfig
         )
-        droppedConfigLines = sanitized.droppedLines
-        for dropped in sanitized.droppedLines {
-            let loc = [dropped.sourceFile?.lastPathComponent, dropped.lineNumber.map { ":\($0)" }]
-                .compactMap { $0 }
-                .joined()
-            Self.logger.notice(
-                "Dropped incompatible Ghostty config line (\(context, privacy: .public) \(loc, privacy: .public)): \(dropped.line, privacy: .public) -> \(dropped.diagnostics.joined(separator: "; "), privacy: .public)"
-            )
-        }
+        Self.logDroppedLines(sanitized.droppedLines, context: context)
 
         let ok = controller.updateConfigSource(.generated(sanitized.mergedConfig))
         refreshInheritedValues(fromExpandedUserConfig: sanitized.expandedUserConfig)
         syncColorSchemeWithSystem()
         return ok
+    }
+
+    private static func logDroppedLines(_ lines: [GhosttyDroppedConfigLine], context: String) {
+        for dropped in lines {
+            let loc = [dropped.sourceFile?.lastPathComponent, dropped.lineNumber.map { ":\($0)" }]
+                .compactMap { $0 }
+                .joined()
+            logger.notice(
+                "Dropped incompatible Ghostty config line (\(context, privacy: .public) \(loc, privacy: .public)): \(dropped.line, privacy: .public) -> \(dropped.diagnostics.joined(separator: "; "), privacy: .public)"
+            )
+        }
     }
 
     /// Reads inherited `font-family` and `font-size` from the exact sanitized, pre-expanded user

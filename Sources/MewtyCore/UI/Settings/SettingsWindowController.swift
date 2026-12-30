@@ -291,7 +291,10 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             window?.appearance = theme.appearance
             window?.isOpaque = !usesGlass
             window?.backgroundColor = usesGlass ? .clear : .windowBackgroundColor
-            detailContainer.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+            // `cgColor` freezes a dynamic color in the current appearance, which is not the window's.
+            theme.appearance?.performAsCurrentDrawingAppearance {
+                detailContainer.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+            }
         }
 
         if let themeIndex = themeManager.themes.firstIndex(where: { $0.id == theme.id }) {
@@ -514,13 +517,14 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         sidebarEmptyLabel.translatesAutoresizingMaskIntoConstraints = false
         sidebarContainer.addSubview(sidebarEmptyLabel)
 
-        verticalDivider.boxType = .separator
-        verticalDivider.translatesAutoresizingMaskIntoConstraints = false
-        rootView.addSubview(verticalDivider)
-
         detailContainer.wantsLayer = true
         detailContainer.translatesAutoresizingMaskIntoConstraints = false
         rootView.addSubview(detailContainer)
+
+        // Lies on the detail pane, because a line of its own would let the desktop through a glass window.
+        verticalDivider.boxType = .separator
+        verticalDivider.translatesAutoresizingMaskIntoConstraints = false
+        rootView.addSubview(verticalDivider)
 
         topDragBar.translatesAutoresizingMaskIntoConstraints = false
         detailContainer.addSubview(topDragBar)
@@ -564,7 +568,8 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
 
         let sidebarWidth: CGFloat = 216
         let preferredContentWidth = detailStack.widthAnchor.constraint(equalToConstant: 640)
-        preferredContentWidth.priority = .defaultHigh
+        // Below what holds the window at its size, so that the user can make it narrower.
+        preferredContentWidth.priority = .init(NSLayoutConstraint.Priority.dragThatCannotResizeWindow.rawValue - 1)
         let topBarHeight = topDragBar.heightAnchor.constraint(equalToConstant: WindowChromeMetrics.defaultHeaderHeight)
         let topTitleCenterY = topTitleStack.centerYAnchor.constraint(
             equalTo: topDragBar.topAnchor,
@@ -602,7 +607,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             verticalDivider.widthAnchor.constraint(equalToConstant: 1),
 
             detailContainer.topAnchor.constraint(equalTo: rootView.topAnchor),
-            detailContainer.leadingAnchor.constraint(equalTo: verticalDivider.trailingAnchor),
+            detailContainer.leadingAnchor.constraint(equalTo: sidebarContainer.trailingAnchor),
             detailContainer.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
             detailContainer.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
 

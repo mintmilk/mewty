@@ -370,4 +370,34 @@ struct MewtySettingsTests {
         #expect(overrides.contains("scrollback-limit = 5000000"))
         #expect(!overrides.contains("window-padding-x"))
     }
+
+    @Test("Legacy v1 settings stay byte-for-byte unchanged on startup and reload while close-protection migration still takes effect")
+    @MainActor
+    func legacyV1SettingsNotRewrittenOnStartupOrReload() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let fileURL = tempDir.appendingPathComponent("settings.json")
+        let v1JSON = """
+        {
+          "settingsSchemaVersion": 1,
+          "confirmBeforeClosingActiveTabs": false,
+          "ignoreIdleAgentsOnClose": true,
+          "legacyCustomKey": "preserve-me"
+        }
+        """
+        let originalBytes = Data(v1JSON.utf8)
+        try originalBytes.write(to: fileURL)
+
+        let settings = MewtySettings(configFileURL: fileURL)
+        #expect(settings.values.confirmBeforeClosingActiveTabs == true)
+        #expect(settings.values.ignoreIdleAgentsOnClose == false)
+        #expect(settings.values.settingsSchemaVersion == MewtySettingsValues.currentSchemaVersion)
+        #expect(try Data(contentsOf: fileURL) == originalBytes)
+
+        settings.reloadFromDisk()
+        #expect(settings.values.confirmBeforeClosingActiveTabs == true)
+        #expect(settings.values.ignoreIdleAgentsOnClose == false)
+        #expect(try Data(contentsOf: fileURL) == originalBytes)
+    }
 }

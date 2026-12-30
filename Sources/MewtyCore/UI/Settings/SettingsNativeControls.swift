@@ -267,7 +267,8 @@ public final class NativeSettingsTextField: NSTextField, NSTextFieldDelegate {
     }
 
     private func commitIfChanged() {
-        let next = stringValue
+        let next = stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        stringValue = next
         guard next != committedValue else { return }
         committedValue = next
         onCommit?(next)
@@ -309,7 +310,8 @@ public final class NativeSettingsSteppedSlider: NSView {
             target: nil,
             action: nil
         )
-        self.valueLabel = NSTextField(labelWithString: formatValue(normalized[nearestIndex]))
+        // The value itself, which a config file may have set to something the slider has no stop for.
+        self.valueLabel = NSTextField(labelWithString: formatValue(selectedValue))
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
 
@@ -356,7 +358,7 @@ public final class NativeSettingsSteppedSlider: NSView {
         let nextIndex = Self.nearestIndex(for: value, in: values)
         selectedIndex = nextIndex
         slider.doubleValue = Double(nextIndex)
-        valueLabel.stringValue = formatValue(values[nextIndex])
+        valueLabel.stringValue = formatValue(value)
     }
 
     @objc private func handleSliderChanged() {
@@ -571,6 +573,11 @@ final class NativeSettingsSidebarButton: NSButton {
         }
     }
 
+    override class var cellClass: AnyClass? {
+        get { SidebarCell.self }
+        set {}
+    }
+
     init(section: SettingsSection) {
         self.section = section
         super.init(frame: .zero)
@@ -596,6 +603,21 @@ final class NativeSettingsSidebarButton: NSButton {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    /// Keeps the icons in one column and the titles in another, clear of the edge of the highlight.
+    private final class SidebarCell: NSButtonCell {
+        override func imageRect(forBounds rect: NSRect) -> NSRect {
+            let size = image?.size ?? .zero
+            return NSRect(x: 8 + (20 - size.width) / 2, y: rect.midY - size.height / 2, width: size.width, height: size.height)
+        }
+
+        override func titleRect(forBounds rect: NSRect) -> NSRect {
+            var title = super.titleRect(forBounds: rect)
+            title.origin.x = 34
+            title.size.width = rect.width - 34 - 8
+            return title
+        }
     }
 
     @objc private func handleSelect() {

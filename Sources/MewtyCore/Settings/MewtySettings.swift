@@ -371,11 +371,7 @@ public final class MewtySettings {
             .appendingPathComponent(".config/mewty/settings.json")
         self.configFileURL = configFileURL ?? defaultURL
         if let loaded = Self.load(from: self.configFileURL) {
-            let (migrated, didMigrate) = Self.migrateIfNeeded(loaded)
-            self.values = migrated
-            if didMigrate {
-                _ = save()
-            }
+            self.values = Self.migrated(loaded)
         } else {
             self.values = MewtySettingsValues()
         }
@@ -410,33 +406,26 @@ public final class MewtySettings {
 
     public func reloadFromDisk() {
         if let loaded = Self.load(from: configFileURL) {
-            let (migrated, didMigrate) = Self.migrateIfNeeded(loaded)
+            let migrated = Self.migrated(loaded)
             if migrated != values {
                 values = migrated
-                if didMigrate {
-                    _ = save()
-                }
                 NotificationCenter.default.post(name: .mewtySettingsDidChange, object: self)
-            } else if didMigrate {
-                _ = save()
             }
         }
     }
 
     /// Upgrades legacy v1 settings files that still carry the old uncustomized close defaults
     /// (`confirmBeforeClosingActiveTabs == false && ignoreIdleAgentsOnClose == true`) to safe
-    /// agent-protection defaults once, while NEVER rewriting v2 files automatically on startup.
-    private static func migrateIfNeeded(_ raw: MewtySettingsValues) -> (values: MewtySettingsValues, didMigrate: Bool) {
-        guard raw.settingsSchemaVersion < 2 else {
-            return (raw, false)
-        }
+    /// agent-protection defaults. The file itself is only written with the next change.
+    private static func migrated(_ raw: MewtySettingsValues) -> MewtySettingsValues {
+        guard raw.settingsSchemaVersion < 2 else { return raw }
         var migrated = raw
         if !migrated.confirmBeforeClosingActiveTabs && migrated.ignoreIdleAgentsOnClose {
             migrated.confirmBeforeClosingActiveTabs = true
             migrated.ignoreIdleAgentsOnClose = false
         }
         migrated.settingsSchemaVersion = MewtySettingsValues.currentSchemaVersion
-        return (migrated, true)
+        return migrated
     }
 
     /// Writes the current settings JSON if the file does not yet exist on disk

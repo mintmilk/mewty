@@ -40,6 +40,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     private var isSidebarCollapsed: Bool
     private var isDetailsPanelVisible: Bool
     private var currentColumnsLayout: WindowColumnsLayout?
+    /// The panel a command showed last. It stays, however narrow the window, until the width changes.
+    private var openedPanel: (panel: WindowColumnsLayout.SidePanel, windowWidth: CGFloat)?
     private var suppressBecomeKeyMarkRead = false
 
     /// Current terminal-first column layout (exposed for layout & resize verification).
@@ -328,13 +330,15 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
 
     // MARK: - Side Panels (Terminal-First Layout)
 
+    private var currentAvailableWidth: CGFloat {
+        let boundsWidth = columnsView.bounds.width
+        if boundsWidth > 0 { return boundsWidth }
+        if let rectWidth = window?.contentLayoutRect.width, rectWidth > 0 { return rectWidth }
+        return 1120
+    }
+
     private func computeColumnsLayout() -> WindowColumnsLayout {
-        let availableWidth: CGFloat = {
-            let boundsWidth = columnsView.bounds.width
-            if boundsWidth > 0 { return boundsWidth }
-            if let rectWidth = window?.contentLayoutRect.width, rectWidth > 0 { return rectWidth }
-            return 1120
-        }()
+        let availableWidth = currentAvailableWidth
         let fontSize = CGFloat(runtime.effectiveFontSize(for: settings.values).value)
         let minTerminalWidth = WindowColumnsLayout.minimumTerminalWidth(forFontPointSize: fontSize)
         return WindowColumnsLayout.resolve(
@@ -345,7 +349,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             preferredDetailsWidth: CGFloat(settings.values.detailsPanelWidth),
             hasSidebarDivider: lastAppliedTheme.sidebarDividerColor != nil,
             hasDetailsDivider: lastAppliedTheme.detailsDividerColor != nil,
-            minTerminalWidth: minTerminalWidth
+            minTerminalWidth: minTerminalWidth,
+            keeping: openedPanel?.windowWidth == availableWidth ? openedPanel?.panel : nil
         )
     }
 
@@ -353,6 +358,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     /// user's manual `isSidebarCollapsed` or `isDetailsPanelVisible` preferences.
     @discardableResult
     private func updatePanels() -> Bool {
+        if let openedPanel, openedPanel.windowWidth != currentAvailableWidth {
+            self.openedPanel = nil
+        }
         let layout = computeColumnsLayout()
         let wasDetailsVisible = currentColumnsLayout?.showsDetails ?? false
         currentColumnsLayout = layout
@@ -849,10 +857,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     }
 
     @objc public func toggleInbox(_: Any?) {
-        if isSidebarCollapsed {
+        if resolvedColumnsLayout.showsSidebar {
+            railView.toggleInboxMode()
+        } else {
+            railView.setInboxMode(true)
             toggleSidebar(nil)
         }
-        railView.toggleInboxMode()
     }
 
     @objc public func toggleSubagentTree(_: Any?) {
@@ -860,7 +870,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     }
 
     @objc public func toggleSidebar(_: Any?) {
-        isSidebarCollapsed.toggle()
+        isSidebarCollapsed = resolvedColumnsLayout.showsSidebar
+        openedPanel = isSidebarCollapsed ? nil : (.sidebar, currentAvailableWidth)
         if isSidebarCollapsed {
             window?.commitActiveTextEditor()
         }
@@ -876,25 +887,26 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     }
 
     @objc public func toggleDetailsPanel(_: Any?) {
-        setDetailsPanelVisible(!isDetailsPanelVisible)
+        setDetailsPanelVisible(!resolvedColumnsLayout.showsDetails)
     }
 
     @objc public func showDetailsInfo(_: Any?) {
         detailsPanelView.selectTab(.info)
-        if !isDetailsPanelVisible {
+        if !resolvedColumnsLayout.showsDetails {
             setDetailsPanelVisible(true)
         }
     }
 
     @objc public func showDetailsPrompts(_: Any?) {
         detailsPanelView.selectTab(.prompts)
-        if !isDetailsPanelVisible {
+        if !resolvedColumnsLayout.showsDetails {
             setDetailsPanelVisible(true)
         }
     }
 
     private func setDetailsPanelVisible(_ visible: Bool) {
         isDetailsPanelVisible = visible
+        openedPanel = visible ? (.details, currentAvailableWidth) : nil
         updatePanels()
 
         window?.contentView?.layoutSubtreeIfNeeded()

@@ -808,7 +808,11 @@ public final class TerminalSession: TabSessionProviding {
             stateMachine.recordTitleBeforeCommand()
         } else {
             var changed = markAttentionSeen()
+            let wasStoppedOnError = hasFailedRequest && status == .waitingInput
             stateMachine.noteUserSubmission()
+            if wasStoppedOnError, applyTelemetry(.idle(.cancelled), from: .inferred, notifyChange: false) {
+                changed = true
+            }
 
             if !stateMachine.hasProgressOwnership {
                 if status == .waitingInput {
@@ -1001,6 +1005,7 @@ extension TerminalSession: ScreenTurnMonitorHost {
     }
 
     var canInferTurnEnd: Bool { stateMachine.canInferTurnEnd }
+    var hasFailedRequest: Bool { stateMachine.loggedTurn == .failed }
 
     func applyScreenSignal(_ signal: StatusSignal) {
         applyTelemetry(signal, from: .inferred)
@@ -1011,6 +1016,11 @@ extension TerminalSession: ScreenTurnMonitorHost {
             isTurnOpenInLog: stateMachine.loggedTurn == .open,
             lastLogStatusAt: run.lastLogStatusAt
         ) else { return }
+        guard !hasFailedRequest else {
+            // Remembered until the next prompt, so that any key press counts as having seen it.
+            applyTelemetry(.waitingInput, from: .inferred, notification: "Stopped on an error")
+            return
+        }
         stateMachine.forgetLoggedTurn()
         applyScreenSignal(.idle(.completed))
     }

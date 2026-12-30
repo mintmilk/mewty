@@ -9,12 +9,13 @@ import AppKit
 /// 2. If space is tight, Details auto-collapses FIRST.
 /// 3. If space is still tighter than `minTerminalWidth`, left rail auto-collapses SECOND.
 /// 4. When the window widens (or font size decreases), panels automatically restore.
+/// 5. A panel the user has just opened stays, and the other one gives way instead.
 public struct WindowColumnsLayout: Equatable, Sendable {
+    public enum SidePanel: Sendable { case sidebar, details }
+
     public let sidebarWidth: CGFloat?
     public let detailsWidth: CGFloat?
     public let terminalWidth: CGFloat
-    public let autoCollapsedDetails: Bool
-    public let autoCollapsedSidebar: Bool
 
     public var showsSidebar: Bool { sidebarWidth != nil }
     public var showsDetails: Bool { detailsWidth != nil }
@@ -24,8 +25,8 @@ public struct WindowColumnsLayout: Equatable, Sendable {
     public static func minimumTerminalWidth(forFontPointSize pointSize: CGFloat) -> CGFloat {
         let clampedFont = min(max(pointSize.isFinite ? pointSize : 13, 9), 28)
         let approxCellWidth = ceil(clampedFont * 0.62)
-        // At 13pt: ~320pt; at 20pt: ~480pt; capped below minimum window width (560pt) so
-        // terminal-only mode always fits cleanly without overflow.
+        // At 13pt: 360pt; at 20pt: 520pt, the cap, which stays below the minimum window width
+        // (560pt) so that terminal-only mode always fits without overflow.
         return min(max(320, approxCellWidth * 40), 520)
     }
 
@@ -37,7 +38,8 @@ public struct WindowColumnsLayout: Equatable, Sendable {
         preferredDetailsWidth: CGFloat,
         hasSidebarDivider: Bool,
         hasDetailsDivider: Bool,
-        minTerminalWidth: CGFloat
+        minTerminalWidth: CGFloat,
+        keeping keptPanel: SidePanel? = nil
     ) -> WindowColumnsLayout {
         let safeWidth = max(0, availableWidth.isFinite ? availableWidth : 0)
         let clampedSidebar = max(0, preferredSidebarWidth)
@@ -47,8 +49,6 @@ public struct WindowColumnsLayout: Equatable, Sendable {
 
         var showSidebar = wantSidebar && clampedSidebar > 0
         var showDetails = wantDetails && clampedDetails > 0
-        var autoCollapsedDetails = false
-        var autoCollapsedSidebar = false
 
         func chromeWidth(sidebar: Bool, details: Bool) -> CGFloat {
             (sidebar ? clampedSidebar + leftDiv : 0)
@@ -56,15 +56,13 @@ public struct WindowColumnsLayout: Equatable, Sendable {
         }
 
         // Step 1: Auto-collapse Details FIRST if terminal would drop below minTerminalWidth.
-        if showDetails, safeWidth - chromeWidth(sidebar: showSidebar, details: true) < minTerminalWidth {
+        if showDetails, keptPanel != .details, safeWidth - chromeWidth(sidebar: showSidebar, details: true) < minTerminalWidth {
             showDetails = false
-            autoCollapsedDetails = true
         }
 
         // Step 2: Auto-collapse left rail SECOND if terminal STILL drops below minTerminalWidth.
-        if showSidebar, safeWidth - chromeWidth(sidebar: true, details: showDetails) < minTerminalWidth {
+        if showSidebar, keptPanel != .sidebar, safeWidth - chromeWidth(sidebar: true, details: showDetails) < minTerminalWidth {
             showSidebar = false
-            autoCollapsedSidebar = true
         }
 
         let usedChrome = chromeWidth(sidebar: showSidebar, details: showDetails)
@@ -73,9 +71,7 @@ public struct WindowColumnsLayout: Equatable, Sendable {
         return WindowColumnsLayout(
             sidebarWidth: showSidebar ? clampedSidebar : nil,
             detailsWidth: showDetails ? clampedDetails : nil,
-            terminalWidth: terminalWidth,
-            autoCollapsedDetails: autoCollapsedDetails,
-            autoCollapsedSidebar: autoCollapsedSidebar
+            terminalWidth: terminalWidth
         )
     }
 }

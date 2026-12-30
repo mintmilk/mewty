@@ -8,6 +8,8 @@ protocol ScreenTurnMonitorHost: AnyObject {
     var isScreenWorthReading: Bool { get }
     /// Whether an idle screen may end the turn without being confirmed first.
     var canInferTurnEnd: Bool { get }
+    /// Whether the agent's last request failed, so that it is done unless its screen shows a retry.
+    var hasFailedRequest: Bool { get }
 
     func inferStatusFromScreen() -> AgentStatus?
     func applyScreenSignal(_ signal: StatusSignal)
@@ -81,7 +83,10 @@ final class ScreenTurnMonitor {
                     host.applyScreenSignal(.running)
                 }
 
-            case .idle:
+            case nil where !host.hasFailedRequest:
+                idleConfirmation.reset()
+
+            case .idle, nil:
                 if host.status == .running && !host.canInferTurnEnd {
                     isQuickProbe = false
                 }
@@ -91,9 +96,6 @@ final class ScreenTurnMonitor {
                 } else {
                     host.endTurn(ifConfirmedBy: &idleConfirmation)
                 }
-
-            case nil:
-                idleConfirmation.reset()
             }
 
             // Leaving `.running` stops the monitor from inside the host.

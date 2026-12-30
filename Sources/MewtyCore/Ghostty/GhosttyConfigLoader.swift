@@ -181,9 +181,7 @@ public enum GhosttyConfigLoader {
         }
 
         var expander = IncludeExpander(homeDirectory: homeDirectory)
-        for fileURL in resolvedFiles {
-            expander.expandRoot(fileURL: fileURL, readFile: readFile)
-        }
+        expander.expand(roots: resolvedFiles, readFile: readFile)
         let loadedFiles = expander.loadedFiles
         let userLines = expander.userLines
         let droppedLines = expander.droppedLines
@@ -470,8 +468,8 @@ public enum GhosttyConfigLoader {
             self.homeDirectory = homeDirectory
         }
 
-        mutating func expandRoot(fileURL: URL, readFile: (URL) throws -> String) {
-            var queue: [QueueEntry] = [
+        mutating func expand(roots: [URL], readFile: (URL) throws -> String) {
+            var queue = roots.map { fileURL in
                 QueueEntry(
                     fileURL: fileURL,
                     depth: 0,
@@ -480,8 +478,8 @@ public enum GhosttyConfigLoader {
                     originFile: nil,
                     originLineNumber: nil,
                     ancestors: []
-                ),
-            ]
+                )
+            }
             var head = 0
 
             while head < queue.count {

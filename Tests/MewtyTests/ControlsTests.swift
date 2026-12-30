@@ -123,4 +123,55 @@ struct ControlsTests {
         seg.select(index: 1, notify: true)
         #expect(segmentCallbacks == 1)
     }
+
+    @Test("Typed settings directories trim outer whitespace, while PathUtils.normalize and folder picker values stay untouched")
+    func nativeSettingsTextFieldTrimsWhitespaceWhilePathUtilsPreservesIt() {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 180),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+
+        var committedValue = ""
+        let input = NativeSettingsTextField(
+            value: "",
+            placeholder: "Directory",
+            accessibilityLabel: "Custom Directory"
+        ) { value in
+            committedValue = value
+        }
+        input.frame = NSRect(x: 10, y: 30, width: 240, height: 24)
+        window.contentView?.addSubview(input)
+
+        type("  /tmp/my-dir  ", into: input)
+        if let editor = window.firstResponder as? NSTextView {
+            _ = input.control(input, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:)))
+        }
+        #expect(committedValue == "/tmp/my-dir")
+        #expect(input.stringValue == "/tmp/my-dir")
+
+        // PathUtils.normalize and programmatic picker selection (`setValue`) preserve literal spaces.
+        #expect(PathUtils.normalize("/tmp/dir with space ") == "/tmp/dir with space ")
+        input.setValue("/tmp/picked dir ", notify: true)
+        #expect(committedValue == "/tmp/picked dir ")
+    }
+
+    @Test("Stepped slider readout shows the actual value instead of clamping display text to the nearest stop")
+    func steppedSliderDisplaysActualValue() {
+        let slider = NativeSettingsSteppedSlider(
+            values: [11, 12, 13, 14, 15, 16, 18, 20],
+            selectedValue: 24,
+            formatValue: { "\(Int($0)) pt" },
+            accessibilityLabel: "Font Size"
+        ) { _ in }
+        #expect(slider.valueLabel.stringValue == "24 pt")
+
+        slider.setSelectedValue(14)
+        #expect(slider.valueLabel.stringValue == "14 pt")
+        slider.setSelectedValue(24)
+        #expect(slider.valueLabel.stringValue == "24 pt")
+    }
 }

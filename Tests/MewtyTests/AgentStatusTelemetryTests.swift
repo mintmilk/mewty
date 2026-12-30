@@ -30,4 +30,20 @@ struct AgentStatusTelemetryTests {
         let titleSignal = AgentStatusTelemetry.classifyTitle("Working on auth refactor", previouslyHadSpinner: false)
         #expect(titleSignal.hasActiveSpinner == false)
     }
+
+    @Test("Pi spinners drawn inside the input top border are recognized as running")
+    func piBorderSpinnerIsRecognized() {
+        let workingScreen = """
+        Here is my plan.
+        ──────────────────────────
+        ── ⠹ Working ─────────────
+        ──────────────────────────
+        """
+        let retryingScreen = """
+        Request rate limited
+        ── ⠋ Retrying (1/3) in 2s... ──────
+        """
+        #expect(AgentStatusTelemetry.classifyScreenTail(workingScreen, agentKind: .pi) == .running)
+        #expect(AgentStatusTelemetry.classifyScreenTail(retryingScreen, agentKind: .pi) == .running)
+    }
 }

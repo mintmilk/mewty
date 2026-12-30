@@ -279,4 +279,50 @@ struct TranscriptDiscoveryTests {
         #expect(resumedAdapter.currentTranscript(context: ctx10)
             == .at(path: convB, sessionID: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"))
     }
+
+    @Test("pi --session with an 8-character ID prefix finds the matching log even with newer sessions, and missing ID returns nil")
+    func piSessionIDPrefixFindsMatchingLogAndMissingIDReturnsNil() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let workspace = "/Users/dev/PiPrefixRepo"
+        let piDir = tempDir.appendingPathComponent(".pi/agent", isDirectory: true)
+        let projectDir = piDir.appendingPathComponent(
+            "sessions/\(PiLogAdapter.projectDirectoryName(for: workspace))",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: projectDir, withIntermediateDirectories: true)
+
+        let targetLog = projectDir.appendingPathComponent("2026-12-30T10-00-00-000Z_a1b2c3d4-1111-2222-3333-444444444444.jsonl")
+        let newerLog = projectDir.appendingPathComponent("2026-12-30T10-05-00-000Z_ffffffff-9999-8888-7777-666666666666.jsonl")
+        let now = Date()
+        try "{}\n".write(to: targetLog, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-120)], ofItemAtPath: targetLog.path)
+        try "{}\n".write(to: newerLog, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: newerLog.path)
+
+        let parsed = AgentClassifier.parseResumeInfo(arguments: ["pi", "--session", "a1b2c3d4"])
+        #expect(parsed.isResuming == true)
+        #expect(parsed.sessionID == "a1b2c3d4")
+        #expect(parsed.isExactSessionID == true)
+
+        let adapter = PiLogAdapter()
+        let found = adapter.discoverLatestTranscript(context: TranscriptDiscoveryContext(
+            workingDirectory: workspace,
+            sessionID: parsed.sessionID,
+            isExactSessionID: parsed.isExactSessionID,
+            agentDirectory: piDir,
+            isResuming: parsed.isResuming
+        ))
+        #expect(found.map { PathUtils.canonicalPath($0.path) } == PathUtils.canonicalPath(targetLog.path))
+
+        let missing = adapter.discoverLatestTranscript(context: TranscriptDiscoveryContext(
+            workingDirectory: workspace,
+            sessionID: "deadbeef",
+            isExactSessionID: true,
+            agentDirectory: piDir,
+            isResuming: true
+        ))
+        #expect(missing == nil)
+    }
 }

@@ -57,9 +57,9 @@ enum TranscriptFileSearch {
             let name = url.deletingPathExtension().lastPathComponent
             let isNamedAfterSession = name == sessionID
                 || name.hasSuffix("-\(sessionID)")
-                || name.hasSuffix("_\(sessionID)")
                 || name.contains("-\(sessionID)-")
-                || name.contains("_\(sessionID)_")
+                // Pi names a log `<time>_<id>` and accepts the beginning of the ID.
+                || name.contains("_\(sessionID)")
             return isNamedAfterSession && TranscriptFilter.dates(of: url) != nil && !filter.isOccupied(url)
         }.max { modified($0) < modified($1) }
     }

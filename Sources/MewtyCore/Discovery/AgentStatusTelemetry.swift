@@ -42,9 +42,6 @@ public enum AgentStatusTelemetry {
     /// The other levels have symbols of their own, but this one is also a spinner frame.
     private static let effortHintLead = "◐ medium"
 
-    /// Box-drawing vertical bars and spaces trimmed when inspecting leading spinner glyphs.
-    private static let boxBorderTrimSet = CharacterSet(charactersIn: "│┃ \t")
-
     /// Generic placeholder titles emitted before a coding agent generates a task/conversation title.
     private static let genericAgentTitles: Set<String> = {
         var titles: Set<String> = ["login"]
@@ -402,7 +399,8 @@ public enum AgentStatusTelemetry {
         }
 
         for line in bottomZone {
-            let trimmed = line.trimmingCharacters(in: boxBorderTrimSet)
+            // Pi draws its spinner inside the top border of the input box: `── ⠹ Working ───`.
+            let trimmed = line.trimmingCharacters(in: StringSanitizers.boxDrawingAndWhitespace)
             if trimmed.hasPrefix(effortHintLead) {
                 continue
             }

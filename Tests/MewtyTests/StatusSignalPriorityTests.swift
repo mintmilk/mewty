@@ -320,4 +320,167 @@ struct StatusSignalPriorityTests {
         title("Fix parser")
         #expect(machine.status == .idle)
     }
+
+    @Test("Pi request failure stays running across retries, alerts once on final stop, cancels on Esc, and clears red dot on any key")
+    func piRequestFailureRetriesStopsEscAndAnyKeyDismissal() async throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        settings.update {
+            $0.notifyWhenWaitingInput = true
+            $0.notifyWhenCompleted = true
+        }
+
+        let parser = PiLogAdapter().makeSessionParser(mainTranscriptPath: "/tmp/pi-session.jsonl")
+        let errorLine = #"{"type":"message","timestamp":"2026-12-30T10:00:02Z","message":{"role":"assistant","stopReason":"error","content":[]}}"#
+        let doneLine = #"{"type":"message","timestamp":"2026-12-30T10:00:08Z","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"All set"}]}}"#
+
+        func feedPi(_ line: String, to session: TerminalSession) {
+            let events = parser.parseMainTranscriptLine(line)
+            session.logFollower.receive(AgentLogBatch(events, origin: .liveLog))
+        }
+
+        func makePiSession(showing screen: FakeScreen, presenter: PresenterSpy) -> TerminalSession {
+            let session = TerminalSession(
+                profile: TabLaunchProfile(agentKind: .pi, command: "/bin/cat"),
+                settings: settings,
+                presenter: presenter,
+                isAppActiveProvider: { false },
+                screenTextProvider: { screen.text }
+            )
+            session.isTabSelected = false
+            return session
+        }
+
+        // 1. Fails twice while retrying, then succeeds -> stays running throughout and notifies once on completion.
+        do {
+            let screen = FakeScreen("── ⠹ Working ─────────")
+            let presenter = PresenterSpy()
+            let session = makePiSession(showing: screen, presenter: presenter)
+            defer { session.terminate() }
+
+            session.applySimulatedScreenTail(screen.text)
+            session.terminalDidUpdateScrollbar(TerminalScrollbar(total: 100, offset: 60, len: 40))
+            #expect(session.status == .running)
+
+            screen.text = "── ⠋ Retrying (1/3) in 2s... ──────"
+            feedPi(errorLine, to: session)
+            #expect(session.status == .running)
+            #expect(presenter.notifications.isEmpty)
+
+            try await Task.sleep(for: .milliseconds(900))
+            #expect(session.status == .running)
+            #expect(presenter.notifications.isEmpty)
+
+            screen.text = "── ⠙ Retrying (2/3) in 4s... ──────"
+            feedPi(errorLine, to: session)
+            #expect(session.status == .running)
+            #expect(presenter.notifications.isEmpty)
+
+            screen.text = "All set\n──────────────────────"
+            feedPi(doneLine, to: session)
+            #expect(session.status == .idle)
+            #expect(session.hasCompletedTurn == true)
+            #expect(presenter.notifications.count == 1)
+            #expect(presenter.notifications.first?.trigger == .completed(message: nil))
+        }
+
+        // 2 & 4. Fails and stops -> red dot + single "Stopped on an error" notification; any key clears red dot.
+        do {
+            let screen = FakeScreen("── ⠹ Working ─────────")
+            let presenter = PresenterSpy()
+            let session = makePiSession(showing: screen, presenter: presenter)
+            defer { session.terminate() }
+
+            session.applySimulatedScreenTail(screen.text)
+            session.terminalDidUpdateScrollbar(TerminalScrollbar(total: 100, offset: 60, len: 40))
+            #expect(session.status == .running)
+
+            feedPi(errorLine, to: session)
+            #expect(session.status == .running)
+            screen.text = "Error: API overloaded\n──────────────────────"
+
+            #expect(try await waitUntil { session.status == .waitingInput })
+            #expect(session.latestNotification == "Stopped on an error")
+            #expect(presenter.notifications.count == 1)
+            #expect(presenter.notifications.first?.trigger == .waitingInput(message: "Stopped on an error"))
+            let dotBeforeKey = StatusDotPresentation.forTab(
+                status: session.status,
+                agentKind: session.agentKind,
+                hasCompletedTurn: session.hasCompletedTurn
+            )
+            #expect(dotBeforeKey == .attention)
+
+            // Pressing any key dismisses the error state and clears the red dot.
+            try press(0, characters: "a", in: session)
+            #expect(try await waitUntil { session.status == .idle })
+            #expect(session.hasUnreadNotification == false)
+            let dotAfterKey = StatusDotPresentation.forTab(
+                status: session.status,
+                agentKind: session.agentKind,
+                hasCompletedTurn: session.hasCompletedTurn
+            )
+            #expect(dotAfterKey != .attention)
+        }
+
+        // 3. Pressing Esc during retry returns to idle without alert or completion mark.
+        do {
+            let screen = FakeScreen("── ⠋ Retrying (1/3) in 2s... ──────")
+            let presenter = PresenterSpy()
+            let session = makePiSession(showing: screen, presenter: presenter)
+            defer { session.terminate() }
+
+            session.applySimulatedScreenTail(screen.text)
+            session.terminalDidUpdateScrollbar(TerminalScrollbar(total: 100, offset: 60, len: 40))
+            feedPi(errorLine, to: session)
+            #expect(session.status == .running)
+
+            screen.text = "──────────────────────"
+            try press(KeyCode.escape, characters: "\u{1B}", in: session)
+            #expect(try await waitUntil { session.status == .idle })
+            #expect(session.hasCompletedTurn == false)
+            #expect(presenter.notifications.isEmpty)
+        }
+    }
+
+    @Test("Esc followed by log completion still alerts, while Esc followed only by screen or title idle counts as cancelled")
+    func escFollowedByLogCompletionAlertsWhileScreenOrTitleIdleCancels() {
+        let unfocused = AttentionContext(
+            isTabSelected: false,
+            isAppActive: false,
+            notifyWhenWaitingInput: true,
+            notifyWhenCompleted: true
+        )
+
+        // 1. Esc (e.g. closing an in-TUI menu) + explicit completion from log -> completes and alerts!
+        var logMachine = AgentSessionStateMachine(agentKind: .claude, status: .idle)
+        _ = logMachine.applyTelemetry(.running, from: .log, context: unfocused)
+        logMachine.noteUserInterruption()
+        let logOutcome = logMachine.applyTelemetry(.idle(.completed), from: .log, context: unfocused)
+        #expect(logMachine.status == .idle)
+        #expect(logMachine.hasCompletedTurn == true)
+        #expect(logOutcome.notificationTrigger == .completed(message: nil))
+        #expect(logMachine.hasUnreadNotification == true)
+
+        // 2. Esc + inferred screen idle -> treated as cancelled, no alert.
+        var screenMachine = AgentSessionStateMachine(agentKind: .claude, status: .idle)
+        _ = screenMachine.applyTelemetry(.running, from: .inferred, context: unfocused)
+        screenMachine.noteUserInterruption()
+        let screenOutcome = screenMachine.applyTelemetry(.idle(.completed), from: .inferred, context: unfocused)
+        #expect(screenMachine.status == .idle)
+        #expect(screenMachine.hasCompletedTurn == false)
+        #expect(screenOutcome.notificationTrigger == nil)
+        #expect(screenMachine.hasUnreadNotification == false)
+
+        // 3. Esc + title spinner clearing -> treated as cancelled, no alert.
+        var titleMachine = AgentSessionStateMachine(agentKind: .claude, status: .idle)
+        _ = titleMachine.applyTitle("⠋ Working", allowShellProgramsToSetTitle: false, context: unfocused)
+        titleMachine.noteUserInterruption()
+        let titleOutcome = titleMachine.applyTitle("✳ Ready", allowShellProgramsToSetTitle: false, context: unfocused)
+        #expect(titleMachine.status == .idle)
+        #expect(titleMachine.hasCompletedTurn == false)
+        #expect(titleOutcome.notificationTrigger == nil)
+        #expect(titleMachine.hasUnreadNotification == false)
+    }
 }

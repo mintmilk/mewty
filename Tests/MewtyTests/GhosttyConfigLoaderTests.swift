@@ -1,6 +1,7 @@
 import Foundation
 import GhosttyKit
 import GhosttyTerminal
+import OSLog
 import Testing
 @testable import MewtyCore
 
@@ -426,4 +427,76 @@ struct GhosttyConfigLoaderTests {
         #expect(GhosttyConfigLoader.extractFontFamily(from: resetThenMulti) == "Berkeley Mono")
     }
 
+    @Test("Two root configs load all roots before includes matching libghostty, and missing includes are logged")
+    @MainActor
+    func twoRootConfigsOrderMatchesLibghosttyAndMissingIncludeIsLogged() throws {
+        _ = GhosttyRuntime.shared
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let root1 = tempDir.appendingPathComponent("root1.conf")
+        let root2 = tempDir.appendingPathComponent("root2.conf")
+        let fromRoot1 = tempDir.appendingPathComponent("from-root1.conf")
+        let fromRoot2 = tempDir.appendingPathComponent("from-root2.conf")
+
+        try """
+        font-size = 11
+        config-file = from-root1.conf
+        """.write(to: root1, atomically: true, encoding: .utf8)
+        try """
+        font-size = 15
+        config-file = from-root2.conf
+        """.write(to: root2, atomically: true, encoding: .utf8)
+        try "font-size = 17\n".write(to: fromRoot1, atomically: true, encoding: .utf8)
+        try "adjust-cell-height = 5%\n".write(to: fromRoot2, atomically: true, encoding: .utf8)
+
+        // Reference result directly from libghostty loading both roots then recursive files.
+        let rawCfg = try #require(ghostty_config_new())
+        defer { ghostty_config_free(rawCfg) }
+        ghostty_config_load_file(rawCfg, root1.path)
+        ghostty_config_load_file(rawCfg, root2.path)
+        ghostty_config_load_recursive_files(rawCfg)
+        ghostty_config_finalize(rawCfg)
+        var refFontSize: Float = 0
+        let gotRefFontSize = "font-size".withCString { cKey in
+            withUnsafeMutableBytes(of: &refFontSize) { buf in
+                guard let baseAddress = buf.baseAddress else { return false }
+                return ghostty_config_get(rawCfg, baseAddress, cKey, UInt("font-size".utf8.count))
+            }
+        }
+        #expect(gotRefFontSize == true)
+
+        let built = GhosttyConfigLoader.buildMergedConfig(userFiles: [root1, root2], homeDirectory: tempDir)
+        let builtValues = GhosttyConfigLoader.readEffectiveValues(from: built.mergedConfig)
+        #expect(abs(Double(builtValues.fontSize ?? 0) - Double(refFontSize)) < 0.01)
+        #expect(abs(Double(builtValues.fontSize ?? 0) - 17) < 0.01)
+
+        // Missing referenced config-file is written to OSLog even when the rest of the config loads cleanly.
+        let missingRoot = tempDir.appendingPathComponent("missing-include-root.conf")
+        let missingName = "missing-include-\(UUID().uuidString).conf"
+        try """
+        font-size = 14
+        config-file = \(missingName)
+        """.write(to: missingRoot, atomically: true, encoding: .utf8)
+
+        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        let themes = ThemeManager(settings: settings, observeAccessibility: false)
+        let logStart = Date()
+        let runtime = GhosttyRuntime(
+            settings: settings,
+            themeManager: themes,
+            userConfigFiles: [missingRoot],
+            homeDirectory: tempDir
+        )
+        #expect(runtime.controller.lastConfigurationIssue == nil)
+
+        let store = try OSLogStore(scope: .currentProcessIdentifier)
+        let position = store.position(date: logStart.addingTimeInterval(-1))
+        let matchingEntries = try store.getEntries(at: position).compactMap { $0 as? OSLogEntryLog }.filter {
+            $0.subsystem == "dev.mewty.terminal"
+                && $0.category == "GhosttyRuntime"
+                && $0.composedMessage.contains(missingName)
+        }
+        #expect(!matchingEntries.isEmpty)
+    }
 }

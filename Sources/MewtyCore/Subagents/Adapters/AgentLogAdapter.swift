@@ -140,6 +140,8 @@ public enum LogEventOrigin: Equatable, Sendable {
 public enum LogStreamEvent: Equatable, Sendable {
     case sessionStatus(AgentStatus)
     case sessionTurnCancelled
+    /// A request failed. The agent may retry it, which its log does not say.
+    case sessionRequestFailed
     case sessionTitle(String)
     case subagentUpsert(SubagentUpdate)
     case subagentMarkAllFinished(Date)

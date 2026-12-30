@@ -240,8 +240,10 @@ private final class PiSessionParser: AgentSessionParser, @unchecked Sendable {
                 let stopReason = AdapterJSON.firstString(in: message, keys: ["stopReason", "stop_reason"])
                 if sawToolCall || stopReason == "toolUse" || stopReason == "tool_use" {
                     events.append(.sessionStatus(.running))
-                } else if stopReason == "aborted" || stopReason == "error" {
+                } else if stopReason == "aborted" {
                     events.append(.sessionTurnCancelled)
+                } else if stopReason == "error" {
+                    events.append(.sessionRequestFailed)
                 } else if let stopReason, PiLogAdapter.terminalStopReasons.contains(stopReason) {
                     events.append(.sessionStatus(.idle))
                 }

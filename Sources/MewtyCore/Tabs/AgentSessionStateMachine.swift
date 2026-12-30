@@ -24,6 +24,8 @@ public enum TelemetrySource: Equatable, Sendable {
 public enum LoggedTurn: Equatable, Sendable {
     case open
     case finished
+    /// The last request failed. Only the screen tells whether the agent is retrying it.
+    case failed
 }
 
 /// Whether the user can see the tab right now, and what they asked to be told about while they cannot.
@@ -92,6 +94,8 @@ public enum IdleReason: Equatable, Sendable {
     case waitingDismissed
     /// Initial transcript replay found evidence of a prior completed turn; restores `hasCompletedTurn` silently.
     case replayedCompletion
+    /// The log reported a failed request, which ends the turn unless the screen shows a retry.
+    case requestFailed
 }
 
 /// Explicit status transition signal consumed by `AgentSessionStateMachine`.
@@ -194,7 +198,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
     /// A submitted prompt may start a turn before the log mentions it.
     public mutating func noteUserSubmission() {
         pendingUserInterruption = false
-        if loggedTurn == .finished {
+        if loggedTurn != .open {
             loggedTurn = nil
         }
     }
@@ -571,11 +575,16 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
 
         // Remembered even when a stronger signal wins, so the screen cannot contradict it later.
         if source == .log {
-            loggedTurn = (rawSignal.status == .idle) ? .finished : .open
+            loggedTurn = switch rawSignal {
+            case .running, .waitingInput: .open
+            case .idle(.requestFailed): .failed
+            case .idle: .finished
+            }
         }
+        guard rawSignal != .idle(.requestFailed) else { return .noChange }
         guard accepts(rawSignal.status, from: source) else { return .noChange }
 
-        let resolvedSignal: StatusSignal = if rawSignal == .idle(.completed), pendingUserInterruption {
+        let resolvedSignal: StatusSignal = if rawSignal == .idle(.completed), pendingUserInterruption, source != .log {
             .idle(.cancelled)
         } else {
             rawSignal

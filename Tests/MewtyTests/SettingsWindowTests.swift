@@ -275,4 +275,85 @@ final class SettingsWindowTests {
         controller.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: window))
         #expect(settings.values.claudeConfigDir == "/other/claude")
     }
+
+    @Test("Settings right pane stays dark in both themes even when system appearance is light")
+    func settingsRightPaneStaysDarkUnderLightSystemAppearance() throws {
+        _ = NSApplication.shared
+        let previousAppearance = NSApp.appearance
+        NSApp.appearance = NSAppearance(named: .aqua)
+        defer { NSApp.appearance = previousAppearance }
+
+        let controller = makeController()
+        defer { controller.close() }
+        let detailContainer = try #require(controller.detailStack.enclosingScrollView?.superview)
+
+        for theme in [ThemeManager.fallbackOneDark, ThemeManager.inkMist] {
+            controller.applyTheme(theme)
+            let cgColor = try #require(detailContainer.layer?.backgroundColor)
+            let rgb = try #require(NSColor(cgColor: cgColor)?.usingColorSpace(.sRGB))
+            #expect(rgb.brightnessComponent < 0.3)
+        }
+    }
+
+    @Test("Settings window can shrink down to its 720 pt minimum width")
+    func settingsWindowCanShrinkTo720Width() throws {
+        let controller = makeController()
+        defer { controller.close() }
+        let window = try #require(controller.window)
+        let rootView = try #require(window.contentView)
+
+        window.setContentSize(NSSize(width: 720, height: 600))
+        rootView.layoutSubtreeIfNeeded()
+        #expect(window.contentLayoutRect.width <= 720.5)
+        let preferredWidthConstraint = try #require(controller.detailStack.constraints.first {
+            $0.firstAttribute == .width && $0.relation == .equal && abs($0.constant - 640) < 0.5
+        })
+        #expect(preferredWidthConstraint.priority.rawValue < NSLayoutConstraint.Priority.dragThatCannotResizeWindow.rawValue)
+    }
+
+    @Test("Settings sidebar aligns icons and titles in uniform columns clear of the highlight edge")
+    func settingsSidebarAlignsIconsAndTitlesAwayFromEdge() throws {
+        let controller = makeController()
+        defer { controller.close() }
+        let window = try #require(controller.window)
+        let rootView = try #require(window.contentView)
+        rootView.layoutSubtreeIfNeeded()
+
+        let sidebarButtons = views(of: NativeSettingsSidebarButton.self, in: rootView)
+        #expect(sidebarButtons.count == SettingsSection.allCases.count)
+        let rects = try sidebarButtons.map { button -> (image: NSRect, title: NSRect) in
+            let cell = try #require(button.cell as? NSButtonCell)
+            return (cell.imageRect(forBounds: button.bounds), cell.titleRect(forBounds: button.bounds))
+        }
+        let iconMinXs = rects.map(\.image.minX)
+        let iconMidXs = rects.map(\.image.midX)
+        let titleMinXs = rects.map(\.title.minX)
+        #expect((iconMinXs.min() ?? 0) >= 8)
+        #expect((iconMidXs.max() ?? 0) - (iconMidXs.min() ?? 0) <= 1.0)
+        #expect((titleMinXs.max() ?? 0) - (titleMinXs.min() ?? 0) <= 1.0)
+        for pair in rects {
+            #expect(pair.title.minX > pair.image.maxX)
+        }
+    }
+
+    @Test("Ink Mist Settings vertical divider lies over the opaque detail container with no transparent gap")
+    func inkMistSettingsDividerHasNoTransparentGap() throws {
+        let controller = makeController()
+        defer { controller.close() }
+        let window = try #require(controller.window)
+        let rootView = try #require(window.contentView)
+
+        controller.applyTheme(ThemeManager.inkMist)
+        rootView.layoutSubtreeIfNeeded()
+        let detailContainer = try #require(controller.detailStack.enclosingScrollView?.superview)
+        let divider = try #require(rootView.subviews.compactMap { $0 as? NSBox }.first { $0.boxType == .separator })
+        let dividerRect = divider.alignmentRect(forFrame: divider.frame)
+
+        #expect(detailContainer.frame.minX <= controller.sidebarBackdrop.frame.maxX + 0.01)
+        #expect(dividerRect.minX >= detailContainer.frame.minX - 0.01)
+        #expect(dividerRect.maxX <= detailContainer.frame.maxX + 0.01)
+        let detailIdx = try #require(rootView.subviews.firstIndex { $0 === detailContainer })
+        let dividerIdx = try #require(rootView.subviews.firstIndex { $0 === divider })
+        #expect(dividerIdx > detailIdx)
+    }
 }

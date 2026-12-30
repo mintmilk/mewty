@@ -169,7 +169,6 @@ struct MainWindowControllerTests {
             minTerminalWidth: defaultMin
         )
         #expect(narrowDefault.showsDetails == false)
-        #expect(narrowDefault.autoCollapsedDetails == true)
         #expect(narrowDefault.showsSidebar == true)
         #expect(narrowDefault.terminalWidth >= defaultMin)
 
@@ -262,5 +261,96 @@ struct MainWindowControllerTests {
         let second = try #require(store.activeSession)
         #expect(second.workingDirectory == "/tmp/workspace-a/sub")
         #expect(store.group(forTabID: second.id)?.id == group.id)
+    }
+
+    @Test("Narrow window panel commands always show the opened panel, let the other side give way, and reset on resize")
+    func narrowWindowPanelButtonsKeepOpenedPanelAndRestoreOnResize() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        settings.update {
+            $0.sidebarWidth = 188
+            $0.detailsPanelWidth = 220
+            $0.fontSize = 13
+            $0.showSidebarOnLaunch = true
+            $0.showDetailsPanelOnLaunch = false
+        }
+
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        let controller = MainWindowController(tabStore: store, settings: settings)
+        defer { controller.close() }
+        let window = try #require(controller.window)
+
+        func resize(width: CGFloat, height: CGFloat = 600) {
+            window.setContentSize(NSSize(width: width, height: height))
+            window.contentView?.layoutSubtreeIfNeeded()
+            controller.windowDidResize(Notification(name: NSWindow.didResizeNotification, object: window))
+        }
+
+        // Row 1: 13 pt, width 756 -> Details › Info -> Details shows, left rail gives way.
+        resize(width: 756)
+        #expect(controller.resolvedColumnsLayout.showsSidebar == true)
+        #expect(controller.resolvedColumnsLayout.showsDetails == false)
+        controller.showDetailsInfo(nil)
+        #expect(controller.resolvedColumnsLayout.showsDetails == true)
+        #expect(controller.resolvedColumnsLayout.showsSidebar == false)
+
+        // Row 2: Same width -> hide Details -> left rail returns.
+        controller.toggleDetailsPanel(nil)
+        #expect(controller.resolvedColumnsLayout.showsDetails == false)
+        #expect(controller.resolvedColumnsLayout.showsSidebar == true)
+
+        // Row 5: After opening Details at 756, changing window width returns to "collapse Details first, then left rail".
+        controller.showDetailsInfo(nil)
+        #expect(controller.resolvedColumnsLayout.showsDetails == true)
+        #expect(controller.resolvedColumnsLayout.showsSidebar == false)
+        resize(width: 758)
+        #expect(controller.resolvedColumnsLayout.showsDetails == false)
+        #expect(controller.resolvedColumnsLayout.showsSidebar == true)
+        resize(width: 756)
+        #expect(controller.resolvedColumnsLayout.showsDetails == false)
+        #expect(controller.resolvedColumnsLayout.showsSidebar == true)
+
+        // Row 3: 18 pt, width 640 (both panels preferred & auto-collapsed) -> ⌘\ shows left rail; widening restores both.
+        let settings18 = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings-18.json"))
+        settings18.update {
+            $0.sidebarWidth = 188
+            $0.detailsPanelWidth = 220
+            $0.fontSize = 18
+            $0.showSidebarOnLaunch = true
+            $0.showDetailsPanelOnLaunch = true
+        }
+        let store18 = TabStore(settings: settings18) { StubSession(profile: $0) }
+        let controller18 = MainWindowController(tabStore: store18, settings: settings18)
+        defer { controller18.close() }
+        let window18 = try #require(controller18.window)
+
+        func resize18(width: CGFloat, height: CGFloat = 600) {
+            window18.setContentSize(NSSize(width: width, height: height))
+            window18.contentView?.layoutSubtreeIfNeeded()
+            controller18.windowDidResize(Notification(name: NSWindow.didResizeNotification, object: window18))
+        }
+
+        resize18(width: 640)
+        #expect(controller18.resolvedColumnsLayout.showsSidebar == false)
+        #expect(controller18.resolvedColumnsLayout.showsDetails == false)
+
+        controller18.toggleSidebar(nil)
+        #expect(controller18.resolvedColumnsLayout.showsSidebar == true)
+        #expect(controller18.resolvedColumnsLayout.showsDetails == false)
+
+        resize18(width: 1100)
+        #expect(controller18.resolvedColumnsLayout.showsSidebar == true)
+        #expect(controller18.resolvedColumnsLayout.showsDetails == true)
+
+        // Row 4: 18 pt, width 640, left rail hidden -> ⌘⇧I shows left rail and enters Inbox.
+        resize18(width: 640)
+        #expect(controller18.resolvedColumnsLayout.showsSidebar == false)
+        #expect(controller18.railView.isInboxMode == false)
+
+        controller18.toggleInbox(nil)
+        #expect(controller18.resolvedColumnsLayout.showsSidebar == true)
+        #expect(controller18.railView.isInboxMode == true)
     }
 }

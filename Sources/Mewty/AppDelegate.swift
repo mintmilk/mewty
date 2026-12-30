@@ -33,7 +33,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             onSelectTarget: { [weak self] tabID, subagentID in
                 guard let self else { return }
-                let controller = self.ensurePrimaryWindowVisible()
+                // Brings its own window forward, without marking the tab read that happens to be selected.
+                let controller = self.mainWindowController ?? self.ensurePrimaryWindowVisible()
                 NSApp.activate(ignoringOtherApps: true)
                 controller.navigateToNotificationTarget(tabID: tabID, subagentID: subagentID)
             }
@@ -98,27 +99,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func newTab(_: Any?) {
-        if let controller = mainWindowController, let window = controller.window {
-            if window.isMiniaturized {
-                window.deminiaturize(nil)
-            }
-            window.makeKeyAndOrderFront(nil)
-            controller.newTab(nil)
+        guard let controller = mainWindowController else {
+            ensurePrimaryWindowVisible(opening: [.shell()])
             return
         }
-        ensurePrimaryWindowVisible(opening: [.shell()])
+        ensurePrimaryWindowVisible()
+        controller.newTab(nil)
     }
 
     @objc func newDefaultAgentTab(_: Any?) {
-        if let controller = mainWindowController, let window = controller.window {
-            if window.isMiniaturized {
-                window.deminiaturize(nil)
-            }
-            window.makeKeyAndOrderFront(nil)
-            controller.newDefaultAgentTab(nil)
+        guard let controller = mainWindowController else {
+            ensurePrimaryWindowVisible(opening: [.agent(settings.values.resolvedDefaultAgent)])
             return
         }
-        ensurePrimaryWindowVisible(opening: [.agent(settings.values.resolvedDefaultAgent)])
+        ensurePrimaryWindowVisible()
+        controller.newDefaultAgentTab(nil)
     }
 
     @objc func newAgentTabFromMenuItem(_ sender: NSMenuItem) {
@@ -126,15 +121,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
               let agent = AgentKind(rawValue: raw),
               agent != .shell
         else { return }
-        if let controller = mainWindowController, let window = controller.window {
-            if window.isMiniaturized {
-                window.deminiaturize(nil)
-            }
-            window.makeKeyAndOrderFront(nil)
-            controller.newAgentTabFromMenuItem(sender)
+        guard let controller = mainWindowController else {
+            ensurePrimaryWindowVisible(opening: [.agent(agent)])
             return
         }
-        ensurePrimaryWindowVisible(opening: [.agent(agent)])
+        ensurePrimaryWindowVisible()
+        controller.newAgentTabFromMenuItem(sender)
     }
 
     @objc func reloadConfiguration(_: Any?) {
