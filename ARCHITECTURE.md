@@ -1,6 +1,6 @@
 # Mewty — Architecture
 
-运行 `./scripts/bundle-app.sh` 构建应用，使用 `open build/Mewty.app` 启动；运行 `./scripts/test.sh` 执行全部 Swift Testing 单元测试。应用标识为 `dev.mewty.terminal`，用户配置、配方与自定义主题保存在 `~/.config/mewty/`。
+运行 `./scripts/bundle-app.sh` 构建应用，使用 `open build/Mewty.app` 启动；运行 `./scripts/test.sh` 执行全部 Swift Testing 单元测试与 Release 构建。应用标识为 `dev.mewty.terminal`，用户配置保存在 `~/.config/mewty/settings.json`。
 
 构建后可将应用自带的 `mew` 命令链接到 `PATH`（在项目根目录执行一次即可）：
 
@@ -11,40 +11,43 @@ ln -sf "$PWD/build/Mewty.app/Contents/Resources/mew" "$HOME/.local/bin/mew"
 
 `mew .` 或 `mew` 打开当前目录，`mew "项目路径"` 打开指定目录；已有窗口时新建并选中一个标签页。移动应用位置后重新链接即可。
 
-> macOS 原生极简多 Agent 终端：纯 Swift 6 + AppKit + `libghostty-spm`，完全只读观察（绝不修改外部 Agent 配置或注入私有环境变量），零前端框架、零 Zig 本地编译链、零高频轮询。
+> macOS 14+ 原生极简多 Agent 终端：纯 Swift 6 + AppKit + `libghostty-spm`，完全只读观察（绝不修改外部 Agent 配置或注入私有环境变量），零前端框架、零 Zig 本地编译链、零高频轮询。
 
 ---
 
-## 1. 架构基线与设计原则
+## 1. 架构基线与产品边界
 
 | 维度 | 事实 / 约束 | 架构决策 |
 | --- | --- | --- |
 | 编译工具链 | Apple Swift 6.2 + CommandLineTools（无 `Xcode.app` / `zig`） | 纯 SwiftPM (`Package.swift`) + `scripts/bundle-app.sh` 组装并 Ad-hoc 签名 `build/Mewty.app` |
-| UI 栈 | 纯原生 AppKit，极简纯色视觉 | 主窗口、左侧标签栏、可选右侧 Details 面板、Settings 窗口、`⌘⇧P` 命令面板全 AppKit，无毛玻璃/浮动卡片/WebView 冗余层 |
-| Agent 观测原则 | **严格只读、零侵入** | 绝不安装 Hook、不启 Unix Socket、不写 `~/.claude` / `~/.pi` / `~/.gemini`，不注入 `MEWTY_*` 环境变量；启动时主动清理继承自外部终端（如 `OTTY_*`、`CW_TERM`）的污染变量 |
-| 权限模式 | 非沙盒（Sandbox Off） | `.exec` 真实登录 Shell / Agent PTY + Darwin `libproc` 进程树/CWD 查询 + 只读 `kqueue` 日志 tail |
-| 性能红线 | 常驻内存 `< 60MB`，空闲 CPU `≈ 0%` | 全局单 `TerminalController`；隐藏 Tab 停止 `DisplayLink`；事件驱动（OSC / `kqueue` / 按需 `libproc`），禁止 `ps` 与高频轮询 |
-| 目标 Agent | `claude`、`pi`、`agy` | 支持普通 Shell 与直启 Agent Tab；统一状态机 + 可插拔只读 JSONL / SQLite 适配器 |
+| UI 栈 | 纯原生 AppKit + 系统语义色（Settings） | 主窗口、左栏、精简 Details（`Info` + `Prompts`）、单一 Settings 窗口（`AppDelegate` 唯一持有）、`⌘⇧P` 命令面板全 AppKit，无 WebView / 私有 API |
+| 主题与材质 | **恰好两款暗色主题** | 保留纯色 **One Dark**（默认与回退）；原创 **Ink Mist（墨雾）** 是唯一使用原生 `NSVisualEffectView` 毛玻璃的主题（仅主窗口左栏、Details、设置侧栏、命令面板，且响应“减少透明度 / 增强对比度”自动回退实色）；两款主题下终端 Metal 画布均恒为实色 `background-opacity = 1` |
+| Agent 观测原则 | **严格只读、零侵入** | 绝不安装 Hook、不启监听服务、不写 `~/.claude` / `~/.pi` / `~/.gemini`，不注入 `MEWTY_*` 环境变量；启动时主动清理继承自外部终端的污染变量 |
+| 性能红线 | 常驻内存 `< 60MB`，空闲 CPU `≈ 0%` | 全局单 `TerminalController`；隐藏 Tab 与遮挡窗口停掉 `DisplayLink`；事件驱动（OSC / `kqueue` / 按需 `libproc`），无高频轮询 |
+| 目标 Agent | `claude`、`pi`、`agy` | 支持普通 Shell 与直启 Agent Tab；真实进程优先识别 + 精确会话恢复 + 统一状态机与只读日志适配器 |
+| 已下线功能与旧数据保护 | 删除 Details FILES 列表、配方 / 工作区快照、多编辑器与点击偏好、3 套状态点样式、5 款旧内置主题 / 自动深浅槽位 / 外部主题扫描与 TOML 解析 | 移除全部 UI、入口、回调与代码；**绝不扫描、删除或改写**用户磁盘上已有的 `~/.config/mewty/themes/`、`~/.config/mewty/recipes/`，启动时不重写旧版 `settings.json` 并容错解析旧键 |
 
 ---
 
-## 2. `libghostty-spm` 集成与 Ghostty 配置继承
+## 2. `libghostty-spm` 集成与 4 项配置优先级
 
 ### 2.1 单实例共享 `TerminalController`
 
 - 通过本地 git submodule `Vendor/libghostty-spm` 引入 `GhosttyTerminal` 与 `GhosttyKit`：
   - `GhosttyTerminal`：提供 AppKit 原生 `AppTerminalView`（Metal 渲染、`DisplayLink`、`NSTextInputClient` IME、剪贴板、`.exec` PTY、内置 `terminfo` 与 Shell Integration），以及 `foregroundPid`（`tcgetpgrp`）和 `ttyName`。
-  - `GhosttyKit`：底层 C API，用于 `GhosttyConfigLoader` 加载本机 Ghostty 配置前的诊断预校验与报错行剔除。
-- 全应用仅持有一个共享 `TerminalController`（单 `ghostty_app_t`），避免每 Tab 复制字形缓存与配置内存。
-- 所有存活 Tab 的 `MewtyTerminalView` 保持挂载在 `TerminalStageView` 上：
-  - 失活 Tab：`setSurfaceVisible(false)` 停掉 `DisplayLink`（0 GPU 渲染、≈0% CPU）但继续排空后台 PTY 管道，避免后台 Agent 阻塞；
-  - 激活 Tab：`setSurfaceVisible(true)` + `fitToSize()` + 聚焦，切屏无重建闪烁。
+  - `GhosttyKit`：底层 C API，用于预检、报错行剔除与运行时有效值读回验证。
+- 全应用仅持有一个共享 `TerminalController`（单 `ghostty_app_t`）。失活 Tab 调用 `setSurfaceVisible(false)` 停帧但继续排空后台 PTY；激活 Tab 立即恢复渲染并聚焦。
 
-### 2.2 无损继承本机 Ghostty 配置
+### 2.2 递归引用展开与叠加优先级
 
-1. **配置加载**：`GhosttyConfigLoader` 按原版 Ghostty macOS 顺序合并 `~/.config/ghostty/config(.ghostty)` 与 `~/Library/Application Support/com.mitchellh.ghostty/config(.ghostty)`，递归展开 `config-file`；通过 `GhosttyKit` 预检并仅剔除产生诊断错误的行，避免单行不兼容导致整份配置被丢弃。
-2. **精确叠加**：`GhosttyRuntime` 按 `本机用户配置 -> 当前实色 MewtyTheme -> 用户在 Mewty Settings 中显式修改过的键 (customizedGhosttyKeys)` 叠加生效；未在 Mewty 中修改的项（如字体、行高、终端能力）无损继承用户本机 Ghostty 配置。与 Ghostty 对应的设置在 `GhosttySetting` 里各占一行。
-3. **定向解绑宿主快捷键**：保留原版 Ghostty 的终端快捷键（`⌘K` 清屏、`⌘=`/`⌘-`/`⌘0` 缩放、`⌘↑`/`⌘↓` 跳提示符、`⌘C`/`⌘V`/`⌘A`），仅在尾部 `unbind` 由 Mewty 宿主窗口/标签栏接管的快捷键（`⌘T`、`⌘⇧T`、`⌘W`、`⌘⇧W`、`⌘N`、`⌘1–9`、`⌘⇧P`、`⌘⇧E`、`⌘⇧R`、`⌘⇧I`、`⌘⇧U`、`⌘\`、`⌘,`、`⌘⇧,`、`⌘⌃F`、`⌃⇥`/`⌃⇧⇥`）。快捷键只在 `Shortcut` 里定义，菜单、命令面板、提示文字、设置页与解绑列表都从那里取。
+`GhosttyConfigLoader` 对用户基础配置文件（`~/.config/ghostty/config(.ghostty)` 与 `~/Library/Application Support/com.mitchellh.ghostty/config(.ghostty)`）按与 `libghostty` 一致的 **BFS + 每文件至多加载一次** 规则递归预展开 `config-file`（支持相对引用文件目录、引号与空格、可选 `?` 前缀、嵌套、环路与深度/数量上限保护），保留来源文件与行号，再按以下严格顺序合成最终配置：
+
+1. **用户基础 Ghostty 配置及其递归 `config-file` 引用**（有错行按行号直剔并配二分兜底，保留所有有效行）。
+2. **活动主题终端配色**（`One Dark` 或 `Ink Mist` 的背景、前景、光标、选区与 16 色 ANSI，始终 `background-opacity = 1`）。
+3. **Mewty 与 Ghostty 重叠的 4 项设置**：
+   - **`fontFamily` / `fontSize`（可继承）**：未设置（`""` / `nil`）时不输出对应键，完整继承用户 Ghostty 主文件与引用文件的值；显式设置才覆盖；在 Settings 中显示有效值与来源（`Mewty` / `Ghostty` / `Default`），提供显式 `Inherit Ghostty` 恢复继承。
+   - **`cursorBlink` / `scrollbackLimitMB`（始终由 Mewty 独立控制）**：无论是否存在 Ghostty 配置，总在外部配置与引用之后显式写入 `cursor-style-blink` 与滚动历史上限（支持 `1–50 MB` 以及 `0` = `Unlimited`，不限制时输出 `scrollback-limit-bytes = unlimited` 与 `scrollback-limit-lines = unlimited`；范围约束防整数溢出，新装默认 `false` / `5 MB`），仅提供 `Reset` 回到 Mewty 默认值。
+4. **宿主约束与定向解绑**：强制保留中键粘贴保护、剪贴板确认与宿主快捷键解绑，确保子文件无法抢回 Mewty 快捷键；保留 Ghostty 原生终端快捷键（`⌘K` 清屏、`⌘=`/`⌘-`/`⌘0` 缩放、`⌘↑`/`⌘↓` 跳提示符、`⌘C`/`⌘V`/`⌘A`）。
 
 ---
 
@@ -54,143 +57,99 @@ ln -sf "$PWD/build/Mewty.app/Contents/Resources/mew" "$HOME/.local/bin/mew"
 mewty/
 ├── Package.swift                       # SwiftPM: MewtyCore (lib), Mewty (app), MewtyTests
 ├── ARCHITECTURE.md
+├── spec.md
 ├── Vendor/
 │   └── libghostty-spm/                 # git submodule (GhosttyTerminal + GhosttyKit)
 ├── scripts/
 │   ├── bundle-app.sh                   # 编译、组装并 Ad-hoc 签名 build/Mewty.app
 │   ├── mew                             # 命令行启动器（打入 Mewty.app/Contents/Resources/mew）
-│   └── test.sh                         # 运行 Swift Testing 测试套件；不带参数时再编译一次正式版
+│   └── test.sh                         # 运行 Swift Testing 测试套件；不带参数时同步编译 Release
 ├── Resources/
 │   ├── Info.plist                      # dev.mewty.terminal
-│   ├── Mewty.svg                       # 图标矢量源文件
-│   └── Mewty.icns                      # macOS 多尺寸图标
+│   ├── Mewty.svg / Mewty.icns
 ├── Sources/
-│   ├── Mewty/                          # main.swift, AppDelegate.swift, MainMenu.swift
+│   ├── Mewty/                          # main.swift, AppDelegate.swift（唯一 Settings 宿主）, MainMenu.swift
 │   └── MewtyCore/
-│       ├── Commands/                   # QuickSwitcherEngine（⌘⇧P 模糊检索与命令目录）, Shortcut
-│       ├── Discovery/                  # AgentDescriptor, AgentClassifier, AgentStatusTelemetry,
+│       ├── Commands/                   # QuickSwitcherEngine（统一 PaletteCommand 描述表与模糊搜索）, Shortcut
+│       ├── Discovery/                  # AgentDescriptor, AgentClassifier（真实进程优先）, AgentStatusTelemetry,
 │       │                               # ForegroundProbe, ProcessInspector, ProcessExitWatcher,
 │       │                               # TranscriptFileSearch, PromptRecord, GitInfoReader, CLIBinaryLocator
-│       ├── Ghostty/                    # GhosttyConfigLoader, GhosttyRuntime, MewtyTerminalView
-│       ├── IO/                         # VnodeMonitor, LogTailWatcher, DirectoryFileWatcher, SessionTitleMonitor
-│       ├── Notifications/              # AgentNotificationCenter（UNUserNotificationCenter + Dock 徽标）
-│       ├── Settings/                   # MewtySettings, MewtySettings+AppKit, GhosttySetting, RecipeStore,
-│       │                               # AgentIntegrationSnapshot
-│       ├── Subagents/                  # AgentLogFollower, SubagentTracker, SubagentState,
-│       │                               # Adapters/{AgentLog,Claude,Pi,Agy}LogAdapter,
+│       ├── Ghostty/                    # GhosttyConfigLoader（递归 config-file 展开 + libghostty 读回）,
+│       │                               # GhosttyRuntime, MewtyTerminalView
+│       ├── IO/                         # VnodeMonitor（共享祖先等待/重绑）, LogTailWatcher,
+│       │                               # DirectoryFileWatcher, SessionTitleMonitor
+│       ├── Notifications/              # AgentNotificationCenter（按槽位防竞态投递与分范围撤回 + Dock 徽标）
+│       ├── Settings/                   # MewtySettings, MewtySettings+AppKit, AgentIntegrationSnapshot
+│       ├── Subagents/                  # AgentLogFollower（单批合并提交）, SubagentTracker（单层列表 + 别名合并）,
+│       │                               # SubagentState, Adapters/{AgentLog,Claude,Pi,Agy}LogAdapter,
 │       │                               # Adapters/ClaudeProcessRecords
-│       ├── Support/                    # PathUtils, DateParsing, KeyCode, POSIXFileReader,
-│       │                               # SQLiteReadOnly, StringSanitizers
-│       ├── Tabs/                       # TabModels, TabStore, TerminalSession, TerminalSession+Surface,
-│       │                               # TerminalSessionPresenter, TabLocation, TabAlerts,
-│       │                               # AgentRun, AgentSessionStateMachine, InspectionPolicy, RetrySchedule,
-│       │                               # ScreenTurnMonitor, ScreenIdleConfirmation, PromptHistoryController,
+│       ├── Support/                    # PathUtils（保留合法首尾空格）, DateParsing, KeyCode,
+│       │                               # POSIXFileReader, SQLiteReadOnly, StringSanitizers
+│       ├── Tabs/                       # TabModels（StatusDotTone/Presentation, TabAttentionState）, TabStore,
+│       │                               # TerminalSession, TerminalSession+Surface, TerminalSessionPresenter,
+│       │                               # TabLocation, TabAlerts, AgentRun, AgentSessionStateMachine,
+│       │                               # InspectionPolicy, RetrySchedule, ScreenTurnMonitor,
+│       │                               # ScreenIdleConfirmation, PromptHistoryController,
 │       │                               # TerminalLaunchConfiguration, TerminalScreenTextHelper
-│       ├── Theme/                      # MewtyTheme, MewtyTheme+Platform, ThemeParser,
-│       │                               # ThemeManager, TOMLScanner
-│       └── UI/                         # MainWindowController, WindowColumnsView, CloseConfirmation,
-│                                       # ClipboardConfirmation, LocalKeyMonitor, TabRailView, TabRailContent,
-│                                       # TabGroupHeaderView, TabGroupMenu, TabRowView,
-│                                       # SubagentRowView, TerminalStageView, DetailsPanelView, QuickSwitcherPanel,
-│                                       # ChromeDisplayPreferences, Details/, DesignSystem/, Settings/, Themes/
+│       ├── Theme/                      # MewtyTheme（ThemeSurfaceMaterial / 辅助功能材质解析）,
+│       │                               # MewtyTheme+Platform, ThemeManager（One Dark + Ink Mist）
+│       └── UI/                         # MainWindowController（终端优先列布局 + 先定位后已读导航）,
+│                                       # WindowColumnsView, CloseConfirmation, ClipboardConfirmation,
+│                                       # LocalKeyMonitor, TabRailView, TabRailContent, TabRailSharedHelpers
+│                                       # （共享 InlineRenameController）, TabGroupHeaderView（原生 NSMenu.palette）,
+│                                       # TabGroupMenu, TabRowView, SubagentRowView, TerminalStageView,
+│                                       # DetailsPanelView, QuickSwitcherPanel, ChromeDisplayPreferences,
+│                                       # Details/{DetailsInfoTabView,DetailsPromptsTabView},
+│                                       # DesignSystem/, Settings/（原生 AppKit 控件与语义色）
 └── Tests/
-    └── MewtyTests/                     # 35 个 Swift Testing 测试套件，按被测对象分文件；共用替身在 TestSupport.swift
+    └── MewtyTests/                     # Swift Testing 套件；共用替身在 TestSupport.swift
 ```
 
 ---
 
-## 4. 全只读事件驱动架构与状态融合
+## 4. 会话发现、状态机与统一待处理模型
 
-```mermaid
-flowchart LR
-    subgraph Terminal["Tab PTY (libghostty .exec)"]
-        Shell["Shell / Agent CLI"]
-        OSC["OSC 9;4 (Progress)\nOSC 0/2 (Title)\nOSC 7 (CWD) / OSC 133\nOSC 9/777 (Notification)"]
-    end
+### 4.1 真实进程优先、精确恢复与生命周期分离
 
-    subgraph Triggers["只读事件层（零高频轮询）"]
-        ProcWatch["ProcessExitWatcher\n(kqueue NOTE_EXIT)"]
-        ProcInspect["ProcessInspector\n(Darwin libproc 按需触发)"]
-        LogTail["LogTailWatcher + DirectoryFileWatcher\n(kqueue EVFILT_VNODE 增量 tail)"]
-        Sidecar["SessionTitleMonitor\n(只读 SQLite / index kqueue)"]
-    end
+- **真实进程优先**：`AgentClassifier` 与 `ProcessInspector` 区分外壳提示（`sh -c`、`env`、`npx`）与真正执行 Agent 的二进制/Node/Bun 进程，PID、环境变量（如子进程自己的 `CLAUDE_CONFIG_DIR`）、CWD 与 `ProcessExitWatcher` 始终绑定到真实进程。
+- **精确恢复不猜日志**：区分“被其他标签/进程占用”与“本标签曾离开、禁止按时间猜回”；显式 ID 缺失或被占用时等待，不误绑到同目录更新更晚的其他会话；Claude 进程记录与 Agy 打开会话目录作为权威证据。
+- **会话切换彻底重置**：同 PID 从会话 A 切往 B（含 B 尚未落盘）时保留 B 的身份，统一停止 A 的跟踪、搜索与待执行回调，清空派生标题、状态所有权、完成标记、提示词、子任务、未读与通知去重，按身份拒绝 A 的迟到结果。
 
-    subgraph Core["@MainActor 状态中心"]
-        SM["AgentSessionStateMachine\n(OSC 9;4 > Title Spinner > Log > Screen)"]
-        Tracker["AgentLogFollower → SubagentTracker\n+ PromptHistoryController"]
-        Store["TabStore"]
-        Notify["AgentNotificationCenter"]
-    end
+### 4.2 统一 ~6 pt 状态点与单源 `TabAttention`
 
-    subgraph UI["纯 AppKit 极简视图层"]
-        Rail["TabRailView\n(有色小标题分组 + Tab + 折叠 Subagent 树 + Inbox)"]
-        Stage["TerminalStageView\n(仅激活 Tab 渲染)"]
-        Details["DetailsPanelView\n(可选 Info & Prompts)"]
-        Palette["QuickSwitcherPanel (⌘⇧P)"]
-    end
-
-    OSC --> SM
-    OSC --> ProcInspect
-    Shell -.->|"输入防抖 / 进程退出"| ProcWatch
-    ProcWatch --> ProcInspect
-    Shell -->|"本地只读 .jsonl / sqlite"| LogTail
-    Shell -->|"侧边标题库"| Sidecar
-    LogTail --> Tracker
-    Sidecar --> Tracker
-    ProcInspect --> Store
-    SM --> Store
-    Tracker --> Store
-    Store --> Notify
-    Store --> Rail
-    Store --> Stage
-    Store --> Details
-    Store --> Palette
-```
-
-### 4.1 3 态指示点与权限分级融合
-
-- **3 态语义指示点 (`AgentStatus`)**：
-  - `.running`：黄色缓慢呼吸（Agent / Subagent 正在工作）
-  - `.idle`：绿色（已完成回合的 Agent / Subagent；纯 Shell 空闲为静默灰点）
-  - `.waitingInput`：红色（需要用户确认 / 审批 / Subagent 报错）
-- **权威层级 (`AgentSessionStateMachine`)**：
-  1. **OSC 9;4 Progress Report**（最高优先级）：直接驱动 `.running` / `.waitingInput` / `.idle`，`.remove` 时自动释放所有权，避免单次工具进度条锁死后续信号；未持有所有权时收到的 `.remove` 会被忽略。
-  2. **OSC 0/2 窗口标题 Spinner**（次优先级）：识别盲文/旋转字符、`✳` 就绪标记与注意力标题（如 Agy 提问或等待审批时的 `⚑ 1 needs you`，它不向 Mewty 发送 OSC 9;4），同时提取净化后的两行 Tab 会话标题（Line 1 固定工作目录/项目名，Line 2 展示实时任务标题）。
-  3. **会话日志**（JSONL 增量流 + 侧边标题库）：决定一个回合何时开始、何时结束。
-     - `AgentLogFollower` 跟踪一个会话的全部日志文件：主会话 `.jsonl` 每行只解析一次，同时得到提示词、会话状态、标题与 Subagent 记录；Subagent 的日志按上限 (`maxSubagentLogs`) 跟踪，每批记录处理完后再决定开关哪些文件：优先跟踪仍在运行的，已结束的保持打开，直到名额要让给别人，这样被唤起时能立即看到；
-     - 开始跟踪一个已有会话时，Subagent 的日志若在它结束之后又写过，就读一遍，看它是否正在新的一轮；若最后一次写入早于当前 Agent 进程启动，运行它的进程已经不在，直接算作结束；
-     - Claude 的 `<task-notification>` 以入队时间为准，出队和送达时的重复记录不算又一次结束；后台命令也发这种通知，但没有 Subagent 日志，因此不列入；
-     - Claude 在 `~/.claude/sessions/<pid>.json` 里写明每个进程当前是哪个会话，以此认定日志：同一目录里同时开几个也不会认错，`/clear`、`/resume` 换了会话就改为跟踪新的那个，还没有日志时宁可等待也不猜。读不到这份记录（旧版本，或还停在信任目录的提示上）时才按工作目录与时间判断，并排除其他 Claude 进程正在用的日志；
-     - 同一目录里同时开着几个 Agy 时，以进程自己打开着的会话目录 (`brain/<id>`) 认定日志，并排除别的 Agy 进程打开着的会话；认不出时才按工作目录与时间判断；
-     - Agy 的创建结果不写明属于哪次调用：同一条 `PLANNER_RESPONSE` 里的 `invoke_subagent` 按顺序与结果配对，到下一条仍没有结果的视为未创建；`swarm` 的 worker 按名字绑定会话 ID；
-     - Agy 的 Subagent 由 `[Message]` 开始新的一轮：主会话的 `Message sent to` 或它自己日志里收到的消息都算；它发回的消息以发送时间为准，因为主 Agent 忙时会晚些才收到；
-     - `SubagentTracker` 不读文件，只把这些记录合并成每个 Subagent 一个节点，并管理侧栏的展开与自动折叠。每个节点记住上次结束的时间，不晚于它的记录属于已结束的那一轮，既不能重新打开该 Subagent，也不能结束之后被唤起的新一轮；
-     - `AgyLogAdapter` 使用 `SQLiteReadOnly`（`SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX`）和 `kqueue` 实时读取会话标题；
-  4. **屏幕推断**（可见屏幕底部 6 行、响铃、用户提交）：没有日志时独立判断；有日志时只在回合内区分 `.running` 与 `.waitingInput`，因为审批弹窗不会写进日志。
-     - 屏幕不能结束日志认为仍在进行的回合，也不能重新打开日志认为已结束的回合；用户提交或按 Esc / Ctrl+C 后，日志的旧结论作废，直到它再次更新。
-     - 日志漏记结束时，屏幕连续 30 秒看起来空闲且日志没有新状态，才判定回合结束（`ScreenIdleConfirmation`）。
-     - 持续读屏（`ScreenTurnMonitor`）只在回合进行中运行，间隔 1.2–5 秒，超过 3 分钟的回合降到 8 秒；回合结束即停止。此外只在识别进程、响铃和用户按键时各读一两次。
-  - 桌面通知（OSC 9 / 777）是 Agent 的明确表态，不参与上述排序，始终生效。
-  - Agent 进程退出由 `kqueue NOTE_EXIT` 触发归位。
-- **Subagent 状态 (`SubagentState`)**：运行中、等待输入、完成、失败（未读 / 已读）是同一个枚举的取值；日志记录用 `SubagentChange` 描述发生了什么，只有“开始”和“等待输入”能重开已结束的节点，迟到的进度记录不能。
-- **一次 Agent 运行 (`AgentRun`)**：`TerminalSession` 把 PID、启动时间、会话 ID、日志路径与日志查找节奏集中放在一个值里；Agent 退出或被另一个进程替换时整体换新，上一个 Agent 的状态不会带到下一个。跨运行的状态（如已停用的日志路径、终端标题）仍由 `TerminalSession` 与状态机持有。
-- **Agent 之间的差异**：名称、安装路径、配置目录、环境变量与标题前缀集中在 `AgentDescriptor`；日志格式、日志存放方式与提示词提取由各自的 `LogAdapter` 负责，共用的查找与文本处理在 `TranscriptFileSearch` 和 `PromptRecord`。
-- **配置目录**：找日志时以正在运行的 Agent 进程自己的环境变量（`CLAUDE_CONFIG_DIR` / `HOME`，经 `KERN_PROCARGS2` 只读获取）为准，因此只写在 `.zshrc` 里的设置也有效；读不到时才依次使用 Mewty 设置、Mewty 自己的环境变量和默认目录。
-- **前台探测 (`ForegroundProbe`)**：一次后台只读检查，得到前台进程、工作目录、项目信息与日志路径；`InspectionPolicy` 列出各种事件之后何时去看，`RetrySchedule` 负责重试，`TerminalSession` 只负责应用结果。回合开始时若还没找到日志，30 秒内再找几次，因为命令行自带提示词的 Agent（如 `agy -i`）开工后才创建日志。
-
-### 4.2 主题系统（纯色极简）
-
-- 内置 6 套纯色主题：暗色 `Nord`（默认）、`One Dark`、`Tokyo Night`、`Catppuccin Mocha`；亮色 `Paper`（默认）、`Solarized Light`。
-- 支持跟随系统深浅色自动切换槽位，以及在 `~/.config/mewty/themes/*.mewtytheme` 中加载用户自定义 TOML 纯色主题（不读取第三方主题目录，无透明/毛玻璃/浮动卡片层级）。
+- **单一状态点 (`StatusDotTone` / `StatusDotPresentation`)**：
+  - 黄色轻呼吸：`.running`（开启“减少动态效果”时停止呼吸）
+  - 红色静态：`.attention`（等待输入或报错）
+  - 绿色静态：`.completed`（**仅**确认完成回合；普通 Shell、新开空闲 Agent 与取消操作均为中性点）
+  - 无装饰性光晕、无多套样式配置与条形分支；选中交由圆角行背景表达。
+- **单一待处理模型 (`TabAttention` / `TabAttentionState`)**：
+  - 统一驱动 **Inbox**、**Dock 徽标**（按标签去重）、**`⌘⇧U`（Next Tab Needing Attention）** 与命令面板 **`!`（Needs Attention）**。
+  - 严格按 `mainWaiting > subagentIntervention > unread` 排序并保留同级稳定顺序。
+  - **Inbox** 仅列需要干预或有未读的标签，运行中与已读完成留在普通列表；父任务已完成且子任务等待审批时，Inbox 显示红点与子任务具体请求（绝不出现红色 `Task completed`），普通列表独立表达父子状态。
+- **先定位，再确认已读**：通知点击、`⌘⇧U`、命令面板与标签快捷键共用 `MainWindowController.navigateToTarget(tabID:subagentID:)`：先展开折叠分组与子任务树、若目标被 Inbox 过滤则退出筛选、滚动露出目标行，最后再确认已读（清除未读完成与已结束失败，仍等待输入项保留待办）。
+- **视口稳定与终端优先布局**：`QuickSwitcherPanel` 后台刷新保留选中 ID 与滚动锚点（仅查询变更时回顶）；`WindowColumnsView` 按可用宽度与字体列宽动态分配，窄屏先自动收 Details、再自动收左栏，不污染用户偏好，拉宽自动恢复。
 
 ---
 
-## 5. 关键 macOS API 与性能保障
+## 5. 两款主题与快捷键总览
 
-| 模块 | 原生 API | 保障点 |
+### 5.1 两款暗色主题
+
+- **One Dark**（`one-dark`，默认与回退）：保留经典纯色配色与 16 色 ANSI，全窗口实色，完全移除毛玻璃视图。
+- **Ink Mist · 墨雾**（`ink-mist`）：取样自 `Resources/Mewty.svg` 黑猫剪影与暖象牙白（终端 `#24272B` / `#F6F1E9`，冷青强调 `#A6D2DE`），仅在左栏、Details、Settings 侧栏和命令面板使用单层原生 `NSVisualEffectView` + `#1B2025` 着色层（侧栏 0.86 / 命令面板 0.90）；开启“减少透明度”或“增强对比度”时自动切换 `#20252A` 实色回退。
+
+### 5.2 最新快捷键
+
+| 快捷键 | 功能 | 说明 |
 | --- | --- | --- |
-| 窗口与 Chrome | `NSWindow`（`.fullSizeContentView`、`unifiedCompact` 标题栏） | 左栏、Stage 标题、右栏按钮与原生交通灯像素级对齐；无多余分隔线与透明叠加层 |
-| 终端渲染 | `GhosttyTerminal.AppTerminalView` + `.exec` | 隐藏 Tab 与窗口最小化/遮挡时立即停帧；中键粘贴在终端表面禁用以免误触 |
-| 进程与 CWD | Darwin `libproc` (`PROC_PIDTBSDINFO` / `PROC_PIDVNODEPATHINFO` / `proc_pidpath` / `proc_listchildpids`) + `sysctl(KERN_PROCARGS2)` | 命中 Agent 即终止 BFS、跳过非包装子进程的 `argv` 读取、检测 `SZOMB` 僵尸态，零 `/bin/ps` 子进程 |
-| 退出与文件监听 | `kqueue` (`EVFILT_PROC / NOTE_EXIT` + `EVFILT_VNODE`) | 退出与文件监听不使用轮询定时器（回合中的读屏见 4.1）；`LogTailWatcher` 复用 64KB 缓冲并限制首次/延迟创建/轮转读取上限，关闭 Tab 同步回收全部 fd |
-| 通知与焦点 | `UNUserNotificationCenter` + `NSApp.dockTile` | 按 Tab/Subagent 槽位代际去重与自动撤回；Dock 徽标、Inbox 提示点、`⌘⇧U` 与命令面板 `!` 共用 `TabAttention` 判断，Subagent 报错在查看该 Tab 后不再计入；点击通知或 `⌘⇧U` 精准定位到目标 Tab / 展开折叠 Subagent 树 |
+| `⌘T` / `⌘N` | New Tab | 单主窗口下 `⌘N` 为 `⌘T` 兼容别名，共用目录策略与分组继承 |
+| `⌘⇧T` | New Default Agent Tab | 启动默认 Coding Agent 标签 |
+| `⌘W` / `⌘⇧W` | Close Tab / Close Window | 关闭当前标签 / 窗口（遵循活跃关闭确认） |
+| `⌘1`–`⌘8` / `⌘9` | Switch Tab / Last Tab | 跳转第 1–8 个标签 / 最后一个标签（并滚动露出） |
+| `⌘⇧[` / `⌘⇧]` / `⌃⇥` / `⌃⇧⇥` | Previous / Next Tab | 循环切换标签 |
+| `⌘⇧P` | Command Palette | 模糊搜索标签、子任务、启动项与命令（`!` Needs Attention、`>` Commands） |
+| `⌘⇧U` | Next Tab Needing Attention | 按优先级跳转下一个待处理标签或子任务 |
+| `⌘⇧I` | Toggle Inbox | 过滤仅需干预或未读的标签 |
+| `⌘\` / `⌘⇧E` / `⌘⇧R` | Sidebar / Subagents / Details | 开关左栏、展开/折叠子任务、开关右侧 Details（`Info` + `Prompts`） |
+| `⌘,` / `⌘⇧,` | Settings / Reload Configuration | 打开单一 Settings 窗口 / 热重载 Ghostty 与 Mewty 配置 |
+| `⌘K` / `⌘=` `⌘-` `⌘0` / `⌘↑` `⌘↓` | Clear / Zoom / Prompt Jump | 保留 Ghostty 原生终端绑定 |
