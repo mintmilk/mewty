@@ -161,7 +161,7 @@ struct TabGroupTests {
         // Moving inactive tab into a collapsed group keeps target group collapsed;
         // moving ACTIVE tab into a collapsed group expands target group!
         store.selectTab(id: t4.id)
-        store.setGroupCollapsed(id: groupB.id, collapsed: true)
+        store.toggleGroupCollapsed(id: groupB.id)
         #expect(store.groups.first(where: { $0.id == groupB.id })?.isCollapsed == true)
 
         store.moveTabToGroup(tabID: t2.id, groupID: groupB.id)
@@ -312,7 +312,9 @@ struct TabGroupTests {
 
         func collapseAndFocusOutside() {
             store.selectTab(id: t3.id)
-            store.setGroupCollapsed(id: group.id, collapsed: true)
+            if store.groups.first(where: { $0.id == group.id })?.isCollapsed == false {
+                store.toggleGroupCollapsed(id: group.id)
+            }
             #expect(store.groups.first(where: { $0.id == group.id })?.isCollapsed == true)
         }
 
@@ -371,7 +373,7 @@ struct TabGroupTests {
         #expect(store.activeTabID == t1.id)
         #expect(store.groups.first(where: { $0.id == group.id })?.isCollapsed == false)
 
-        store.setGroupCollapsed(id: group.id, collapsed: true)
+        store.toggleGroupCollapsed(id: group.id)
         #expect(store.activeTabID == t1.id)
         #expect(store.jumpToPrompt(tabID: t1.id, promptID: "p1") == true)
         #expect(store.groups.first(where: { $0.id == group.id })?.isCollapsed == false)
@@ -388,7 +390,7 @@ struct TabGroupTests {
 
         // 8. Closing active tab (t3) activates adjacent neighbor (t2) inside collapsed group and expands it!
         collapseAndFocusOutside()
-        store.closeActiveTab()
+        controller.closeActiveTab(nil)
         #expect(store.activeTabID == t2.id)
         #expect(store.groups.first(where: { $0.id == group.id })?.isCollapsed == false)
     }
@@ -489,7 +491,7 @@ struct TabGroupTests {
 
         let group = try #require(store.createGroup(forTabID: a.id))
         store.moveTabToGroup(tabID: b.id, groupID: group.id)
-        store.setGroupCollapsed(id: group.id, collapsed: true)
+        store.toggleGroupCollapsed(id: group.id)
 
         let controller = MainWindowController(tabStore: store, settings: settings)
         defer { controller.close() }
@@ -550,7 +552,7 @@ struct TabGroupTests {
         ungroupedRunning.status = .running
 
         let group = try #require(store.createGroup(forTabID: groupedWaiting.id))
-        store.setGroupCollapsed(id: group.id, collapsed: true)
+        store.toggleGroupCollapsed(id: group.id)
 
         let controller = MainWindowController(tabStore: store, settings: settings)
         defer { controller.close() }
@@ -895,8 +897,8 @@ struct TabGroupTests {
 
         // Collapsing Group 1 & Group 2: collapsed header -> next group / ungrouped tab is 14!
         store.selectTab(id: uBottom.id)
-        store.setGroupCollapsed(id: group1.id, collapsed: true)
-        store.setGroupCollapsed(id: group2.id, collapsed: true)
+        store.toggleGroupCollapsed(id: group1.id)
+        store.toggleGroupCollapsed(id: group2.id)
         window.contentView?.layoutSubtreeIfNeeded()
         #expect(stack.customSpacing(after: header1) == 14)
         #expect(stack.customSpacing(after: header2) == 14)

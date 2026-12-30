@@ -5,18 +5,6 @@ public extension Notification.Name {
     static let mewtyThemeDidChange = Notification.Name("dev.mewty.themeDidChange")
 }
 
-public extension Notification {
-    /// Typed accessor for the `MewtyTheme` payload attached to `.mewtyThemeDidChange`.
-    var mewtyTheme: MewtyTheme? {
-        userInfo?[ThemeManager.themeNotificationUserInfoKey] as? MewtyTheme
-    }
-
-    /// Indicates whether the active rendered `MewtyTheme` or accessibility material state changed.
-    var mewtyActiveThemeDidChange: Bool {
-        (userInfo?[ThemeManager.activeThemeChangedUserInfoKey] as? Bool) ?? true
-    }
-}
-
 /// Manages Mewty's two built-in dark themes (**One Dark** solid default and **Ink Mist** frosted
 /// glass) and observes macOS accessibility display options (Reduce Transparency, Increase Contrast,
 /// Reduce Motion) so chrome material updates live without touching user theme files on disk.
@@ -26,8 +14,6 @@ public final class ThemeManager {
 
     public nonisolated static let defaultThemeName = "One Dark"
     public nonisolated static let inkMistThemeName = "Ink Mist"
-    public nonisolated static let themeNotificationUserInfoKey = "theme"
-    public nonisolated static let activeThemeChangedUserInfoKey = "activeThemeChanged"
 
     public let themes: [MewtyTheme]
     public private(set) var activeTheme: MewtyTheme
@@ -109,14 +95,7 @@ public final class ThemeManager {
     /// Notifies observers that macOS accessibility display options changed (e.g. Reduce Transparency,
     /// Increase Contrast, or Reduce Motion).
     public func handleAccessibilityOptionsDidChange() {
-        NotificationCenter.default.post(
-            name: .mewtyThemeDidChange,
-            object: self,
-            userInfo: [
-                Self.themeNotificationUserInfoKey: activeTheme,
-                Self.activeThemeChangedUserInfoKey: true,
-            ]
-        )
+        NotificationCenter.default.post(name: .mewtyThemeDidChange, object: self)
     }
 
     public func findTheme(named name: String) -> MewtyTheme? {
@@ -140,14 +119,7 @@ public final class ThemeManager {
         let changed = next != activeTheme
         activeTheme = next
         guard changed else { return }
-        NotificationCenter.default.post(
-            name: .mewtyThemeDidChange,
-            object: self,
-            userInfo: [
-                Self.themeNotificationUserInfoKey: next,
-                Self.activeThemeChangedUserInfoKey: true,
-            ]
-        )
+        NotificationCenter.default.post(name: .mewtyThemeDidChange, object: self)
     }
 
     // MARK: - Built-In Dark Themes (One Dark + Ink Mist)
@@ -330,8 +302,4 @@ public final class ThemeManager {
         fallbackOneDark,
         inkMist,
     ]
-
-    public nonisolated static var embeddedFallbacks: [MewtyTheme] {
-        builtInThemes
-    }
 }

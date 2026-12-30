@@ -414,7 +414,7 @@ struct PromptHistoryTests {
                 sessionID: sessionID,
                 agentDirectory: home,
                 agentPID: 1,
-                excludedTranscriptPaths: excluding,
+                occupiedTranscriptPaths: excluding,
                 minimumCreationDate: Date().addingTimeInterval(-60)
             )).map { PathUtils.canonicalPath($0.path) }
         }

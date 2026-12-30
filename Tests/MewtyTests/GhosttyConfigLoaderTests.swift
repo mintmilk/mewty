@@ -271,7 +271,7 @@ struct GhosttyConfigLoaderTests {
         #expect(reversed.scrollbackLimitBytes == 5_000_000)
 
         // 5. Theme hot-switch preserves font inheritance, independent blink/scrollback, and zero diagnostics.
-        if let altTheme = ThemeManager.embeddedFallbacks.last {
+        if let altTheme = ThemeManager.builtInThemes.last {
             runtime.applyTheme(altTheme)
             #expect(runtime.controller.lastConfigurationIssue == nil)
             let afterTheme = runtime.readEffectiveRuntimeValues()

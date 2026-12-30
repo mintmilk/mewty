@@ -167,30 +167,30 @@ struct AgentClassifierTests {
     ])
     func sessionIDDoesNotResume(arguments: [String]) {
         let info = AgentClassifier.parseResumeInfo(arguments: arguments)
-        #expect(info == .init(isResuming: false, sessionID: "sess-1", isExactSessionID: true))
+        #expect(info == .init(isResuming: false, sessionID: "sess-1"))
     }
 
     @Test("Distinguishes UUID resume IDs, explicit session flags, search terms, shell -c, and -- prompts")
     func resumeFlagSemantics() {
         // UUID passed to --resume / -r is an exact session ID.
         let uuidResume = AgentClassifier.parseResumeInfo(arguments: ["claude", "--resume", Self.sampleUUID])
-        #expect(uuidResume == .init(isResuming: true, sessionID: Self.sampleUUID, isExactSessionID: true))
+        #expect(uuidResume == .init(isResuming: true, sessionID: Self.sampleUUID))
 
         let agyUUID = AgentClassifier.parseResumeInfo(arguments: ["agy", "--sandbox", "-r", Self.sampleUUID])
-        #expect(agyUUID == .init(isResuming: true, sessionID: Self.sampleUUID, isExactSessionID: true))
+        #expect(agyUUID == .init(isResuming: true, sessionID: Self.sampleUUID))
 
         // Arbitrary non-UUID words after `--resume`/`-r` are search terms, NOT exact UUIDs.
         let searchWord = AgentClassifier.parseResumeInfo(arguments: ["claude", "--resume", "refactor"])
-        #expect(searchWord == .init(isResuming: true, sessionID: nil, isExactSessionID: false))
+        #expect(searchWord == .init(isResuming: true, sessionID: nil))
 
         let searchPhrase = AgentClassifier.parseResumeInfo(arguments: ["claude", "--resume", "fix login bug"])
-        #expect(searchPhrase == .init(isResuming: true, sessionID: nil, isExactSessionID: false))
+        #expect(searchPhrase == .init(isResuming: true, sessionID: nil))
 
         // Explicit ID flags (`--session`, `--conversation`, `--conversation-id`) always take an exact ID.
         #expect(AgentClassifier.parseResumeInfo(arguments: ["pi", "--session", "pi-old-42"])
-            == .init(isResuming: true, sessionID: "pi-old-42", isExactSessionID: true))
+            == .init(isResuming: true, sessionID: "pi-old-42"))
         #expect(AgentClassifier.parseResumeInfo(arguments: ["agy", "--conversation=conv-abc"])
-            == .init(isResuming: true, sessionID: "conv-abc", isExactSessionID: true))
+            == .init(isResuming: true, sessionID: "conv-abc"))
 
         // Shell `-c` must NEVER be mistaken for an agent's `-c` (`--continue`).
         #expect(AgentClassifier.isResumingSession(arguments: ["sh", "-c", "claude"]) == false)
@@ -203,13 +203,13 @@ struct AgentClassifierTests {
 
         // Anything after `--` is a plain prompt, not a flag.
         #expect(AgentClassifier.parseResumeInfo(arguments: ["claude", "--", "-c"])
-            == .init(isResuming: false, sessionID: nil, isExactSessionID: false))
+            == .init(isResuming: false, sessionID: nil))
         #expect(AgentClassifier.parseResumeInfo(arguments: ["claude", "--", "--resume", Self.sampleUUID])
-            == .init(isResuming: false, sessionID: nil, isExactSessionID: false))
+            == .init(isResuming: false, sessionID: nil))
         #expect(AgentClassifier.parseResumeInfo(arguments: ["claude", "--", "--session-id", "sess-1"])
-            == .init(isResuming: false, sessionID: nil, isExactSessionID: false))
+            == .init(isResuming: false, sessionID: nil))
         #expect(AgentClassifier.parseResumeInfo(arguments: ["node", "/opt/claude.js", "--", "-c"])
-            == .init(isResuming: false, sessionID: nil, isExactSessionID: false))
+            == .init(isResuming: false, sessionID: nil))
 
         // Runtime `--` separates runtime flags from script path, leaving agent flags after script.
         #expect(AgentClassifier.isResumingSession(arguments: ["node", "--", "/opt/claude.js", "--resume"]) == true)

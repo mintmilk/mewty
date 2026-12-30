@@ -258,8 +258,11 @@ struct ThemeTests {
                 == .solid(background: ThemeManager.inkMist.sidebarBackground)
         )
 
-        // Increase Contrast also enforces solid fallback.
+        // Increase Contrast also enforces solid fallback immediately via theme notification.
         accessibility = AccessibilityDisplayOptions(reduceTransparency: false, increaseContrast: true, reduceMotion: false)
+        themes.handleAccessibilityOptionsDidChange()
+        #expect(mainWindow.isOpaque == true)
+        #expect(main.railView.materialBackdrop.activeVisualEffectView == nil)
         #expect(
             ThemeManager.inkMist.resolvedSurfaceMaterial(for: .commandPalette, accessibility: accessibility)
                 == .solid(background: ThemeManager.inkMist.panelBackground)

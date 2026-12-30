@@ -193,13 +193,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         detailsPanelView.applyChromeLayout(layout)
     }
 
-    @objc private func handleThemeDidChange(_ notification: Notification) {
+    @objc private func handleThemeDidChange(_: Notification) {
         let nextTheme = themeManager.activeTheme
         let nextAccessibility = themeManager.accessibilityDisplayOptions
-        guard notification.mewtyActiveThemeDidChange
-            || nextTheme != lastAppliedTheme
-            || nextAccessibility != lastAppliedAccessibility
-        else {
+        guard nextTheme != lastAppliedTheme || nextAccessibility != lastAppliedAccessibility else {
             return
         }
         applyTheme(nextTheme, syncGhostty: nextTheme != lastAppliedTheme)
@@ -585,9 +582,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
                 ),
                 reload: forceProcessRefresh
             )
-        } else if detailsPanelView.isTechnicalDetailsExpanded {
-            processTree.cancel()
-            processes = tabStore.activeSession?.currentProcessTree() ?? []
         } else {
             processTree.cancel()
             processes = []

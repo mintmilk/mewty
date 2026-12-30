@@ -35,7 +35,7 @@ struct TranscriptDiscoveryTests {
             context: TranscriptDiscoveryContext(
                 workingDirectory: repoPath,
                 agentDirectory: tempDir,
-                excludedTranscriptPaths: claimed,
+                occupiedTranscriptPaths: claimed,
                 minimumModificationDate: Date().addingTimeInterval(-60)
             )
         )
@@ -48,7 +48,7 @@ struct TranscriptDiscoveryTests {
             context: TranscriptDiscoveryContext(
                 workingDirectory: repoPath,
                 agentDirectory: tempDir,
-                excludedTranscriptPaths: claimed,
+                occupiedTranscriptPaths: claimed,
                 minimumModificationDate: Date().addingTimeInterval(-60)
             )
         )
@@ -304,13 +304,12 @@ struct TranscriptDiscoveryTests {
         let parsed = AgentClassifier.parseResumeInfo(arguments: ["pi", "--session", "a1b2c3d4"])
         #expect(parsed.isResuming == true)
         #expect(parsed.sessionID == "a1b2c3d4")
-        #expect(parsed.isExactSessionID == true)
 
         let adapter = PiLogAdapter()
         let found = adapter.discoverLatestTranscript(context: TranscriptDiscoveryContext(
             workingDirectory: workspace,
             sessionID: parsed.sessionID,
-            isExactSessionID: parsed.isExactSessionID,
+            isExactSessionID: parsed.sessionID != nil,
             agentDirectory: piDir,
             isResuming: parsed.isResuming
         ))

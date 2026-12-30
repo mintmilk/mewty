@@ -322,17 +322,15 @@ public enum QuickSwitcherSearchEngine {
             case .completed: snapshot.hasUnreadNotification ? "completed unread attention needs attention" : "completed done ready"
             case .neutral: snapshot.hasUnreadNotification ? "idle unread attention needs attention" : "idle ready"
             }
-            let tabNeedsAttentionItself = TabAttention.isNeededByTabItself(
+            // Evaluate only the tab's own attention here; subagents have their own palette rows.
+            let tabOwnAttention = TabAttention.evaluate(
                 status: snapshot.status,
-                hasUnreadNotification: snapshot.hasUnreadNotification
+                latestNotification: snapshot.latestNotification,
+                hasUnreadNotification: snapshot.hasUnreadNotification,
+                subagents: []
             )
-            let tabAttentionPriority: TabAttentionState.Priority? = if snapshot.status == .waitingInput {
-                .mainWaiting
-            } else if snapshot.hasUnreadNotification {
-                .unread
-            } else {
-                nil
-            }
+            let tabNeedsAttentionItself = (tabOwnAttention != nil)
+            let tabAttentionPriority = tabOwnAttention?.priority
             var subParts: [String] = []
             if snapshot.agentKind != .shell {
                 subParts.append(snapshot.agentKind.displayName)
@@ -368,6 +366,13 @@ public enum QuickSwitcherSearchEngine {
                     .filter { !$0.isEmpty }
                     .joined(separator: " · ")
 
+                let subAttention = TabAttention.evaluate(
+                    status: .idle,
+                    latestNotification: nil,
+                    hasUnreadNotification: false,
+                    subagents: [sub]
+                )
+
                 items.append(QuickSwitcherItem(
                     id: "sub:\(snapshot.id.uuidString):\(sub.id)",
                     title: sub.name,
@@ -375,8 +380,8 @@ public enum QuickSwitcherSearchEngine {
                     category: .subagent,
                     agentKind: snapshot.agentKind,
                     indicator: .subagent(sub.state),
-                    needsAttention: sub.needsAttention,
-                    attentionPriority: sub.needsAttention ? .subagentIntervention : nil,
+                    needsAttention: subAttention != nil,
+                    attentionPriority: subAttention?.priority,
                     shortcutHint: nil,
                     keywords: "subagent \(sub.name) \(sub.task ?? "") \(sub.activity ?? "") \(snapshot.displayTitle) \(snapshot.projectName) \(snapshot.agentKind.displayName) \(snapshot.agentKind.displayTitle) \(subStatusTag)",
                     action: .selectSubagent(tabID: snapshot.id, subagentID: sub.id)
@@ -457,15 +462,6 @@ public enum QuickSwitcherSearchEngine {
         } else if effectiveQuery.hasPrefix(">") {
             commandsOnly = true
             effectiveQuery = String(effectiveQuery.dropFirst()).trimmingCharacters(in: .whitespaces)
-        } else {
-            let lower = effectiveQuery.lowercased()
-            for prefix in ["status:attention", "status:waiting"] {
-                if lower == prefix || lower.hasPrefix(prefix + " ") {
-                    attentionOnly = true
-                    effectiveQuery = String(effectiveQuery.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
-                    break
-                }
-            }
         }
 
         let pool = items.filter { item in

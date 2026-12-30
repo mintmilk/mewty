@@ -404,7 +404,7 @@ public struct AgyLogAdapter: AgentLogAdapter {
                     else { continue }
 
                     let transcriptURL = transcriptURL(forConversationID: cid, agyHome: agyHome)
-                    // Tier 2 already filters top-level main conversations via SQLite schema
+                    // Tier 3 already filters top-level main conversations via SQLite schema
                     // (`parent_conversation_id = '' AND non_top_level = 0`), so verify file
                     // eligibility directly without fragile transcript text heuristics.
                     if filter.modificationDate(of: transcriptURL) != nil {

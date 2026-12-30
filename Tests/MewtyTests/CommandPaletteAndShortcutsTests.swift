@@ -68,14 +68,9 @@ struct CommandPaletteAndShortcutsTests {
         let store = TabStore { StubSession(profile: $0) }
         let created = (1 ... 10).map { store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/tab-\($0)")) as! StubSession }
 
-        store.selectTabShortcut(slot: 1)
-        #expect(store.activeTabID == created[0].id)
-
-        store.selectTabShortcut(slot: 8)
-        #expect(store.activeTabID == created[7].id)
-
-        store.selectTabShortcut(slot: 9)
-        #expect(store.activeTabID == created[8].id)
+        #expect(store.tabID(forShortcutSlot: 1) == created[0].id)
+        #expect(store.tabID(forShortcutSlot: 8) == created[7].id)
+        #expect(store.tabID(forShortcutSlot: 9) == created[8].id)
 
         // Tab 4 is `.running` itself, but hosts a `.waitingInput` subagent -> `⌘⇧U` jumps right to it!
         created[3].status = .running
@@ -87,16 +82,17 @@ struct CommandPaletteAndShortcutsTests {
         created[5].subagents = [
             SubagentNode(id: "sub-err", name: "Builder", task: "Build failed", state: .failed(seen: false)),
         ]
-        store.selectTabShortcut(slot: 1)
-        #expect(store.selectNextWaitingTab() == true)
-        #expect(store.activeTabID == created[3].id)
-        #expect(store.selectNextWaitingTab() == true)
-        #expect(store.activeTabID == created[5].id)
+        store.selectTab(id: created[0].id)
+        let firstTarget = store.nextAttentionTarget()
+        #expect(firstTarget == TabStore.AttentionTarget(tabID: created[3].id, subagentID: "sub-wait"))
+        store.selectTab(id: created[3].id)
+        let secondTarget = store.nextAttentionTarget()
+        #expect(secondTarget == TabStore.AttentionTarget(tabID: created[5].id, subagentID: "sub-err"))
     }
 
     // MARK: - 3. QuickSwitcherSearchEngine (⌘⇧P Command Palette & Quick Switcher)
 
-    @Test("QuickSwitcherSearchEngine ranks attention items by priority, supports ! Needs Attention with legacy waiting aliases, and drops misleading active-directory launch copy")
+    @Test("QuickSwitcherSearchEngine ranks attention items by priority, supports ! Needs Attention, and drops misleading active-directory launch copy")
     func searchEngineModesAndFuzzyRanking() {
         let tab1 = UUID()
         let tab2 = UUID()
@@ -165,11 +161,11 @@ struct CommandPaletteAndShortcutsTests {
             .tab(.completed),
         ])
 
-        // Legacy search aliases ("waiting" / "status:waiting") still surface Needs Attention command & items!
-        let legacyWaitingCmd = QuickSwitcherSearchEngine.filter(items: catalog, query: "> waiting")
-        #expect(legacyWaitingCmd.contains { $0.action == .runCommand(.nextWaitingTab) && $0.title == "Next Tab Needing Attention" })
-        let legacyStatusQuery = QuickSwitcherSearchEngine.filter(items: catalog, query: "status:waiting")
-        #expect(legacyStatusQuery.contains { $0.action == .selectTab(tab2) })
+        // Command search still finds Next Tab Needing Attention via "waiting", and `!` filters attention items with query text.
+        let waitingCmd = QuickSwitcherSearchEngine.filter(items: catalog, query: "> waiting")
+        #expect(waitingCmd.contains { $0.action == .runCommand(.nextWaitingTab) && $0.title == "Next Tab Needing Attention" })
+        let filteredAttention = QuickSwitcherSearchEngine.filter(items: catalog, query: "! backend")
+        #expect(filteredAttention.map(\.action) == [.selectTab(tab2)])
 
         // Launch items must NEVER unconditionally promise "active directory" or "current directory".
         let launchItems = catalog.filter { $0.category == .launch }
@@ -202,6 +198,56 @@ struct CommandPaletteAndShortcutsTests {
 
         let launchPi = QuickSwitcherSearchEngine.filter(items: catalog, query: "new pi")
         #expect(launchPi.first?.action == .launchTab(.agent(.pi)))
+    }
+
+    @Test("Command palette attention ranking matches TabAttentionState priority even when a parent tab and its subagent both need attention")
+    func attentionPriorityOrderingWithCombinedTabAndSubagent() {
+        let unreadWithWaitingSub = UUID()
+        let waitingWithWaitingSub = UUID()
+        let snapshots = [
+            TabSnapshot(
+                id: unreadWithWaitingSub,
+                displayTitle: "Unread Parent",
+                projectName: "unread-parent",
+                workingDirectory: "/Users/dev/unread",
+                agentKind: .claude,
+                status: .idle,
+                hasUnreadNotification: true,
+                hasCompletedTurn: true,
+                subagents: [
+                    SubagentNode(id: "sub-1", name: "Reviewer", task: "Approve diff", state: .waitingInput),
+                ],
+                isSubagentTreeExpanded: true,
+                isActive: false
+            ),
+            TabSnapshot(
+                id: waitingWithWaitingSub,
+                displayTitle: "Waiting Parent",
+                projectName: "waiting-parent",
+                workingDirectory: "/Users/dev/waiting",
+                agentKind: .pi,
+                status: .waitingInput,
+                subagents: [
+                    SubagentNode(id: "sub-2", name: "Builder", task: "Confirm retry", state: .failed(seen: false)),
+                ],
+                isSubagentTreeExpanded: true,
+                isActive: false
+            ),
+        ]
+
+        let catalog = QuickSwitcherSearchEngine.buildCatalog(snapshots: snapshots, defaultAgent: .claude)
+        let expectedOrder: [QuickSwitcherAction] = [
+            .selectTab(waitingWithWaitingSub),
+            .selectSubagent(tabID: unreadWithWaitingSub, subagentID: "sub-1"),
+            .selectSubagent(tabID: waitingWithWaitingSub, subagentID: "sub-2"),
+            .selectTab(unreadWithWaitingSub),
+        ]
+
+        let attentionOnly = QuickSwitcherSearchEngine.filter(items: catalog, query: "!")
+        #expect(attentionOnly.map(\.action) == expectedOrder)
+
+        let defaultResults = QuickSwitcherSearchEngine.filter(items: catalog, query: "")
+        #expect(Array(defaultResults.prefix(4).map(\.action)) == expectedOrder)
     }
 
     @Test("QuickSwitcherPanel preserves selected item ID and scroll anchor on background refreshCatalog, resetting scroll only on query edits")

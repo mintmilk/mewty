@@ -86,18 +86,15 @@ public enum AgentClassifier {
     }
 
     /// Result of parsing a coding agent invocation's resume/continue flags in a single pass.
+    /// `sessionID` is only populated for confirmed exact identifiers (`--session-id`, `--session`,
+    /// `--conversation`, `--conversation-id`, or a UUID passed to `--resume`/`-r`), never search terms.
     public struct ResumeInvocationInfo: Equatable, Sendable {
         public let isResuming: Bool
         public let sessionID: String?
-        /// `true` when `sessionID` is a confirmed exact identifier (`--session-id`, `--session`,
-        /// `--conversation`, `--conversation-id`, or a UUID passed to `--resume`/`-r`) rather than
-        /// a search term.
-        public let isExactSessionID: Bool
 
-        public init(isResuming: Bool, sessionID: String?, isExactSessionID: Bool? = nil) {
+        public init(isResuming: Bool, sessionID: String?) {
             self.isResuming = isResuming
             self.sessionID = sessionID
-            self.isExactSessionID = isExactSessionID ?? (sessionID != nil)
         }
     }
 
@@ -167,7 +164,7 @@ public enum AgentClassifier {
     /// parsing, and refuses to treat arbitrary non-UUID `--resume` words as exact UUIDs.
     public static func parseResumeInfo(arguments: [String]) -> ResumeInvocationInfo {
         guard !arguments.isEmpty else {
-            return ResumeInvocationInfo(isResuming: false, sessionID: nil, isExactSessionID: false)
+            return ResumeInvocationInfo(isResuming: false, sessionID: nil)
         }
 
         let agentArgs: [String]
@@ -179,7 +176,7 @@ public enum AgentClassifier {
                 // Direct script invocation (`/bin/sh /path/to/pi -c`) forwards script arguments;
                 // shell `-c` wrappers do not expose real agent flags (the child process carries them).
                 guard let scriptInvocation = unwrapDirectShellScript(Array(arguments.dropFirst())) else {
-                    return ResumeInvocationInfo(isResuming: false, sessionID: nil, isExactSessionID: false)
+                    return ResumeInvocationInfo(isResuming: false, sessionID: nil)
                 }
                 agentArgs = scriptInvocation.agentArguments
             } else if scriptRuntimes.contains(base),
@@ -206,7 +203,6 @@ public enum AgentClassifier {
 
         var isResuming = false
         var extractedID: String?
-        var isExactID = false
         var idx = 0
 
         while idx < agentArgs.count {
@@ -225,7 +221,6 @@ public enum AgentClassifier {
                            flag.alwaysExactID || isUUID(id)
                         {
                             extractedID = id
-                            isExactID = true
                         }
                         idx += 1
                     }
@@ -240,7 +235,6 @@ public enum AgentClassifier {
                     let value = String(arg[arg.index(after: equals)...])
                     if let id = validSessionID(value), flag.alwaysExactID || isUUID(id) {
                         extractedID = id
-                        isExactID = true
                     }
                 }
                 idx += 1
@@ -252,7 +246,7 @@ public enum AgentClassifier {
             }
             idx += 1
         }
-        return ResumeInvocationInfo(isResuming: isResuming, sessionID: extractedID, isExactSessionID: isExactID)
+        return ResumeInvocationInfo(isResuming: isResuming, sessionID: extractedID)
     }
 
     /// Returns `true` if a coding agent's CLI `arguments` explicitly resume or continue an older

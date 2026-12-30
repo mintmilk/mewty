@@ -1225,12 +1225,16 @@ struct TabInteractionsTests {
         rowB.applyTheme(ThemeManager.fallbackOneDark)
         let oneDarkRowHover = rowB.pillBackgroundView.layer?.backgroundColor
         let oneDarkCloseHover = closeB.layer?.backgroundColor
+        let oneDarkTitleColor = rowB.titleTextField.attributedStringValue.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
         rowB.applyTheme(ThemeManager.inkMist)
         let inkMistRowHover = rowB.pillBackgroundView.layer?.backgroundColor
         let inkMistCloseHover = closeB.layer?.backgroundColor
+        let inkMistTitleColor = rowB.titleTextField.attributedStringValue.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
         #expect(oneDarkCloseHover != nil)
         #expect(inkMistCloseHover != nil)
         #expect(oneDarkRowHover != inkMistRowHover)
+        #expect(oneDarkTitleColor == ThemeManager.fallbackOneDark.tabForeground.nsColor)
+        #expect(inkMistTitleColor == ThemeManager.inkMist.tabForeground.nsColor)
         rowB.applyTheme(ThemeManager.fallbackOneDark)
 
         // Start rename on Tab A, then click × on Tab B -> commits Tab A and closes Tab B!

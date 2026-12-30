@@ -118,8 +118,6 @@ final class StubSession: TabSessionProviding {
         return subagents.contains { $0.id == id }
     }
 
-    func currentProcessTree() -> [ProcessDescriptor] { [] }
-
     func terminate() {
         terminateCallCount += 1
         hasExited = true

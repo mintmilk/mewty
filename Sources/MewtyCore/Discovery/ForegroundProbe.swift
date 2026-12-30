@@ -75,7 +75,7 @@ struct ForegroundProbe: Sendable {
                 effectiveIsExact = true
             } else if let cliID = inspection.resumedSessionID {
                 effectiveSessionID = cliID
-                effectiveIsExact = inspection.hasExactSessionID
+                effectiveIsExact = true
             } else {
                 effectiveSessionID = existingSessionID
                 effectiveIsExact = existingHasExactSessionID

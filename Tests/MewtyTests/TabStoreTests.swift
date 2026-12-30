@@ -57,21 +57,19 @@ struct TabStoreTests {
         let b = store.createTab(profile: .shell(workingDirectory: "/b"))
         let c = store.createTab(profile: .shell(workingDirectory: "/c"))
 
-        store.selectTabShortcut(slot: 1)
-        #expect(store.activeTabID == a.id)
+        #expect(store.tabID(forShortcutSlot: 1) == a.id)
+        store.selectTab(id: a.id)
 
-        store.selectPreviousTab()
-        #expect(store.activeTabID == c.id)
+        #expect(store.previousTabID() == c.id)
+        store.selectTab(id: c.id)
 
-        store.selectNextTab()
-        #expect(store.activeTabID == a.id)
+        #expect(store.nextTabID() == a.id)
+        store.selectTab(id: a.id)
 
-        store.selectTabShortcut(slot: 2)
-        #expect(store.activeTabID == b.id)
+        #expect(store.tabID(forShortcutSlot: 2) == b.id)
 
-        // Out-of-bounds selection is a no-op.
-        store.selectTabShortcut(slot: 9)
-        #expect(store.activeTabID == b.id)
+        // Out-of-bounds slot resolves to nil.
+        #expect(store.tabID(forShortcutSlot: 9) == nil)
     }
 
     @Test("Closes active tab, terminates session, selects neighbor, and notifies when empty")
@@ -83,7 +81,8 @@ struct TabStoreTests {
         let a = store.createTab(profile: .shell(workingDirectory: "/a")) as! StubSession
         let b = store.createTab(profile: .shell(workingDirectory: "/b")) as! StubSession
 
-        store.closeActiveTab()
+        #expect(store.activeTabID == b.id)
+        store.closeTab(id: b.id)
         #expect(b.terminateCallCount == 1)
         #expect(store.sessions.count == 1)
         #expect(store.activeTabID == a.id)
@@ -107,7 +106,7 @@ struct TabStoreTests {
         #expect(tab.isSubagentTreeExpanded == false)
     }
 
-    @Test("Cycles through waiting_input tabs with selectNextWaitingTab")
+    @Test("Cycles through waiting_input tabs with nextAttentionTarget")
     func selectsNextWaitingTab() {
         let store = TabStore { StubSession(profile: $0) }
         let a = store.createTab(profile: .shell(workingDirectory: "/a")) as! StubSession
@@ -119,11 +118,10 @@ struct TabStoreTests {
         c.status = .waitingInput
 
         store.selectTab(id: b.id)
-        #expect(store.selectNextWaitingTab() == true)
-        #expect(store.activeTabID == c.id)
+        #expect(store.nextAttentionTarget()?.tabID == c.id)
+        store.selectTab(id: c.id)
 
-        #expect(store.selectNextWaitingTab() == true)
-        #expect(store.activeTabID == a.id)
+        #expect(store.nextAttentionTarget()?.tabID == a.id)
     }
 
     @Test("Tracks prompt history, clears unread on selection, and routes quick jump")

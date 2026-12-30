@@ -111,7 +111,7 @@ struct MainWindowControllerTests {
         tab3.isSubagentTreeExpanded = false
 
         let group2 = try #require(store.createGroup(forTabID: tab2.id))
-        store.setGroupCollapsed(id: group2.id, collapsed: true)
+        store.toggleGroupCollapsed(id: group2.id)
         store.selectTab(id: tab1.id)
 
         let controller = MainWindowController(tabStore: store, settings: settings)

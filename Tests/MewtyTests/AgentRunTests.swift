@@ -51,7 +51,6 @@ final class AgentRunTests {
         transcript: String? = nil,
         discoveredIsExact: Bool = false,
         resumedSessionID: String? = nil,
-        hasExactSessionID: Bool? = nil,
         current: CurrentTranscript = .unknown,
         probeEpoch: UInt64? = nil,
         afterCommandFinished: Bool = false
@@ -66,7 +65,6 @@ final class AgentRunTests {
                     agentStartTime: startedAt,
                     isResumingSession: resumedSessionID != nil,
                     resumedSessionID: resumedSessionID,
-                    hasExactSessionID: hasExactSessionID,
                     foregroundProcess: nil
                 ),
                 isWatchedAgentAlive: true,
@@ -359,8 +357,7 @@ final class AgentRunTests {
             pid: firstPID,
             transcript: pathA,
             discoveredIsExact: true,
-            resumedSessionID: "id-a",
-            hasExactSessionID: true
+            resumedSessionID: "id-a"
         )
         #expect(session.transcriptPath == nil)
 
@@ -372,8 +369,7 @@ final class AgentRunTests {
             pid: firstPID,
             transcript: pathA,
             discoveredIsExact: true,
-            resumedSessionID: "id-a",
-            hasExactSessionID: true
+            resumedSessionID: "id-a"
         )
         #expect(session.transcriptPath == pathA)
         #expect(session.sessionID == "id-a")

@@ -219,7 +219,7 @@ struct DetailsPanelTests {
             agentKind: .pi,
             status: .idle,
             promptHistory: [
-                PromptHistoryEntry(id: "p1", text: "Fix restore sync", timestamp: Date(), source: .transcript, agentKind: .pi),
+                PromptHistoryEntry(id: "p1", text: "Fix restore sync", timestamp: Date(), agentKind: .pi),
             ],
             subagents: [],
             isSubagentTreeExpanded: false,

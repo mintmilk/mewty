@@ -323,14 +323,6 @@ public final class TerminalSession: TabSessionProviding {
         }
     }
 
-    public func currentProcessTree() -> [ProcessDescriptor] {
-        guard !hasExited else { return [] }
-        return ProcessInspector.collectProcessTree(
-            foregroundPID: foregroundPID,
-            trackedAgentPID: trackedAgentPID
-        )
-    }
-
     // MARK: - Prompt & Subagent Quick Jump
 
     @discardableResult
@@ -507,7 +499,7 @@ public final class TerminalSession: TabSessionProviding {
 
         var changed = beginRunIfNeeded(for: inspection, hasReplacedAgent: hasReplacedAgent)
         run.wasLaunchedToResume = inspection.isResumingSession
-        changed = run.adoptSessionID(inspection.resumedSessionID, isExact: inspection.hasExactSessionID) || changed
+        changed = run.adoptSessionID(inspection.resumedSessionID) || changed
         changed = stateMachine.setAgentKind(detectedAgent) || changed
         changed = applySignalsFromBeforeDetection(of: detectedAgent) || changed
 

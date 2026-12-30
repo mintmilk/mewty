@@ -180,10 +180,12 @@ struct AttentionLifecycleTests {
         )
         #expect(hits.map(\.action) == [.selectTab(first.id)])
 
-        #expect(store.selectNextWaitingTab())
+        let target = try #require(store.nextAttentionTarget())
+        #expect(target == TabStore.AttentionTarget(tabID: first.id, subagentID: nil))
+        store.selectTab(id: target.tabID)
         #expect(store.activeTabID == first.id)
         #expect(store.attentionCount == 0)
-        #expect(!store.selectNextWaitingTab())
+        #expect(store.nextAttentionTarget() == nil)
     }
 
     // MARK: - Status fusion

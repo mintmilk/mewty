@@ -208,16 +208,21 @@ public enum GhosttyConfigLoader {
         case include(path: String, optional: Bool)
     }
 
-    static func parseConfigFileDirective(_ line: String) -> ConfigFileDirective? {
+    /// Splits a Ghostty config line into trimmed key and value, ignoring blank lines and comments.
+    static func parseKeyValueLine(_ line: some StringProtocol) -> (key: String, value: String)? {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty, !trimmed.hasPrefix("#"),
               let eqIndex = trimmed.firstIndex(of: "=")
         else { return nil }
-
         let key = trimmed[..<eqIndex].trimmingCharacters(in: .whitespaces)
-        guard key == "config-file" else { return nil }
+        let value = trimmed[trimmed.index(after: eqIndex)...].trimmingCharacters(in: .whitespaces)
+        return (key, value)
+    }
 
-        var rawValue = String(trimmed[trimmed.index(after: eqIndex)...]).trimmingCharacters(in: .whitespaces)
+    static func parseConfigFileDirective(_ line: String) -> ConfigFileDirective? {
+        guard let parsed = parseKeyValueLine(line), parsed.key == "config-file" else { return nil }
+
+        var rawValue = parsed.value
         if rawValue.isEmpty {
             return .reset
         }
@@ -281,15 +286,9 @@ public enum GhosttyConfigLoader {
     public static func extractFontFamily(from configText: String) -> String? {
         var families: [String] = []
         for rawLine in configText.split(whereSeparator: \.isNewline) {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-            guard !trimmed.isEmpty, !trimmed.hasPrefix("#"),
-                  let eqIdx = trimmed.firstIndex(of: "=")
-            else { continue }
+            guard let parsed = parseKeyValueLine(rawLine), parsed.key == "font-family" else { continue }
 
-            let key = trimmed[..<eqIdx].trimmingCharacters(in: .whitespaces)
-            guard key == "font-family" else { continue }
-
-            var value = trimmed[trimmed.index(after: eqIdx)...].trimmingCharacters(in: .whitespaces)
+            var value = parsed.value
             if value.count >= 2,
                ((value.hasPrefix("\"") && value.hasSuffix("\""))
                 || (value.hasPrefix("'") && value.hasSuffix("'")))
@@ -383,13 +382,10 @@ public enum GhosttyConfigLoader {
     private static func extractScrollbackSetting(from configText: String) -> ParsedScrollbackSetting? {
         var latest: ParsedScrollbackSetting?
         for rawLine in configText.split(whereSeparator: \.isNewline) {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-            guard !trimmed.isEmpty, !trimmed.hasPrefix("#"),
-                  let eqIdx = trimmed.firstIndex(of: "=")
+            guard let parsed = parseKeyValueLine(rawLine),
+                  parsed.key == "scrollback-limit" || parsed.key == "scrollback-limit-bytes"
             else { continue }
-            let key = trimmed[..<eqIdx].trimmingCharacters(in: .whitespaces)
-            guard key == "scrollback-limit" || key == "scrollback-limit-bytes" else { continue }
-            let value = trimmed[trimmed.index(after: eqIdx)...].trimmingCharacters(in: .whitespaces)
+            let value = parsed.value
             if value.lowercased() == "unlimited" {
                 latest = .unlimited
             } else if let parsed = UInt(value) {
@@ -468,6 +464,16 @@ public enum GhosttyConfigLoader {
             self.homeDirectory = homeDirectory
         }
 
+        private mutating func recordDroppedInclude(for entry: QueueEntry, diagnostic: String) {
+            guard let originLine = entry.originLine else { return }
+            droppedLines.append(GhosttyDroppedConfigLine(
+                line: originLine,
+                sourceFile: entry.originFile,
+                lineNumber: entry.originLineNumber,
+                diagnostics: [diagnostic]
+            ))
+        }
+
         mutating func expand(roots: [URL], readFile: (URL) throws -> String) {
             var queue = roots.map { fileURL in
                 QueueEntry(
@@ -487,14 +493,10 @@ public enum GhosttyConfigLoader {
                 head += 1
 
                 guard entry.depth <= GhosttyConfigLoader.maxIncludeDepth else {
-                    if let originLine = entry.originLine {
-                        droppedLines.append(GhosttyDroppedConfigLine(
-                            line: originLine,
-                            sourceFile: entry.originFile,
-                            lineNumber: entry.originLineNumber,
-                            diagnostics: ["config-file include depth limit exceeded (\(GhosttyConfigLoader.maxIncludeDepth))"]
-                        ))
-                    }
+                    recordDroppedInclude(
+                        for: entry,
+                        diagnostic: "config-file include depth limit exceeded (\(GhosttyConfigLoader.maxIncludeDepth))"
+                    )
                     continue
                 }
 
@@ -502,14 +504,10 @@ public enum GhosttyConfigLoader {
                 guard !canonical.isEmpty else { continue }
 
                 if entry.ancestors.contains(canonical) {
-                    if let originLine = entry.originLine {
-                        droppedLines.append(GhosttyDroppedConfigLine(
-                            line: originLine,
-                            sourceFile: entry.originFile,
-                            lineNumber: entry.originLineNumber,
-                            diagnostics: ["cyclic config-file include skipped: \(entry.fileURL.path)"]
-                        ))
-                    }
+                    recordDroppedInclude(
+                        for: entry,
+                        diagnostic: "cyclic config-file include skipped: \(entry.fileURL.path)"
+                    )
                     continue
                 }
 
@@ -519,39 +517,29 @@ public enum GhosttyConfigLoader {
                 }
 
                 guard expandedFileCount < GhosttyConfigLoader.maxIncludedFiles else {
-                    if let originLine = entry.originLine {
-                        droppedLines.append(GhosttyDroppedConfigLine(
-                            line: originLine,
-                            sourceFile: entry.originFile,
-                            lineNumber: entry.originLineNumber,
-                            diagnostics: ["config-file count limit exceeded (\(GhosttyConfigLoader.maxIncludedFiles))"]
-                        ))
-                    }
+                    recordDroppedInclude(
+                        for: entry,
+                        diagnostic: "config-file count limit exceeded (\(GhosttyConfigLoader.maxIncludedFiles))"
+                    )
                     continue
                 }
 
                 guard let raw = try? readFile(entry.fileURL) else {
-                    if !entry.optional, let originLine = entry.originLine {
-                        droppedLines.append(GhosttyDroppedConfigLine(
-                            line: originLine,
-                            sourceFile: entry.originFile,
-                            lineNumber: entry.originLineNumber,
-                            diagnostics: ["missing config-file: \(entry.fileURL.path)"]
-                        ))
+                    if !entry.optional {
+                        recordDroppedInclude(
+                            for: entry,
+                            diagnostic: "missing config-file: \(entry.fileURL.path)"
+                        )
                     }
                     continue
                 }
 
                 let byteCount = raw.utf8.count
                 guard totalBytes + byteCount <= GhosttyConfigLoader.maxTotalExpandedBytes else {
-                    if let originLine = entry.originLine {
-                        droppedLines.append(GhosttyDroppedConfigLine(
-                            line: originLine,
-                            sourceFile: entry.originFile,
-                            lineNumber: entry.originLineNumber,
-                            diagnostics: ["config-file total byte limit exceeded"]
-                        ))
-                    }
+                    recordDroppedInclude(
+                        for: entry,
+                        diagnostic: "config-file total byte limit exceeded"
+                    )
                     continue
                 }
 

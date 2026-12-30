@@ -39,10 +39,6 @@ public enum AgentStatus: String, Equatable, Sendable {
     case waitingInput
 }
 
-public enum PromptSource: String, Equatable, Sendable {
-    case transcript
-}
-
 /// A historical user prompt recorded from an agent's JSONL transcript for the right Details Panel's
 /// Prompts tab, enabling one-click quick jump inside the terminal scrollback.
 public struct PromptHistoryEntry: Identifiable, Equatable, Sendable {
@@ -50,7 +46,6 @@ public struct PromptHistoryEntry: Identifiable, Equatable, Sendable {
     public var text: String
     public var preview: String
     public var timestamp: Date
-    public var source: PromptSource
     public var anchorRow: UInt?
     public var agentKind: AgentKind
 
@@ -59,7 +54,6 @@ public struct PromptHistoryEntry: Identifiable, Equatable, Sendable {
         text: String,
         preview: String? = nil,
         timestamp: Date = Date(),
-        source: PromptSource = .transcript,
         anchorRow: UInt? = nil,
         agentKind: AgentKind = .shell
     ) {
@@ -68,7 +62,6 @@ public struct PromptHistoryEntry: Identifiable, Equatable, Sendable {
         self.text = cleaned
         self.preview = preview ?? Self.makePreview(from: cleaned)
         self.timestamp = timestamp
-        self.source = source
         self.anchorRow = anchorRow
         self.agentKind = agentKind
     }
@@ -415,13 +408,30 @@ public struct TabAttentionState: Equatable, Sendable {
     }
 
     public let reason: Reason
-    public let priority: Priority
-    public let targetSubagentID: String?
 
-    public init(reason: Reason, priority: Priority, targetSubagentID: String?) {
+    public init(reason: Reason) {
         self.reason = reason
-        self.priority = priority
-        self.targetSubagentID = targetSubagentID
+    }
+
+    public var priority: Priority {
+        switch reason {
+        case .mainWaiting:
+            .mainWaiting
+        case .subagentWaiting, .subagentFailure:
+            .subagentIntervention
+        case .unreadCompletion:
+            .unread
+        }
+    }
+
+    public var targetSubagentID: String? {
+        switch reason {
+        case let .subagentWaiting(subagentID, _, _),
+             let .subagentFailure(subagentID, _, _):
+            subagentID
+        case .mainWaiting, .unreadCompletion:
+            nil
+        }
     }
 
     /// True when active user intervention or error review is required (red dot).
@@ -467,47 +477,26 @@ public enum TabAttention {
         let cleanMessage = (trimmedNotification?.isEmpty == false) ? trimmedNotification : nil
 
         if status == .waitingInput {
-            return TabAttentionState(
-                reason: .mainWaiting(message: cleanMessage),
-                priority: .mainWaiting,
-                targetSubagentID: nil
-            )
+            return TabAttentionState(reason: .mainWaiting(message: cleanMessage))
         }
         if let waitingSub = subagents.first(where: { $0.state == .waitingInput }) {
-            return TabAttentionState(
-                reason: .subagentWaiting(
-                    subagentID: waitingSub.id,
-                    name: waitingSub.name,
-                    detail: waitingSub.displayDetail
-                ),
-                priority: .subagentIntervention,
-                targetSubagentID: waitingSub.id
-            )
+            return TabAttentionState(reason: .subagentWaiting(
+                subagentID: waitingSub.id,
+                name: waitingSub.name,
+                detail: waitingSub.displayDetail
+            ))
         }
         if let failedSub = subagents.first(where: { $0.hasUnseenError }) {
-            return TabAttentionState(
-                reason: .subagentFailure(
-                    subagentID: failedSub.id,
-                    name: failedSub.name,
-                    detail: failedSub.displayDetail
-                ),
-                priority: .subagentIntervention,
-                targetSubagentID: failedSub.id
-            )
+            return TabAttentionState(reason: .subagentFailure(
+                subagentID: failedSub.id,
+                name: failedSub.name,
+                detail: failedSub.displayDetail
+            ))
         }
         if hasUnreadNotification {
-            return TabAttentionState(
-                reason: .unreadCompletion(message: cleanMessage),
-                priority: .unread,
-                targetSubagentID: nil
-            )
+            return TabAttentionState(reason: .unreadCompletion(message: cleanMessage))
         }
         return nil
-    }
-
-    /// The tab itself is blocked on input or has an unread notification, ignoring its subagents.
-    public static func isNeededByTabItself(status: AgentStatus, hasUnreadNotification: Bool) -> Bool {
-        status == .waitingInput || hasUnreadNotification
     }
 }
 
@@ -655,7 +644,6 @@ public protocol TabSessionProviding: AnyObject, Identifiable where ID == UUID {
     func jumpToPrompt(id: String) -> Bool
     @discardableResult
     func jumpToSubagent(id: String) -> Bool
-    func currentProcessTree() -> [ProcessDescriptor]
     func terminate()
 }
 

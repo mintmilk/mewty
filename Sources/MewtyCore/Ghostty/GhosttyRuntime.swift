@@ -262,14 +262,10 @@ public final class GhosttyRuntime {
     /// Ghostty's built-in fallback default.
     private static func configExplicitlySetsFontSize(_ configText: String) -> Bool {
         for rawLine in configText.split(whereSeparator: \.isNewline) {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-            guard !trimmed.isEmpty, !trimmed.hasPrefix("#"),
-                  let eqIdx = trimmed.firstIndex(of: "=")
-            else { continue }
-            let key = trimmed[..<eqIdx].trimmingCharacters(in: .whitespaces)
-            if key == "font-size" {
-                let value = trimmed[trimmed.index(after: eqIdx)...].trimmingCharacters(in: .whitespaces)
-                if !value.isEmpty { return true }
+            if let parsed = GhosttyConfigLoader.parseKeyValueLine(rawLine),
+               parsed.key == "font-size", !parsed.value.isEmpty
+            {
+                return true
             }
         }
         return false

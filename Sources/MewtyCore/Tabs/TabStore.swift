@@ -17,21 +17,17 @@ public enum TabStoreChangeScope: Equatable, Sendable {
     }
 }
 
-/// Lock-protected power assertion guard so `idleSystemSleepDisabled` is always released
-/// safely from `deinit` under Swift 6 strict concurrency without leaking IOPM assertions.
-private final class SleepAssertionGuard: @unchecked Sendable {
-    private let lock = NSLock()
-    private var activity: NSObjectProtocol?
+/// Holds a power assertion while an agent is processing and always releases it in `deinit`.
+/// Used exclusively on the main actor, so no lock is required.
+@MainActor
+private final class SleepAssertionGuard {
+    private nonisolated(unsafe) var activity: NSObjectProtocol?
 
     var isActive: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return activity != nil
+        activity != nil
     }
 
     func setActive(_ active: Bool, reason: String) {
-        lock.lock()
-        defer { lock.unlock() }
         if active && activity == nil {
             activity = ProcessInfo.processInfo.beginActivity(
                 options: [.idleSystemSleepDisabled],
@@ -43,12 +39,9 @@ private final class SleepAssertionGuard: @unchecked Sendable {
         }
     }
 
-    func release() {
-        lock.lock()
-        let existing = activity
-        activity = nil
-        lock.unlock()
-        if let existing {
+    nonisolated func release() {
+        if let existing = activity {
+            activity = nil
             ProcessInfo.processInfo.endActivity(existing)
         }
     }
@@ -545,21 +538,6 @@ public final class TabStore {
         return sessions[(currentIndex - 1 + sessions.count) % sessions.count].id
     }
 
-    public func selectTabShortcut(slot: Int) {
-        guard let targetID = tabID(forShortcutSlot: slot) else { return }
-        selectTab(id: targetID)
-    }
-
-    public func selectNextTab() {
-        guard let targetID = nextTabID() else { return }
-        selectTab(id: targetID)
-    }
-
-    public func selectPreviousTab() {
-        guard let targetID = previousTabID() else { return }
-        selectTab(id: targetID)
-    }
-
     /// Computes the next attention target (`⌘⇧U`) ordered by `TabAttentionState.Priority`
     /// (main waiting > subagent intervention > unread) while cycling forward from the active tab
     /// within the same priority tier and preferring another tab before falling back to the active one.
@@ -593,23 +571,6 @@ public final class TabStore {
             return bestOther.target
         }
         return activeCandidate?.target
-    }
-
-    /// Jumps to the next tab (and specific subagent if a subagent caused the alert) needing attention (`⌘⇧U`).
-    @discardableResult
-    public func selectNextWaitingTab() -> Bool {
-        guard let target = nextAttentionTarget() else { return false }
-        if let subagentID = target.subagentID {
-            _ = jumpToSubagent(tabID: target.tabID, subagentID: subagentID, expandTreeIfNeeded: true)
-        } else {
-            selectTab(id: target.tabID)
-        }
-        return true
-    }
-
-    public func closeActiveTab() {
-        guard let activeTabID else { return }
-        closeTab(id: activeTabID)
     }
 
     public func closeTab(id: UUID) {
@@ -728,15 +689,6 @@ public final class TabStore {
     public func toggleGroupCollapsed(id: UUID) {
         guard let index = groups.firstIndex(where: { $0.id == id }) else { return }
         groups[index].isCollapsed.toggle()
-        emitChange(.structural)
-    }
-
-    /// Explicitly sets collapsed/expanded state of `id`.
-    public func setGroupCollapsed(id: UUID, collapsed: Bool) {
-        guard let index = groups.firstIndex(where: { $0.id == id }),
-              groups[index].isCollapsed != collapsed
-        else { return }
-        groups[index].isCollapsed = collapsed
         emitChange(.structural)
     }
 

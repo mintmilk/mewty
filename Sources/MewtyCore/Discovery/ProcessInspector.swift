@@ -29,8 +29,8 @@ public struct ForegroundInspection: Equatable, Sendable {
     /// cannot be read.
     public let agentEnvironment: [String: String]?
     public let isResumingSession: Bool
+    /// Confirmed exact session ID from CLI flags, when present.
     public let resumedSessionID: String?
-    public let hasExactSessionID: Bool
     public let foregroundProcess: ProcessDescriptor?
 
     public init(
@@ -42,7 +42,6 @@ public struct ForegroundInspection: Equatable, Sendable {
         agentEnvironment: [String: String]? = nil,
         isResumingSession: Bool = false,
         resumedSessionID: String? = nil,
-        hasExactSessionID: Bool? = nil,
         foregroundProcess: ProcessDescriptor?
     ) {
         self.foregroundPID = foregroundPID
@@ -53,7 +52,6 @@ public struct ForegroundInspection: Equatable, Sendable {
         self.agentEnvironment = agentEnvironment
         self.isResumingSession = isResumingSession
         self.resumedSessionID = resumedSessionID
-        self.hasExactSessionID = hasExactSessionID ?? (resumedSessionID != nil)
         self.foregroundProcess = foregroundProcess
     }
 }
@@ -199,7 +197,6 @@ public enum ProcessInspector {
         let agentCwd: String?
         let isResumingSession: Bool
         let resumedSessionID: String?
-        let hasExactSessionID: Bool
         var primaryArgs = rawPrimary.arguments
         if let matched = matchedAgent {
             let agentPID = matched.process.pid
@@ -213,12 +210,10 @@ public enum ProcessInspector {
             let resumeInfo = AgentClassifier.parseResumeInfo(arguments: agentArgs)
             isResumingSession = resumeInfo.isResuming
             resumedSessionID = resumeInfo.sessionID
-            hasExactSessionID = resumeInfo.isExactSessionID
         } else {
             agentCwd = nil
             isResumingSession = false
             resumedSessionID = nil
-            hasExactSessionID = false
         }
 
         var preferredCwd = agentCwd ?? primaryCwd
@@ -256,13 +251,11 @@ public enum ProcessInspector {
             },
             isResumingSession: isResumingSession,
             resumedSessionID: resumedSessionID,
-            hasExactSessionID: hasExactSessionID,
             foregroundProcess: primaryProcess
         )
     }
 
     /// Collects a deduplicated bounded process tree snapshot for the foreground & tracked agent PIDs.
-    /// Shared by `TerminalSession.currentProcessTree()` and `MainWindowController` async refresh.
     public static func collectProcessTree(
         foregroundPID: pid_t?,
         trackedAgentPID: pid_t?,

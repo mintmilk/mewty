@@ -166,11 +166,6 @@ public struct TranscriptDiscoveryContext: Equatable, Sendable {
     /// Canonical transcript paths this tab previously left — forbidden for heuristic directory+time
     /// guessing, but recoverable when explicitly targeted by an exact ID or authoritative record.
     public var retiredTranscriptPaths: Set<String>
-    /// Compatibility alias forwarding to `occupiedTranscriptPaths`.
-    public var excludedTranscriptPaths: Set<String> {
-        get { occupiedTranscriptPaths }
-        set { occupiedTranscriptPaths = newValue }
-    }
     /// When non-nil (e.g. `agentStartTime - 3s` for a freshly launched non-resumed agent),
     /// only transcripts modified on or after this timestamp may be matched.
     public var minimumModificationDate: Date?
@@ -190,7 +185,6 @@ public struct TranscriptDiscoveryContext: Equatable, Sendable {
         agentPID: pid_t? = nil,
         occupiedTranscriptPaths: Set<String> = [],
         retiredTranscriptPaths: Set<String> = [],
-        excludedTranscriptPaths: Set<String> = [],
         minimumModificationDate: Date? = nil,
         minimumCreationDate: Date? = nil,
         isResuming: Bool = false
@@ -200,7 +194,7 @@ public struct TranscriptDiscoveryContext: Equatable, Sendable {
         self.isExactSessionID = isExactSessionID ?? (sessionID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
         self.agentDirectory = agentDirectory
         self.agentPID = agentPID
-        self.occupiedTranscriptPaths = occupiedTranscriptPaths.union(excludedTranscriptPaths)
+        self.occupiedTranscriptPaths = occupiedTranscriptPaths
         self.retiredTranscriptPaths = retiredTranscriptPaths
         self.minimumModificationDate = minimumModificationDate
         self.minimumCreationDate = minimumCreationDate

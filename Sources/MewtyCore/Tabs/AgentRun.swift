@@ -28,13 +28,11 @@ struct AgentRun {
 
     /// Returns whether the session ID changed.
     @discardableResult
-    mutating func adoptSessionID(_ id: String?, isExact: Bool = true) -> Bool {
+    mutating func adoptSessionID(_ id: String?) -> Bool {
         guard !isTranscriptRecorded, let id, !id.isEmpty else { return false }
-        let changed = (id != sessionID) || (isExact && !hasExactSessionID)
+        let changed = (id != sessionID) || !hasExactSessionID
         sessionID = id
-        if isExact {
-            hasExactSessionID = true
-        }
+        hasExactSessionID = true
         return changed
     }
 

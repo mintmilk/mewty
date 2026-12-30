@@ -494,6 +494,8 @@ final class TabRowView: HoverTrackingView {
     private var currentSnapshot: TabSnapshot?
     private var availableGroups: [TabGroup] = []
     private var lastRenderSignature: RenderSignature?
+    private var dotTone: StatusDotTone = .neutral
+    private var subtitleTone: SubtitleTone = .normal
     private var isInboxMode = false
     private var showsTwoLines = false
     private var isActive = false
@@ -707,6 +709,14 @@ final class TabRowView: HoverTrackingView {
         }
         subagentToggle.applyTheme(theme)
         closeButton.applyTheme(theme)
+        if let snapshot = currentSnapshot {
+            titleField.attributedStringValue = TabRowFormatter.attributedLabel(
+                for: snapshot,
+                isActive: isActive,
+                isInboxMode: isInboxMode,
+                theme: theme
+            )
+        }
         performAppearanceUpdate()
     }
 
@@ -790,6 +800,8 @@ final class TabRowView: HoverTrackingView {
 
         currentSnapshot = snapshot
         self.displayPreferences = displayPreferences
+        self.dotTone = dotTone
+        self.subtitleTone = subtitleTone
         isActive = snapshot.isActive
         self.isInboxMode = isInboxMode
         self.hasDisplayableSubagents = subagentCount > 0
@@ -797,6 +809,7 @@ final class TabRowView: HoverTrackingView {
 
         let nextShowsTwoLines = (subtitle != nil)
 
+        titleField.attributedStringValue = attributedTitle
         indexField.stringValue = badge
         closeButton.setTabTitle(TabRowFormatter.primaryLineText(for: snapshot))
 
@@ -882,35 +895,21 @@ final class TabRowView: HoverTrackingView {
 
         renameController.applyTheme(theme)
 
-        guard let snapshot = currentSnapshot else { return }
+        guard currentSnapshot != nil else { return }
 
-        let dotTone = isInboxMode
-            ? StatusDotPresentation.forInboxTab(snapshot)
-            : StatusDotPresentation.forTab(snapshot)
         dotView.configure(tone: dotTone, theme: theme)
-
-        if isInboxMode {
-            if snapshot.isWaitingForIntervention {
-                subtitleField.textColor = theme.danger.withAlpha(0.94).nsColor
-            } else if snapshot.hasUnreadNotification && snapshot.hasCompletedTurn {
-                subtitleField.textColor = theme.success.withAlpha(0.90).nsColor
-            } else if isActive {
-                subtitleField.textColor = theme.tabActiveForeground.withAlpha(0.68).nsColor
+        subtitleField.textColor = switch subtitleTone {
+        case .attention:
+            theme.danger.withAlpha(0.94).nsColor
+        case .completed:
+            theme.success.withAlpha(0.90).nsColor
+        case .normal:
+            if isActive {
+                theme.tabActiveForeground.withAlpha(0.68).nsColor
             } else {
-                subtitleField.textColor = theme.secondary.withAlpha(0.84).nsColor
+                theme.secondary.withAlpha(isInboxMode ? 0.84 : 0.82).nsColor
             }
-        } else if isActive {
-            subtitleField.textColor = theme.tabActiveForeground.withAlpha(0.68).nsColor
-        } else {
-            subtitleField.textColor = theme.secondary.withAlpha(0.82).nsColor
         }
-
-        titleField.attributedStringValue = TabRowFormatter.attributedLabel(
-            for: snapshot,
-            isActive: isActive,
-            isInboxMode: isInboxMode,
-            theme: theme
-        )
     }
 
     // MARK: - Inline Rename
