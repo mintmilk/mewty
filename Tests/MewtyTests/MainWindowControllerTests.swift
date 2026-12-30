@@ -354,6 +354,59 @@ struct MainWindowControllerTests {
         #expect(controller18.railView.isInboxMode == true)
     }
 
+    /// Glass themes have a clear window, so any strip that no column covers shows the desktop
+    /// and leaves the terminal with square corners inside the window.
+    @Test("The terminal reaches the window edge on each side without a panel", arguments: ["One Dark", "Ink Mist"])
+    func terminalFillsTheSpaceOfHiddenPanels(themeName: String) throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        settings.update {
+            $0.selectedThemeName = themeName
+            $0.sidebarWidth = 188
+            $0.detailsPanelWidth = 220
+            $0.showSidebarOnLaunch = true
+            $0.showDetailsPanelOnLaunch = false
+        }
+        let themes = ThemeManager(settings: settings, observeAccessibility: false, accessibilityOptionsProvider: { .standard })
+        #expect(themes.activeTheme.name == themeName)
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        let controller = MainWindowController(tabStore: store, themeManager: themes, settings: settings)
+        defer { controller.close() }
+        let content = try #require(controller.window?.contentView)
+
+        func expectColumns(sidebar: Bool, details: Bool, _ comment: Comment) {
+            content.layoutSubtreeIfNeeded()
+            let layout = controller.resolvedColumnsLayout
+            #expect(layout.showsSidebar == sidebar, comment)
+            #expect(layout.showsDetails == details, comment)
+            #expect(content.bounds.width == 1120, comment)
+            #expect(controller.stageView.frame.width == layout.terminalWidth, comment)
+            if sidebar {
+                #expect(controller.railView.frame.minX == 0, comment)
+                #expect(controller.railView.frame.width == 188, comment)
+            } else {
+                #expect(controller.stageView.frame.minX == 0, comment)
+            }
+            if details {
+                #expect(controller.detailsPanelView.frame.maxX == content.bounds.maxX, comment)
+                #expect(controller.detailsPanelView.frame.width == 220, comment)
+            } else {
+                #expect(controller.stageView.frame.maxX == content.bounds.maxX, comment)
+            }
+        }
+
+        expectColumns(sidebar: true, details: false, "at launch")
+        controller.toggleDetailsPanel(nil)
+        expectColumns(sidebar: true, details: true, "Details opened")
+        controller.toggleSidebar(nil)
+        expectColumns(sidebar: false, details: true, "sidebar hidden")
+        controller.toggleDetailsPanel(nil)
+        expectColumns(sidebar: false, details: false, "both hidden")
+        controller.toggleSidebar(nil)
+        expectColumns(sidebar: true, details: false, "sidebar back")
+    }
+
     @Test("Menu commands reach the controller, not methods of NSWindow with the same name")
     func menuCommandsAreNotTakenByTheWindow() throws {
         let tempDir = try makeTemporaryDirectory()

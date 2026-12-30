@@ -79,9 +79,13 @@ public struct WindowColumnsLayout: Equatable, Sendable {
 /// Puts the sidebar, the terminal, and the details panel side by side, and draws a line between them
 /// where the theme has one. Keeps the root clear whenever frosted-glass sidebars are active so the
 /// root layer never blocks behind-window vibrancy while the center terminal stage remains solid.
+///
+/// The controls inside a panel keep it wider than zero, so a hidden panel is not squeezed into the
+/// window: it lies outside the edge, and the terminal takes the edge instead.
 @MainActor
 final class WindowColumnsView: NSView {
     private let sidebar: NSView
+    private let stage: NSView
     private let details: NSView
     private let leftDivider = NSView()
     private let rightDivider = NSView()
@@ -91,11 +95,17 @@ final class WindowColumnsView: NSView {
     private let leftDividerWidth: NSLayoutConstraint
     private let rightDividerWidth: NSLayoutConstraint
 
+    private lazy var sidebarAtEdge = sidebar.leadingAnchor.constraint(equalTo: leadingAnchor)
+    private lazy var stageAtLeadingEdge = stage.leadingAnchor.constraint(equalTo: leadingAnchor)
+    private lazy var detailsAtEdge = details.trailingAnchor.constraint(equalTo: trailingAnchor)
+    private lazy var stageAtTrailingEdge = stage.trailingAnchor.constraint(equalTo: trailingAnchor)
+
     private(set) var currentSidebarWidth: CGFloat = 0
     private(set) var currentDetailsWidth: CGFloat = 0
 
     init(sidebar: NSView, stage: NSView, details: NSView) {
         self.sidebar = sidebar
+        self.stage = stage
         self.details = details
         sidebarWidth = sidebar.widthAnchor.constraint(equalToConstant: 0)
         sidebarWidth.priority = .init(999)
@@ -106,21 +116,23 @@ final class WindowColumnsView: NSView {
         super.init(frame: .zero)
 
         wantsLayer = true
-        var leading = leadingAnchor
+        var previous: NSView?
         for column in [sidebar, leftDivider, stage, rightDivider, details] {
             column.translatesAutoresizingMaskIntoConstraints = false
             addSubview(column)
             NSLayoutConstraint.activate([
                 column.topAnchor.constraint(equalTo: topAnchor),
                 column.bottomAnchor.constraint(equalTo: bottomAnchor),
-                column.leadingAnchor.constraint(equalTo: leading),
             ])
-            leading = column.trailingAnchor
+            if let previous {
+                column.leadingAnchor.constraint(equalTo: previous.trailingAnchor).isActive = true
+            }
+            previous = column
         }
         leftDivider.wantsLayer = true
         rightDivider.wantsLayer = true
         NSLayoutConstraint.activate([
-            details.trailingAnchor.constraint(equalTo: trailingAnchor),
+            stageAtLeadingEdge, stageAtTrailingEdge,
             sidebarWidth, detailsWidth, leftDividerWidth, rightDividerWidth,
         ])
     }
@@ -148,6 +160,8 @@ final class WindowColumnsView: NSView {
         detailsWidth.constant = resolvedDetails
         currentSidebarWidth = resolvedSidebar
         currentDetailsWidth = resolvedDetails
+        giveEdge(to: sidebarAtEdge, or: stageAtLeadingEdge, panelIsShown: sidebar != nil)
+        giveEdge(to: detailsAtEdge, or: stageAtTrailingEdge, panelIsShown: details != nil)
         let usesGlass = theme.usesFrostedGlass(accessibility: accessibility)
         CATransaction.withoutActions {
             layer?.backgroundColor = usesGlass ? NSColor.clear.cgColor : theme.windowBackground.cgColor
@@ -155,6 +169,12 @@ final class WindowColumnsView: NSView {
             show(rightDivider, rightDividerWidth, in: details == nil ? nil : theme.detailsDividerColor)
         }
         return previous != (sidebarWidth.constant, detailsWidth.constant)
+    }
+
+    private func giveEdge(to panel: NSLayoutConstraint, or stage: NSLayoutConstraint, panelIsShown: Bool) {
+        // The two contradict each other, so the old one has to go first.
+        (panelIsShown ? stage : panel).isActive = false
+        (panelIsShown ? panel : stage).isActive = true
     }
 
     private func show(_ divider: NSView, _ width: NSLayoutConstraint, in color: MewtyColor?) {
