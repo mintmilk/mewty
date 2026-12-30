@@ -231,8 +231,9 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             pendingContentRefresh = false
             rebuildCurrentSectionPreservingScroll()
         } else if selectedSection == .agents {
-            agentsSectionBinder?.refreshNotificationPermissionInPlace(
-                authState: notificationCenter.authorizationState
+            agentsSectionBinder?.refreshInPlaceAsync(
+                settings: settings.values,
+                notificationAuthState: notificationCenter.authorizationState
             )
         }
     }

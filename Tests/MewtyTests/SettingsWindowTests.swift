@@ -352,4 +352,29 @@ final class SettingsWindowTests {
         let dividerIdx = try #require(rootView.subviews.firstIndex { $0 === divider })
         #expect(dividerIdx > detailIdx)
     }
+
+    @Test("The Agents page looks again at the disk when Settings comes back")
+    func agentsPageRefreshesWhenSettingsComesBack() async throws {
+        let claude = directory.appendingPathComponent("claude-home")
+        settings.update { $0.claudeConfigDir = claude.path }
+        let controller = makeController()
+        defer { controller.close() }
+        controller.selectSection(.agents)
+        func subtitle() -> String { controller.agentsSectionBinder?.directoryRows[.claude]?.subtitleLabel?.stringValue ?? "" }
+        for _ in 0 ..< 300 where !subtitle().contains("not found") { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(subtitle().contains("not found"))
+
+        try FileManager.default.createDirectory(at: claude, withIntermediateDirectories: true)
+        let applied = LockedFlag()
+        controller.agentsSectionBinder?.onIntegrationsApplied = { applied.set() }
+        controller.windowDidDeminiaturize(Notification(name: NSWindow.didDeminiaturizeNotification))
+        for _ in 0 ..< 300 where !applied.isSet { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(applied.isSet)
+        #expect(subtitle().contains(claude.path))
+    }
+}
+
+@MainActor private final class LockedFlag {
+    private(set) var isSet = false
+    func set() { isSet = true }
 }
