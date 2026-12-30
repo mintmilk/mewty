@@ -40,9 +40,9 @@ ln -sf "$PWD/build/Mewty.app/Contents/Resources/mew" "$HOME/.local/bin/mew"
 
 ### 2.2 递归引用展开与叠加优先级
 
-`GhosttyConfigLoader` 对用户基础配置文件（`~/.config/ghostty/config(.ghostty)` 与 `~/Library/Application Support/com.mitchellh.ghostty/config(.ghostty)`）按与 `libghostty` 一致的 **BFS + 每文件至多加载一次** 规则递归预展开 `config-file`（支持相对引用文件目录、引号与空格、可选 `?` 前缀、嵌套、环路与深度/数量上限保护），保留来源文件与行号，再按以下严格顺序合成最终配置：
+`GhosttyConfigLoader` 对用户基础配置文件（`~/.config/ghostty/config(.ghostty)` 与 `~/Library/Application Support/com.mitchellh.ghostty/config(.ghostty)`）按与 `libghostty` 一致的规则 **先加载全部根配置、再按 BFS 展开 `config-file` 引用且每文件至多加载一次**（支持相对引用文件目录、引号与空格、可选 `?` 前缀、嵌套、环路与深度/数量上限保护；缺失引用写入日志），保留来源文件与行号，再按以下严格顺序合成最终配置：
 
-1. **用户基础 Ghostty 配置及其递归 `config-file` 引用**（有错行按行号直剔并配二分兜底，保留所有有效行）。
+1. **用户基础 Ghostty 配置及其递归 `config-file` 引用**（有错行按行号剔除后重新校验；主题错误没有行号，剔除 `theme` 行，保留所有有效行）。
 2. **活动主题终端配色**（`One Dark` 或 `Ink Mist` 的背景、前景、光标、选区与 16 色 ANSI，始终 `background-opacity = 1`）。
 3. **Mewty 与 Ghostty 重叠的 4 项设置**：
    - **`fontFamily` / `fontSize`（可继承）**：未设置（`""` / `nil`）时不输出对应键，完整继承用户 Ghostty 主文件与引用文件的值；显式设置才覆盖；在 Settings 中显示有效值与来源（`Mewty` / `Ghostty` / `Default`），提供显式 `Inherit Ghostty` 恢复继承。
@@ -111,7 +111,7 @@ mewty/
 
 ### 4.1 真实进程优先、精确恢复与生命周期分离
 
-- **真实进程优先**：`AgentClassifier` 与 `ProcessInspector` 区分外壳提示（`sh -c`、`env`、`npx`）与真正执行 Agent 的二进制/Node/Bun 进程，PID、环境变量（如子进程自己的 `CLAUDE_CONFIG_DIR`）、CWD 与 `ProcessExitWatcher` 始终绑定到真实进程。
+- **真实进程优先**：`AgentClassifier` 与 `ProcessInspector` 只识别真正执行 Agent 的二进制、Node/Bun 运行时或直接脚本进程；外层包装命令（`sh -c`、`env`、`npx` 等）不再提供启动线索，等真正的 Agent 进程出现后由标题、进度或按键触发识别，PID、环境变量（如子进程自己的 `CLAUDE_CONFIG_DIR`）、CWD 与 `ProcessExitWatcher` 始终绑定到真实进程。
 - **精确恢复不猜日志**：区分“被其他标签/进程占用”与“本标签曾离开、禁止按时间猜回”；显式 ID 缺失或被占用时等待，不误绑到同目录更新更晚的其他会话；Claude 进程记录与 Agy 打开会话目录作为权威证据。
 - **会话切换彻底重置**：同 PID 从会话 A 切往 B（含 B 尚未落盘）时保留 B 的身份，统一停止 A 的跟踪、搜索与待执行回调，清空派生标题、状态所有权、完成标记、提示词、子任务、未读与通知去重，按身份拒绝 A 的迟到结果。
 
@@ -122,12 +122,13 @@ mewty/
   - 红色静态：`.attention`（等待输入或报错）
   - 绿色静态：`.completed`（**仅**确认完成回合；普通 Shell、新开空闲 Agent 与取消操作均为中性点）
   - 无装饰性光晕、无多套样式配置与条形分支；选中交由圆角行背景表达。
+  - **Pi 请求失败判定**：Pi 日志中的 `stopReason: "error"` 不直接视为取消，仅记为“上次请求失败”并交由屏幕状态判定——仍在转圈（自动重试期间）保持 `.running`；连续两次读屏无转圈后转为红点（`.waitingInput`）并提醒 `Stopped on an error`；此后按任意键即视为已看到并清除红点。
 - **单一待处理模型 (`TabAttention` / `TabAttentionState`)**：
   - 统一驱动 **Inbox**、**Dock 徽标**（按标签去重）、**`⌘⇧U`（Next Tab Needing Attention）** 与命令面板 **`!`（Needs Attention）**。
   - 严格按 `mainWaiting > subagentIntervention > unread` 排序并保留同级稳定顺序。
   - **Inbox** 仅列需要干预或有未读的标签，运行中与已读完成留在普通列表；父任务已完成且子任务等待审批时，Inbox 显示红点与子任务具体请求（绝不出现红色 `Task completed`），普通列表独立表达父子状态。
 - **先定位，再确认已读**：通知点击、`⌘⇧U`、命令面板与标签快捷键共用 `MainWindowController.navigateToTarget(tabID:subagentID:)`：先展开折叠分组与子任务树、若目标被 Inbox 过滤则退出筛选、滚动露出目标行，最后再确认已读（清除未读完成与已结束失败，仍等待输入项保留待办）。
-- **视口稳定与终端优先布局**：`QuickSwitcherPanel` 后台刷新保留选中 ID 与滚动锚点（仅查询变更时回顶）；`WindowColumnsView` 按可用宽度与字体列宽动态分配，窄屏先自动收 Details、再自动收左栏，不污染用户偏好，拉宽自动恢复。
+- **视口稳定与终端优先布局**：`QuickSwitcherPanel` 后台刷新保留选中 ID 与滚动锚点（仅查询变更时回顶）；`WindowColumnsView` 按可用宽度与字体列宽动态分配，窄屏先自动收 Details、再自动收左栏，不污染用户偏好，拉宽自动恢复；用户通过按钮、菜单或快捷键手动打开的面板优先显示，在窗口宽度不变时由另一侧让位，窗口宽度变化后恢复“先收 Details、再收左栏”。
 
 ---
 
