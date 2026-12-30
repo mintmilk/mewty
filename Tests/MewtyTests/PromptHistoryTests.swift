@@ -425,8 +425,20 @@ struct PromptHistoryTests {
         #expect(find(own: ["child"], others: ["other"]) == mine)
         #expect(find(own: [], others: ["other", "mine"]) == nil)
         #expect(find(own: ["mine"], excluding: [mine]) == other)
-        // Whoever asks for a conversation by its ID gets it, also if it is open twice.
-        #expect(find(own: [], others: ["other"], sessionID: "other") == other)
+        // An exact ID occupied by another running Agy process must wait rather than steal it.
+        #expect(find(own: [], others: ["other"], sessionID: "other") == nil)
+        // When not occupied by another process, exact ID recovers even a file this tab previously left.
+        let retiredAdapter = AgyLogAdapter { _ in ([], []) }
+        let recovered = retiredAdapter.discoverLatestTranscript(context: TranscriptDiscoveryContext(
+            workingDirectory: "/w",
+            sessionID: "mine",
+            isExactSessionID: true,
+            agentDirectory: home,
+            agentPID: 1,
+            retiredTranscriptPaths: [mine],
+            isResuming: true
+        ))
+        #expect(recovered.map { PathUtils.canonicalPath($0.path) } == mine)
     }
 
     @Test("The kernel tells which files a process has open")

@@ -150,6 +150,7 @@ public enum LogEventOrigin: Equatable, Sendable {
 /// Agent-agnostic incremental stream event produced from a single JSONL line or metadata file.
 public enum LogStreamEvent: Equatable, Sendable {
     case sessionStatus(AgentStatus)
+    case sessionTurnCancelled
     case sessionTitle(String)
     case subagentUpsert(SubagentUpdate)
     case subagentMarkAllFinished(Date)
@@ -160,11 +161,23 @@ public enum LogStreamEvent: Equatable, Sendable {
 public struct TranscriptDiscoveryContext: Equatable, Sendable {
     public var workingDirectory: String
     public var sessionID: String?
+    /// `true` when `sessionID` is a confirmed exact identifier (never guess another log if missing
+    /// or occupied); `false` when `sessionID` is absent or only a fuzzy search hint.
+    public var isExactSessionID: Bool
     /// Where the agent keeps its files, as `AgentDescriptor` locates it.
     public var agentDirectory: URL
     public var agentPID: pid_t?
-    /// Canonical transcript paths already claimed by other open tabs — discovery must never claim these.
-    public var excludedTranscriptPaths: Set<String>
+    /// Canonical transcript paths currently occupied by other open tabs or other running agent
+    /// processes — discovery must never attach these, even for exact IDs.
+    public var occupiedTranscriptPaths: Set<String>
+    /// Canonical transcript paths this tab previously left — forbidden for heuristic directory+time
+    /// guessing, but recoverable when explicitly targeted by an exact ID or authoritative record.
+    public var retiredTranscriptPaths: Set<String>
+    /// Compatibility alias forwarding to `occupiedTranscriptPaths`.
+    public var excludedTranscriptPaths: Set<String> {
+        get { occupiedTranscriptPaths }
+        set { occupiedTranscriptPaths = newValue }
+    }
     /// When non-nil (e.g. `agentStartTime - 3s` for a freshly launched non-resumed agent),
     /// only transcripts modified on or after this timestamp may be matched.
     public var minimumModificationDate: Date?
@@ -179,8 +192,11 @@ public struct TranscriptDiscoveryContext: Equatable, Sendable {
     public init(
         workingDirectory: String,
         sessionID: String? = nil,
+        isExactSessionID: Bool? = nil,
         agentDirectory: URL,
         agentPID: pid_t? = nil,
+        occupiedTranscriptPaths: Set<String> = [],
+        retiredTranscriptPaths: Set<String> = [],
         excludedTranscriptPaths: Set<String> = [],
         minimumModificationDate: Date? = nil,
         minimumCreationDate: Date? = nil,
@@ -188,22 +204,34 @@ public struct TranscriptDiscoveryContext: Equatable, Sendable {
     ) {
         self.workingDirectory = workingDirectory
         self.sessionID = sessionID
+        self.isExactSessionID = isExactSessionID ?? (sessionID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
         self.agentDirectory = agentDirectory
         self.agentPID = agentPID
-        self.excludedTranscriptPaths = excludedTranscriptPaths
+        self.occupiedTranscriptPaths = occupiedTranscriptPaths.union(excludedTranscriptPaths)
+        self.retiredTranscriptPaths = retiredTranscriptPaths
         self.minimumModificationDate = minimumModificationDate
         self.minimumCreationDate = minimumCreationDate
         self.isResuming = isResuming
     }
 }
 
-/// What an agent itself says about the transcript its process is on.
+/// What an agent process itself authoritatively reports about its current conversation.
 public enum CurrentTranscript: Equatable, Sendable {
-    /// Nothing, so the transcript has to be searched for.
+    /// No authoritative process evidence is available; fall back to discovery.
     case unknown
-    /// The session has none yet. It gets one with the first prompt.
-    case notWrittenYet
-    case at(String)
+    /// Authoritative evidence confirms the process is on `sessionID`, whose transcript file has not
+    /// been written to disk yet. Distinct from `.unknown` so switching A -> B clears A immediately
+    /// and retains B's identity while waiting for B's file.
+    case notWrittenYet(sessionID: String)
+    /// Authoritative evidence confirms the process is on `sessionID` at `path`.
+    case at(path: String, sessionID: String)
+
+    public var sessionID: String? {
+        switch self {
+        case .unknown: nil
+        case let .notWrittenYet(sessionID), let .at(_, sessionID): sessionID
+        }
+    }
 }
 
 /// Stateful per-session parser owning private correlation state for one main session transcript.
@@ -325,6 +353,12 @@ public enum AdapterJSON {
         guard let str = raw as? String else { return nil }
         let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Reads a filesystem path from JSON without trimming legal leading or trailing spaces.
+    public static func pathString(_ raw: Any?) -> String? {
+        guard let str = raw as? String else { return nil }
+        return str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : str
     }
 
     /// Returns the first non-empty string value found across `keys` in `dict`.

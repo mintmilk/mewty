@@ -303,8 +303,10 @@ public final class PromptHistoryController {
                 _ = performBindingAction(jump.navigateAction, in: terminalView, surface: surface)
             }
 
-            let effectiveSeconds = max(0.5, highlightSeconds > 0 ? highlightSeconds : jump.highlightSeconds)
-            let delayNs = UInt64(effectiveSeconds * 1_000_000_000)
+            let effectiveSeconds = MewtySettingsValues.clampPromptJumpHighlightSeconds(
+                (highlightSeconds.isFinite && highlightSeconds > 0) ? highlightSeconds : jump.highlightSeconds
+            )
+            let delayNs = MewtySettingsValues.promptJumpHighlightNanoseconds(for: effectiveSeconds)
             let expectedGeneration = jump.generation
             clearSearchHighlightTask?.cancel()
             clearSearchHighlightTask = Task { @MainActor [weak self, weak terminalView, weak surface] in
@@ -398,7 +400,7 @@ public final class PromptHistoryController {
             navigateAction: navigateAction,
             navigationSteps: max(1, navigationSteps),
             fallbackAnchorRow: fallbackAnchorRow,
-            highlightSeconds: max(0.5, highlightSeconds)
+            highlightSeconds: MewtySettingsValues.clampPromptJumpHighlightSeconds(highlightSeconds)
         )
         // Mark search active BEFORE invoking `performBindingAction` so synchronous callbacks
         // that close search on miss cannot be clobbered afterward.

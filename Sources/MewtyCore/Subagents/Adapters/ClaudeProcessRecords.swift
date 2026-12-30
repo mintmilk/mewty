@@ -63,7 +63,7 @@ struct ClaudeProcessRecords: Sendable {
               let startedAt = processes.startTime(pid),
               recordedAt >= startedAt.addingTimeInterval(-Self.clockTolerance)
         else { return nil }
-        return Record(sessionID: sessionID, workingDirectory: AdapterJSON.string(object["cwd"]))
+        return Record(sessionID: sessionID, workingDirectory: AdapterJSON.pathString(object["cwd"]))
     }
 
     /// Nearest first.

@@ -8,15 +8,30 @@ enum TranscriptFileSearch {
     static func find(for context: TranscriptDiscoveryContext, in projectDirectory: (String) -> URL) -> URL? {
         let sessionID = context.sessionID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let filter = TranscriptFilter(context, maxAge: maxAge)
+        let spellings = PathUtils.spellings(of: context.workingDirectory)
 
-        // The agent may have named the project after either spelling.
-        for workingDirectory in PathUtils.spellings(of: context.workingDirectory) {
+        // Exact session IDs may recover a file this tab previously left (`retiredTranscriptPaths`),
+        // must never steal one occupied by another tab/process, and must NEVER fall back to
+        // heuristic guessing when missing or occupied.
+        if !sessionID.isEmpty, context.isExactSessionID {
+            for workingDirectory in spellings {
+                let directory = projectDirectory(workingDirectory)
+                if let exact = transcript(of: sessionID, in: directory, filter: filter) {
+                    return exact
+                }
+            }
+            return nil
+        }
+
+        // Heuristic directory + time lookup for requests without an exact identity (or search terms).
+        for workingDirectory in spellings {
             let directory = projectDirectory(workingDirectory)
-            if !sessionID.isEmpty, let exact = transcript(of: sessionID, in: directory, filter: filter) {
+            if !sessionID.isEmpty,
+               let exact = transcript(of: sessionID, in: directory, filter: filter),
+               !filter.isExcludedFromHeuristic(exact)
+            {
                 return exact
             }
-            // The agent was told which session to write and has not begun it, so no other log is its own.
-            if !sessionID.isEmpty, !context.isResuming { continue }
             let newest = logs(in: directory)
                 .compactMap { url in filter.modificationDate(of: url).map { (url: url, modified: $0) } }
                 .max { $0.modified < $1.modified }
@@ -33,7 +48,7 @@ enum TranscriptFileSearch {
         let direct = directory.appendingPathComponent("\(sessionID).jsonl")
         var isDirectory: ObjCBool = false
         if FileManager.default.fileExists(atPath: direct.path, isDirectory: &isDirectory),
-           !isDirectory.boolValue, !filter.excludes(direct)
+           !isDirectory.boolValue, !filter.isOccupied(direct)
         {
             return direct
         }
@@ -45,7 +60,7 @@ enum TranscriptFileSearch {
                 || name.hasSuffix("_\(sessionID)")
                 || name.contains("-\(sessionID)-")
                 || name.contains("_\(sessionID)_")
-            return isNamedAfterSession && TranscriptFilter.dates(of: url) != nil && !filter.excludes(url)
+            return isNamedAfterSession && TranscriptFilter.dates(of: url) != nil && !filter.isOccupied(url)
         }.max { modified($0) < modified($1) }
     }
 
@@ -64,13 +79,15 @@ enum TranscriptFileSearch {
     }
 }
 
-/// Which logs may be the one that is searched for, going by their age and by who else has them.
+/// Decides which logs may be attached, separating paths currently occupied by another tab or
+/// process from paths this tab previously left (forbidden only for heuristic time-based guessing).
 struct TranscriptFilter {
     static let resourceKeys: Set<URLResourceKey> = [.contentModificationDateKey, .creationDateKey, .isRegularFileKey]
 
     let oldestModification: Date
     private let oldestCreation: Date?
-    private var excluded: Set<String>
+    private var occupied: Set<String>
+    private var retired: Set<String>
 
     /// - Parameter maxAge: How long ago a log may have been written, unless an older session is resumed.
     init(_ context: TranscriptDiscoveryContext, maxAge: TimeInterval) {
@@ -79,20 +96,29 @@ struct TranscriptFilter {
             context.minimumModificationDate ?? .distantPast
         )
         oldestCreation = context.minimumCreationDate
-        excluded = Set(context.excludedTranscriptPaths.map { PathUtils.canonicalPath($0) }.filter { !$0.isEmpty })
+        occupied = Set(context.occupiedTranscriptPaths.map { PathUtils.canonicalPath($0) }.filter { !$0.isEmpty })
+        retired = Set(context.retiredTranscriptPaths.map { PathUtils.canonicalPath($0) }.filter { !$0.isEmpty })
     }
 
-    mutating func exclude(_ logs: some Sequence<URL>) {
-        excluded.formUnion(logs.map { PathUtils.canonicalPath($0.path) })
+    mutating func excludeOccupied(_ logs: some Sequence<URL>) {
+        occupied.formUnion(logs.map { PathUtils.canonicalPath($0.path) }.filter { !$0.isEmpty })
     }
 
-    func excludes(_ url: URL) -> Bool {
-        !excluded.isEmpty && excluded.contains(PathUtils.canonicalPath(url.path))
+    /// Whether another tab or another running agent process currently owns `url`.
+    func isOccupied(_ url: URL) -> Bool {
+        !occupied.isEmpty && occupied.contains(PathUtils.canonicalPath(url.path))
     }
 
-    /// When a log was last written, or `nil` if it cannot be the one.
+    /// Whether `url` is forbidden for heuristic directory+time guessing (occupied elsewhere OR retired by this tab).
+    func isExcludedFromHeuristic(_ url: URL) -> Bool {
+        let canonical = PathUtils.canonicalPath(url.path)
+        guard !canonical.isEmpty else { return true }
+        return occupied.contains(canonical) || retired.contains(canonical)
+    }
+
+    /// When a log was last written, or `nil` if it cannot be matched heuristically.
     func modificationDate(of url: URL) -> Date? {
-        guard !excludes(url), let dates = Self.dates(of: url),
+        guard !isExcludedFromHeuristic(url), let dates = Self.dates(of: url),
               let modified = dates.modified, modified >= oldestModification
         else { return nil }
         if let oldestCreation, let created = dates.created, created < oldestCreation {

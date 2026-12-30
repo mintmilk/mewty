@@ -51,7 +51,6 @@ extension TerminalSession: TerminalSurfaceTitleDelegate {
         let outcome = stateMachine.applyTitle(
             trimmed,
             allowShellProgramsToSetTitle: settings.values.allowProgramsToSetTitle,
-            hasTrackedAgent: trackedAgentPID != nil,
             context: attention
         )
         handleTransitionOutcome(outcome, notifyChange: true)
@@ -80,11 +79,13 @@ extension TerminalSession: TerminalSurfaceBellDelegate {
                let inferred = inferStatusFromScreen(),
                inferred == .waitingInput || inferred == .idle
             {
+                let signal: StatusSignal = inferred == .waitingInput
+                    ? .waitingInput
+                    : (status == .waitingInput ? .idle(.waitingDismissed) : .idle(.completed))
                 let didChange = applyTelemetry(
-                    inferred,
+                    signal,
                     from: .inferred,
-                    notification: inferred == .waitingInput ? "Waiting for input" : nil,
-                    markUnreadWhenUnfocused: true
+                    notification: inferred == .waitingInput ? "Waiting for input" : nil
                 )
                 if didChange || inferred == .idle {
                     return
@@ -99,8 +100,7 @@ extension TerminalSession: TerminalSurfaceBellDelegate {
                 if applyTelemetry(
                     .waitingInput,
                     from: .inferred,
-                    notification: "Attention requested",
-                    markUnreadWhenUnfocused: true
+                    notification: "Attention requested"
                 ) {
                     return
                 }
@@ -128,7 +128,6 @@ extension TerminalSession: TerminalSurfaceDesktopNotificationDelegate {
             title: title,
             body: body,
             summary: summary,
-            hasTrackedAgent: trackedAgentPID != nil,
             context: attention
         )
         handleTransitionOutcome(outcome, notifyChange: true)

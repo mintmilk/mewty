@@ -4,17 +4,18 @@ import Testing
 
 @Suite("Terminal Launch Configuration")
 struct TerminalLaunchConfigurationTests {
-    @Test("The environment has nothing of Mewty in it")
+    @Test("The environment has nothing of Mewty or TERM overrides in it")
     func surfaceEnvironment() {
         let env = TerminalLaunchConfiguration.surfaceEnvironment(
-            settings: MewtySettingsValues(),
-            respectingUserGhosttyConfig: true
+            settings: MewtySettingsValues()
         )
         #expect(env["MEWTY_TAB_ID"] == nil)
         #expect(env["MEWTY_SOCKET"] == nil)
         #expect(env["MEWTY_HOOK_BIN"] == nil)
         #expect(env["TERM"] == nil)
         #expect(env["LANG"] == nil)
+        #expect(env["COLORTERM"] == "truecolor")
+        #expect(env["TERM_PROGRAM"] == "Mewty")
     }
 
     @Test("Shells get the flags they know")

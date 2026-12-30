@@ -85,30 +85,53 @@ public struct AgyLogAdapter: AgentLogAdapter {
         ))]
     }
 
+    public func currentTranscript(context: TranscriptDiscoveryContext) -> CurrentTranscript {
+        guard let agentPID = context.agentPID else { return .unknown }
+        let agyHome = context.agentDirectory
+        let brainDir = agyHome.appendingPathComponent("brain", isDirectory: true)
+        var filter = TranscriptFilter(context, maxAge: Self.maxTranscriptAge)
+        let open = openPaths(agentPID)
+        filter.excludeOccupied(Self.transcripts(ofConversationsIn: open.others, brainDir: brainDir))
+
+        let ownTranscripts = Self.transcripts(ofConversationsIn: open.own, brainDir: brainDir)
+            .filter { !filter.isOccupied($0) && Self.isMainTranscript($0) }
+        guard let latest = ownTranscripts.max(by: { Self.modificationDate($0) < Self.modificationDate($1) }),
+              let cid = sessionID(forMainTranscriptPath: latest.path)
+        else {
+            return .unknown
+        }
+        return .at(path: latest.path, sessionID: cid)
+    }
+
     public func discoverLatestTranscript(context: TranscriptDiscoveryContext) -> URL? {
         let agyHome = context.agentDirectory
         let brainDir = agyHome.appendingPathComponent("brain", isDirectory: true)
 
         var filter = TranscriptFilter(context, maxAge: Self.maxTranscriptAge)
-
-        // Tier 0: Exact conversation ID match (from CLI `-r <id>` / `--conversation <id>`).
-        if let explicitID = Self.validatedConversationID(context.sessionID) {
-            let direct = Self.transcriptURL(forConversationID: explicitID, agyHome: agyHome)
-            if FileManager.default.fileExists(atPath: direct.path), !filter.excludes(direct) {
-                return direct
-            }
+        let open = context.agentPID.map(openPaths)
+        if let open {
+            filter.excludeOccupied(Self.transcripts(ofConversationsIn: open.others, brainDir: brainDir))
         }
 
-        // Tier 1: The conversation the process has open. Everything below goes by directory and time,
-        // which does not tell apart several that were started in one directory.
-        if let agentPID = context.agentPID {
-            let open = openPaths(agentPID)
+        // Tier 0: Exact conversation ID match (from CLI `-r <uuid>` / `--conversation <id>`).
+        // May recover a file this tab previously left, must never steal one occupied by another
+        // tab or process, and must NEVER fall back to directory/time guessing if missing or occupied.
+        if context.isExactSessionID, let explicitID = Self.validatedConversationID(context.sessionID) {
+            let direct = Self.transcriptURL(forConversationID: explicitID, agyHome: agyHome)
+            if FileManager.default.fileExists(atPath: direct.path), !filter.isOccupied(direct) {
+                return direct
+            }
+            return nil
+        }
+
+        // Tier 1: The conversation the process itself has open (authoritative across parallel
+        // Agy processes in the same workspace).
+        if let open {
             let ownTranscripts = Self.transcripts(ofConversationsIn: open.own, brainDir: brainDir)
-                .filter { !filter.excludes($0) && Self.isMainTranscript($0) }
+                .filter { !filter.isOccupied($0) && Self.isMainTranscript($0) }
             if let latest = ownTranscripts.max(by: { Self.modificationDate($0) < Self.modificationDate($1) }) {
                 return latest
             }
-            filter.exclude(Self.transcripts(ofConversationsIn: open.others, brainDir: brainDir))
         }
 
         let workingDirectories = PathUtils.spellings(of: context.workingDirectory)
@@ -335,7 +358,7 @@ public struct AgyLogAdapter: AgentLogAdapter {
             guard line.contains("conversationId"),
                   let obj = AdapterJSON.parseObject(line),
                   let cid = validatedConversationID(AdapterJSON.string(obj["conversationId"])),
-                  let workspace = AdapterJSON.string(obj["workspace"])
+                  let workspace = AdapterJSON.pathString(obj["workspace"])
             else { continue }
 
             // `history.jsonl` is chronologically ordered; once timestamps fall before our cutoff

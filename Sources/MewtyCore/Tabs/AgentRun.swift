@@ -13,6 +13,9 @@ struct AgentRun {
     var lastLogStatusAt: ContinuousClock.Instant?
 
     private(set) var sessionID: String?
+    /// `true` when `sessionID` is an authoritative or explicit exact ID (so heuristic guessing
+    /// must never substitute another log if the target file is missing or occupied).
+    private(set) var hasExactSessionID = false
     private(set) var transcriptPath: String?
     /// The agent itself says which transcript it is on, so a move to another one can be seen.
     private(set) var isTranscriptRecorded = false
@@ -25,20 +28,46 @@ struct AgentRun {
 
     /// Returns whether the session ID changed.
     @discardableResult
-    mutating func adoptSessionID(_ id: String?) -> Bool {
-        guard !isTranscriptRecorded, let id, !id.isEmpty, id != sessionID else { return false }
+    mutating func adoptSessionID(_ id: String?, isExact: Bool = true) -> Bool {
+        guard !isTranscriptRecorded, let id, !id.isEmpty else { return false }
+        let changed = (id != sessionID) || (isExact && !hasExactSessionID)
         sessionID = id
-        return true
+        if isExact {
+            hasExactSessionID = true
+        }
+        return changed
     }
 
-    mutating func attachTranscript(path: String, agentKind: AgentKind, isRecorded: Bool = false) {
+    mutating func attachTranscript(
+        path: String,
+        agentKind: AgentKind,
+        sessionID explicitID: String? = nil,
+        isRecorded: Bool = false,
+        isExact: Bool = false
+    ) {
         transcriptPath = path
         isTranscriptRecorded = isRecorded
-        if sessionID == nil || isRecorded {
+        if let explicitID, !explicitID.isEmpty {
+            sessionID = explicitID
+            hasExactSessionID = true
+        } else if sessionID == nil || isRecorded {
             sessionID = AgentLogAdapterRegistry.adapter(for: agentKind)?.sessionID(forMainTranscriptPath: path)
+            if isRecorded || isExact {
+                hasExactSessionID = (sessionID != nil)
+            }
         }
         isAwaitingResumedTranscript = false
         transcriptSearch = TranscriptSearch()
+    }
+
+    /// Transitions the same process to a newly known conversation (even before its file exists).
+    mutating func switchConversation(toSessionID newSessionID: String?, isRecorded: Bool) {
+        transcriptPath = nil
+        isTranscriptRecorded = isRecorded
+        sessionID = newSessionID
+        hasExactSessionID = (newSessionID?.isEmpty == false)
+        lastLogStatusAt = nil
+        transcriptSearch = .forced
     }
 
     mutating func awaitResumedTranscript() {
@@ -50,6 +79,8 @@ struct AgentRun {
         transcriptPath = nil
         isTranscriptRecorded = false
         sessionID = nil
+        hasExactSessionID = false
+        lastLogStatusAt = nil
         transcriptSearch = TranscriptSearch()
     }
 }
@@ -95,7 +126,8 @@ struct TranscriptSearch: Equatable {
     }
 }
 
-/// Remembers which alerts were raised, so none repeats and delivered banners can be withdrawn.
+/// Remembers which alerts were raised, so none repeats and delivered banners can be withdrawn
+/// per scope (main tab only, single subagent, or whole tab).
 struct AlertLedger {
     enum Category: Equatable {
         case waitingOrAttention
@@ -104,14 +136,14 @@ struct AlertLedger {
 
     private static let repeatWindow: Duration = .milliseconds(1500)
 
-    private var hasDeliveredBanner = false
+    private var hasDeliveredMainBanner = false
     private var lastTabAlert: (category: Category, isBell: Bool, at: ContinuousClock.Instant)?
     private var announcedWaitingIDs: Set<String> = []
     private var announcedFailedIDs: Set<String> = []
 
-    // MARK: - Tab alerts
+    // MARK: - Main Tab Alerts
 
-    /// Returns whether a tab alert should be shown, remembering it if so.
+    /// Returns whether a main-tab alert should be shown, remembering it if so.
     mutating func admitTabAlert(
         _ category: Category,
         isBell: Bool,
@@ -127,18 +159,38 @@ struct AlertLedger {
         return true
     }
 
-    mutating func recordDelivery() {
-        hasDeliveredBanner = true
+    mutating func recordMainDelivery() {
+        hasDeliveredMainBanner = true
     }
 
-    /// Forgets the last tab alert and returns whether delivered banners need to be withdrawn.
-    mutating func withdrawBanners() -> Bool {
+    /// Forgets the last main-tab alert and returns whether a delivered main-tab banner needs
+    /// to be withdrawn. Leaves subagent announcements untouched.
+    mutating func withdrawMainBanner() -> Bool {
         lastTabAlert = nil
-        defer { hasDeliveredBanner = false }
-        return hasDeliveredBanner
+        defer { hasDeliveredMainBanner = false }
+        return hasDeliveredMainBanner
     }
 
-    // MARK: - Subagent alerts
+    /// Forgets the last main-tab alert and returns whether any banner (main or subagent) had been
+    /// delivered and should be withdrawn for the whole tab.
+    mutating func withdrawAllBanners() -> Bool {
+        let hadAny = hasDeliveredMainBanner || !announcedWaitingIDs.isEmpty || !announcedFailedIDs.isEmpty
+        lastTabAlert = nil
+        hasDeliveredMainBanner = false
+        return hadAny
+    }
+
+    /// Compatibility alias used by unit tests.
+    mutating func recordDelivery() {
+        recordMainDelivery()
+    }
+
+    /// Compatibility alias used by unit tests.
+    mutating func withdrawBanners() -> Bool {
+        withdrawMainBanner()
+    }
+
+    // MARK: - Subagent Alerts
 
     /// Drops subagents that stopped asking for attention and returns the ones whose banner is now stale.
     mutating func settleSubagents(waiting: Set<String>, failed: Set<String>) -> Set<String> {
@@ -148,8 +200,20 @@ struct AlertLedger {
         return settled.subtracting(waiting).subtracting(failed)
     }
 
+    /// Clears all subagent announcement bookkeeping and returns every ID whose banner should be cleared.
+    mutating func clearAllSubagents() -> Set<String> {
+        let all = announcedWaitingIDs.union(announcedFailedIDs)
+        announcedWaitingIDs.removeAll()
+        announcedFailedIDs.removeAll()
+        return all
+    }
+
     mutating func markWaitingSubagentsSeen(_ ids: some Sequence<String>) {
         announcedWaitingIDs.formUnion(ids)
+    }
+
+    mutating func markFailedSubagentsSeen(_ ids: some Sequence<String>) {
+        announcedFailedIDs.formUnion(ids)
     }
 
     /// Returns whether this wait has not been announced before.

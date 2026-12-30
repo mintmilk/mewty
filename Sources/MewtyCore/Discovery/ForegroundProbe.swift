@@ -11,8 +11,13 @@ struct ForegroundProbe: Sendable {
         let workingDirectory: String?
         let project: ProjectInfo?
         let discoveredTranscriptPath: String?
+        /// `true` when `discoveredTranscriptPath` was matched by an exact session ID rather than
+        /// directory/time heuristics (allows recovering a path this tab previously retired).
+        var discoveredTranscriptIsExact: Bool = false
         let didAttemptTranscriptDiscovery: Bool
         var currentTranscript: CurrentTranscript = .unknown
+        /// Monotonic conversation epoch captured before probing so stale async results are rejected.
+        var probeEpoch: UInt64? = nil
     }
 
     let foregroundPID: pid_t
@@ -20,11 +25,17 @@ struct ForegroundProbe: Sendable {
     let currentWorkingDirectory: String
     let settings: MewtySettingsValues
     let findsTranscript: Bool
-    let excludedTranscriptPaths: Set<String>
+    /// Paths currently claimed by other open tabs.
+    let occupiedTranscriptPaths: Set<String>
+    /// Paths this tab previously left (forbidden only for heuristic guessing).
+    let retiredTranscriptPaths: Set<String>
     let sessionCreatedAt: Date
     let existingAgentStartTime: Date?
     let existingIsResuming: Bool
     let existingSessionID: String?
+    let existingHasExactSessionID: Bool
+    let existingIsTranscriptRecorded: Bool
+    let probeEpoch: UInt64
 
     func run() -> Result {
         let inspection = ProcessInspector.inspectForeground(pgidOrPID: foregroundPID)
@@ -37,7 +48,8 @@ struct ForegroundProbe: Sendable {
                 workingDirectory: nil,
                 project: nil,
                 discoveredTranscriptPath: nil,
-                didAttemptTranscriptDiscovery: false
+                didAttemptTranscriptDiscovery: false,
+                probeEpoch: probeEpoch
             )
         }
 
@@ -46,6 +58,7 @@ struct ForegroundProbe: Sendable {
         }
 
         var discoveredPath: String?
+        var discoveredIsExact = false
         var currentTranscript = CurrentTranscript.unknown
         if let detectedAgent = inspection.detectedAgent, let descriptor = detectedAgent.descriptor,
            let adapter = AgentLogAdapterRegistry.adapter(for: detectedAgent),
@@ -54,20 +67,39 @@ struct ForegroundProbe: Sendable {
             let resuming = inspection.isResumingSession || existingIsResuming
             let startReference = inspection.agentStartTime ?? existingAgentStartTime ?? sessionCreatedAt
             let minDate: Date? = resuming ? nil : startReference.addingTimeInterval(-3.0)
+
+            let effectiveSessionID: String?
+            let effectiveIsExact: Bool
+            if existingIsTranscriptRecorded, let existingSessionID {
+                effectiveSessionID = existingSessionID
+                effectiveIsExact = true
+            } else if let cliID = inspection.resumedSessionID {
+                effectiveSessionID = cliID
+                effectiveIsExact = inspection.hasExactSessionID
+            } else {
+                effectiveSessionID = existingSessionID
+                effectiveIsExact = existingHasExactSessionID
+            }
+
             let context = TranscriptDiscoveryContext(
                 workingDirectory: usableDirectory ?? currentWorkingDirectory,
-                sessionID: inspection.resumedSessionID ?? existingSessionID,
+                sessionID: effectiveSessionID,
+                isExactSessionID: effectiveIsExact,
                 agentDirectory: inspection.agentEnvironment.map(descriptor.directory(ofAgentWith:))
                     ?? descriptor.directory(settings: settings),
                 agentPID: inspection.agentPID,
-                excludedTranscriptPaths: excludedTranscriptPaths,
+                occupiedTranscriptPaths: occupiedTranscriptPaths,
+                retiredTranscriptPaths: retiredTranscriptPaths,
                 minimumModificationDate: minDate,
                 minimumCreationDate: minDate,
                 isResuming: resuming
             )
             currentTranscript = adapter.currentTranscript(context: context)
             if findsTranscript, currentTranscript == .unknown {
-                discoveredPath = adapter.discoverLatestTranscript(context: context)?.path
+                if let found = adapter.discoverLatestTranscript(context: context) {
+                    discoveredPath = found.path
+                    discoveredIsExact = effectiveIsExact && effectiveSessionID != nil
+                }
             }
         }
 
@@ -77,8 +109,10 @@ struct ForegroundProbe: Sendable {
             workingDirectory: usableDirectory,
             project: usableDirectory.map(ProjectInfo.read(at:)),
             discoveredTranscriptPath: discoveredPath,
+            discoveredTranscriptIsExact: discoveredIsExact,
             didAttemptTranscriptDiscovery: findsTranscript && inspection.detectedAgent?.descriptor != nil,
-            currentTranscript: currentTranscript
+            currentTranscript: currentTranscript,
+            probeEpoch: probeEpoch
         )
     }
 }

@@ -101,25 +101,64 @@ public enum AgentClassifier {
         return knownShells.contains(cleaned)
     }
 
+    /// Result of classifying a single process descriptor.
+    public enum ProcessClassification: Equatable, Sendable {
+        /// The process itself is a direct agent binary or a script runtime (Node/Bun/etc.)
+        /// executing a real agent script.
+        case agent(AgentKind)
+        /// A shell directly running an executable agent script file (e.g. `#!/bin/sh` shim,
+        /// never `sh -c`). Lower priority than `.agent` so any real binary/runtime child wins.
+        case scriptWrapper(AgentKind)
+        /// An outer launcher (`sh -c`, `env`, `npx`/`pnpm`/`uvx`) that only provides a launch hint;
+        /// never bind PID, environment, CWD, or exit-watching to this process.
+        case launchHint(AgentKind)
+
+        public var kind: AgentKind {
+            switch self {
+            case let .agent(kind), let .scriptWrapper(kind), let .launchHint(kind):
+                kind
+            }
+        }
+    }
+
+    /// Result of parsing a coding agent invocation's resume/continue flags in a single pass.
+    public struct ResumeInvocationInfo: Equatable, Sendable {
+        public let isResuming: Bool
+        public let sessionID: String?
+        /// `true` when `sessionID` is a confirmed exact identifier (`--session-id`, `--session`,
+        /// `--conversation`, `--conversation-id`, or a UUID passed to `--resume`/`-r`) rather than
+        /// a search term.
+        public let isExactSessionID: Bool
+
+        public init(isResuming: Bool, sessionID: String?, isExactSessionID: Bool? = nil) {
+            self.isResuming = isResuming
+            self.sessionID = sessionID
+            self.isExactSessionID = isExactSessionID ?? (sessionID != nil)
+        }
+    }
+
     /// What a flag says about the session an agent is started with.
     private struct SessionFlag {
         /// Goes on with an older session rather than starting a new one.
         let resumes: Bool
-        /// May be followed by the ID of the session, also as `--flag=<id>`.
+        /// May be followed by an ID (also as `--flag=<id>`).
         let takesID: Bool
+        /// `true` when any valid single-token value is unambiguously an exact session ID;
+        /// `false` when the value may be a search term unless it has UUID form (e.g. `--resume`).
+        let alwaysExactID: Bool
     }
 
     /// The flags of all agents together: none gives another one's flag a different meaning.
     private static let sessionFlags: [String: SessionFlag] = [
-        "--resume": SessionFlag(resumes: true, takesID: true),
-        "-r": SessionFlag(resumes: true, takesID: true),
-        "--session": SessionFlag(resumes: true, takesID: true),
-        "--conversation": SessionFlag(resumes: true, takesID: true),
-        "--conversation-id": SessionFlag(resumes: true, takesID: true),
-        "--continue": SessionFlag(resumes: true, takesID: false),
-        "-c": SessionFlag(resumes: true, takesID: false),
+        "--resume": SessionFlag(resumes: true, takesID: true, alwaysExactID: false),
+        "-r": SessionFlag(resumes: true, takesID: true, alwaysExactID: false),
+        "--session": SessionFlag(resumes: true, takesID: true, alwaysExactID: true),
+        "--conversation": SessionFlag(resumes: true, takesID: true, alwaysExactID: true),
+        "--conversation-id": SessionFlag(resumes: true, takesID: true, alwaysExactID: true),
+        "--continue": SessionFlag(resumes: true, takesID: false, alwaysExactID: false),
+        "-c": SessionFlag(resumes: true, takesID: false, alwaysExactID: false),
         // Names the session to write, which the agent creates unless it exists.
-        "--session-id": SessionFlag(resumes: false, takesID: true),
+        "--session-id": SessionFlag(resumes: false, takesID: true, alwaysExactID: true),
     ]
 
     /// Agent CLI flags that consume a value argument (so e.g. `claude -p "--resume"` is not
@@ -133,44 +172,61 @@ public enum AgentClassifier {
         "--provider", "--tools", "--allowedtools", "--disallowedtools",
     ]
 
-    /// Result of parsing a coding agent invocation's resume/continue flags in a single pass.
-    public struct ResumeInvocationInfo: Equatable, Sendable {
-        public let isResuming: Bool
-        public let sessionID: String?
-
-        public init(isResuming: Bool, sessionID: String?) {
-            self.isResuming = isResuming
-            self.sessionID = sessionID
-        }
-    }
-
     private struct UnwrappedInvocation {
-        let inferredKind: AgentKind?
+        let classification: ProcessClassification?
         let agentArguments: [String]
     }
 
+    /// Returns `true` for canonical RFC 4122 UUID strings (`8-4-4-4-12` hex digits).
+    public static func isUUID(_ raw: String) -> Bool {
+        let bytes = Array(raw.utf8)
+        guard bytes.count == 36 else { return false }
+        for index in 0 ..< 36 {
+            let byte = bytes[index]
+            if index == 8 || index == 13 || index == 18 || index == 23 {
+                guard byte == 0x2D else { return false } // '-'
+            } else {
+                let isDigit = (byte >= 0x30 && byte <= 0x39)
+                let isUpperHex = (byte >= 0x41 && byte <= 0x46)
+                let isLowerHex = (byte >= 0x61 && byte <= 0x66)
+                guard isDigit || isUpperHex || isLowerHex else { return false }
+            }
+        }
+        return true
+    }
+
     /// Parses both whether an agent invocation explicitly resumes/continues an older session
-    /// and any explicit conversation/session ID in one unified pass. An ID given with `--session-id`
-    /// does not count as resuming.
-    /// Properly unwraps login shells (`-zsh -c "..."`), `sh -c "..."`, `env`, package runners,
-    /// and script runtimes.
+    /// and any explicit exact conversation/session ID in one unified pass. An ID given with
+    /// `--session-id` does not count as resuming.
+    ///
+    /// Distinguishes shell `-c` from an agent's `-c` (`--continue`), honors `--` to stop flag
+    /// parsing, and refuses to treat arbitrary non-UUID `--resume` words as exact UUIDs.
     public static func parseResumeInfo(arguments: [String]) -> ResumeInvocationInfo {
         guard !arguments.isEmpty else {
-            return ResumeInvocationInfo(isResuming: false, sessionID: nil)
+            return ResumeInvocationInfo(isResuming: false, sessionID: nil, isExactSessionID: false)
         }
 
         let agentArgs: [String]
         let first = arguments[0]
         if !isKnownShell(first), first.hasPrefix("-") {
             agentArgs = arguments
-        } else if let base = normalizedBasename(first),
-                  let unwrapped = unwrapLauncher(
-                      launcher: base,
-                      arguments: Array(arguments.dropFirst()),
-                      depth: 0
-                  )
-        {
-            agentArgs = unwrapped.agentArguments
+        } else if let base = normalizedBasename(first) {
+            if knownShells.contains(base) {
+                // Direct script invocation (`/bin/sh /path/to/pi -c`) forwards script arguments;
+                // shell `-c` wrappers do not expose real agent flags (the child process carries them).
+                guard let scriptInvocation = unwrapDirectShellScript(Array(arguments.dropFirst())) else {
+                    return ResumeInvocationInfo(isResuming: false, sessionID: nil, isExactSessionID: false)
+                }
+                agentArgs = scriptInvocation.agentArguments
+            } else if let unwrapped = unwrapNonShellLauncher(
+                launcher: base,
+                arguments: Array(arguments.dropFirst()),
+                depth: 0
+            ) {
+                agentArgs = unwrapped.agentArguments
+            } else {
+                agentArgs = Array(arguments.dropFirst())
+            }
         } else {
             agentArgs = Array(arguments.dropFirst())
         }
@@ -188,6 +244,7 @@ public enum AgentClassifier {
 
         var isResuming = false
         var extractedID: String?
+        var isExactID = false
         var idx = 0
 
         while idx < agentArgs.count {
@@ -199,11 +256,17 @@ public enum AgentClassifier {
             if let flag = sessionFlags[lower] {
                 isResuming = isResuming || flag.resumes
                 idx += 1
-                if flag.takesID, extractedID == nil, idx < agentArgs.count,
-                   let id = validSessionID(agentArgs[idx])
-                {
-                    extractedID = id
-                    idx += 1
+                if flag.takesID, idx < agentArgs.count {
+                    let candidate = agentArgs[idx]
+                    if !candidate.hasPrefix("-") {
+                        if extractedID == nil, let id = validSessionID(candidate),
+                           flag.alwaysExactID || isUUID(id)
+                        {
+                            extractedID = id
+                            isExactID = true
+                        }
+                        idx += 1
+                    }
                 }
                 continue
             }
@@ -212,7 +275,11 @@ public enum AgentClassifier {
             {
                 isResuming = isResuming || flag.resumes
                 if flag.takesID, extractedID == nil {
-                    extractedID = validSessionID(String(arg[arg.index(after: equals)...]))
+                    let value = String(arg[arg.index(after: equals)...])
+                    if let id = validSessionID(value), flag.alwaysExactID || isUUID(id) {
+                        extractedID = id
+                        isExactID = true
+                    }
                 }
                 idx += 1
                 continue
@@ -223,7 +290,7 @@ public enum AgentClassifier {
             }
             idx += 1
         }
-        return ResumeInvocationInfo(isResuming: isResuming, sessionID: extractedID)
+        return ResumeInvocationInfo(isResuming: isResuming, sessionID: extractedID, isExactSessionID: isExactID)
     }
 
     /// Returns `true` if a coding agent's CLI `arguments` explicitly resume or continue an older
@@ -232,8 +299,8 @@ public enum AgentClassifier {
         parseResumeInfo(arguments: arguments).isResuming
     }
 
-    /// Extracts the conversation/session ID named in agent CLI arguments
-    /// (e.g. `agy -r <cid>`, `agy --conversation=<cid>`, `claude --resume <sid>`, `pi --session-id <sid>`).
+    /// Extracts the exact conversation/session ID named in agent CLI arguments
+    /// (e.g. `agy -r <uuid>`, `agy --conversation=<cid>`, `claude --resume <uuid>`, `pi --session <sid>`).
     public static func resumedSessionID(arguments: [String]) -> String? {
         parseResumeInfo(arguments: arguments).sessionID
     }
@@ -249,8 +316,8 @@ public enum AgentClassifier {
         return false
     }
 
-    /// Returns `true` when inspecting `argv` (`KERN_PROCARGS2`) could plausibly uncover a wrapped
-    /// coding agent (i.e. shells, script runtimes, package runners, `env`, or unknown binary name).
+    /// Returns `true` when inspecting `argv` (`KERN_PROCARGS2`) could plausibly uncover a script
+    /// runtime agent or a launcher hint (shells, runtimes, package runners, `env`, or unknown binary).
     /// Allows `ProcessInspector` to skip expensive `KERN_PROCARGS2` syscalls on leaf child tools
     /// like `git`, `rg`, `swiftc`, or MCP/LSP helper binaries.
     internal static func needsArgumentsForClassification(
@@ -269,9 +336,10 @@ public enum AgentClassifier {
             || knownShells.contains(launcher)
     }
 
-    /// Classifies a single process descriptor as a known coding agent, or returns `nil`
-    /// for plain shells and unrelated CLI tools (e.g. `git`, `vim`, `rg`).
-    public static func classify(process: ProcessDescriptor) -> AgentKind? {
+    /// Classifies a process descriptor, distinguishing real agent processes (direct binaries,
+    /// script runtimes running real agent scripts, and direct executable script shims) from outer
+    /// launchers (`sh -c`, `env`, `npx`, etc.) that only provide launch hints.
+    public static func classifyProcess(_ process: ProcessDescriptor) -> ProcessClassification? {
         let execBasename = normalizedBasename(process.executablePath)
         let arg0Basename = normalizedBasename(process.arguments.first)
         let commName = process.processName.map { stripLoginDash($0).lowercased() }
@@ -284,33 +352,57 @@ public enum AgentClassifier {
         // 1. Direct executable basename or managed install path (handles symlinks like
         //    `~/.local/bin/claude -> ~/.local/share/claude/versions/2.1.x`).
         if let execBasename, let match = matchDirectBinaryName(execBasename) {
-            return match
+            return .agent(match)
         }
         if let execPath = process.executablePath, let match = matchManagedPath(execPath) {
-            return match
+            return .agent(match)
         }
 
         // 2. argv[0] basename or managed path.
         if let arg0Basename, let match = matchDirectBinaryName(arg0Basename) {
-            return match
+            return .agent(match)
         }
         if let arg0 = process.arguments.first, let match = matchManagedPath(arg0) {
-            return match
+            return .agent(match)
         }
 
         // 3. Kernel comm / process name fallback (16-32 char BSD process name).
         if let commName, let match = matchDirectBinaryName(commName) {
-            return match
+            return .agent(match)
         }
 
-        // 4. Inspect script/runtime/wrapper launchers (`node`, `bun`, `sh`, `env`, `npx`, ...).
+        // 4. Inspect script runtimes (`node`, `bun`, ...), direct executable shell scripts,
+        //    and outer wrappers (`sh -c`, `env`, `npx`, ...).
         let launcher = execBasename ?? arg0Basename ?? commName
         guard let launcher, process.arguments.count > 1 else {
             return nil
         }
 
         let remainingArgs = Array(process.arguments.dropFirst())
-        return unwrapLauncher(launcher: launcher, arguments: remainingArgs, depth: 0)?.inferredKind
+        if knownShells.contains(launcher) {
+            return classifyShellArguments(remainingArgs)
+        }
+        return unwrapNonShellLauncher(launcher: launcher, arguments: remainingArgs, depth: 0)?.classification
+    }
+
+    /// Classifies a single process descriptor as a real running coding agent, or returns `nil`
+    /// for plain shells, outer wrappers (`sh -c`, `env`, `npx`), and unrelated CLI tools.
+    public static func classify(process: ProcessDescriptor) -> AgentKind? {
+        switch classifyProcess(process) {
+        case let .agent(kind), let .scriptWrapper(kind):
+            kind
+        case .launchHint, nil:
+            nil
+        }
+    }
+
+    /// Returns the agent kind hinted by an outer launcher process (`sh -c`, `env`, `npx`, etc.),
+    /// or `nil` for real agent processes and unrelated commands.
+    public static func launchHint(for process: ProcessDescriptor) -> AgentKind? {
+        if case let .launchHint(kind) = classifyProcess(process) {
+            return kind
+        }
+        return nil
     }
 
     /// Computes the concise project label displayed in the tab rail:
@@ -383,7 +475,7 @@ public enum AgentClassifier {
 
     // MARK: - Unified Launcher Unwrapping Helpers
 
-    private static func unwrapLauncher(
+    private static func unwrapNonShellLauncher(
         launcher: String,
         arguments: [String],
         depth: Int
@@ -402,9 +494,6 @@ public enum AgentClassifier {
         if subcommandRunners.contains(launcher) {
             return unwrapSubcommandRunnerArguments(arguments)
         }
-        if knownShells.contains(launcher) {
-            return unwrapShellArguments(arguments, depth: depth + 1)
-        }
         return nil
     }
 
@@ -420,7 +509,11 @@ public enum AgentClassifier {
             }
             if arg == "-S" {
                 guard idx + 1 < arguments.count else { return nil }
-                return unwrapShellCommandString(arguments[idx + 1], depth: depth + 1)
+                let hint = launchHintFromShellCommand(arguments[idx + 1])
+                return UnwrappedInvocation(
+                    classification: hint.map(ProcessClassification.launchHint),
+                    agentArguments: []
+                )
             }
             if arg == "-u" || arg == "--unset" || arg == "-C" || arg == "--chdir" {
                 idx += 2
@@ -440,14 +533,24 @@ public enum AgentClassifier {
         let target = arguments[idx]
         let rest = Array(arguments.dropFirst(idx + 1))
         if let match = matchCommandToken(target) {
-            return UnwrappedInvocation(inferredKind: match, agentArguments: rest)
+            return UnwrappedInvocation(classification: .launchHint(match), agentArguments: rest)
         }
-        if let targetBase = normalizedBasename(target),
-           let nested = unwrapLauncher(launcher: targetBase, arguments: rest, depth: depth + 1)
-        {
-            return nested
+        if let targetBase = normalizedBasename(target) {
+            if knownShells.contains(targetBase) {
+                let kind = classifyShellArguments(rest)?.kind
+                return UnwrappedInvocation(
+                    classification: kind.map(ProcessClassification.launchHint),
+                    agentArguments: []
+                )
+            }
+            if let nested = unwrapNonShellLauncher(launcher: targetBase, arguments: rest, depth: depth + 1) {
+                return UnwrappedInvocation(
+                    classification: nested.classification.map { .launchHint($0.kind) },
+                    agentArguments: nested.agentArguments
+                )
+            }
         }
-        return UnwrappedInvocation(inferredKind: nil, agentArguments: rest)
+        return UnwrappedInvocation(classification: nil, agentArguments: rest)
     }
 
     private static func unwrapRuntimeArguments(launcher: String, arguments: [String]) -> UnwrappedInvocation? {
@@ -483,7 +586,10 @@ public enum AgentClassifier {
         guard idx < arguments.count else { return nil }
         let script = arguments[idx]
         let rest = Array(arguments.dropFirst(idx + 1))
-        return UnwrappedInvocation(inferredKind: matchScriptArgument(script), agentArguments: rest)
+        return UnwrappedInvocation(
+            classification: matchScriptArgument(script).map(ProcessClassification.agent),
+            agentArguments: rest
+        )
     }
 
     private static func unwrapPackageRunnerArguments(_ arguments: [String]) -> UnwrappedInvocation? {
@@ -526,10 +632,13 @@ public enum AgentClassifier {
             let target = arguments[idx]
             let rest = Array(arguments.dropFirst(idx + 1))
             let kind = matchedFromSpec ?? matchPackageOrCommand(target)
-            return UnwrappedInvocation(inferredKind: kind, agentArguments: rest)
+            return UnwrappedInvocation(
+                classification: kind.map(ProcessClassification.launchHint),
+                agentArguments: rest
+            )
         }
         if let matchedFromSpec {
-            return UnwrappedInvocation(inferredKind: matchedFromSpec, agentArguments: [])
+            return UnwrappedInvocation(classification: .launchHint(matchedFromSpec), agentArguments: [])
         }
         return nil
     }
@@ -559,9 +668,37 @@ public enum AgentClassifier {
         return unwrapPackageRunnerArguments(Array(arguments.dropFirst(idx + 1)))
     }
 
-    private static func unwrapShellArguments(_ arguments: [String], depth: Int) -> UnwrappedInvocation? {
-        guard depth < maxRecursionDepth else { return nil }
+    /// Distinguishes a direct executable script (`/bin/sh /path/to/pi ...`, returned as
+    /// `.scriptWrapper`) from a `sh -c "..."` wrapper (only a `.launchHint`).
+    private static func classifyShellArguments(_ arguments: [String]) -> ProcessClassification? {
+        if let directScript = unwrapDirectShellScript(arguments) {
+            return directScript.classification
+        }
+        var idx = 0
+        while idx < arguments.count {
+            let arg = arguments[idx]
+            if arg == "--" {
+                break
+            }
+            if arg == "-o" || arg == "+o" || arg == "-O" || arg == "+O" {
+                idx += 2
+                continue
+            }
+            if arg == "-c" || (arg.hasPrefix("-") && !arg.hasPrefix("--") && arg.contains("c")) {
+                guard idx + 1 < arguments.count else { return nil }
+                return launchHintFromShellCommand(arguments[idx + 1]).map(ProcessClassification.launchHint)
+            }
+            if arg.hasPrefix("-") || arg.hasPrefix("+") {
+                idx += 1
+                continue
+            }
+            break
+        }
+        return nil
+    }
 
+    /// Parses `/bin/sh [flags] <script-path> [script-args...]` (excluding `-c` command strings).
+    private static func unwrapDirectShellScript(_ arguments: [String]) -> UnwrappedInvocation? {
         var idx = 0
         while idx < arguments.count {
             let arg = arguments[idx]
@@ -574,8 +711,7 @@ public enum AgentClassifier {
                 continue
             }
             if arg == "-c" || (arg.hasPrefix("-") && !arg.hasPrefix("--") && arg.contains("c")) {
-                guard idx + 1 < arguments.count else { return nil }
-                return unwrapShellCommandString(arguments[idx + 1], depth: depth + 1)
+                return nil
             }
             if arg.hasPrefix("-") || arg.hasPrefix("+") {
                 idx += 1
@@ -586,118 +722,47 @@ public enum AgentClassifier {
         guard idx < arguments.count else { return nil }
         let script = arguments[idx]
         let rest = Array(arguments.dropFirst(idx + 1))
-        return UnwrappedInvocation(inferredKind: matchScriptArgument(script), agentArguments: rest)
+        return UnwrappedInvocation(
+            classification: matchScriptArgument(script).map(ProcessClassification.scriptWrapper),
+            agentArguments: rest
+        )
     }
 
-    /// Inspects simple commands inside a `sh -c "..."` string (supporting chained commands like
-    /// `cd /repo && claude --resume abc`, skipping `exec`, `command`, and leading `KEY=VAL` env
-    /// assignments) while ensuring arguments to non-agent commands (`sh -c "grep claude README.md"`)
-    /// never trigger a false match.
-    private static func unwrapShellCommandString(_ command: String, depth: Int) -> UnwrappedInvocation? {
-        guard depth < maxRecursionDepth else { return nil }
-
-        let segments = splitShellSimpleCommands(command)
-        var fallbackArgs: [String]?
-
-        for tokens in segments {
+    /// Lightweight launch-hint check for `sh -c "<command>"` / `env -S "<command>"`:
+    /// inspects command-position words without full shell syntax parsing, so arguments to
+    /// unrelated tools (`sh -c "grep claude README.md"`) never match.
+    private static func launchHintFromShellCommand(_ command: String) -> AgentKind? {
+        let separators = CharacterSet(charactersIn: ";|&\n\r")
+        let quoteChars = CharacterSet(charactersIn: "\"'")
+        for segment in command.components(separatedBy: separators) {
+            let tokens = segment
+                .split(whereSeparator: \.isWhitespace)
+                .map { String($0).trimmingCharacters(in: quoteChars) }
+                .filter { !$0.isEmpty }
             var idx = 0
             while idx < tokens.count {
                 let token = tokens[idx]
-                if token == "exec" || token == "command" {
-                    idx += 1
-                    continue
-                }
-                if token.contains("=") && !token.hasPrefix("/") && !token.hasPrefix(".") {
+                if token == "exec" || token == "command"
+                    || (token.contains("=") && !token.hasPrefix("/") && !token.hasPrefix("."))
+                {
                     idx += 1
                     continue
                 }
                 break
             }
             guard idx < tokens.count else { continue }
-            let first = tokens[idx]
+            let head = tokens[idx]
             let rest = Array(tokens.dropFirst(idx + 1))
-            if fallbackArgs == nil {
-                fallbackArgs = rest
+            if let match = matchCommandToken(head) {
+                return match
             }
-            if let match = matchCommandToken(first) {
-                return UnwrappedInvocation(inferredKind: match, agentArguments: rest)
-            }
-            if let base = normalizedBasename(first),
-               let nested = unwrapLauncher(launcher: base, arguments: rest, depth: depth + 1),
-               nested.inferredKind != nil
+            if let base = normalizedBasename(head),
+               let nested = unwrapNonShellLauncher(launcher: base, arguments: rest, depth: 1)?.classification
             {
-                return nested
+                return nested.kind
             }
         }
-        return fallbackArgs.map { UnwrappedInvocation(inferredKind: nil, agentArguments: $0) }
-    }
-
-    /// Splits a shell command string into simple command token lists separated by unquoted
-    /// control operators (`;`, `|`, `||`, `&&`, `&`).
-    private static func splitShellSimpleCommands(_ command: String) -> [[String]] {
-        var segments: [[String]] = []
-        var tokens: [String] = []
-        var current = ""
-        var quote: Character?
-        var idx = command.startIndex
-
-        while idx < command.endIndex {
-            let ch = command[idx]
-            let nextIdx = command.index(after: idx)
-
-            if let activeQuote = quote {
-                if activeQuote == "\"", ch == "\\", nextIdx < command.endIndex {
-                    let escaped = command[nextIdx]
-                    if escaped == "\"" || escaped == "\\" || escaped == "$" || escaped == "`" {
-                        current.append(escaped)
-                    } else {
-                        current.append(ch)
-                        current.append(escaped)
-                    }
-                    idx = command.index(after: nextIdx)
-                    continue
-                }
-                if ch == activeQuote {
-                    quote = nil
-                } else {
-                    current.append(ch)
-                }
-            } else if ch == "\\", nextIdx < command.endIndex {
-                current.append(command[nextIdx])
-                idx = command.index(after: nextIdx)
-                continue
-            } else if ch == "'" || ch == "\"" {
-                quote = ch
-            } else if ch == "\n" || ch == "\r" || ch == ";" || ch == "|" || ch == "&" {
-                if !current.isEmpty {
-                    tokens.append(current)
-                    current.removeAll(keepingCapacity: true)
-                }
-                if !tokens.isEmpty {
-                    segments.append(tokens)
-                    tokens.removeAll(keepingCapacity: true)
-                }
-                if (ch == "|" || ch == "&"), nextIdx < command.endIndex, command[nextIdx] == ch {
-                    idx = command.index(after: nextIdx)
-                    continue
-                }
-            } else if ch.isWhitespace {
-                if !current.isEmpty {
-                    tokens.append(current)
-                    current.removeAll(keepingCapacity: true)
-                }
-            } else {
-                current.append(ch)
-            }
-            idx = nextIdx
-        }
-        if !current.isEmpty {
-            tokens.append(current)
-        }
-        if !tokens.isEmpty {
-            segments.append(tokens)
-        }
-        return segments
+        return nil
     }
 
     // MARK: - Token & Path Matchers

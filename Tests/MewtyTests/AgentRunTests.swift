@@ -46,11 +46,15 @@ final class AgentRunTests {
     private func inspect(
         _ session: TerminalSession,
         finds agentKind: AgentKind?,
+        launchHint: AgentKind? = nil,
         pid: pid_t? = nil,
         startedAt: Date? = nil,
         transcript: String? = nil,
+        discoveredIsExact: Bool = false,
         resumedSessionID: String? = nil,
+        hasExactSessionID: Bool? = nil,
         current: CurrentTranscript = .unknown,
+        probeEpoch: UInt64? = nil,
         afterCommandFinished: Bool = false
     ) {
         session.applyForegroundInspection(
@@ -59,18 +63,22 @@ final class AgentRunTests {
                     foregroundPID: firstPID,
                     workingDirectory: nil,
                     detectedAgent: agentKind,
+                    launchHint: launchHint,
                     agentPID: pid,
                     agentStartTime: startedAt,
                     isResumingSession: resumedSessionID != nil,
                     resumedSessionID: resumedSessionID,
+                    hasExactSessionID: hasExactSessionID,
                     foregroundProcess: nil
                 ),
                 isWatchedAgentAlive: true,
                 workingDirectory: nil,
                 project: nil,
                 discoveredTranscriptPath: transcript,
+                discoveredTranscriptIsExact: discoveredIsExact,
                 didAttemptTranscriptDiscovery: transcript != nil,
-                currentTranscript: current
+                currentTranscript: current,
+                probeEpoch: probeEpoch
             ),
             triggeredByCommandFinished: afterCommandFinished
         )
@@ -104,9 +112,9 @@ final class AgentRunTests {
         let session = makeSession(launching: .agy)
         defer { session.terminate() }
         func beginTurn() {
-            session.applyScreenStatus(.idle, markUnreadWhenUnfocused: false)
+            session.applyScreenSignal(.idle(.cancelled))
             session.inspections.cancel()
-            session.applyScreenStatus(.running, markUnreadWhenUnfocused: false)
+            session.applyScreenSignal(.running)
             #expect(session.status == .running)
         }
 
@@ -173,21 +181,22 @@ final class AgentRunTests {
         session.claimedTranscriptPathsProvider = { _ in claimed }
         let (guess, first, second) = (try makeTranscript("guess"), try makeTranscript("first"), try makeTranscript("second"))
 
-        // The agent was told to fork a session, so the ID on its command line is not the one it is on.
-        inspect(session, finds: .claude, pid: firstPID, resumedSessionID: "original", current: .notWrittenYet)
+        // The agent was told to fork a session, so the recorded ID ("forked") replaces the CLI ID
+        // even before its file exists; no heuristic guess is attached while `.notWrittenYet` holds.
+        inspect(session, finds: .claude, pid: firstPID, resumedSessionID: "original", current: .notWrittenYet(sessionID: "forked"))
         #expect(session.transcriptPath == nil)
+        #expect(session.sessionID == "forked")
         inspect(session, finds: .claude, pid: firstPID, transcript: guess, resumedSessionID: "original")
-        #expect(session.transcriptPath == guess)
+        #expect(session.transcriptPath == nil)
 
-        inspect(session, finds: .claude, pid: firstPID, resumedSessionID: "original", current: .at(first))
+        inspect(session, finds: .claude, pid: firstPID, resumedSessionID: "original", current: .at(path: first, sessionID: "first"))
         #expect(session.transcriptPath == first)
         #expect(session.logFollower.transcriptPath == first)
         #expect(session.sessionID == "first")
         makeBusy(session)
 
-        // Looking again changes nothing, nor does a session that has no log yet or that another tab shows.
-        claimed = [second]
-        for current in [CurrentTranscript.at(first), .notWrittenYet, .unknown, .at(second)] {
+        // Looking again with no new identity changes nothing (`.at(first)`, `.notWrittenYet("first")`, `.unknown`).
+        for current in [CurrentTranscript.at(path: first, sessionID: "first"), .notWrittenYet(sessionID: "first"), .unknown] {
             inspect(session, finds: .claude, pid: firstPID, resumedSessionID: "original", current: current)
             #expect(session.transcriptPath == first)
             #expect(session.sessionID == "first")
@@ -195,20 +204,200 @@ final class AgentRunTests {
             #expect(session.subagents.count == 1)
         }
 
-        claimed = []
-        inspect(session, finds: .claude, pid: firstPID, current: .at(second))
-        #expect(session.transcriptPath == second)
-        #expect(session.logFollower.transcriptPath == second)
+        // Switching to `second` while another tab claims `second`: leaves `first`, keeps `second` ID, waits without stealing.
+        claimed = [second]
+        inspect(session, finds: .claude, pid: firstPID, current: .at(path: second, sessionID: "second"))
+        #expect(session.transcriptPath == nil)
         #expect(session.sessionID == "second")
         #expect(session.promptHistory.isEmpty)
         #expect(session.subagents.isEmpty)
 
-        inspect(session, finds: .claude, pid: firstPID, current: .at(first))
+        // Once the other tab releases `second`, it attaches cleanly.
+        claimed = []
+        inspect(session, finds: .claude, pid: firstPID, current: .at(path: second, sessionID: "second"))
+        #expect(session.transcriptPath == second)
+        #expect(session.logFollower.transcriptPath == second)
+        #expect(session.sessionID == "second")
+
+        // Moving back to `first` (even though `first` was previously retired) succeeds authoritatively.
+        inspect(session, finds: .claude, pid: firstPID, current: .at(path: first, sessionID: "first"))
         #expect(session.transcriptPath == first)
 
         settings.update { $0.autoDiscoverTranscriptPrompts = false }
-        inspect(session, finds: .claude, pid: firstPID, current: .at(second))
+        inspect(session, finds: .claude, pid: firstPID, current: .at(path: second, sessionID: "second"))
         #expect(session.transcriptPath == first)
+    }
+
+    @Test("Same-PID switch A (waiting approval) -> B (notWrittenYet) -> B replay -> late A keeps B clean and rejects A")
+    func samePIDConversationSwitchIsolatesAFromB() async throws {
+        let store = TabStore(settings: settings, sessionPresenter: presenter) { profile in
+            TerminalSession(
+                profile: profile,
+                settings: self.settings,
+                presenter: self.presenter,
+                isAppActiveProvider: { false }
+            )
+        }
+        defer { store.terminateAll() }
+
+        let session = try #require(store.createTab(profile: TabLaunchProfile(agentKind: .claude, command: "/bin/cat")) as? TerminalSession)
+        session.setCustomTitle("Pinned Tab")
+        let group = try #require(store.createGroup(forTabID: session.id))
+
+        let pathA = try makeTranscript("conv-A")
+        let pathB = directory.appendingPathComponent("conv-B.jsonl")
+
+        // 1. Attach A, establish approval waiting, derived title, completed turn, prompt, and selected subagent.
+        inspect(session, finds: .claude, pid: firstPID, current: .at(path: pathA, sessionID: "conv-A"))
+        let epochA = session.probeEpoch
+        session.terminalDidReportProgress(state: .indeterminate, percent: nil)
+        session.terminalDidReportProgress(state: .remove, percent: nil)
+        #expect(session.hasCompletedTurn)
+        session.logFollower.receive(AgentLogBatch([.sessionTitle("Title From A")], origin: .liveLog))
+        #expect(session.agentTitle == "Title From A")
+        makeBusy(session)
+        store.jumpToSubagent(tabID: session.id, subagentID: "sub", expandTreeIfNeeded: true)
+        #expect(store.selectedSubagentID == "sub")
+        // Leave tab unfocused so notifications stay visible until switch.
+        session.isTabSelected = false
+        session.terminalDidRequestDesktopNotification(title: "Claude", body: "Approve A?")
+        #expect(session.status == .waitingInput)
+        #expect(session.hasUnreadNotification)
+
+        let clearsBeforeSwitch = presenter.clearCount
+
+        // 2. Same PID explicitly switches to B before B's file exists on disk.
+        inspect(session, finds: .claude, pid: firstPID, current: .notWrittenYet(sessionID: "conv-B"))
+        #expect(session.sessionID == "conv-B")
+        #expect(session.transcriptPath == nil)
+        #expect(session.logFollower.transcriptPath == nil)
+        #expect(session.agentTitle == nil)
+        #expect(session.status == .idle)
+        #expect(!session.hasCompletedTurn)
+        #expect(!session.hasUnreadNotification)
+        #expect(session.latestNotification == nil)
+        #expect(session.promptHistory.isEmpty)
+        #expect(session.subagents.isEmpty)
+        #expect(store.selectedSubagentID == nil)
+        #expect(presenter.clearCount > clearsBeforeSwitch)
+
+        // Preserves tab & process lifecycle.
+        #expect(session.trackedAgentPID == firstPID)
+        #expect(session.customTitle == "Pinned Tab")
+        #expect(store.group(forTabID: session.id)?.id == group.id)
+
+        // A live signal confirmed for B after switching is preserved when B's file appears.
+        session.terminalDidReportProgress(state: .indeterminate, percent: nil)
+        #expect(session.status == .running)
+
+        // 3. B writes its file (title + prompt only, NO completed turn) and replays.
+        let bContent = [
+            #"{"type":"custom-title","customTitle":"Title From B"}"#,
+            #"{"type":"user","uuid":"u-b1","timestamp":"2026-12-30T10:00:00Z","message":{"role":"user","content":"Start B"}}"#,
+        ].joined(separator: "\n") + "\n"
+        try bContent.write(to: pathB, atomically: true, encoding: .utf8)
+        let canonB = PathUtils.canonicalPath(pathB.path)
+
+        inspect(session, finds: .claude, pid: firstPID, current: .at(path: canonB, sessionID: "conv-B"))
+        #expect(session.transcriptPath == canonB)
+        #expect(session.sessionID == "conv-B")
+        #expect(session.status == .running) // Live B signal preserved!
+
+        // Wait briefly for B's initial replay to deliver title and prompt.
+        for _ in 0 ..< 200 where session.agentTitle != "Title From B" || session.promptHistory.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(session.agentTitle == "Title From B")
+        #expect(session.promptHistory.count == 1)
+        #expect(!session.hasCompletedTurn) // Prompt alone must NOT produce green completion.
+        #expect(!session.hasUnreadNotification)
+        #expect(session.latestNotification == nil)
+
+        // 4. Late probe from A's epoch arrives -> MUST be rejected!
+        inspect(
+            session,
+            finds: .claude,
+            pid: firstPID,
+            transcript: pathA,
+            current: .at(path: pathA, sessionID: "conv-A"),
+            probeEpoch: epochA
+        )
+        #expect(session.sessionID == "conv-B")
+        #expect(session.transcriptPath == canonB)
+        #expect(session.agentTitle == "Title From B")
+        #expect(session.latestNotification == nil)
+
+        // 5. No new evidence (`.unknown`, `.notWrittenYet("conv-B")`, `.at(B, "conv-B")`) must NOT clear B.
+        for steady in [CurrentTranscript.unknown, .notWrittenYet(sessionID: "conv-B"), .at(path: canonB, sessionID: "conv-B")] {
+            inspect(session, finds: .claude, pid: firstPID, current: steady)
+            #expect(session.sessionID == "conv-B")
+            #expect(session.transcriptPath == canonB)
+            #expect(session.agentTitle == "Title From B")
+            #expect(session.promptHistory.count == 1)
+        }
+    }
+
+    @Test("Launch hint waits with bounded retry without binding wrapper PID and preserves early progress")
+    func launchHintWaitsWithoutBindingWrapperPID() {
+        let session = makeSession(launching: .shell)
+        defer { session.terminate() }
+
+        session.terminalDidReportProgress(state: .indeterminate, percent: nil)
+        inspect(session, finds: nil, launchHint: .claude)
+
+        #expect(session.agentKind == .shell)
+        #expect(session.trackedAgentPID == nil)
+        #expect(session.inspections.isPending)
+
+        // Once the real child agent appears, early progress promotes cleanly.
+        inspect(session, finds: .claude, pid: firstPID)
+        #expect(session.agentKind == .claude)
+        #expect(session.trackedAgentPID == firstPID)
+        #expect(session.status == .running)
+    }
+
+    @Test("Pi session recovers retired A on exact resume and re-checks live occupancy on MainActor")
+    func piExactResumeAndLiveOccupancyCheck() throws {
+        let session = makeSession(launching: .pi)
+        defer { session.terminate() }
+        var claimed: Set<String> = []
+        session.claimedTranscriptPathsProvider = { _ in claimed }
+
+        let pathA = try makeTranscript("2026-01-01T10-00-00Z_id-a")
+        let pathB = try makeTranscript("2026-01-01T11-00-00Z_id-b")
+
+        // A -> B (retires A).
+        inspect(session, finds: .pi, pid: firstPID, transcript: pathA, discoveredIsExact: false)
+        #expect(session.transcriptPath == pathA)
+        inspect(session, finds: .pi, pid: secondPID, transcript: pathB, discoveredIsExact: false)
+        #expect(session.transcriptPath == pathB)
+
+        // Explicit exact resume of A while another tab claims A mid-flight -> MainActor re-check blocks it.
+        claimed = [pathA]
+        inspect(
+            session,
+            finds: .pi,
+            pid: firstPID,
+            transcript: pathA,
+            discoveredIsExact: true,
+            resumedSessionID: "id-a",
+            hasExactSessionID: true
+        )
+        #expect(session.transcriptPath == nil)
+
+        // Other tab releases A -> exact resume recovers retired A!
+        claimed = []
+        inspect(
+            session,
+            finds: .pi,
+            pid: firstPID,
+            transcript: pathA,
+            discoveredIsExact: true,
+            resumedSessionID: "id-a",
+            hasExactSessionID: true
+        )
+        #expect(session.transcriptPath == pathA)
+        #expect(session.sessionID == "id-a")
     }
 
     @Test("Replacing one agent with another keeps no identity, history, or pending request from the first")

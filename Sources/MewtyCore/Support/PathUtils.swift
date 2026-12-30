@@ -3,34 +3,34 @@ import Foundation
 
 /// Shared path normalization, canonicalization, and home-directory abbreviation helpers.
 public enum PathUtils {
-    /// Trims whitespace and trailing path separators (preserving root `"/"`).
+    /// Strips trailing path separators while preserving root `"/"` and NEVER trimming legal
+    /// filename characters such as leading or trailing spaces.
     public static func normalize(_ path: String) -> String {
-        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
-        var normalized = trimmed
+        guard !path.isEmpty else { return "" }
+        var normalized = path
         while normalized.count > 1 && normalized.hasSuffix("/") {
             normalized.removeLast()
         }
         return normalized
     }
 
-    /// Expands leading `~` against the provided home directory.
+    /// Expands leading `~` against the provided home directory without trimming legal
+    /// trailing spaces in filesystem paths.
     public static func expandTilde(
         _ path: String,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> String {
-        // Absolute paths from Launch Services can end in literal whitespace.
+        // Absolute paths from the filesystem, URLs, or Launch Services may contain literal whitespace.
         if path.hasPrefix("/") { return path }
-        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("~") else { return trimmed }
+        guard path.hasPrefix("~") else { return path }
         let home = normalize(homeDirectory.path)
-        if trimmed == "~" {
+        if path == "~" {
             return home
         }
-        if trimmed.hasPrefix("~/") {
-            return home + String(trimmed.dropFirst(1))
+        if path.hasPrefix("~/") {
+            return home + String(path.dropFirst(1))
         }
-        return (trimmed as NSString).expandingTildeInPath
+        return (path as NSString).expandingTildeInPath
     }
 
     /// Resolves tilde, `.` / `..`, and symlinks via POSIX `realpath(3)`. When the leaf path does

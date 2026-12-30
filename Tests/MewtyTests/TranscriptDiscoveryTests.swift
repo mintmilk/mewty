@@ -142,4 +142,141 @@ struct TranscriptDiscoveryTests {
         )
         #expect(discovered == nil)
     }
+
+    @Test("Pi exact resume recovers a retired file A even when B is newer, waits when A is occupied or delayed")
+    func piExactResumeVsRetiredOccupiedAndDelayed() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let workspace = "/Users/dev/PiExactRepo"
+        let piDir = tempDir.appendingPathComponent(
+            ".pi/agent/sessions/\(PiLogAdapter.projectDirectoryName(for: workspace))",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: piDir, withIntermediateDirectories: true)
+
+        let idA = "11111111-1111-4111-8111-111111111111"
+        let idB = "22222222-2222-4222-8222-222222222222"
+        let fileA = piDir.appendingPathComponent("2026-01-01T10-00-00Z_\(idA).jsonl")
+        let fileB = piDir.appendingPathComponent("2026-01-01T11-00-00Z_\(idB).jsonl")
+        try "{}\n".write(to: fileB, atomically: true, encoding: .utf8)
+        let newerDate = Date()
+        try FileManager.default.setAttributes([.modificationDate: newerDate], ofItemAtPath: fileB.path)
+
+        let adapter = PiLogAdapter()
+        let agentDir = tempDir.appendingPathComponent(".pi/agent")
+
+        // 1. A delayed appearance: B exists and is newer, A does not exist yet -> MUST wait (`nil`), never guess B.
+        let whileMissing = adapter.discoverLatestTranscript(context: TranscriptDiscoveryContext(
+            workingDirectory: workspace,
+            sessionID: idA,
+            isExactSessionID: true,
+            agentDirectory: agentDir,
+            isResuming: true
+        ))
+        #expect(whileMissing == nil)
+
+        // 2. A appears with an OLDER mtime than B, and A is in `retiredTranscriptPaths` (this tab left A -> B):
+        //    explicit exact resume of A MUST recover A, NOT guess newer B.
+        try "{}\n".write(to: fileA, atomically: true, encoding: .utf8)
+        let olderDate = newerDate.addingTimeInterval(-600)
+        try FileManager.default.setAttributes([.modificationDate: olderDate], ofItemAtPath: fileA.path)
+        let canonA = PathUtils.canonicalPath(fileA.path)
+
+        let recoveredA = adapter.discoverLatestTranscript(context: TranscriptDiscoveryContext(
+            workingDirectory: workspace,
+            sessionID: idA,
+            isExactSessionID: true,
+            agentDirectory: agentDir,
+            retiredTranscriptPaths: [canonA],
+            isResuming: true
+        ))
+        #expect(recoveredA.map { PathUtils.canonicalPath($0.path) } == canonA)
+
+        // 3. Heuristic resume without an exact ID MUST NOT guess back a retired file A -> picks B instead.
+        let heuristic = adapter.discoverLatestTranscript(context: TranscriptDiscoveryContext(
+            workingDirectory: workspace,
+            sessionID: nil,
+            isExactSessionID: false,
+            agentDirectory: agentDir,
+            retiredTranscriptPaths: [canonA],
+            isResuming: true
+        ))
+        #expect(heuristic.map { PathUtils.canonicalPath($0.path) } == PathUtils.canonicalPath(fileB.path))
+
+        // 4. When A is occupied by another tab, exact resume of A MUST wait (`nil`), never guess B.
+        let whileOccupied = adapter.discoverLatestTranscript(context: TranscriptDiscoveryContext(
+            workingDirectory: workspace,
+            sessionID: idA,
+            isExactSessionID: true,
+            agentDirectory: agentDir,
+            occupiedTranscriptPaths: [canonA],
+            isResuming: true
+        ))
+        #expect(whileOccupied == nil)
+    }
+
+    @Test("Agy exact ID waits when missing or occupied, and currentTranscript follows same-PID /resume in parallel")
+    func agyExactWaitingAndParallelSamePIDResume() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let agyHome = tempDir.appendingPathComponent(".gemini/antigravity-cli", isDirectory: true)
+        let brain = agyHome.appendingPathComponent("brain", isDirectory: true)
+        let workspace = "/Users/dev/ParallelWorkspace"
+
+        func makeConv(_ cid: String, mtime: Date) throws -> String {
+            let log = brain.appendingPathComponent("\(cid)/.system_generated/logs/transcript.jsonl")
+            try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try (#"{"type":"USER_INPUT","content":"<USER_REQUEST>Work on \#(workspace)</USER_REQUEST>"}"# + "\n")
+                .write(to: log, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.modificationDate: mtime], ofItemAtPath: log.path)
+            return PathUtils.canonicalPath(log.path)
+        }
+
+        let now = Date()
+        let convA = try makeConv("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", mtime: now.addingTimeInterval(-60))
+        let convB = try makeConv("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", mtime: now)
+        let missingID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        let brainCanon = PathUtils.canonicalPath(brain.path)
+
+        // Exact ID missing -> must wait (`nil`), never fall back to B.
+        let adapterNoOpen = AgyLogAdapter { _ in ([], []) }
+        #expect(adapterNoOpen.discoverLatestTranscript(context: TranscriptDiscoveryContext(
+            workingDirectory: workspace,
+            sessionID: missingID,
+            isExactSessionID: true,
+            agentDirectory: agyHome,
+            isResuming: true
+        )) == nil)
+
+        // Parallel Agy instances in same directory + same PID later /resume from A to B.
+        func makeParallelAdapter(_ openByPID: [pid_t: [String]]) -> AgyLogAdapter {
+            AgyLogAdapter { pid in
+                let own = openByPID[pid] ?? []
+                let others = openByPID.filter { $0.key != pid }.values.flatMap { $0 }
+                return (own, Array(others))
+            }
+        }
+
+        let initialAdapter = makeParallelAdapter([
+            10: ["\(brainCanon)/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/scratch"],
+            20: ["\(brainCanon)/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/scratch"],
+        ])
+
+        let ctx10 = TranscriptDiscoveryContext(workingDirectory: workspace, agentDirectory: agyHome, agentPID: 10)
+        let ctx20 = TranscriptDiscoveryContext(workingDirectory: workspace, agentDirectory: agyHome, agentPID: 20)
+        #expect(initialAdapter.currentTranscript(context: ctx10)
+            == .at(path: convA, sessionID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"))
+        #expect(initialAdapter.currentTranscript(context: ctx20)
+            == .at(path: convB, sessionID: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"))
+
+        // PID 20 closes convB, and PID 10 `/resume`s to convB.
+        let resumedAdapter = makeParallelAdapter([
+            10: ["\(brainCanon)/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/scratch"],
+            20: [],
+        ])
+        #expect(resumedAdapter.currentTranscript(context: ctx10)
+            == .at(path: convB, sessionID: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"))
+    }
 }

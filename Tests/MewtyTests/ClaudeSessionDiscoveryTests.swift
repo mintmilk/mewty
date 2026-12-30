@@ -53,7 +53,9 @@ final class ClaudeSessionDiscoveryTests {
 
     private func current(_ pid: pid_t?) -> CurrentTranscript {
         let current = adapter.currentTranscript(context: context(pid))
-        if case let .at(path) = current { return .at(PathUtils.canonicalPath(path)) }
+        if case let .at(path, sessionID) = current {
+            return .at(path: PathUtils.canonicalPath(path), sessionID: sessionID)
+        }
         return current
     }
 
@@ -61,21 +63,25 @@ final class ClaudeSessionDiscoveryTests {
         adapter.discoverLatestTranscript(context: context(pid)).map { PathUtils.canonicalPath($0.path) }
     }
 
-    @Test("Without a record, a session that was given an ID never takes over another one's log")
+    @Test("An exact ID waits when missing while a search term may fall back to directory and time")
     func givenSessionID() throws {
         _ = try makeTranscript("another")
-        func search(resuming: Bool = false) -> String? {
+        func search(resuming: Bool = false, exact: Bool = true) -> String? {
             var context = context(nil)
             context.sessionID = "given"
+            context.isExactSessionID = exact
             context.isResuming = resuming
             return adapter.discoverLatestTranscript(context: context).map { PathUtils.canonicalPath($0.path) }
         }
-        #expect(search() == nil)
-        // What follows `--resume` may be a name or a search term, so there the latest log is the best guess.
-        #expect(search(resuming: true) != nil)
+        // Exact ID must NEVER guess another log, whether starting or resuming.
+        #expect(search(resuming: false, exact: true) == nil)
+        #expect(search(resuming: true, exact: true) == nil)
+        // A non-exact search term after `--resume` may fall back to directory + time.
+        #expect(search(resuming: true, exact: false) != nil)
 
         let given = try makeTranscript("given")
-        #expect(search() == given)
+        #expect(search(resuming: false, exact: true) == given)
+        #expect(search(resuming: true, exact: true) == given)
     }
 
     @Test("Sessions started in one directory at once are told apart, and followed when the user moves to another")
@@ -83,31 +89,31 @@ final class ClaudeSessionDiscoveryTests {
         let first = try makeTranscript("first")
         try record(mine, on: "first")
         try record(other, on: "second")
-        #expect(current(mine) == .at(first))
-        // The other one has not been given a prompt, and must not end up with the only log there is.
-        #expect(current(other) == .notWrittenYet)
+        #expect(current(mine) == .at(path: first, sessionID: "first"))
+        // The other one has not been given a prompt, carries its known ID, and must not take over `first`.
+        #expect(current(other) == .notWrittenYet(sessionID: "second"))
 
         let second = try makeTranscript("second")
-        #expect(current(mine) == .at(first))
-        #expect(current(other) == .at(second))
+        #expect(current(mine) == .at(path: first, sessionID: "first"))
+        #expect(current(other) == .at(path: second, sessionID: "second"))
 
         let cleared = try makeTranscript("cleared")
         try record(mine, on: "cleared")
-        #expect(current(mine) == .at(cleared))
+        #expect(current(mine) == .at(path: cleared, sessionID: "cleared"))
         try record(mine, on: "first")
-        #expect(current(mine) == .at(first))
+        #expect(current(mine) == .at(path: first, sessionID: "first"))
     }
 
     @Test("A transcript is found wherever the session began, and also if a launcher runs Claude Code")
     func elsewhere() throws {
         let moved = try makeTranscript("moved", in: "/elsewhere/repo")
         try record(mine, on: "moved")
-        #expect(current(mine) == .at(moved))
+        #expect(current(mine) == .at(path: moved, sessionID: "moved"))
 
         let launched = try makeTranscript("launched")
         try record(202, on: "launched")
-        #expect(current(npx) == .at(launched))
-        #expect(current(201) == .at(launched))
+        #expect(current(npx) == .at(path: launched, sessionID: "launched"))
+        #expect(current(201) == .at(path: launched, sessionID: "launched"))
         #expect(current(other) == .unknown)
     }
 

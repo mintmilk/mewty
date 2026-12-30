@@ -103,24 +103,16 @@ public enum TerminalLaunchConfiguration {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    /// Builds environment variables for each Ghostty terminal surface without clobbering
-    /// user Ghostty `term` config. Locale (`LANG`/`LANGUAGE`) is handled natively by
-    /// `GhosttyTerminal.TerminalLocaleEnvironment`.
+    /// Builds environment variables for each Ghostty terminal surface.
+    /// Leaves `TERM` to Ghostty and user Ghostty configuration, and locale (`LANG`/`LANGUAGE`)
+    /// to `GhosttyTerminal.TerminalLocaleEnvironment`.
     public static func surfaceEnvironment(
-        settings: MewtySettingsValues,
-        respectingUserGhosttyConfig: Bool = false
+        settings: MewtySettingsValues
     ) -> [String: String] {
         var env: [String: String] = [
             "COLORTERM": "truecolor",
             "TERM_PROGRAM": "Mewty",
         ]
-
-        let shouldEmitTerm = !respectingUserGhosttyConfig
-            || settings.hasCustomized(.term)
-        if shouldEmitTerm {
-            let term = settings.termValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            env["TERM"] = term.isEmpty ? "xterm-ghostty" : term
-        }
 
         let claudeDir = settings.claudeConfigDir.trimmingCharacters(in: .whitespacesAndNewlines)
         if !claudeDir.isEmpty {

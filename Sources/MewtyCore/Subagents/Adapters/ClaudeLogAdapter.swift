@@ -176,13 +176,16 @@ public struct ClaudeLogAdapter: SubagentDirectoryAdapter {
         guard let pid = context.agentPID,
               let record = processRecords(in: context).record(ofAgent: pid)
         else { return .unknown }
-        return transcript(of: record, in: context).map { .at($0.path) } ?? .notWrittenYet
+        if let url = transcript(of: record, in: context) {
+            return .at(path: url.path, sessionID: record.sessionID)
+        }
+        return .notWrittenYet(sessionID: record.sessionID)
     }
 
     public func discoverLatestTranscript(context: TranscriptDiscoveryContext) -> URL? {
         var context = context
         if let pid = context.agentPID {
-            context.excludedTranscriptPaths.formUnion(
+            context.occupiedTranscriptPaths.formUnion(
                 processRecords(in: context).recordsOfOthers(than: pid)
                     .compactMap { transcript(of: $0, in: context)?.path }
             )
@@ -564,9 +567,9 @@ private final class ClaudeSessionParser: AgentSessionParser, @unchecked Sendable
             }
 
             // Rejecting a tool logs its result first and this marker right after, with no further
-            // assistant message to end the turn.
+            // assistant message to end the turn. This is an interruption, never a completed turn.
             if ClaudeLogAdapter.isInterruptionMarker(content) {
-                events.append(.sessionStatus(.idle))
+                events.append(.sessionTurnCancelled)
             } else if sawAnyToolResult || extractedPrompt != nil {
                 events.append(.sessionStatus(.running))
             }

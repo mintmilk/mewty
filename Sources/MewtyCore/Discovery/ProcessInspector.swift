@@ -23,6 +23,9 @@ public struct ForegroundInspection: Equatable, Sendable {
     public let foregroundPID: pid_t
     public let workingDirectory: String?
     public let detectedAgent: AgentKind?
+    /// Non-nil when an outer wrapper (`sh -c`, `env`, `npx`, etc.) hints an agent is starting
+    /// even though no real agent child process has appeared yet.
+    public let launchHint: AgentKind?
     public let agentPID: pid_t?
     public let agentStartTime: Date?
     /// Those of `AgentDescriptor.directoryVariables` that the agent's process has. `nil` if they
@@ -30,27 +33,32 @@ public struct ForegroundInspection: Equatable, Sendable {
     public let agentEnvironment: [String: String]?
     public let isResumingSession: Bool
     public let resumedSessionID: String?
+    public let hasExactSessionID: Bool
     public let foregroundProcess: ProcessDescriptor?
 
     public init(
         foregroundPID: pid_t,
         workingDirectory: String?,
         detectedAgent: AgentKind?,
+        launchHint: AgentKind? = nil,
         agentPID: pid_t?,
         agentStartTime: Date? = nil,
         agentEnvironment: [String: String]? = nil,
         isResumingSession: Bool = false,
         resumedSessionID: String? = nil,
+        hasExactSessionID: Bool? = nil,
         foregroundProcess: ProcessDescriptor?
     ) {
         self.foregroundPID = foregroundPID
         self.workingDirectory = workingDirectory
         self.detectedAgent = detectedAgent
+        self.launchHint = launchHint
         self.agentPID = agentPID
         self.agentStartTime = agentStartTime
         self.agentEnvironment = agentEnvironment
         self.isResumingSession = isResumingSession
         self.resumedSessionID = resumedSessionID
+        self.hasExactSessionID = hasExactSessionID ?? (resumedSessionID != nil)
         self.foregroundProcess = foregroundProcess
     }
 }
@@ -90,12 +98,17 @@ public enum ProcessInspector {
         }
 
         // 1. BFS across the foreground process group and its bounded descendants.
-        //    Stops immediately once an active coding agent is identified to avoid unnecessary
-        //    kernel syscalls across deep MCP/LSP/build tool subtrees.
+        //    Real agent processes (direct binary or Node/Bun runtime running an agent script)
+        //    take strict priority and stop BFS immediately; outer wrappers (`sh -c`, `env`, `npx`)
+        //    only record a launch hint so BFS keeps descending into the real child process.
+        //    Direct executable shell scripts (`/bin/sh /path/to/claude`) are kept as fallback so
+        //    a real binary/runtime child spawned by the script still wins.
         var visited = Set<pid_t>()
         var queue: [(pid: pid_t, depth: Int)] = seedPIDs.map { ($0, 0) }
         var foregroundDescriptors: [ProcessDescriptor] = []
         var matchedAgent: (kind: AgentKind, process: ProcessDescriptor)?
+        var fallbackScriptAgent: (kind: AgentKind, process: ProcessDescriptor)?
+        var launchHint: AgentKind?
 
         var head = 0
         while head < queue.count && visited.count < maxVisitedProcesses {
@@ -103,25 +116,55 @@ public enum ProcessInspector {
             head += 1
 
             guard pid > 1, pid != hostPID, visited.insert(pid).inserted else { continue }
-            guard let basic = inspectBasic(pid: pid) else { continue }
+            guard let bsd = basicInfo(pid: pid) else { continue }
+            let path = executablePath(pid: pid)
+            let basic = ProcessDescriptor(
+                pid: pid,
+                ppid: bsd.ppid,
+                executablePath: path,
+                processName: bsd.name,
+                arguments: [],
+                workingDirectory: nil,
+                startTime: bsd.startTime
+            )
 
-            let (descriptor, detected) = classifyWithLazyArgs(basic)
+            let (descriptor, classification) = classifyWithLazyArgs(basic)
             foregroundDescriptors.append(descriptor)
-            if let detected {
-                matchedAgent = detected
+            switch classification {
+            case let .agent(kind):
+                matchedAgent = (kind, descriptor)
+            case let .scriptWrapper(kind):
+                if fallbackScriptAgent == nil {
+                    fallbackScriptAgent = (kind, descriptor)
+                }
+            case let .launchHint(kind):
+                if launchHint == nil {
+                    launchHint = kind
+                }
+            case nil:
+                break
+            }
+            if matchedAgent != nil {
                 break
             }
 
-            // What a shell runs in the foreground is in the group already. Its other children are
-            // background jobs.
-            let isForegroundShell = depth == 0 && AgentClassifier.isKnownShell(
-                basic.executablePath.map { ($0 as NSString).lastPathComponent } ?? basic.processName ?? ""
-            )
-            if depth < maxTraversalDepth, !isForegroundShell {
+            if depth < maxTraversalDepth {
+                let isForegroundShell = depth == 0 && AgentClassifier.isKnownShell(
+                    basic.executablePath.map { ($0 as NSString).lastPathComponent } ?? basic.processName ?? ""
+                )
                 for child in childPIDs(of: pid) where !visited.contains(child) {
+                    if isForegroundShell {
+                        // A foreground shell's background jobs (`set -m; cmd &`) live in their own
+                        // process group; only descend into children sharing the shell's pgid.
+                        guard basicInfo(pid: child)?.pgid == bsd.pgid else { continue }
+                    }
                     queue.append((child, depth + 1))
                 }
             }
+        }
+
+        if matchedAgent == nil {
+            matchedAgent = fallbackScriptAgent
         }
 
         guard let rawPrimary = foregroundDescriptors.first else {
@@ -130,6 +173,7 @@ public enum ProcessInspector {
 
         // 2. If no agent was found in foreground/descendants, walk ancestors up to Mewty
         //    in case an Agent temporarily yielded the controlling TTY to a child tool.
+        //    Never promote an outer wrapper (`sh -c`, `env`, `npx`) as a matched ancestor agent.
         if matchedAgent == nil {
             var ancestorPID = rawPrimary.ppid
             for _ in 0 ..< maxAncestorHops {
@@ -139,12 +183,28 @@ public enum ProcessInspector {
                 visited.insert(ancestorPID)
                 guard let ancestorBasic = inspectBasic(pid: ancestorPID) else { break }
 
-                let (_, detected) = classifyWithLazyArgs(ancestorBasic)
-                if let detected {
-                    matchedAgent = detected
+                let (ancestorDesc, classification) = classifyWithLazyArgs(ancestorBasic)
+                switch classification {
+                case let .agent(kind):
+                    matchedAgent = (kind, ancestorDesc)
+                case let .scriptWrapper(kind):
+                    if fallbackScriptAgent == nil {
+                        fallbackScriptAgent = (kind, ancestorDesc)
+                    }
+                case let .launchHint(kind):
+                    if launchHint == nil {
+                        launchHint = kind
+                    }
+                case nil:
+                    break
+                }
+                if matchedAgent != nil {
                     break
                 }
                 ancestorPID = ancestorBasic.ppid
+            }
+            if matchedAgent == nil {
+                matchedAgent = fallbackScriptAgent
             }
         }
 
@@ -153,6 +213,7 @@ public enum ProcessInspector {
         let agentCwd: String?
         let isResumingSession: Bool
         let resumedSessionID: String?
+        let hasExactSessionID: Bool
         var primaryArgs = rawPrimary.arguments
         if let matched = matchedAgent {
             let agentPID = matched.process.pid
@@ -166,10 +227,12 @@ public enum ProcessInspector {
             let resumeInfo = AgentClassifier.parseResumeInfo(arguments: agentArgs)
             isResumingSession = resumeInfo.isResuming
             resumedSessionID = resumeInfo.sessionID
+            hasExactSessionID = resumeInfo.isExactSessionID
         } else {
             agentCwd = nil
             isResumingSession = false
             resumedSessionID = nil
+            hasExactSessionID = false
         }
 
         var preferredCwd = agentCwd ?? primaryCwd
@@ -200,6 +263,7 @@ public enum ProcessInspector {
             foregroundPID: primaryProcess.pid,
             workingDirectory: preferredCwd,
             detectedAgent: matchedAgent?.kind,
+            launchHint: matchedAgent == nil ? launchHint : nil,
             agentPID: matchedAgent?.process.pid,
             agentStartTime: matchedAgent?.process.startTime,
             agentEnvironment: matchedAgent.flatMap {
@@ -207,6 +271,7 @@ public enum ProcessInspector {
             },
             isResumingSession: isResumingSession,
             resumedSessionID: resumedSessionID,
+            hasExactSessionID: hasExactSessionID,
             foregroundProcess: primaryProcess
         )
     }
@@ -414,9 +479,9 @@ public enum ProcessInspector {
 
     private static func classifyWithLazyArgs(
         _ basic: ProcessDescriptor
-    ) -> (descriptor: ProcessDescriptor, matched: (kind: AgentKind, process: ProcessDescriptor)?) {
-        if let directKind = AgentClassifier.classify(process: basic) {
-            return (basic, (directKind, basic))
+    ) -> (descriptor: ProcessDescriptor, classification: AgentClassifier.ProcessClassification?) {
+        if let direct = AgentClassifier.classifyProcess(basic) {
+            return (basic, direct)
         }
         guard !AgentClassifier.isIgnoredHelper(
             executablePath: basic.executablePath,
@@ -440,10 +505,7 @@ public enum ProcessInspector {
             workingDirectory: nil,
             startTime: basic.startTime
         )
-        if let kind = AgentClassifier.classify(process: enriched) {
-            return (enriched, (kind, enriched))
-        }
-        return (enriched, nil)
+        return (enriched, AgentClassifier.classifyProcess(enriched))
     }
 
     /// Reads the `argv` of `pid`.

@@ -9,6 +9,7 @@ public protocol TerminalSessionPresenter: AnyObject {
     func session(_ session: TerminalSession, requestClipboardConfirmation request: TerminalClipboardConfirmationRequest)
     func session(_ session: TerminalSession, openExternalURL url: URL)
     func session(_ session: TerminalSession, didEmitNotification payload: AgentNotificationPayload)
+    func sessionDidClearMainNotification(_ session: TerminalSession)
     func sessionDidClearNotifications(_ session: TerminalSession)
     func session(_ session: TerminalSession, didClearSubagentNotification subagentID: String)
     func sessionDidTerminate(_ session: TerminalSession)
@@ -16,6 +17,7 @@ public protocol TerminalSessionPresenter: AnyObject {
 
 public extension TerminalSessionPresenter {
     func session(_: TerminalSession, didEmitNotification _: AgentNotificationPayload) {}
+    func sessionDidClearMainNotification(_: TerminalSession) {}
     func sessionDidClearNotifications(_: TerminalSession) {}
     func session(_: TerminalSession, didClearSubagentNotification _: String) {}
     func sessionDidTerminate(_: TerminalSession) {}
