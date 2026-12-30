@@ -26,6 +26,8 @@ public enum LoggedTurn: Equatable, Sendable {
     case finished
     /// The last request failed. Only the screen tells whether the agent is retrying it.
     case failed
+    /// The last request failed and the agent gave up.
+    case stoppedOnError
 }
 
 /// Whether the user can see the tab right now, and what they asked to be told about while they cannot.
@@ -94,6 +96,8 @@ public enum IdleReason: Equatable, Sendable {
     case replayedCompletion
     /// The log reported a failed request, which ends the turn unless the screen shows a retry.
     case requestFailed
+    /// The turn ended on a failed request. The user has to step in.
+    case stoppedOnError
 }
 
 /// Explicit status transition signal consumed by `AgentSessionStateMachine`.
@@ -126,6 +130,7 @@ public enum StatusSignal: Equatable, Sendable {
 /// reducer and explicit `SignalAuthority` without modifying external agents.
 public struct AgentSessionStateMachine: Equatable, Sendable {
     private static let defaultWaitingNote = "Waiting for input"
+    static let stoppedOnErrorNote = "Stopped on an error"
 
     public private(set) var agentKind: AgentKind
     public private(set) var status: AgentStatus
@@ -180,7 +185,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         switch (loggedTurn, nextStatus) {
         case (.open, .idle):
             return false
-        case (.finished, .running):
+        case (.finished, .running), (.stoppedOnError, .running):
             // Working text left on screen, unless a prompt that appeared since was just answered.
             return status == .waitingInput
         default:
@@ -344,7 +349,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
 
         let nextStatus = AgentStatusTelemetry.status(forProgressState: state)
         let signal = resolveSignal(for: nextStatus)
-        let note: String? = (state == .error) ? "Agent reported an error" : nil
+        let note: String? = (state == .error) ? "Agent reported an error" : endNote(for: nextStatus)
         let result = transitionStatus(
             to: signal,
             notification: note,
@@ -448,7 +453,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
 
         let result = transitionStatus(
             to: resolveSignal(for: nextStatus),
-            notification: nil,
+            notification: endNote(for: nextStatus),
             context: context
         )
 
@@ -579,11 +584,15 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
             loggedTurn = switch rawSignal {
             case .running, .waitingInput: .open
             case .idle(.requestFailed): .failed
+            case .idle(.stoppedOnError): .stoppedOnError
             case .idle: .finished
             }
         }
         guard rawSignal != .idle(.requestFailed) else { return .noChange }
         guard accepts(rawSignal.status, from: source) else { return .noChange }
+        if rawSignal == .idle(.stoppedOnError) {
+            return transitionStatus(to: .waitingInput, notification: Self.stoppedOnErrorNote, context: context)
+        }
 
         let resolvedSignal: StatusSignal = if rawSignal == .idle(.completed), pendingUserInterruption, source != .log {
             .idle(.cancelled)
@@ -601,7 +610,13 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
     // MARK: - Single Unified Status Transition Reducer
 
     private func resolveSignal(for nextStatus: AgentStatus) -> StatusSignal {
-        StatusSignal(nextStatus, idleReason: pendingUserInterruption ? .cancelled : .completed)
+        if endNote(for: nextStatus) != nil { return .waitingInput }
+        return StatusSignal(nextStatus, idleReason: pendingUserInterruption ? .cancelled : .completed)
+    }
+
+    /// What to say when a spinner or progress bar goes away after the log told of an error.
+    private func endNote(for nextStatus: AgentStatus) -> String? {
+        nextStatus == .idle && status != .idle && loggedTurn == .stoppedOnError ? Self.stoppedOnErrorNote : nil
     }
 
     private mutating func transitionStatus(

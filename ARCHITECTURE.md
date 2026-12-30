@@ -121,6 +121,7 @@ mewty/
   - 绿色静态：`.completed`（**仅**确认完成回合；普通 Shell、新开空闲 Agent 与取消操作均为中性点）
   - 无装饰性光晕、无多套样式配置与条形分支；选中交由圆角行背景表达。
   - **Pi 请求失败判定**：Pi 日志中的 `stopReason: "error"` 不直接视为取消，仅记为“上次请求失败”并交由屏幕状态判定——仍在转圈（自动重试期间）保持 `.running`；连续两次读屏无转圈后转为红点（`.waitingInput`）并提醒 `Stopped on an error`；此后按任意键即视为已看到并清除红点。
+  - **Claude 请求失败判定**：Claude 日志中带 `isApiErrorMessage: true` 且为终止 `stop_reason`（如 `stop_sequence`）的记录发出 `.sessionStoppedOnError`（`tool_use` 时 Claude 会自行继续，不标红）；无论日志、标题 spinner 或进度条谁先到达，结束时均转为红点（`.waitingInput`）并提示 `Stopped on an error` 而不记为完成；子任务日志中的同类记录在结束时记为 `isError: true`。
 - **单一待处理模型 (`TabAttention` / `TabAttentionState`)**：
   - 统一驱动 **Inbox**、**Dock 徽标**（按标签去重）、**`⌘⇧U`（Next Tab Needing Attention）** 与命令面板 **`!`（Needs Attention）**。
   - 严格按 `mainWaiting > subagentIntervention > unread` 排序并保留同级稳定顺序。

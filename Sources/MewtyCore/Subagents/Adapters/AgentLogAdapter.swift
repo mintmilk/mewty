@@ -142,6 +142,8 @@ public enum LogStreamEvent: Equatable, Sendable {
     case sessionTurnCancelled
     /// A request failed. The agent may retry it, which its log does not say.
     case sessionRequestFailed
+    /// The turn ended because a request failed, and the agent does not try again by itself.
+    case sessionStoppedOnError
     case sessionTitle(String)
     case subagentUpsert(SubagentUpdate)
     case subagentMarkAllFinished(Date)

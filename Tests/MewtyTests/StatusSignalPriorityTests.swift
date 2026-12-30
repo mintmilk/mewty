@@ -459,6 +459,71 @@ struct StatusSignalPriorityTests {
         }
     }
 
+    @Test("A Claude turn that ends on an API error needs attention, whichever of log and terminal says so first")
+    func claudeAPIErrorNeedsAttention() async throws {
+        func line(stopReason: String, isError: Bool) -> String {
+            #"{"type":"assistant","timestamp":"2026-12-30T10:00:02Z","isApiErrorMessage":\#(isError),"message":{"role":"assistant","stop_reason":"\#(stopReason)","content":[{"type":"text","text":"API Error"}]}}"#
+        }
+        let parser = ClaudeLogAdapter().makeSessionParser(mainTranscriptPath: "/tmp/claude-session.jsonl")
+        #expect(parser.parseMainTranscriptLine(line(stopReason: "stop_sequence", isError: true)) == [.sessionStoppedOnError])
+        #expect(parser.parseMainTranscriptLine(line(stopReason: "stop_sequence", isError: false)) == [.sessionStatus(.idle)])
+        // Claude carries on by itself.
+        #expect(parser.parseMainTranscriptLine(line(stopReason: "tool_use", isError: true)) == [.sessionStatus(.running)])
+
+        let unfocused = AttentionContext(
+            isTabSelected: false, isAppActive: false, notifyWhenWaitingInput: true, notifyWhenCompleted: true
+        )
+        let expected = AgentNotificationTrigger.waitingInput(message: "Stopped on an error")
+        let fail: (inout AgentSessionStateMachine) -> AgentStatusTransitionOutcome = {
+            $0.applyTelemetry(.idle(.stoppedOnError), from: .log, context: unfocused)
+        }
+        let title: (inout AgentSessionStateMachine, String) -> AgentStatusTransitionOutcome = {
+            $0.applyTitle($1, allowShellProgramsToSetTitle: false, context: unfocused)
+        }
+
+        // The log alone, and then a title that would otherwise count as done.
+        var machine = AgentSessionStateMachine(agentKind: .claude)
+        _ = machine.applyTelemetry(.running, from: .log, context: unfocused)
+        #expect(fail(&machine).notificationTrigger == expected)
+        #expect(title(&machine, "✳ Ready").notificationTrigger == nil)
+        #expect(machine.status == .waitingInput)
+        #expect(!machine.hasCompletedTurn)
+        // Once dismissed, it stays dismissed.
+        _ = machine.applyTelemetry(.idle(.cancelled), context: unfocused)
+        _ = title(&machine, "✳ Still ready")
+        #expect(machine.status == .idle)
+
+        // The log while the title still spins.
+        machine = AgentSessionStateMachine(agentKind: .claude)
+        _ = title(&machine, "⠋ Working")
+        #expect(fail(&machine).notificationTrigger == nil)
+        #expect(machine.status == .running)
+        #expect(title(&machine, "✳ Ready").notificationTrigger == expected)
+        #expect(!machine.hasCompletedTurn)
+
+        // The log while a progress bar is up.
+        machine = AgentSessionStateMachine(agentKind: .claude)
+        _ = machine.applyProgressReport(state: .indeterminate, context: unfocused)
+        #expect(fail(&machine).notificationTrigger == nil)
+        #expect(machine.applyProgressReport(state: .remove, context: unfocused).notificationTrigger == expected)
+        #expect(!machine.hasCompletedTurn)
+
+        // The title before the log.
+        machine = AgentSessionStateMachine(agentKind: .claude)
+        _ = title(&machine, "⠋ Working")
+        _ = title(&machine, "✳ Ready")
+        #expect(fail(&machine).notificationTrigger == expected)
+        #expect(machine.status == .waitingInput)
+
+        // Any key counts as having seen it.
+        let session = makeSession(showing: FakeScreen("❯ "))
+        defer { session.terminate() }
+        session.logFollower.receive(AgentLogBatch([.sessionStoppedOnError], origin: .liveLog))
+        #expect(session.status == .waitingInput)
+        try press(0, characters: "a", in: session)
+        #expect(try await waitUntil { session.status == .idle })
+    }
+
     @Test("Esc followed by log completion still alerts, while Esc followed only by screen or title idle counts as cancelled")
     func escFollowedByLogCompletionAlertsWhileScreenOrTitleIdleCancels() {
         let unfocused = AttentionContext(

@@ -999,7 +999,7 @@ extension TerminalSession: ScreenTurnMonitorHost {
     }
 
     var canInferTurnEnd: Bool { stateMachine.canInferTurnEnd }
-    var hasFailedRequest: Bool { stateMachine.loggedTurn == .failed }
+    var hasFailedRequest: Bool { [.failed, .stoppedOnError].contains(stateMachine.loggedTurn) }
 
     func applyScreenSignal(_ signal: StatusSignal) {
         applyTelemetry(signal, from: .inferred)
@@ -1012,7 +1012,7 @@ extension TerminalSession: ScreenTurnMonitorHost {
         ) else { return }
         guard !hasFailedRequest else {
             // Remembered until the next prompt, so that any key press counts as having seen it.
-            applyTelemetry(.waitingInput, from: .inferred, notification: "Stopped on an error")
+            applyTelemetry(.waitingInput, from: .inferred, notification: AgentSessionStateMachine.stoppedOnErrorNote)
             return
         }
         stateMachine.forgetLoggedTurn()

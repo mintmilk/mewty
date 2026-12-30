@@ -46,6 +46,10 @@ struct AgentLogBatch: Sendable {
                 if origin == .liveLog {
                     status = .idle(.requestFailed)
                 }
+            case .sessionStoppedOnError:
+                if origin == .liveLog {
+                    status = .idle(.stoppedOnError)
+                }
             case let .sessionTitle(newTitle):
                 title = newTitle
             case var .subagentUpsert(update):

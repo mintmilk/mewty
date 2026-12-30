@@ -110,7 +110,7 @@ public struct ClaudeLogAdapter: SubagentDirectoryAdapter {
             if let stopReason, Self.terminalStopReasons.contains(stopReason) {
                 return [.subagentUpsert(.finished(
                     id: resolvedID,
-                    isError: stopReason == "refusal",
+                    isError: stopReason == "refusal" || AdapterJSON.bool(obj["isApiErrorMessage"]) == true,
                     transcriptPath: transcriptPath,
                     timestamp: timestamp
                 ))]
@@ -464,7 +464,9 @@ private final class ClaudeSessionParser: AgentSessionParser, @unchecked Sendable
             } else if summary.sawToolUse || stopReason == "tool_use" {
                 events.append(.sessionStatus(.running))
             } else if let stopReason, ClaudeLogAdapter.terminalStopReasons.contains(stopReason) {
-                events.append(.sessionStatus(.idle))
+                // With `tool_use`, Claude carries on after the error by itself.
+                let isError = AdapterJSON.bool(obj["isApiErrorMessage"]) == true
+                events.append(isError ? .sessionStoppedOnError : .sessionStatus(.idle))
             }
 
         case "user":

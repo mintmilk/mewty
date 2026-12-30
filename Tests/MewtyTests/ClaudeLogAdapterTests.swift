@@ -42,6 +42,24 @@ struct ClaudeLogAdapterTests {
         #expect(parser.parseMainTranscriptLine(maxTokensTurn).contains(.sessionStatus(.idle)))
     }
 
+    @Test("A subagent ending on an API error finishes with an error")
+    func subagentAPIErrorFinishesWithError() throws {
+        let adapter = ClaudeLogAdapter()
+        let path = "/tmp/proj/subagents/agent-sub1.jsonl"
+        let errorLine = #"{"type":"assistant","timestamp":"2026-12-30T00:00:01Z","isApiErrorMessage":true,"message":{"role":"assistant","stop_reason":"stop_sequence","content":[{"type":"text","text":"API Error"}]}}"#
+        let normalLine = #"{"type":"assistant","timestamp":"2026-12-30T00:00:02Z","message":{"role":"assistant","stop_reason":"stop_sequence","content":[{"type":"text","text":"Done"}]}}"#
+
+        let errorUpdate = try #require(adapter.parseSubagentTranscriptLine(
+            errorLine, subagentID: "sub1", transcriptPath: path
+        ).compactMap { if case let .subagentUpsert(update) = $0 { return update }; return nil }.first)
+        #expect(errorUpdate.change == .finished(isError: true))
+
+        let normalUpdate = try #require(adapter.parseSubagentTranscriptLine(
+            normalLine, subagentID: "sub1", transcriptPath: path
+        ).compactMap { if case let .subagentUpsert(update) = $0 { return update }; return nil }.first)
+        #expect(normalUpdate.change == .finished(isError: false))
+    }
+
     @Test("A prompt is found behind a system reminder")
     func promptBehindReminder() throws {
         let multiBlockClaude = """
