@@ -44,6 +44,29 @@ struct MainWindowControllerTests {
         #expect(prompts.count == 3)
     }
 
+    @Test("A hidden sidebar defers row work and catches up on reveal, including Inbox")
+    func hiddenSidebar() throws {
+        let dir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = MewtySettings(configFileURL: dir.appendingPathComponent("settings.json"))
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        let first = try #require(store.createTab(profile: .shell()) as? StubSession)
+        let controller = MainWindowController(tabStore: store, settings: settings)
+        defer { controller.close() }
+        controller.toggleSidebar(nil)
+        let second = store.createTab(profile: .shell())
+        store.renameTab(id: second.id, title: "New title")
+        first.status = .waitingInput
+        first.onChange?(first)
+        #expect(controller.railView.visibleTabIDs == [first.id])
+        #expect(controller.window?.title == "New title")
+        controller.toggleSidebar(nil)
+        #expect(controller.railView.visibleTabIDs == [first.id, second.id])
+        controller.toggleSidebar(nil)
+        controller.toggleInbox(nil)
+        #expect(controller.railView.visibleTabIDs == [first.id])
+    }
+
     @Test("A window for tabs that exist opens no other")
     func existingTabs() throws {
         let tempDir = try makeTemporaryDirectory()
@@ -567,5 +590,43 @@ struct MainWindowControllerTests {
                 #expect(store.activeTabID == session.id)
             }
         }
+    }
+
+    @Test("Background single-tab updates refresh the target row, collapsed group header, and Inbox cleanly")
+    func singleTabRailFastPath() throws {
+        let dir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = MewtySettings(configFileURL: dir.appendingPathComponent("settings.json"))
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        let active = try #require(store.createTab(profile: .shell(workingDirectory: "/tmp/active")) as? StubSession)
+        let bg = try #require(store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/bg")) as? StubSession)
+        let grouped = try #require(store.createTab(profile: .agent(.pi, workingDirectory: "/tmp/grouped")) as? StubSession)
+        let group = try #require(store.createGroup(forTabID: grouped.id))
+        store.toggleGroupCollapsed(id: group.id)
+        store.selectTab(id: active.id)
+
+        let controller = MainWindowController(tabStore: store, settings: settings)
+        defer { controller.close() }
+        let activeRowBefore = controller.railView.rowViewsByID[active.id]
+        let bgRowBefore = controller.railView.rowViewsByID[bg.id]
+
+        // Background visible tab changes title & status -> updates in place reusing the exact row.
+        bg.customTitle = "Background Task"
+        bg.status = .waitingInput
+        bg.onChange?(bg)
+        #expect(controller.railView.rowViewsByID[bg.id] === bgRowBefore)
+        #expect(controller.railView.rowViewsByID[active.id] === activeRowBefore)
+        #expect(controller.railView.rowViewsByID[bg.id]?.titleTextField.stringValue.contains("Background Task") == true)
+        #expect(controller.railView.inboxButton.showsBadgeDot == true)
+
+        // Collapsed group member changes status -> group header updates without expanding rows.
+        grouped.status = .running
+        grouped.onChange?(grouped)
+        #expect(controller.railView.rowViewsByID[grouped.id] == nil)
+        #expect(controller.railView.groupHeaderViewsByID[group.id] != nil)
+
+        // Switching to Inbox mode still reflects the waiting tab properly.
+        controller.toggleInbox(nil)
+        #expect(controller.railView.visibleTabIDs == [bg.id])
     }
 }

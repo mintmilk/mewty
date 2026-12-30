@@ -153,6 +153,12 @@ public final class TabStore {
         return makeSnapshot(for: session, isActive: true)
     }
 
+    /// Lightweight single-tab snapshot for scoped background-tab updates.
+    public func snapshot(forTabID id: UUID) -> TabSnapshot? {
+        guard let session = sessions.first(where: { $0.id == id }) else { return nil }
+        return makeSnapshot(for: session, isActive: session.id == activeTabID)
+    }
+
     public var snapshots: [TabSnapshot] {
         let groupsByID = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
         return sessions.map { session in

@@ -1,9 +1,9 @@
 import Foundation
 
-/// Semantic readiness state of one coding agent's read-only observation shown in Settings -> Agents.
+/// CLI detection and tracking preference shown in Settings.
 public enum AgentIntegrationStatus: Equatable, Sendable {
-    /// Agent CLI detected on PATH and automatic read-only transcript/status observation is active.
-    case ready
+    /// Agent CLI detected on PATH and transcript tracking is enabled.
+    case detected
     /// Agent CLI detected on PATH, but transcript tracking is paused (terminal status only).
     case basic
     /// Agent CLI executable was not detected on PATH or standard install directories.
@@ -36,12 +36,12 @@ public struct AgentIntegrationSnapshot: Equatable, Sendable {
         guard isCLIInstalled else {
             return .cliMissing
         }
-        return autoDiscoverEnabled ? .ready : .basic
+        return autoDiscoverEnabled ? .detected : .basic
     }
 
     public var statusBadgeText: String {
         switch integrationStatus {
-        case .ready: "Ready"
+        case .detected: "Detected"
         case .basic: "Basic"
         case .cliMissing: "CLI Missing"
         }

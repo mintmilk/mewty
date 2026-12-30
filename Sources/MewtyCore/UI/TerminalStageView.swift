@@ -437,6 +437,8 @@ public final class TerminalStageView: NSView {
             let terminalView = session.terminalView
             terminalView.translatesAutoresizingMaskIntoConstraints = false
             terminalView.isHidden = session.id != activeID
+            // The surface is created on attachment, so set its initial visibility first.
+            terminalView.setSurfaceVisible(session.id == activeID && !isWindowOccluded)
             terminalHostView.addSubview(terminalView)
 
             NSLayoutConstraint.activate([
@@ -452,7 +454,7 @@ public final class TerminalStageView: NSView {
         activeTabID = activeID
         guard activeSelectionChanged else { return }
 
-        for (id, view) in mountedViews where id != activeID {
+        if let previousActiveID, let view = mountedViews[previousActiveID] {
             if window?.firstResponder === view {
                 window?.makeFirstResponder(nil)
             }

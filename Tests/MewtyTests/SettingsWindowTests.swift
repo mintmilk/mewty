@@ -27,6 +27,37 @@ final class SettingsWindowTests {
         SettingsWindowController(settings: settings, themeManager: themes, userDefaults: defaults)
     }
 
+    @Test("Ignoring idle agents is available only while close confirmation is enabled")
+    func closeConfirmationDependency() throws {
+        settings.update { $0.confirmBeforeClosingActiveTabs = false }
+        let controller = makeController()
+        defer { controller.close() }
+        controller.selectSection(.general)
+        let controls = views(of: NativeSettingsSwitch.self, in: try #require(controller.window?.contentView))
+        let confirm = try #require(controls.first { $0.accessibilityLabel() == "Confirm Before Closing Active Tabs" })
+        let ignore = try #require(controls.first { $0.accessibilityLabel() == "Ignore Idle Coding Agents" })
+        #expect(!ignore.isEnabled)
+        confirm.onToggle?(true)
+        #expect(ignore.isEnabled)
+        confirm.onToggle?(false)
+        #expect(!ignore.isEnabled)
+    }
+
+    @Test("Choosing the nearest tick commits a nonstandard scrollback value")
+    func nearestScrollbackTick() throws {
+        settings.update { $0.scrollbackLimitMB = 7 }
+        let controller = makeController()
+        defer { controller.close() }
+        controller.selectSection(.terminal)
+        let content = try #require(controller.window?.contentView)
+        let control = try #require(views(of: NativeSettingsSteppedSlider.self, in: content).first)
+        #expect(control.valueLabel.stringValue == "7 MB")
+        let slider = control.slider
+        _ = slider.sendAction(slider.action, to: slider.target)
+        #expect(control.valueLabel.stringValue == "5 MB")
+        #expect(settings.values.scrollbackLimitMB == 5)
+    }
+
     @Test("Uses native AppKit controls across sections and omits removed Files/Editor/Recipe settings")
     func nativeControlsAndRemovedFeatures() throws {
         let controller = makeController()

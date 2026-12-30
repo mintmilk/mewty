@@ -163,7 +163,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             return true
         }
 
-        guard event.window === window, event.keyCode == KeyCode.tab else { return false }
+        guard event.window === window else { return false }
+        if event.keyCode == KeyCode.escape { return railView.cancelDrag() }
+        guard event.keyCode == KeyCode.tab else { return false }
         switch modifiers {
         case Shortcut.cycleTabsForward.keys.modifiers:
             window?.commitActiveTextEditor()
@@ -374,6 +376,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         }
         let layout = computeColumnsLayout()
         let wasDetailsVisible = currentColumnsLayout?.showsDetails ?? false
+        let restoringSidebar = layout.showsSidebar && railView.isHidden
         currentColumnsLayout = layout
 
         railView.isHidden = !layout.showsSidebar
@@ -389,6 +392,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             accessibility: lastAppliedAccessibility
         )
 
+        if restoringSidebar {
+            railView.update(snapshots: tabStore.snapshots)
+            if let active = tabStore.activeTabID {
+                railView.revealEntry(tabID: active, subagentID: tabStore.selectedSubagentID)
+            }
+        }
         if !layout.showsDetails {
             processTree.cancel()
         } else if !wasDetailsVisible {
@@ -443,11 +452,34 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     // MARK: - Scoped State Rendering & Async Process Tree Refresh
 
     private func renderState(scope: TabStoreChangeScope) {
-        let snapshots = tabStore.snapshots
-        let activeSnapshot = snapshots.first(where: \.isActive)
-        let affectsActiveTab = (scope.affectedTabID == nil) || (scope.affectedTabID == tabStore.activeTabID)
+        let affectsActiveTab = scope.affectedTabID == nil || scope.affectedTabID == tabStore.activeTabID
+        let paletteVisible = quickSwitcherPanel?.isVisible == true
 
-        railView.update(snapshots: snapshots)
+        let activeSnapshot: TabSnapshot?
+        if let tabID = scope.affectedTabID, !paletteVisible {
+            let changedSnapshot = tabStore.snapshot(forTabID: tabID)
+            if !railView.isHidden {
+                if let changedSnapshot, railView.updateTab(snapshot: changedSnapshot) {
+                    // Single-tab fast path updated only the changed row.
+                } else {
+                    railView.update(snapshots: tabStore.snapshots)
+                }
+            }
+            activeSnapshot = affectsActiveTab ? changedSnapshot : nil
+        } else {
+            let needsList = !railView.isHidden || paletteVisible
+            let snapshots = needsList ? tabStore.snapshots : []
+            if !railView.isHidden {
+                railView.update(snapshots: snapshots)
+            }
+            if paletteVisible {
+                quickSwitcherPanel?.refreshCatalog(
+                    snapshots: snapshots,
+                    defaultAgent: settings.values.resolvedDefaultAgent
+                )
+            }
+            activeSnapshot = needsList ? snapshots.first(where: \.isActive) : (affectsActiveTab ? tabStore.activeSnapshot : nil)
+        }
 
         if scope == .structural || scope == .activeSelection {
             stageView.sync(sessions: tabStore.terminalSessions, activeID: tabStore.activeTabID)
@@ -460,13 +492,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             if window?.title != targetWindowTitle {
                 window?.title = targetWindowTitle
             }
-        }
-
-        if let quickSwitcherPanel, quickSwitcherPanel.isVisible {
-            quickSwitcherPanel.refreshCatalog(
-                snapshots: snapshots,
-                defaultAgent: settings.values.resolvedDefaultAgent
-            )
         }
 
         if resolvedColumnsLayout.showsDetails && affectsActiveTab {
@@ -525,6 +550,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     }
 
     private func revealInRail(tabID: UUID, subagentID: String? = nil, exitInboxIfFiltered: Bool = true) {
+        guard !railView.isHidden else {
+            if exitInboxIfFiltered, railView.isInboxMode, tabStore.activeSnapshot?.needsAttention != true {
+                railView.setInboxMode(false)
+            }
+            return
+        }
         if exitInboxIfFiltered,
            railView.isInboxMode,
            !railView.containsVisibleEntry(tabID: tabID, subagentID: subagentID)

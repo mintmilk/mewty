@@ -104,6 +104,30 @@ struct TabReorderTests {
         // Below the last tab, back to its own place, and then between the group and the last tab.
         // Nothing moves until the mouse button is released.
         let below = NSPoint(x: first.x, y: last.y - 5)
+        let escape = try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: "\u{1B}",
+            charactersIgnoringModifiers: "\u{1B}", isARepeat: false, keyCode: KeyCode.escape
+        ))
+        for interruption in 0 ..< 3 {
+            try drag([first, below, below], in: window) { step in
+                if step == 1 {
+                    #expect(line() != nil)
+                    switch interruption {
+                    case 0: NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
+                    case 1: #expect(controller.handleKeyDown(escape))
+                    default: controller.toggleSidebar(nil)
+                    }
+                }
+                #expect(line() == nil)
+                #expect(rail.rowViewsByID[ids[0]]?.alphaValue == 1)
+            }
+            if rail.isHidden { controller.toggleSidebar(nil) }
+            #expect(order == ids)
+            #expect(store.activeTabID == ids[3])
+        }
+        #expect(!controller.handleKeyDown(escape))
+
         try drag([first, below, first, NSPoint(x: first.x, y: last.y + 50)], in: window) { step in
             #expect(order == ids)
             #expect(rail.rowViewsByID[ids[0]]?.alphaValue == 0.5)

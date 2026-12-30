@@ -8,6 +8,12 @@ extension SettingsWindowController {
     // 1. GENERAL (Startup & Closing)
     func buildGeneralSection() {
         let v = settings.values
+        let ignoreIdle = NativeSettingsSwitch(
+            isOn: v.ignoreIdleAgentsOnClose, accessibilityLabel: "Ignore Idle Coding Agents"
+        ) { [weak self] on in
+            self?.updateSettings { $0.ignoreIdleAgentsOnClose = on }
+        }
+        ignoreIdle.isEnabled = v.confirmBeforeClosingActiveTabs
         formBuilder.addSubsectionHeading("Application", to: detailStack)
         formBuilder.addCard(
             to: detailStack,
@@ -21,18 +27,17 @@ extension SettingsWindowController {
                 },
                 formBuilder.makeToggleRow(
                     title: "Confirm Before Closing Active Tabs",
-                    subtitle: "Ask for confirmation when closing tabs, windows, or quitting with an active coding agent",
+                    subtitle: "Ask before interrupting a foreground command or coding agent",
                     isOn: v.confirmBeforeClosingActiveTabs
                 ) { [weak self] on in
+                    ignoreIdle.isEnabled = on
                     self?.updateSettings { $0.confirmBeforeClosingActiveTabs = on }
                 },
-                formBuilder.makeToggleRow(
+                formBuilder.makeControlRow(
                     title: "Ignore Idle Coding Agents",
-                    subtitle: "Skip confirmation when Claude, Pi, or Agy is idle with no active subagents",
-                    isOn: v.ignoreIdleAgentsOnClose
-                ) { [weak self] on in
-                    self?.updateSettings { $0.ignoreIdleAgentsOnClose = on }
-                },
+                    subtitle: "Skip confirmation when the agent and its subagents are idle",
+                    control: ignoreIdle
+                ),
             ]
         )
     }

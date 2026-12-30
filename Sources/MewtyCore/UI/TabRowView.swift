@@ -464,8 +464,13 @@ final class TabRowView: HoverTrackingView {
 
     let tabID: UUID
     private let onRailAction: (TabRailAction) -> Void
-    /// Told where the pointer is, in the window, while it drags the row and when it lets go.
-    private let onReorder: (_ pointInWindow: NSPoint, _ isReleased: Bool) -> Void
+    enum ReorderEvent {
+        case moved(NSPoint)
+        case released(NSPoint)
+        case cancelled
+    }
+
+    private let onReorder: (ReorderEvent) -> Void
     private var dragStart: NSPoint?
     private var isReordering = false
     private let allowsClose: Bool
@@ -521,7 +526,7 @@ final class TabRowView: HoverTrackingView {
         displayPreferences: ChromeDisplayPreferences = .default,
         allowsClose: Bool = true,
         onRailAction: @escaping (TabRailAction) -> Void,
-        onReorder: @escaping (_ pointInWindow: NSPoint, _ isReleased: Bool) -> Void = { _, _ in }
+        onReorder: @escaping (ReorderEvent) -> Void = { _ in }
     ) {
         self.tabID = tabID
         self.theme = theme
@@ -1021,19 +1026,27 @@ final class TabRowView: HoverTrackingView {
             // A press that was interrupted, such as by another window, does not become a drag.
             guard isTrackingPress else { return }
             isReordering = true
-            setPressedState(false)
         }
         autoscroll(with: event)
-        onReorder(event.locationInWindow, false)
+        onReorder(.moved(event.locationInWindow))
     }
 
     override func mouseUp(with event: NSEvent) {
         dragStart = nil
         if isReordering {
             isReordering = false
-            onReorder(event.locationInWindow, true)
+            setPressedState(false)
+            onReorder(.released(event.locationInWindow))
+        } else {
+            super.mouseUp(with: event)
         }
-        super.mouseUp(with: event)
+    }
+
+    override func didEndPressTracking() {
+        dragStart = nil
+        guard isReordering else { return }
+        isReordering = false
+        onReorder(.cancelled)
     }
 
     override func otherMouseDown(with event: NSEvent) {

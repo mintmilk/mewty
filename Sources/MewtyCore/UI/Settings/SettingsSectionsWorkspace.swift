@@ -193,7 +193,7 @@ final class AgentsSectionBinder {
         switch item.integrationStatus {
         case .cliMissing:
             return ("CLI \"\(item.cliName)\" not detected on PATH · \(item.abbreviatedConfigDirectory)", .neutral)
-        case .ready:
+        case .detected:
             return ("Automatic read-only transcript & status tracking · \(item.abbreviatedConfigDirectory)", .positive)
         case .basic:
             return ("Terminal status only (transcripts paused) · \(item.abbreviatedConfigDirectory)", .neutral)
@@ -205,8 +205,8 @@ final class AgentsSectionBinder {
     ) -> [(key: String, value: String, monospaced: Bool)] {
         let cliDisplay = item.abbreviatedCLIPath ?? "Not detected on PATH"
         let integrationSummary = item.autoDiscoverEnabled
-            ? "Read-only (kqueue transcripts & terminal status)"
-            : "Basic (terminal status only; transcripts paused)"
+            ? "Read-only transcripts and terminal status"
+            : "Terminal status only"
 
         let descriptor = item.agentKind.descriptor
         let sessions = [item.abbreviatedConfigDirectory, descriptor?.sessionsSubdirectory ?? ""]
@@ -456,7 +456,7 @@ extension SettingsWindowController {
             rows: [
                 formBuilder.makeToggleRow(
                     title: "Track Session Transcripts",
-                    subtitle: "Read local agent logs incrementally via kqueue (zero polling, never modifies agent files)",
+                    subtitle: "Read local logs for prompts, subagents and turn status. When off, only terminal signals are tracked.",
                     isOn: v.autoDiscoverTranscriptPrompts
                 ) { [weak self] on in
                     guard let self else { return }

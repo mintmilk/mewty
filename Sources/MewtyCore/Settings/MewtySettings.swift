@@ -68,7 +68,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .workspace:
             ["workspace", "view", "sidebar", "rail", "chrome", "details", "width", "tabs", "shortcut", "numbers", "title", "status", "indicator", "dot", "launch"]
         case .agents:
-            ["agents", "workflow", "launch", "default", "claude", "pi", "agy", "antigravity", "integration", "integrations", "sleep", "awake", "background", "alerts", "notification", "notifications", "notify", "banner", "banners", "badge", "completed", "complete", "finished", "intervention", "sound", "dock", "bell", "tracking", "session", "transcript", "transcripts", "subagent", "kqueue", "discover", "config", "home", "directory", "sessions", "claude_config_dir", "cli", "ready", "basic", "missing"]
+            ["agents", "workflow", "launch", "default", "claude", "pi", "agy", "antigravity", "integration", "integrations", "sleep", "awake", "background", "alerts", "notification", "notifications", "notify", "banner", "banners", "badge", "completed", "complete", "finished", "intervention", "sound", "dock", "bell", "tracking", "session", "transcript", "transcripts", "subagent", "discover", "config", "home", "directory", "sessions", "claude_config_dir", "cli", "detected", "basic", "missing"]
         case .advanced:
             ["advanced", "shortcuts", "key bindings", "hotkey", "keyboard", "cmd", "palette", "switcher", "inbox", "zoom", "clear", "fullscreen", "config", "ghostty", "reload", "json", "reset", "maintenance", "storage", "files", "reveal", "diagnostics"]
         }

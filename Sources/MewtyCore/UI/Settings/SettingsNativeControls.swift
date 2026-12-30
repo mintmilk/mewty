@@ -282,7 +282,8 @@ public final class NativeSettingsSteppedSlider: NSView {
     public let valueLabel: NSTextField
     public var onChange: ((Double) -> Void)?
 
-    public private(set) var selectedIndex: Int = 0
+    public var selectedIndex: Int { slider.integerValue }
+    private var selectedValue: Double
     private let values: [Double]
     private let formatValue: (Double) -> String
 
@@ -300,7 +301,7 @@ public final class NativeSettingsSteppedSlider: NSView {
         self.onChange = onChange
 
         let nearestIndex = Self.nearestIndex(for: selectedValue, in: normalized)
-        self.selectedIndex = nearestIndex
+        self.selectedValue = selectedValue
 
         let maxIndex = Double(max(normalized.count - 1, 0))
         self.slider = NSSlider(
@@ -356,7 +357,7 @@ public final class NativeSettingsSteppedSlider: NSView {
 
     public func setSelectedValue(_ value: Double) {
         let nextIndex = Self.nearestIndex(for: value, in: values)
-        selectedIndex = nextIndex
+        selectedValue = value
         slider.doubleValue = Double(nextIndex)
         valueLabel.stringValue = formatValue(value)
     }
@@ -366,10 +367,11 @@ public final class NativeSettingsSteppedSlider: NSView {
         let rawIndex = Int(slider.doubleValue.rounded())
         let clamped = min(max(rawIndex, 0), values.count - 1)
         slider.doubleValue = Double(clamped)
-        valueLabel.stringValue = formatValue(values[clamped])
-        guard clamped != selectedIndex else { return }
-        selectedIndex = clamped
-        onChange?(values[clamped])
+        let value = values[clamped]
+        guard value != selectedValue else { return }
+        selectedValue = value
+        valueLabel.stringValue = formatValue(value)
+        onChange?(value)
     }
 
     private static func nearestIndex(for value: Double, in values: [Double]) -> Int {

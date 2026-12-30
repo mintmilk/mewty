@@ -53,6 +53,7 @@ public final class TabRailView: NSView {
     private var inboxBannerHeightConstraint: NSLayoutConstraint?
     private lazy var rows = StackRowList<TabRailContent.EntryID>(in: stackView)
     private var latestSnapshots: [TabSnapshot] = []
+    private var latestGroups: [TabGroup] = []
     private var hasWaitingAttention = false
     private var hasAttentionItems = false
     private let hover = HoverReveal()
@@ -380,6 +381,7 @@ public final class TabRailView: NSView {
 
     public func setInboxMode(_ enabled: Bool) {
         guard isInboxMode != enabled else { return }
+        cancelDrag()
         isInboxMode = enabled
         inboxButton.isActiveHighlight = enabled
         inboxButton.setSymbol(enabled ? "bell.fill" : "bell")
@@ -391,12 +393,89 @@ public final class TabRailView: NSView {
 
     public func update(snapshots: [TabSnapshot]) {
         latestSnapshots = snapshots
-        hasWaitingAttention = snapshots.contains(where: \.isWaitingForIntervention)
-        hasAttentionItems = snapshots.contains(where: \.needsAttention)
-        inboxButton.showsBadgeDot = hasAttentionItems
-        updateAttentionIndicatorColors()
+        syncAttentionIndicators()
         renderRows()
         updateHoverToolbarVisibility(animated: false)
+    }
+
+    /// Fast path for a single-tab metadata update in normal mode when the rail is visible.
+    /// Returns `false` when the caller should fall back to a full snapshot refresh (e.g. Inbox
+    /// mode where priority ordering or membership may change, or an unknown tab ID).
+    @discardableResult
+    func updateTab(snapshot: TabSnapshot) -> Bool {
+        guard !isHidden, !isInboxMode,
+              let index = latestSnapshots.firstIndex(where: { $0.id == snapshot.id })
+        else { return false }
+
+        let previous = latestSnapshots[index]
+        latestSnapshots[index] = snapshot
+        syncAttentionIndicators()
+        updateHoverToolbarVisibility(animated: false)
+
+        let oldSubagents = previous.listedSubagents(inInbox: false)
+        let newSubagents = snapshot.listedSubagents(inInbox: false)
+        let oldShowsSubagents = !oldSubagents.isEmpty && previous.isSubagentTreeExpanded
+        let newShowsSubagents = !newSubagents.isEmpty && snapshot.isSubagentTreeExpanded
+        let structureChanged = previous.group != snapshot.group
+            || oldShowsSubagents != newShowsSubagents
+            || (newShowsSubagents && oldSubagents.inOrder.map(\.id) != newSubagents.inOrder.map(\.id))
+
+        if structureChanged {
+            renderRows()
+            return true
+        }
+
+        if let group = snapshot.group, group.isCollapsed {
+            let members = latestSnapshots.filter { $0.group?.id == group.id }
+            (rows[.groupHeader(group.id)] as? TabGroupHeaderView)?.configure(
+                group: group,
+                memberCount: members.count,
+                collapsedStatus: TabGroupHeaderView.collapsedStatus(for: members),
+                hasActiveMember: members.contains(where: \.isActive)
+            )
+            return true
+        }
+
+        guard let tabRow = rows[.tab(snapshot.id)] as? TabRowView else {
+            renderRows()
+            return true
+        }
+        let heightChanged = tabRow.configure(
+            snapshot: snapshot,
+            index: index + 1,
+            isInboxMode: false,
+            availableGroups: latestGroups,
+            displayableSubagentCount: newSubagents.count,
+            effectiveSubagentExpanded: newShowsSubagents,
+            displayPreferences: displayPreferences
+        )
+        if newShowsSubagents {
+            let nodes = newSubagents.inOrder
+            let lastID = nodes.last?.id
+            for node in nodes {
+                (rows[.subagent(tabID: snapshot.id, subagentID: node.id)] as? SubagentRowView)?.configure(
+                    node: node,
+                    isLast: node.id == lastID,
+                    isSelected: snapshot.selectedSubagentID == node.id,
+                    isParentTreeExpanded: snapshot.isSubagentTreeExpanded
+                )
+            }
+        }
+        if heightChanged {
+            needsRowHoverSyncAfterLayout = true
+            stackView.needsLayout = true
+            if let drag {
+                dragTab(drag.tabID, .moved(drag.pointInWindow))
+            }
+        }
+        return true
+    }
+
+    private func syncAttentionIndicators() {
+        hasWaitingAttention = latestSnapshots.contains(where: \.isWaitingForIntervention)
+        hasAttentionItems = latestSnapshots.contains(where: \.needsAttention)
+        inboxButton.showsBadgeDot = hasAttentionItems
+        updateAttentionIndicatorColors()
     }
 
     private func updateAttentionIndicatorColors() {
@@ -406,7 +485,9 @@ public final class TabRailView: NSView {
     }
 
     private func renderRows() {
+        guard !isHidden else { return }
         let content = TabRailContent(tabs: latestSnapshots, isInbox: isInboxMode)
+        latestGroups = content.groups
         emptyInboxLabel.isHidden = !isInboxMode || !content.entries.isEmpty
 
         var hasMovedRows = rows.show(content.entries.map(\.id), makeRow: makeRow)
@@ -424,7 +505,7 @@ public final class TabRailView: NSView {
             stackView.needsLayout = true
         }
         if let drag {
-            dragTab(drag.tabID, to: drag.pointInWindow, isReleased: false)
+            dragTab(drag.tabID, .moved(drag.pointInWindow))
         }
     }
 
@@ -445,7 +526,7 @@ public final class TabRailView: NSView {
                 theme: theme,
                 displayPreferences: displayPreferences,
                 onRailAction: onRailAction,
-                onReorder: { [weak self] in self?.dragTab(tabID, to: $0, isReleased: $1) }
+                onReorder: { [weak self] in self?.dragTab(tabID, $0) }
             )
         case let .subagent(tabID, subagentID):
             SubagentRowView(
@@ -459,21 +540,33 @@ public final class TabRailView: NSView {
 
     // MARK: - Reordering by Drag
 
-    private func dragTab(_ tabID: UUID, to pointInWindow: NSPoint, isReleased: Bool) {
-        let target = dropTarget(forTab: tabID, at: pointInWindow)
+    @discardableResult
+    func cancelDrag() -> Bool {
+        guard let drag else { return false }
+        (rows[.tab(drag.tabID)] as? TabRowView)?.setPressedState(false)
         endDrag()
-        if isReleased {
+        return true
+    }
+
+    private func dragTab(_ tabID: UUID, _ event: TabRowView.ReorderEvent) {
+        switch event {
+        case let .moved(point):
+            guard !isInboxMode, let row = rows[.tab(tabID)] else { return endDrag() }
+            drag = (tabID, point)
+            row.alphaValue = 0.5
+            let target = dropTarget(forTab: tabID, at: point)
+            dropIndicator.isHidden = target == nil
             if let target {
+                dropIndicator.frame = NSRect(x: stackView.frame.minX, y: target.lineY - 1, width: stackView.frame.width, height: 2)
+            }
+        case let .released(point):
+            guard drag?.tabID == tabID else { return }
+            endDrag()
+            if let target = dropTarget(forTab: tabID, at: point) {
                 onAction?(.moveTab(id: tabID, to: target.index))
             }
-            return
-        }
-        guard !isInboxMode, let row = rows[.tab(tabID)] else { return }
-        drag = (tabID, pointInWindow)
-        row.alphaValue = 0.5
-        if let target {
-            dropIndicator.frame = NSRect(x: stackView.frame.minX, y: target.lineY - 1, width: stackView.frame.width, height: 2)
-            dropIndicator.isHidden = false
+        case .cancelled:
+            endDrag()
         }
     }
 
@@ -629,12 +722,14 @@ public final class TabRailView: NSView {
 
     public override func viewDidHide() {
         super.viewDidHide()
+        cancelDrag()
         hover.reset()
     }
 
     public override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
         if newWindow == nil {
+            cancelDrag()
             hover.removeTrackingArea(from: self)
             hover.reset()
         }
