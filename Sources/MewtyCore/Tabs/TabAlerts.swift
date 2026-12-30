@@ -1,6 +1,7 @@
 import Foundation
 
 /// Tells the user what a tab and its subagents ask for: each thing once, and only until it has been seen.
+/// Keeps withdrawal scopes strictly separated between main-tab slot, per-subagent slot, and whole tab.
 @MainActor
 final class TabAlerts {
     weak var session: TerminalSession?
@@ -14,7 +15,7 @@ final class TabAlerts {
 
     func apply(_ outcome: AgentStatusTransitionOutcome) {
         if outcome.shouldClearDeliveredNotification {
-            withdraw()
+            withdrawMain()
         }
         if let trigger = outcome.notificationTrigger {
             send(trigger, bounceDock: outcome.shouldRequestUserAttention)
@@ -28,29 +29,51 @@ final class TabAlerts {
         send(.bell, bounceDock: !attention.isAppActive)
     }
 
-    /// Takes back what was said about the tab itself.
-    func withdraw() {
+    /// Withdraws ONLY the main tab's own notification banner without touching subagent alerts.
+    func withdrawMain() {
         guard let session else { return }
-        let hasDeliveredBanner = ledger.withdrawBanners()
-        if hasDeliveredBanner || session.hasUnreadNotification {
+        if ledger.withdrawMainBanner() {
+            session.presenter?.sessionDidClearMainNotification(session)
+        }
+    }
+
+    /// Withdraws ALL banners for the entire tab (main tab + every subagent). Used when viewing
+    /// the whole tab, switching conversations, replacing the agent, or closing the tab.
+    func withdrawAll() {
+        guard let session else { return }
+        let hadDeliveredBanner = ledger.withdrawAllBanners()
+        if hadDeliveredBanner || session.hasUnreadNotification || session.subagents.contains(where: \.needsAttention) {
             session.presenter?.sessionDidClearNotifications(session)
         }
     }
 
-    /// Forgets what has been said, for an agent that has nothing to do with the last one.
+    /// Withdraws ONLY subagent notifications (e.g. when transcript tracking is disabled while the
+    /// main terminal session remains active).
+    func clearAllSubagentNotifications() {
+        guard let session else { return }
+        let cleared = ledger.clearAllSubagents()
+        for id in cleared.sorted() {
+            session.presenter?.session(session, didClearSubagentNotification: id)
+        }
+    }
+
+    /// Forgets what has been said, for an agent or conversation that has nothing to do with the last one.
     func reset() {
         ledger = AlertLedger()
     }
 
     private func send(_ trigger: AgentNotificationTrigger, bounceDock: Bool) {
         guard let session else { return }
+        let isMainAlert = (trigger.subagentID == nil)
         if let category = AlertLedger.Category(ofTabAlert: trigger),
            !ledger.admitTabAlert(category, isBell: trigger == .bell)
         {
             return
         }
 
-        ledger.recordDelivery()
+        if isMainAlert {
+            ledger.recordMainDelivery()
+        }
         session.presenter?.session(session, didEmitNotification: AgentNotificationPayload(
             tabID: session.id,
             subagentID: trigger.subagentID,
@@ -74,14 +97,21 @@ final class TabAlerts {
         return subagents.acknowledgeErrors()
     }
 
-    func reviewSubagents() {
+    func reviewSubagents(origin: LogEventOrigin = .liveLog) {
         guard let session else { return }
         let waiting = session.subagents.filter(\.isWaitingInput)
         let failed = session.subagents.filter(\.hasUnseenError)
 
         let settled = ledger.settleSubagents(waiting: Set(waiting.map(\.id)), failed: Set(failed.map(\.id)))
-        for id in settled {
+        for id in settled.sorted() {
             session.presenter?.session(session, didClearSubagentNotification: id)
+        }
+
+        // Initial replay recovers historical/current subagent state without re-sending old alerts.
+        if origin == .initialReplay {
+            ledger.markWaitingSubagentsSeen(waiting.map(\.id))
+            ledger.markFailedSubagentsSeen(failed.map(\.id))
+            return
         }
 
         let attention = session.attention

@@ -56,9 +56,9 @@ struct SubagentTrackerAndUITests {
 
         let row = makeRow()
         show([.failed(seen: false), .running], in: row)
-        #expect(row.subtitleTextField.stringValue == "Subagent reported an error")
+        #expect(row.subtitleTextField.stringValue == "sub failed")
         show([.failed(seen: false), .waitingInput], in: row)
-        #expect(row.subtitleTextField.stringValue == "Subagent waiting for input")
+        #expect(row.subtitleTextField.stringValue == "sub waiting for input")
 
         let (reused, fresh) = (makeRow(), makeRow())
         show([], completed: false, in: reused)
@@ -302,11 +302,11 @@ struct SubagentTrackerAndUITests {
             SubagentNode(id: "root-2", name: "Reviewer", task: "Check memory footprint", state: .done, startedAt: t0 + 2, updatedAt: t0 + 2),
         ]
 
-        // Verify flattened tree ordering & nesting depth.
+        // Verify single-level chronological ordering under main agent (all adapters emit flat subagents).
         let tree = stub.subagents.flattenedTreeItems()
         #expect(tree.map(\.node.id) == ["root-1", "child-1", "root-2"])
-        #expect(tree.map(\.depth) == [0, 1, 0])
-        #expect(tree.map(\.isLastSibling) == [false, true, true])
+        #expect(tree.map(\.depth) == [0, 0, 0])
+        #expect(tree.map(\.isLastSibling) == [false, false, true])
 
         let store = TabStore { _ in stub }
         let controller = MainWindowController(tabStore: store)
@@ -339,9 +339,9 @@ struct SubagentTrackerAndUITests {
         #expect(stub.isSubagentTreeExpanded == true)
         #expect(controller.railView.visibleSubagentIDs == ["root-1", "child-1", "root-2"])
 
-        // Inbox mode shows only active subagents (`root-1` running + `child-1` waitingInput), hiding finished `root-2`.
+        // Inbox mode shows only subagents needing attention (`child-1` waitingInput), leaving running/done in normal list.
         controller.railView.setInboxMode(true)
-        #expect(controller.railView.visibleSubagentIDs == ["root-1", "child-1"])
+        #expect(controller.railView.visibleSubagentIDs == ["child-1"])
 
         // Right Details Panel renders SUBAGENTS cleanly when opened.
         controller.toggleDetailsPanel(nil)

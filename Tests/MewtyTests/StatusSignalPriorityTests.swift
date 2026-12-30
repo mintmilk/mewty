@@ -140,20 +140,29 @@ struct StatusSignalPriorityTests {
         #expect(session.status == .idle)
     }
 
-    @Test("Claude's record of a rejected tool ends the turn instead of leaving it running")
+    @Test("Claude's record of a rejected tool cancels the turn instead of leaving it running or marking completed")
     func claudeInterruptionEndsTurn() {
         let parser = ClaudeLogAdapter().makeSessionParser(mainTranscriptPath: "/logs/s.jsonl")
-        func lastStatus(_ lines: String...) -> AgentStatus? {
-            lines.flatMap { parser.parseMainTranscriptLine($0) }.reduce(nil) { latest, event in
-                if case let .sessionStatus(status) = event { status } else { latest }
-            }
+        func lastSignal(_ lines: String...) -> StatusSignal? {
+            let events = lines.flatMap { parser.parseMainTranscriptLine($0) }
+            return AgentLogBatch(events, origin: .liveLog).status
         }
         let rejection = #"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"The user doesn't want to proceed with this tool use."}]}}"#
         let marker = #"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}}"#
         let plainMarker = #"{"type":"user","message":{"role":"user","content":"[Request interrupted by user]"}}"#
-        #expect(lastStatus(rejection) == .running)
-        #expect(lastStatus(rejection, marker) == .idle)
-        #expect(lastStatus(plainMarker) == .idle)
+        #expect(lastSignal(rejection) == .running)
+        #expect(lastSignal(rejection, marker) == .idle(.cancelled))
+        #expect(lastSignal(plainMarker) == .idle(.cancelled))
+
+        // Live session receiving the interruption marker ends running WITHOUT green completion or unread alert.
+        let session = makeSession(.claude)
+        defer { session.terminate() }
+        session.isTabSelected = false
+        log(.running, in: session)
+        session.logFollower.receive(AgentLogBatch(parser.parseMainTranscriptLine(plainMarker), origin: .liveLog))
+        #expect(session.status == .idle)
+        #expect(!session.hasCompletedTurn)
+        #expect(!session.hasUnreadNotification)
     }
 
     // MARK: - Screen monitor
@@ -254,19 +263,19 @@ struct StatusSignalPriorityTests {
         var machine = AgentSessionStateMachine(agentKind: .claude, status: .idle)
         func title(_ text: String) {
             _ = machine.applyTitle(
-                text, allowShellProgramsToSetTitle: false, hasTrackedAgent: true,
+                text, allowShellProgramsToSetTitle: false,
                 context: .init(isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false)
             )
         }
-        func report(_ status: AgentStatus, from source: TelemetrySource) {
-            _ = machine.applyTelemetryStatus(
-                status, from: source, notification: nil, markUnreadWhenUnfocused: false,
+        func report(_ signal: StatusSignal, from source: TelemetrySource) {
+            _ = machine.applyTelemetry(
+                signal, from: source,
                 context: .init(isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false)
             )
         }
 
         title("⠋ Fix parser")
-        report(.idle, from: .log)
+        report(.idle(.completed), from: .log)
         #expect(machine.status == .running)
         title("✳ Fix parser")
         #expect(machine.status == .idle)
@@ -281,7 +290,7 @@ struct StatusSignalPriorityTests {
         var machine = AgentSessionStateMachine(agentKind: .claude, status: .idle)
         func title(_ text: String) {
             _ = machine.applyTitle(
-                text, allowShellProgramsToSetTitle: false, hasTrackedAgent: true,
+                text, allowShellProgramsToSetTitle: false,
                 context: .init(isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false)
             )
         }
@@ -299,8 +308,8 @@ struct StatusSignalPriorityTests {
         #expect(machine.authority == .none)
 
         // A plain title ends a turn only if it replaces a spinner, and there has been none since.
-        _ = machine.applyTelemetryStatus(
-            .running, from: .log, notification: nil, markUnreadWhenUnfocused: false,
+        _ = machine.applyTelemetry(
+            .running, from: .log,
             context: .init(isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false)
         )
         title("Fix parser")

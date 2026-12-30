@@ -117,14 +117,10 @@ final class SessionTitleMonitor: @unchecked Sendable {
         }
     }
 
-    func stopAsync(completion: (@Sendable () -> Void)? = nil) {
+    func stopAsync() {
         let teardown: @Sendable () -> Void = {
             self.stopOnQueue()
-            if let completion {
-                self.closeGroup.notify(queue: self.queue, execute: completion)
-            }
         }
-
         if QueueDispatch.isCurrent(queue) {
             teardown()
         } else {
@@ -147,40 +143,38 @@ final class SessionTitleMonitor: @unchecked Sendable {
         parentMonitors.removeAll()
     }
 
+    private static var fileEventMask: DispatchSource.FileSystemEvent {
+        [.write, .extend, .attrib, .delete, .rename, .revoke]
+    }
+
+    private func attachTargetMonitorOnQueue(for path: String) -> Bool {
+        var existing = fileMonitors[path]
+        let ok = VnodeMonitor.reuseOrAttach(
+            existing: &existing,
+            path: path,
+            eventMask: Self.fileEventMask,
+            queue: queue,
+            closeGroup: closeGroup,
+            onEvent: { [weak self] events in
+                guard let self, !self.isStopped else { return }
+                if events.contains(.delete) || events.contains(.rename) || events.contains(.revoke) {
+                    self.fileMonitors.removeValue(forKey: path)?.cancelOnQueue()
+                    self.refreshPathsOnQueue()
+                    self.reconcileMonitorsOnQueue()
+                }
+                self.scheduleDebouncedLookupOnQueue(forceLookup: false)
+            }
+        )
+        fileMonitors[path] = existing
+        return ok
+    }
+
     private func reconcileMonitorsOnQueue() {
         guard !isStopped else { return }
         var neededParents = Set<String>()
 
         for path in paths {
-            if let existing = fileMonitors[path] {
-                if let currentID = VnodeMonitor.statIdentity(at: path), currentID == existing.identity {
-                    continue
-                }
-                existing.cancelOnQueue()
-                fileMonitors.removeValue(forKey: path)
-            }
-
-            if let monitor = VnodeMonitor(
-                path: path,
-                eventMask: [.write, .extend, .attrib, .delete, .rename, .revoke],
-                queue: queue,
-                closeGroup: closeGroup,
-                onEvent: { [weak self] events in
-                    guard let self, !self.isStopped else { return }
-                    if events.contains(.delete) || events.contains(.rename) || events.contains(.revoke) {
-                        if let stale = self.fileMonitors.removeValue(forKey: path) {
-                            stale.cancelOnQueue()
-                        }
-                        self.refreshPathsOnQueue()
-                        self.reconcileMonitorsOnQueue()
-                    }
-                    self.scheduleDebouncedLookupOnQueue(forceLookup: false)
-                }
-            ) {
-                fileMonitors[path] = monitor
-            } else {
-                // Attach to the deepest existing ancestor so newly created directories or sidecar
-                // databases promote cleanly without polling.
+            if !attachTargetMonitorOnQueue(for: path) {
                 let ancestors = VnodeMonitor.ancestorCandidates(
                     for: path,
                     maxDepth: Self.maxParentAncestorDepth
@@ -196,16 +190,11 @@ final class SessionTitleMonitor: @unchecked Sendable {
         }
 
         for parent in neededParents {
-            if let existing = parentMonitors[parent] {
-                if let currentID = VnodeMonitor.statIdentity(at: parent), currentID == existing.identity {
-                    continue
-                }
-                existing.cancelOnQueue()
-                parentMonitors.removeValue(forKey: parent)
-            }
-            if let monitor = VnodeMonitor(
+            var existing = parentMonitors[parent]
+            _ = VnodeMonitor.reuseOrAttach(
+                existing: &existing,
                 path: parent,
-                eventMask: [.write, .extend, .link, .rename, .delete, .revoke],
+                eventMask: VnodeMonitor.directoryEventMask,
                 queue: queue,
                 closeGroup: closeGroup,
                 onEvent: { [weak self] events in
@@ -217,34 +206,14 @@ final class SessionTitleMonitor: @unchecked Sendable {
                     self.reconcileMonitorsOnQueue()
                     self.scheduleDebouncedLookupOnQueue(forceLookup: false)
                 }
-            ) {
-                parentMonitors[parent] = monitor
-            }
+            )
+            parentMonitors[parent] = existing
         }
 
         // Close TOCTOU window: if any previously missing target appeared while attaching parent
         // watches, promote immediately.
-        let appeared = paths.contains { fileMonitors[$0] == nil && VnodeMonitor.statIdentity(at: $0) != nil }
-        if appeared {
-            for path in paths where fileMonitors[path] == nil {
-                if let monitor = VnodeMonitor(
-                    path: path,
-                    eventMask: [.write, .extend, .attrib, .delete, .rename, .revoke],
-                    queue: queue,
-                    closeGroup: closeGroup,
-                    onEvent: { [weak self] events in
-                        guard let self, !self.isStopped else { return }
-                        if events.contains(.delete) || events.contains(.rename) || events.contains(.revoke) {
-                            self.fileMonitors.removeValue(forKey: path)?.cancelOnQueue()
-                            self.refreshPathsOnQueue()
-                            self.reconcileMonitorsOnQueue()
-                        }
-                        self.scheduleDebouncedLookupOnQueue(forceLookup: false)
-                    }
-                ) {
-                    fileMonitors[path] = monitor
-                }
-            }
+        for path in paths where fileMonitors[path] == nil && VnodeMonitor.statIdentity(at: path) != nil {
+            _ = attachTargetMonitorOnQueue(for: path)
         }
     }
 

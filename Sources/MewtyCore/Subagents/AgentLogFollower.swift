@@ -7,7 +7,10 @@ struct AgentLogBatch: Sendable {
     let origin: LogEventOrigin
     private(set) var prompts: [PromptHistoryEntry] = []
     private(set) var subagentEvents: [SubagentEvent] = []
-    private(set) var status: AgentStatus?
+    private(set) var status: StatusSignal?
+    /// `true` when an initial transcript replay found positive evidence of a prior completed turn
+    /// (distinct from prompt-only or cancelled turns) so completion state can be restored silently.
+    private(set) var replayedCompletedTurn = false
     private(set) var title: String?
 
     init(_ events: [LogStreamEvent] = [], origin: LogEventOrigin) {
@@ -16,7 +19,7 @@ struct AgentLogBatch: Sendable {
     }
 
     var isEmpty: Bool {
-        prompts.isEmpty && subagentEvents.isEmpty && status == nil && title == nil
+        prompts.isEmpty && subagentEvents.isEmpty && status == nil && !replayedCompletedTurn && title == nil
     }
 
     /// Resolves subagent log paths on disk, so call this off the main thread where possible.
@@ -26,9 +29,18 @@ struct AgentLogBatch: Sendable {
             case let .userPrompt(prompt):
                 prompts.append(prompt)
             case let .sessionStatus(newStatus):
-                // A replay describes the past; what the agent is doing now is read elsewhere.
                 if origin == .liveLog {
-                    status = newStatus
+                    status = switch newStatus {
+                    case .running: .running
+                    case .waitingInput: .waitingInput
+                    case .idle: .idle(.completed)
+                    }
+                } else if newStatus == .idle {
+                    replayedCompletedTurn = true
+                }
+            case .sessionTurnCancelled:
+                if origin == .liveLog {
+                    status = .idle(.cancelled)
                 }
             case let .sessionTitle(newTitle):
                 title = newTitle
@@ -69,8 +81,11 @@ public final class AgentLogFollower {
     public private(set) var agentKind: AgentKind = .shell
 
     public var onPrompts: (([PromptHistoryEntry]) -> Void)?
-    public var onStatus: ((AgentStatus) -> Void)?
+    public var onStatus: ((StatusSignal) -> Void)?
     public var onTitle: ((String, LogEventOrigin) -> Void)?
+    /// Optional transaction wrapper used by `TerminalSession` to coalesce prompts, subagents,
+    /// status, and title from a single batch into one alert reconciliation and one change emit.
+    var onReceiveBatch: ((LogEventOrigin, () -> Void) -> Void)?
 
     private let subagents: SubagentTracker
     private let maxSubagentLogs: Int
@@ -194,21 +209,31 @@ public final class AgentLogFollower {
     // MARK: - Delivering
 
     func receive(_ batch: AgentLogBatch) {
-        if !batch.prompts.isEmpty {
-            onPrompts?(batch.prompts)
-        }
-        if !batch.subagentEvents.isEmpty {
-            subagents.apply(batch.subagentEvents.filter(isNews), origin: batch.origin)
-            syncSubagentLogs()
-            if batch.origin == .initialReplay {
-                readLogsWrittenSinceFinishing(batch.subagentEvents)
+        let apply = {
+            if !batch.prompts.isEmpty {
+                self.onPrompts?(batch.prompts)
+            }
+            if !batch.subagentEvents.isEmpty {
+                self.subagents.apply(batch.subagentEvents.filter(self.isNews), origin: batch.origin)
+                self.syncSubagentLogs()
+                if batch.origin == .initialReplay {
+                    self.readLogsWrittenSinceFinishing(batch.subagentEvents)
+                }
+            }
+            if let status = batch.status {
+                self.onStatus?(status)
+            } else if batch.replayedCompletedTurn {
+                self.onStatus?(.idle(.replayedCompletion))
+            }
+            if let title = batch.title {
+                self.onTitle?(title, batch.origin)
             }
         }
-        if let status = batch.status {
-            onStatus?(status)
-        }
-        if let title = batch.title {
-            onTitle?(title, batch.origin)
+
+        if let onReceiveBatch {
+            onReceiveBatch(batch.origin, apply)
+        } else {
+            apply()
         }
     }
 

@@ -108,6 +108,27 @@ public final class SubagentTracker {
         }
     }
 
+    /// Clears live states (`.running`, `.waitingInput`, unseen errors) when transcript tracking is
+    /// disabled so stale subagents cannot hold sleep assertions, attention badges, or close prompts,
+    /// while preserving read-only history without advancing `finishedAt` (so re-enabling tracking can
+    /// cleanly recover live activity).
+    @discardableResult
+    public func deactivateLiveStates() -> Bool {
+        reportingChange {
+            cancelAutoCollapse()
+            for index in nodes.indices {
+                switch nodes[index].state {
+                case .running, .waitingInput:
+                    nodes[index].state = .done
+                case .failed(seen: false):
+                    nodes[index].state = .failed(seen: true)
+                case .done, .failed(seen: true):
+                    break
+                }
+            }
+        }
+    }
+
     /// Forgets every subagent and how the user had the tree expanded.
     @discardableResult
     public func reset() -> Bool {
@@ -128,12 +149,6 @@ public final class SubagentTracker {
         if let idx = nodes.firstIndex(where: { $0.id == canonicalID }) {
             var existing = nodes[idx]
 
-            if let parentID = update.parentID, !parentID.isEmpty {
-                let resolvedParent = resolveAlias(parentID)
-                if resolvedParent != canonicalID, existing.parentID != resolvedParent {
-                    existing.parentID = resolvedParent
-                }
-            }
             if let name = update.name, !name.isEmpty, shouldReplaceName(existing: existing.name, with: name, id: canonicalID) {
                 existing.name = name
             }
@@ -167,11 +182,9 @@ public final class SubagentTracker {
                 nodes[idx] = existing
             }
         } else {
-            let resolvedParent = update.parentID.map { resolveAlias($0) }
             let state = update.change.map(SubagentState.running.applying) ?? .running
             nodes.append(SubagentNode(
                 id: canonicalID,
-                parentID: resolvedParent == canonicalID ? nil : resolvedParent,
                 name: update.name ?? canonicalID,
                 task: update.task,
                 activity: update.activity,
@@ -259,9 +272,6 @@ public final class SubagentTracker {
             let oldNode = nodes[oldIndex]
             if let existingNewIndex = nodes.firstIndex(where: { $0.id == newID }) {
                 var target = nodes[existingNewIndex]
-                if target.parentID == nil, let oldParent = oldNode.parentID, oldParent != newID {
-                    target.parentID = oldParent
-                }
                 if shouldReplaceName(existing: target.name, with: oldNode.name, id: newID) {
                     target.name = oldNode.name
                 }
@@ -281,7 +291,6 @@ public final class SubagentTracker {
             } else {
                 nodes[oldIndex] = SubagentNode(
                     id: newID,
-                    parentID: oldNode.parentID == newID ? nil : oldNode.parentID,
                     name: oldNode.name,
                     task: oldNode.task,
                     activity: oldNode.activity,
@@ -294,10 +303,6 @@ public final class SubagentTracker {
             }
         }
 
-        // Remap any child nodes referencing `oldID` as `parentID`.
-        for i in nodes.indices where nodes[i].parentID == oldID {
-            nodes[i].parentID = (nodes[i].id == newID) ? nil : newID
-        }
         // Remap any aliases that pointed to `oldID`.
         for (k, v) in aliasToCanonicalID where v == oldID {
             aliasToCanonicalID[k] = newID

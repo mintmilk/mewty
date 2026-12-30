@@ -10,7 +10,7 @@ protocol ScreenTurnMonitorHost: AnyObject {
     var canInferTurnEnd: Bool { get }
 
     func inferStatusFromScreen() -> AgentStatus?
-    func applyScreenStatus(_ status: AgentStatus, markUnreadWhenUnfocused: Bool)
+    func applyScreenSignal(_ signal: StatusSignal)
     /// Ends the turn if the screen has been idle for long enough to outweigh everything else.
     func endTurn(ifConfirmedBy confirmation: inout ScreenIdleConfirmation)
 }
@@ -72,13 +72,13 @@ final class ScreenTurnMonitor {
 
             switch host.inferStatusFromScreen() {
             case .waitingInput:
-                host.applyScreenStatus(.waitingInput, markUnreadWhenUnfocused: true)
+                host.applyScreenSignal(.waitingInput)
 
             case .running:
                 idleConfirmation.reset()
                 isQuickProbe = false
                 if host.status != .running {
-                    host.applyScreenStatus(.running, markUnreadWhenUnfocused: false)
+                    host.applyScreenSignal(.running)
                 }
 
             case .idle:
@@ -86,7 +86,8 @@ final class ScreenTurnMonitor {
                     isQuickProbe = false
                 }
                 if isQuickProbe {
-                    host.applyScreenStatus(.idle, markUnreadWhenUnfocused: false)
+                    let reason: IdleReason = (host.status == .waitingInput) ? .waitingDismissed : .cancelled
+                    host.applyScreenSignal(.idle(reason))
                 } else {
                     host.endTurn(ifConfirmedBy: &idleConfirmation)
                 }

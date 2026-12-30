@@ -38,24 +38,52 @@ private final class MockNotificationBackend: AgentNotificationBackend {
         installedOnSelectTarget = onSelectTarget
     }
 
+    var authGate: CheckedContinuation<Void, Never>?
+    var suspendAuth = false
+    var suspendPost = false
+    var postContinuations: [(notification: RenderedUserNotification, continuation: CheckedContinuation<Bool, Never>)] = []
+    var activeDeliveredByIdentifier: [String: RenderedUserNotification] = [:]
+
     func fetchAuthorizationState() async -> NotificationAuthorizationState {
         isAvailable ? authState : .unavailable
     }
 
     func requestAuthorization() async -> NotificationAuthorizationState {
         requestAuthorizationCount += 1
-        await Task.yield()
+        if suspendAuth {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                authGate = continuation
+            }
+        } else {
+            await Task.yield()
+        }
         authState = authStateAfterRequest
         return isAvailable ? authState : .unavailable
     }
 
     func post(_ notification: RenderedUserNotification) async -> Bool {
+        if suspendPost {
+            let result = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                postContinuations.append((notification, continuation))
+            }
+            if result {
+                postedNotifications.append(notification)
+                activeDeliveredByIdentifier[notification.identifier] = notification
+            }
+            return result
+        }
         postedNotifications.append(notification)
+        if postShouldSucceed {
+            activeDeliveredByIdentifier[notification.identifier] = notification
+        }
         return postShouldSucceed
     }
 
     func removeDeliveredAndPending(identifiers: [String]) {
         removedIdentifierBatches.append(identifiers)
+        for id in identifiers {
+            activeDeliveredByIdentifier.removeValue(forKey: id)
+        }
     }
 
     func playFallbackBeep() {
@@ -259,51 +287,41 @@ struct AgentNotificationTests {
         var sm = AgentSessionStateMachine(agentKind: .claude, status: .idle)
 
         // Focused active tab never emits notifications.
-        let focusedRunning = sm.applyTelemetryStatus(
+        let focusedRunning = sm.applyTelemetry(
             .running,
-            notification: nil,
-            markUnreadWhenUnfocused: false,
             context: .init(isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: true, notifyWhenCompleted: true)
         )
         #expect(focusedRunning.shouldClearDeliveredNotification == true)
         #expect(focusedRunning.notificationTrigger == nil)
 
-        let focusedWaiting = sm.applyTelemetryStatus(
+        let focusedWaiting = sm.applyTelemetry(
             .waitingInput,
             notification: "Approve?",
-            markUnreadWhenUnfocused: true,
             context: .init(isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: true, notifyWhenCompleted: true)
         )
         #expect(focusedWaiting.notificationTrigger == nil)
         #expect(focusedWaiting.shouldRequestUserAttention == false)
 
         // Background tab (app active, tab inactive) emits waitingInput without Dock bounce.
-        _ = sm.applyTelemetryStatus(
+        _ = sm.applyTelemetry(
             .running,
-            notification: nil,
-            markUnreadWhenUnfocused: false,
             context: .init(isTabSelected: false, isAppActive: true, notifyWhenWaitingInput: true, notifyWhenCompleted: true)
         )
-        let bgTabWaiting = sm.applyTelemetryStatus(
+        let bgTabWaiting = sm.applyTelemetry(
             .waitingInput,
             notification: "Allow write?",
-            markUnreadWhenUnfocused: true,
             context: .init(isTabSelected: false, isAppActive: true, notifyWhenWaitingInput: true, notifyWhenCompleted: true)
         )
         #expect(bgTabWaiting.notificationTrigger == .waitingInput(message: "Allow write?"))
         #expect(bgTabWaiting.shouldRequestUserAttention == false)
 
         // Running -> Idle while unfocused with `notifyWhenCompleted == true` emits `.completed`.
-        _ = sm.applyTelemetryStatus(
+        _ = sm.applyTelemetry(
             .running,
-            notification: nil,
-            markUnreadWhenUnfocused: false,
             context: .init(isTabSelected: false, isAppActive: false, notifyWhenWaitingInput: true, notifyWhenCompleted: true)
         )
-        let bgCompleted = sm.applyTelemetryStatus(
-            .idle,
-            notification: nil,
-            markUnreadWhenUnfocused: true,
+        let bgCompleted = sm.applyTelemetry(
+            .idle(.completed),
             context: .init(isTabSelected: false, isAppActive: false, notifyWhenWaitingInput: true, notifyWhenCompleted: true)
         )
         #expect(bgCompleted.notificationTrigger == .completed(message: nil))
@@ -311,10 +329,8 @@ struct AgentNotificationTests {
         #expect(sm.hasUnreadNotification == true)
 
         // Idle -> Idle does NOT emit `.completed`, and a duplicate OSC 9 "Done" while already idle does NOT re-emit!
-        let idleAgain = sm.applyTelemetryStatus(
-            .idle,
-            notification: nil,
-            markUnreadWhenUnfocused: true,
+        let idleAgain = sm.applyTelemetry(
+            .idle(.completed),
             context: .init(isTabSelected: false, isAppActive: false, notifyWhenWaitingInput: true, notifyWhenCompleted: true)
         )
         #expect(idleAgain.notificationTrigger == nil)
@@ -323,26 +339,184 @@ struct AgentNotificationTests {
             title: "Claude",
             body: "Task completed",
             summary: "Claude — Task completed",
-            hasTrackedAgent: true,
             context: .init(isTabSelected: false, isAppActive: false, notifyWhenWaitingInput: true, notifyWhenCompleted: true)
         )
         #expect(dupOSC.notificationTrigger == nil)
 
         // Running -> Idle with `notifyWhenCompleted == false` suppresses BOTH `.completed` AND unread badge!
-        _ = sm.applyTelemetryStatus(
+        _ = sm.applyTelemetry(
             .running,
-            notification: nil,
-            markUnreadWhenUnfocused: false,
             context: .init(isTabSelected: false, isAppActive: false, notifyWhenWaitingInput: true, notifyWhenCompleted: false)
         )
-        let mutedCompleted = sm.applyTelemetryStatus(
-            .idle,
-            notification: nil,
-            markUnreadWhenUnfocused: true,
+        let mutedCompleted = sm.applyTelemetry(
+            .idle(.completed),
             context: .init(isTabSelected: false, isAppActive: false, notifyWhenWaitingInput: true, notifyWhenCompleted: false)
         )
         #expect(mutedCompleted.notificationTrigger == nil)
         #expect(sm.hasUnreadNotification == false)
+    }
+
+    @Test("Delayed notification backend proves race-free auth wait, mid-post clear/close, same-slot replacement, and isolated main/subagent scopes")
+    @MainActor
+    func delayedBackendRaceConditionsAndSlotScopes() async throws {
+        let tabID = UUID()
+        let mainID = AgentNotificationCenter.notificationIdentifier(forTabID: tabID)
+        let sub1ID = AgentNotificationCenter.notificationIdentifier(forTabID: tabID, subagentID: "sub-1")
+        let sub2ID = AgentNotificationCenter.notificationIdentifier(forTabID: tabID, subagentID: "sub-2")
+
+        // 1. Clearing during suspended authorization cancels delivery before `post`, sound, or Dock bounce.
+        let authBackend = MockNotificationBackend(isAvailable: true, authState: .notDetermined, authStateAfterRequest: .authorized)
+        authBackend.suspendAuth = true
+        let authCenter = AgentNotificationCenter(backend: authBackend)
+        authCenter.deliver(AgentNotificationPayload(
+            tabID: tabID, tabTitle: "t", agentKind: .claude,
+            trigger: .waitingInput(message: "Approve?"),
+            isAppActive: false, isTabSelected: false, playSound: true, bounceDock: true
+        ))
+        for _ in 0 ..< 50 where authBackend.authGate == nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(authBackend.authGate != nil)
+        authCenter.clearMainTabNotification(forTabID: tabID)
+        authBackend.authGate?.resume()
+        authBackend.authGate = nil
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(authBackend.postedNotifications.isEmpty)
+        #expect(authBackend.dockAttentionCount == 0)
+        #expect(authBackend.fallbackBeepCount == 0)
+
+        // 2. Same-slot replacement while N1 is suspended inside `backend.post`:
+        //    N1 must NOT withdraw N2, and N2 must be the final delivered notification in that slot!
+        let postBackend = MockNotificationBackend(isAvailable: true, authState: .authorized)
+        postBackend.suspendPost = true
+        let postCenter = AgentNotificationCenter(backend: postBackend)
+        postCenter.deliver(AgentNotificationPayload(
+            tabID: tabID, tabTitle: "t", agentKind: .claude,
+            trigger: .waitingInput(message: "First approval"),
+            isAppActive: false, isTabSelected: false, playSound: false, bounceDock: false
+        ))
+        for _ in 0 ..< 50 where postBackend.postContinuations.isEmpty {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(postBackend.postContinuations.count == 1)
+
+        // Queue N2 on the SAME main slot while N1 is still suspended inside `post`.
+        postCenter.deliver(AgentNotificationPayload(
+            tabID: tabID, tabTitle: "t", agentKind: .claude,
+            trigger: .completed(message: "Second finished"),
+            isAppActive: false, isTabSelected: false, playSound: false, bounceDock: false
+        ))
+        try await Task.sleep(for: .milliseconds(20))
+        // Because the slot serializes posts, N2 waits for N1 to unwind before posting.
+        #expect(postBackend.postContinuations.count == 1)
+
+        // Complete N1 -> must NOT call removeDeliveredAndPending (it was superseded, not cleared).
+        let first = postBackend.postContinuations.removeFirst()
+        first.continuation.resume(returning: true)
+        for _ in 0 ..< 50 where postBackend.postContinuations.isEmpty {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(postBackend.removedIdentifierBatches.isEmpty)
+        let second = postBackend.postContinuations.removeFirst()
+        #expect(second.notification.body == "Second finished")
+        second.continuation.resume(returning: true)
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(postBackend.activeDeliveredByIdentifier[mainID]?.body == "Second finished")
+
+        // 3. Tab close while a post is mid-flight withdraws the late-landing banner cleanly.
+        postCenter.deliver(AgentNotificationPayload(
+            tabID: tabID, subagentID: "sub-1", tabTitle: "t", agentKind: .claude,
+            trigger: .subagentWaitingInput(subagentID: "sub-1", subagentName: "Rev", message: "Approve?"),
+            isAppActive: false, isTabSelected: false, playSound: false, bounceDock: false
+        ))
+        for _ in 0 ..< 50 where postBackend.postContinuations.isEmpty {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        postCenter.tabDidClose(tabID: tabID)
+        let lateSub = postBackend.postContinuations.removeFirst()
+        lateSub.continuation.resume(returning: true)
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(postBackend.activeDeliveredByIdentifier[sub1ID] == nil)
+        #expect(postBackend.activeDeliveredByIdentifier[mainID] == nil)
+
+        // 4. Separate withdrawal scopes: clearing main leaves subagents; clearing sub-1 leaves main & sub-2.
+        postBackend.suspendPost = false
+        postCenter.deliver(AgentNotificationPayload(
+            tabID: tabID, tabTitle: "t", agentKind: .claude,
+            trigger: .waitingInput(message: "Main"),
+            isAppActive: false, isTabSelected: false, playSound: false, bounceDock: false
+        ))
+        postCenter.deliver(AgentNotificationPayload(
+            tabID: tabID, subagentID: "sub-1", tabTitle: "t", agentKind: .claude,
+            trigger: .subagentWaitingInput(subagentID: "sub-1", subagentName: "S1", message: "Sub 1"),
+            isAppActive: false, isTabSelected: false, playSound: false, bounceDock: false
+        ))
+        postCenter.deliver(AgentNotificationPayload(
+            tabID: tabID, subagentID: "sub-2", tabTitle: "t", agentKind: .claude,
+            trigger: .subagentWaitingInput(subagentID: "sub-2", subagentName: "S2", message: "Sub 2"),
+            isAppActive: false, isTabSelected: false, playSound: false, bounceDock: false
+        ))
+        for _ in 0 ..< 50 where postBackend.activeDeliveredByIdentifier.count < 3 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        postCenter.clearMainTabNotification(forTabID: tabID)
+        #expect(postBackend.activeDeliveredByIdentifier[mainID] == nil)
+        #expect(postBackend.activeDeliveredByIdentifier[sub1ID] != nil)
+        #expect(postBackend.activeDeliveredByIdentifier[sub2ID] != nil)
+
+        postCenter.clearNotification(forTabID: tabID, subagentID: "sub-1")
+        #expect(postBackend.activeDeliveredByIdentifier[sub1ID] == nil)
+        #expect(postBackend.activeDeliveredByIdentifier[sub2ID] != nil)
+
+        postCenter.clearNotifications(forTabID: tabID)
+        #expect(postBackend.activeDeliveredByIdentifier.isEmpty)
+    }
+
+    @Test("Same log batch with waiting subagent and parent running delivers subagent alert without parent wiping it")
+    @MainActor
+    func sameBatchWaitingSubagentAndParentRunning() async throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        let backend = MockNotificationBackend(isAvailable: true, authState: .authorized)
+        let center = AgentNotificationCenter(backend: backend)
+        let store = TabStore(settings: settings) { profile in
+            TerminalSession(profile: profile, settings: settings, isAppActiveProvider: { false })
+        }
+        let tab = try #require(store.createTab(profile: TabLaunchProfile(agentKind: .claude, command: "/bin/cat")) as? TerminalSession)
+        tab.isTabSelected = false
+        let controller = MainWindowController(
+            tabStore: store,
+            runtime: .shared,
+            themeManager: .shared,
+            settings: settings,
+            notificationCenter: center
+        )
+        defer { controller.window?.close() }
+
+        // Put parent into waitingInput first so parent `.running` actually triggers main-slot withdrawal.
+        tab.applyScreenSignal(.waitingInput)
+        for _ in 0 ..< 50 where backend.postedNotifications.isEmpty {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(backend.activeDeliveredByIdentifier.count == 1)
+
+        // Single batch: subagent needs approval + parent continues running!
+        tab.logFollower.receive(AgentLogBatch([
+            .subagentUpsert(.waitingInput(id: "rev", name: "Reviewer", activity: "Approve patch")),
+            .sessionStatus(.running),
+        ], origin: .liveLog))
+        // Repeated parent running afterwards must NOT wipe Reviewer's alert either!
+        tab.logFollower.receive(AgentLogBatch([.sessionStatus(.running)], origin: .liveLog))
+
+        let mainID = AgentNotificationCenter.notificationIdentifier(forTabID: tab.id)
+        let subID = AgentNotificationCenter.notificationIdentifier(forTabID: tab.id, subagentID: "rev")
+        for _ in 0 ..< 50 where backend.activeDeliveredByIdentifier[subID] == nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(backend.activeDeliveredByIdentifier[mainID] == nil)
+        #expect(backend.activeDeliveredByIdentifier[subID]?.body == "Approve patch")
     }
 
     @Test("AgentNotificationCenter cancels stale in-flight deliveries, coalesces authorization, and plays fallback sound for unfocused background tabs")

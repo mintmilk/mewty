@@ -30,7 +30,7 @@ public struct LogTailBatch: Sendable, Equatable {
 ///   and complete lines, tracks explicit `discardingUntilNewline` framing state, avoids COW buffer
 ///   doubling, and uses lossy UTF-8 decoding.
 /// - **Deterministic fd hygiene**: closes `readFD` and waits for kqueue cancel handlers on `stop()`,
-///   with `stopAsync(completion:)` for non-blocking parallel teardown and reentrancy-safe `deinit`.
+///   with `stopAsync()` for non-blocking parallel teardown and reentrancy-safe `deinit`.
 public final class LogTailWatcher: @unchecked Sendable {
     public static let defaultInitialTailMaxBytes: UInt64 = 2 * 1024 * 1024
     public static let defaultMaxLineBytes: Int = 2 * 1024 * 1024
@@ -41,9 +41,6 @@ public final class LogTailWatcher: @unchecked Sendable {
     private static let maxParentAncestorDepth = 8
     private static var fileEventMask: DispatchSource.FileSystemEvent {
         [.extend, .write, .delete, .rename, .revoke]
-    }
-    private static var parentEventMask: DispatchSource.FileSystemEvent {
-        [.write, .extend, .link, .rename, .delete, .revoke]
     }
     private static let logger = Logger(subsystem: "dev.mewty.terminal", category: "LogTailWatcher")
 
@@ -141,13 +138,10 @@ public final class LogTailWatcher: @unchecked Sendable {
         }
     }
 
-    /// Cancels watching asynchronously and invokes `completion` once every underlying fd has closed.
-    public func stopAsync(completion: (@Sendable () -> Void)? = nil) {
+    /// Cancels watching asynchronously without blocking the caller.
+    public func stopAsync() {
         let work: @Sendable () -> Void = {
             self.stopOnQueue()
-            if let completion {
-                self.closeGroup.notify(queue: self.ioQueue, execute: completion)
-            }
         }
         if QueueDispatch.isCurrent(ioQueue) {
             work()
@@ -298,31 +292,15 @@ public final class LogTailWatcher: @unchecked Sendable {
                 return
             }
 
-            var attachedAncestor: (dirPath: String, nextChildPath: String)?
-            for candidate in ancestors {
-                guard VnodeMonitor.directoryExists(at: candidate.dirPath) else { continue }
-                if let existing = parentMonitor,
-                   existing.path == candidate.dirPath,
-                   VnodeMonitor.statIdentity(at: candidate.dirPath) == existing.identity
-                {
-                    attachedAncestor = candidate
-                    break
+            let attachedAncestor = VnodeMonitor.attachDeepestAncestor(
+                for: ancestors,
+                existing: &parentMonitor,
+                queue: ioQueue,
+                closeGroup: closeGroup,
+                onEvent: { [weak self] flags in
+                    self?.handleParentEventOnQueue(flags: flags)
                 }
-                cancelParentMonitorOnQueue()
-                if let newParent = VnodeMonitor(
-                    path: candidate.dirPath,
-                    eventMask: Self.parentEventMask,
-                    queue: ioQueue,
-                    closeGroup: closeGroup,
-                    onEvent: { [weak self] flags in
-                        self?.handleParentEventOnQueue(flags: flags)
-                    }
-                ) {
-                    parentMonitor = newParent
-                    attachedAncestor = candidate
-                    break
-                }
-            }
+            )
 
             // Close TOCTOU window: if the next directory or target file appeared while attaching,
             // promote immediately rather than waiting forever.

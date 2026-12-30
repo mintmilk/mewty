@@ -188,11 +188,10 @@ struct AttentionLifecycleTests {
 
     // MARK: - Status fusion
 
-    private func report(_ status: AgentStatus, note: String? = nil, to machine: inout AgentSessionStateMachine) -> AgentStatusTransitionOutcome {
-        machine.applyTelemetryStatus(
-            status,
+    private func report(_ signal: StatusSignal, note: String? = nil, to machine: inout AgentSessionStateMachine) -> AgentStatusTransitionOutcome {
+        machine.applyTelemetry(
+            signal,
             notification: note,
-            markUnreadWhenUnfocused: true,
             context: .init(isTabSelected: false, isAppActive: false, notifyWhenWaitingInput: true, notifyWhenCompleted: true)
         )
     }
@@ -204,7 +203,6 @@ struct AttentionLifecycleTests {
             title: "Claude",
             body: "Task complete",
             summary: "Claude — Task complete",
-            hasTrackedAgent: true,
             context: .init(isTabSelected: false, isAppActive: false, notifyWhenWaitingInput: true, notifyWhenCompleted: true)
         )
         #expect(machine.status == .idle)
@@ -213,6 +211,50 @@ struct AttentionLifecycleTests {
         _ = report(.waitingInput, note: "Approve edit?", to: &machine)
         _ = report(.waitingInput, to: &machine)
         #expect(machine.latestNotification == "Approve edit?")
+    }
+
+    @Test("Dismissing waiting clears old approval text and unread, while a genuine new completion message is not swallowed")
+    func waitingDismissalVsNewCompletion() {
+        let bg = AttentionContext(isTabSelected: false, isAppActive: false, notifyWhenWaitingInput: true, notifyWhenCompleted: true)
+
+        // 1. Waiting dismissed without a completion message clears note, unread, and withdraws main banner.
+        var dismissed = AgentSessionStateMachine(agentKind: .claude, status: .running)
+        _ = dismissed.applyTelemetry(.waitingInput, notification: "Approve rm -rf?", context: bg)
+        #expect(dismissed.hasUnreadNotification == true)
+        #expect(dismissed.latestNotification == "Approve rm -rf?")
+
+        let dismissOutcome = dismissed.applyTelemetry(.idle(.waitingDismissed), context: bg)
+        #expect(dismissed.status == .idle)
+        #expect(dismissed.latestNotification == nil)
+        #expect(dismissed.hasUnreadNotification == false)
+        #expect(dismissed.hasCompletedTurn == false)
+        #expect(dismissOutcome.shouldClearDeliveredNotification == true)
+        #expect(dismissOutcome.notificationTrigger == nil)
+
+        // 2. Waiting -> genuine new desktop completion message is NOT swallowed by the earlier waiting unread.
+        var completed = AgentSessionStateMachine(agentKind: .claude, status: .running)
+        _ = completed.applyTelemetry(.waitingInput, notification: "Approve edit?", context: bg)
+        #expect(completed.hasUnreadNotification == true)
+
+        let completeOutcome = completed.applyDesktopNotification(
+            title: "Claude",
+            body: "Build finished",
+            summary: "Claude — Build finished",
+            context: bg
+        )
+        #expect(completed.status == .idle)
+        #expect(completed.hasCompletedTurn == true)
+        #expect(completed.latestNotification == "Claude — Build finished")
+        #expect(completed.hasUnreadNotification == true)
+        #expect(completeOutcome.notificationTrigger == .desktopNotification(title: "Claude", body: "Build finished"))
+
+        // 3. Replayed completion restores `hasCompletedTurn` silently without unread or alerts.
+        var replayed = AgentSessionStateMachine(agentKind: .claude, status: .idle)
+        let replayOutcome = replayed.applyTelemetry(.idle(.replayedCompletion), from: .log, context: bg)
+        #expect(replayOutcome.changed == true)
+        #expect(replayOutcome.notificationTrigger == nil)
+        #expect(replayed.hasCompletedTurn == true)
+        #expect(replayed.hasUnreadNotification == false)
     }
 
     @Test("OSC 9;4 remove only ends progress it owns and leaves other signals' status alone")

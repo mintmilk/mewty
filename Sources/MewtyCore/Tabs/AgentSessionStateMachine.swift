@@ -82,6 +82,33 @@ public struct AgentStatusTransitionOutcome: Equatable, Sendable {
     }
 }
 
+/// Why a session entered or reported `.idle`.
+public enum IdleReason: Equatable, Sendable {
+    /// Normal completion of a running turn (marks `hasCompletedTurn` and may alert when unfocused).
+    case completed
+    /// Turn was interrupted or aborted (Esc / Ctrl+C / aborted stop reason); never marks completed or alerts.
+    case cancelled
+    /// A pending waiting/approval prompt was dismissed without completing a turn; clears waiting note and unread.
+    case waitingDismissed
+    /// Initial transcript replay found evidence of a prior completed turn; restores `hasCompletedTurn` silently.
+    case replayedCompletion
+}
+
+/// Explicit status transition signal consumed by `AgentSessionStateMachine`.
+public enum StatusSignal: Equatable, Sendable {
+    case running
+    case waitingInput
+    case idle(IdleReason)
+
+    public var status: AgentStatus {
+        switch self {
+        case .running: .running
+        case .waitingInput: .waitingInput
+        case .idle: .idle
+        }
+    }
+}
+
 /// Pure, syscall-free state-fusion reducer for one terminal/agent tab.
 ///
 /// Unifies OSC 9;4 progress reports, OSC 0/2 window titles, OSC 9/777 desktop notifications,
@@ -101,6 +128,8 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
     public private(set) var latestNotification: String?
     public private(set) var hasUnreadNotification: Bool
     public private(set) var hasCompletedTurn: Bool
+    /// Set on Esc / Ctrl+C so an immediately following inferred `.idle` is treated as `.cancelled`.
+    private var pendingUserInterruption: Bool
 
     public init(agentKind: AgentKind = .shell, status: AgentStatus = .idle) {
         self.agentKind = agentKind
@@ -113,6 +142,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         self.latestNotification = nil
         self.hasUnreadNotification = false
         self.hasCompletedTurn = false
+        self.pendingUserInterruption = false
     }
 
     public var hasProgressOwnership: Bool {
@@ -148,11 +178,6 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         }
     }
 
-    /// Whether moving to `nextStatus` is news for the user: a request, or the end of a turn.
-    public func deservesAttention(_ nextStatus: AgentStatus) -> Bool {
-        nextStatus == .waitingInput || (nextStatus == .idle && status == .running)
-    }
-
     // MARK: - Basic Mutators
 
     @discardableResult
@@ -168,13 +193,15 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
 
     /// A submitted prompt may start a turn before the log mentions it.
     public mutating func noteUserSubmission() {
+        pendingUserInterruption = false
         if loggedTurn == .finished {
             loggedTurn = nil
         }
     }
 
-    /// Esc or Ctrl+C may end a turn without the log ever saying so.
+    /// Esc or Ctrl+C may end a turn without the log ever saying so, and never counts as completion.
     public mutating func noteUserInterruption() {
+        pendingUserInterruption = true
         if loggedTurn == .open {
             loggedTurn = nil
         }
@@ -190,6 +217,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         authority = .none
         loggedTurn = nil
         hasCompletedTurn = false
+        pendingUserInterruption = false
     }
 
     /// Drops what the previous agent left behind when another process takes its place.
@@ -205,6 +233,20 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         if status == .waitingInput {
             status = .idle
         }
+    }
+
+    /// Clears conversation-scoped state when the same agent PID explicitly switches from
+    /// conversation A to conversation B (e.g. `/clear` or `/resume`), preventing A's derived
+    /// title, signal authority, completion mark, unread alerts, or waiting status from leaking
+    /// onto B while preserving `agentKind` and preventing A's stale `oscTitle` from being
+    /// re-promoted as B's title.
+    public mutating func switchConversation() {
+        resetRunTelemetry()
+        titleBeforeLastCommand = oscTitle
+        agentTitle = nil
+        latestNotification = nil
+        hasUnreadNotification = false
+        status = .idle
     }
 
     /// Updates `agentTitle` from a transcript or sidecar metadata store (e.g. Agy
@@ -276,9 +318,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
     ///
     /// Releases `.progressOSC94` authority back to `.none` on `.remove` so a single progress
     /// burst from a sub-tool never permanently disables title/log/screen telemetry afterward.
-    /// A spinner seen before then no longer counts; the next title that has one does.
-    /// A `.remove` with no progress to end says nothing about the agent, so it is ignored rather
-    /// than overriding the status another signal reported.
+    /// A `.remove` with no progress to end is ignored rather than overriding another signal.
     public mutating func applyProgressReport(
         state: TerminalProgressState,
         context: AttentionContext
@@ -293,12 +333,11 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         }
 
         let nextStatus = AgentStatusTelemetry.status(forProgressState: state)
+        let signal = resolveSignal(for: nextStatus)
         let note: String? = (state == .error) ? "Agent reported an error" : nil
         let result = transitionStatus(
-            to: nextStatus,
+            to: signal,
             notification: note,
-            clearNotificationIfNil: nextStatus == .running,
-            markUnreadWhenUnfocused: deservesAttention(nextStatus),
             context: context
         )
         return AgentStatusTransitionOutcome(
@@ -315,7 +354,6 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
     public mutating func applyTitle(
         _ rawTitle: String,
         allowShellProgramsToSetTitle: Bool,
-        hasTrackedAgent: Bool,
         context: AttentionContext
     ) -> AgentStatusTransitionOutcome {
         let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -336,7 +374,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
             }
         }
 
-        guard titleChanged, !hasProgressOwnership, (agentKind != .shell || hasTrackedAgent) else {
+        guard titleChanged, !hasProgressOwnership, agentKind != .shell else {
             return AgentStatusTransitionOutcome(changed: changed)
         }
 
@@ -399,10 +437,8 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         }
 
         let result = transitionStatus(
-            to: nextStatus,
+            to: resolveSignal(for: nextStatus),
             notification: nil,
-            clearNotificationIfNil: nextStatus == .running,
-            markUnreadWhenUnfocused: deservesAttention(nextStatus),
             context: context
         )
 
@@ -420,39 +456,46 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         title: String,
         body: String,
         summary: String,
-        hasTrackedAgent: Bool,
         context: AttentionContext
     ) -> AgentStatusTransitionOutcome {
         let isUnfocused = !context.isViewedByUser
         let inferred = AgentStatusTelemetry.classifyNotification(title: title, body: body)
 
-        if agentKind != .shell || hasTrackedAgent {
+        if agentKind != .shell {
+            let wasWaiting = (status == .waitingInput)
             let previousNotification = latestNotification
+            let signal: StatusSignal = switch inferred {
+            case .running: .running
+            case .waitingInput: .waitingInput
+            case .idle: .idle(.completed)
+            }
             let result = transitionStatus(
-                to: inferred,
+                to: signal,
                 notification: summary,
-                clearNotificationIfNil: false,
-                markUnreadWhenUnfocused: true,
                 context: context
             )
-            if inferred == .idle {
+            var changed = result.changed
+            if inferred == .idle && !hasCompletedTurn {
                 hasCompletedTurn = true
+                changed = true
             }
             // Emit the desktop notification banner on genuine state transitions OR when a distinct
-            // waiting/completion message arrives while unfocused (e.g. a second approval prompt or
-            // an OSC 9 completion arriving milliseconds after a title spinner already flipped idle).
+            // waiting/completion message arrives while unfocused (including a genuine completion
+            // replacing an earlier waiting approval without being swallowed by the old unread).
             let distinctUnfocusedMessage = isUnfocused && summary != previousNotification
             let warrantsBanner: Bool = if result.notificationTrigger != nil {
                 true
             } else if distinctUnfocusedMessage && inferred == .waitingInput && context.notifyWhenWaitingInput {
                 true
-            } else if distinctUnfocusedMessage && inferred == .idle && context.notifyWhenCompleted && !hasUnreadNotification {
+            } else if distinctUnfocusedMessage && inferred == .idle && context.notifyWhenCompleted
+                && (wasWaiting || !hasUnreadNotification)
+            {
                 true
             } else {
                 false
             }
-            var changed = result.changed
             var shouldRequestAttention = result.shouldRequestUserAttention
+            var shouldClearDelivered = result.shouldClearDeliveredNotification
             if warrantsBanner && isUnfocused {
                 if !hasUnreadNotification {
                     hasUnreadNotification = true
@@ -461,6 +504,13 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
                 if inferred == .waitingInput && !context.isAppActive {
                     shouldRequestAttention = true
                 }
+            } else if wasWaiting && inferred == .idle {
+                // Waiting resolved into completion while completion alerts are disabled: drop old waiting unread/banner.
+                if hasUnreadNotification {
+                    hasUnreadNotification = false
+                    changed = true
+                }
+                shouldClearDelivered = true
             }
             let trigger: AgentNotificationTrigger? = warrantsBanner
                 ? .desktopNotification(title: title, body: body)
@@ -469,7 +519,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
                 changed: changed,
                 shouldRequestUserAttention: shouldRequestAttention,
                 notificationTrigger: trigger,
-                shouldClearDeliveredNotification: result.shouldClearDeliveredNotification,
+                shouldClearDeliveredNotification: shouldClearDelivered,
                 shouldStopScreenTurnMonitor: result.shouldStopScreenTurnMonitor
             )
         }
@@ -503,36 +553,63 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         )
     }
 
-    /// Fuses a status from the session log or inferred from the screen, bell, or keyboard.
-    /// `accepts(_:from:)` holds the rule for which of them wins.
-    public mutating func applyTelemetryStatus(
-        _ nextStatus: AgentStatus,
+    /// Fuses an explicit status signal from the session log or inferred from screen, bell, or keyboard.
+    /// `accepts(_:from:)` holds the rule for which source wins.
+    public mutating func applyTelemetry(
+        _ rawSignal: StatusSignal,
         from source: TelemetrySource = .inferred,
-        notification: String?,
-        markUnreadWhenUnfocused: Bool,
+        notification: String? = nil,
         context: AttentionContext
     ) -> AgentStatusTransitionOutcome {
+        // Initial replay of a completed turn restores completion state silently without alerting
+        // or disturbing live status/authority.
+        if rawSignal == .idle(.replayedCompletion) {
+            guard agentKind != .shell, !hasCompletedTurn else { return .noChange }
+            hasCompletedTurn = true
+            return AgentStatusTransitionOutcome(changed: true)
+        }
+
         // Remembered even when a stronger signal wins, so the screen cannot contradict it later.
         if source == .log {
-            loggedTurn = (nextStatus == .idle) ? .finished : .open
+            loggedTurn = (rawSignal.status == .idle) ? .finished : .open
         }
-        guard accepts(nextStatus, from: source) else { return .noChange }
+        guard accepts(rawSignal.status, from: source) else { return .noChange }
+
+        let resolvedSignal: StatusSignal = if rawSignal == .idle(.completed), pendingUserInterruption {
+            .idle(.cancelled)
+        } else {
+            rawSignal
+        }
+
         return transitionStatus(
-            to: nextStatus,
+            to: resolvedSignal,
             notification: notification,
-            clearNotificationIfNil: nextStatus == .running,
-            markUnreadWhenUnfocused: markUnreadWhenUnfocused,
             context: context
         )
     }
 
     // MARK: - Single Unified Status Transition Reducer
 
+    private func resolveSignal(for nextStatus: AgentStatus) -> StatusSignal {
+        switch nextStatus {
+        case .running:
+            .running
+        case .waitingInput:
+            .waitingInput
+        case .idle:
+            if status == .waitingInput {
+                .idle(.waitingDismissed)
+            } else if pendingUserInterruption {
+                .idle(.cancelled)
+            } else {
+                .idle(.completed)
+            }
+        }
+    }
+
     private mutating func transitionStatus(
-        to nextStatus: AgentStatus,
+        to signal: StatusSignal,
         notification: String?,
-        clearNotificationIfNil: Bool,
-        markUnreadWhenUnfocused: Bool,
         context: AttentionContext
     ) -> AgentStatusTransitionOutcome {
         let isUnfocused = !context.isViewedByUser
@@ -543,8 +620,9 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         var shouldStopTracking = false
         let nonEmptyNote = (notification?.isEmpty == false) ? notification : nil
 
-        switch nextStatus {
+        switch signal {
         case .running:
+            pendingUserInterruption = false
             shouldClearDelivered = true
             if status != .running {
                 status = .running
@@ -554,13 +632,8 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
                 hasUnreadNotification = false
                 changed = true
             }
-            if let nonEmptyNote {
-                if latestNotification != nonEmptyNote {
-                    latestNotification = nonEmptyNote
-                    changed = true
-                }
-            } else if clearNotificationIfNil && latestNotification != nil {
-                latestNotification = nil
+            if latestNotification != nonEmptyNote {
+                latestNotification = nonEmptyNote
                 changed = true
             }
 
@@ -579,7 +652,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
                 latestNotification = resolvedNote
                 changed = true
             }
-            if markUnreadWhenUnfocused && isUnfocused && !hasUnreadNotification {
+            if isUnfocused && !hasUnreadNotification {
                 hasUnreadNotification = true
                 changed = true
             }
@@ -588,11 +661,19 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
                 shouldRequestAttention = !context.isAppActive
             }
 
-        case .idle:
+        case .idle(.replayedCompletion):
+            if agentKind != .shell && !hasCompletedTurn {
+                hasCompletedTurn = true
+                changed = true
+            }
+
+        case let .idle(reason):
+            pendingUserInterruption = false
             shouldStopTracking = true
-            // A turn the user cancelled (Esc / Ctrl+C) comes without `markUnreadWhenUnfocused`.
-            let completesTurn = status == .running && markUnreadWhenUnfocused && agentKind != .shell
+            let wasRunning = (status == .running)
             let wasWaiting = (status == .waitingInput)
+            let completesTurn = wasRunning && reason == .completed && agentKind != .shell
+
             if status != .idle {
                 status = .idle
                 changed = true
@@ -601,12 +682,14 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
                 hasCompletedTurn = true
                 changed = true
             }
+
+            let dismissedWaiting = (wasWaiting || reason == .waitingDismissed) && nonEmptyNote == nil
             if let nonEmptyNote {
                 if latestNotification != nonEmptyNote {
                     latestNotification = nonEmptyNote
                     changed = true
                 }
-            } else if wasWaiting || latestNotification == Self.defaultWaitingNote {
+            } else if dismissedWaiting || latestNotification == Self.defaultWaitingNote {
                 if latestNotification != nil {
                     latestNotification = nil
                     changed = true
@@ -619,6 +702,13 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
                     hasUnreadNotification = true
                     changed = true
                 }
+            } else if dismissedWaiting {
+                // Waiting was dismissed without a new completion message: clear old unread and main banner.
+                if hasUnreadNotification {
+                    hasUnreadNotification = false
+                    changed = true
+                }
+                shouldClearDelivered = true
             } else if !isUnfocused && hasUnreadNotification {
                 hasUnreadNotification = false
                 changed = true

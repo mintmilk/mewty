@@ -326,6 +326,25 @@ public final class AgentNotificationCenter {
     nonisolated static let playSoundUserInfoKey = "mewty.playSound"
     nonisolated static let isTestUserInfoKey = "mewty.isTest"
 
+    private enum NotificationSlot: Hashable {
+        case main(UUID)
+        case subagent(UUID, String)
+
+        var identifier: String {
+            switch self {
+            case let .main(tabID):
+                AgentNotificationCenter.notificationIdentifier(forTabID: tabID)
+            case let .subagent(tabID, subagentID):
+                AgentNotificationCenter.notificationIdentifier(forTabID: tabID, subagentID: subagentID)
+            }
+        }
+    }
+
+    private struct ActiveSlotDelivery {
+        let token: UInt64
+        let task: Task<Void, Never>
+    }
+
     public private(set) var authorizationState: NotificationAuthorizationState
     public private(set) var lastDockBadgeLabel: String?
 
@@ -335,10 +354,13 @@ public final class AgentNotificationCenter {
     private var hasFetchedAuthorizationState = false
     private var hasRequestedAuthorizationThisLaunch = false
     private var inFlightAuthorizationTask: Task<NotificationAuthorizationState, Never>?
-    private var tabClearGeneration: [UUID: UInt64] = [:]
-    private var mainTabDeliveryGeneration: [UUID: UInt64] = [:]
-    private var subagentDeliveryGeneration: [String: UInt64] = [:]
-    private var deliveredSubagentIdentifiersByTab: [UUID: Set<String>] = [:]
+
+    private var nextDeliveryToken: UInt64 = 0
+    /// Currently active token per slot. Removed when the slot is cleared or its tab closes;
+    /// replaced with a higher token when a newer notification supersedes an older one in the same slot.
+    private var currentTokenBySlot: [NotificationSlot: UInt64] = [:]
+    private var activeDeliveriesBySlot: [NotificationSlot: ActiveSlotDelivery] = [:]
+    private var knownSubagentSlotsByTab: [UUID: Set<NotificationSlot>] = [:]
     private nonisolated(unsafe) var appBecomeActiveObserver: (any NSObjectProtocol)?
 
     public init(backend: (any AgentNotificationBackend)? = nil) {
@@ -365,7 +387,7 @@ public final class AgentNotificationCenter {
         }
     }
 
-    public static func notificationIdentifier(forTabID tabID: UUID, subagentID: String? = nil) -> String {
+    public nonisolated static func notificationIdentifier(forTabID tabID: UUID, subagentID: String? = nil) -> String {
         if let subagentID, !subagentID.isEmpty {
             return "dev.mewty.tab.\(tabID.uuidString).subagent.\(subagentID)"
         }
@@ -430,23 +452,15 @@ public final class AgentNotificationCenter {
         }
     }
 
-    /// Delivers a structured agent notification with per-slot generation tokens so newer deliveries
-    /// supersede stale in-flight posts and clearing/closing a tab cancels pending posts cleanly.
+    /// Delivers a structured agent notification using a per-slot cancellable task serialized
+    /// per slot so clearing/closing, auth waits, and same-slot replacements never deliver late
+    /// banners or accidentally withdraw a newer banner occupying the same slot.
     public func deliver(_ payload: AgentNotificationPayload) {
         let rendered = Self.render(payload)
-        let clearGen = tabClearGeneration[payload.tabID] ?? 0
-        let subIdentifier = payload.subagentID.map { _ in rendered.identifier }
-
-        let mainDeliveryGen: UInt64?
-        let subDeliveryGen: UInt64?
-        if let subIdentifier {
-            subagentDeliveryGeneration[subIdentifier, default: 0] &+= 1
-            subDeliveryGen = subagentDeliveryGeneration[subIdentifier]
-            mainDeliveryGen = nil
+        let slot: NotificationSlot = if let subagentID = payload.subagentID, !subagentID.isEmpty {
+            .subagent(payload.tabID, subagentID)
         } else {
-            mainTabDeliveryGeneration[payload.tabID, default: 0] &+= 1
-            mainDeliveryGen = mainTabDeliveryGeneration[payload.tabID]
-            subDeliveryGen = nil
+            .main(payload.tabID)
         }
 
         guard backend.isAvailable else {
@@ -459,117 +473,141 @@ public final class AgentNotificationCenter {
             return
         }
 
-        Task { @MainActor [weak self] in
+        nextDeliveryToken &+= 1
+        let token = nextDeliveryToken
+        let previousDelivery = activeDeliveriesBySlot[slot]
+        previousDelivery?.task.cancel()
+        currentTokenBySlot[slot] = token
+        if case .subagent = slot {
+            knownSubagentSlotsByTab[payload.tabID, default: []].insert(slot)
+        }
+
+        let task = Task<Void, Never> { @MainActor [weak self] in
             guard let self else { return }
-            guard self.isDeliveryStillValid(
-                tabID: payload.tabID,
-                clearGen: clearGen,
-                mainDeliveryGen: mainDeliveryGen,
-                subIdentifier: subIdentifier,
-                subDeliveryGen: subDeliveryGen
-            ) else {
-                return
-            }
+            await self.runSlotDelivery(
+                payload: payload,
+                rendered: rendered,
+                slot: slot,
+                token: token,
+                previousTask: previousDelivery?.task
+            )
+        }
+        activeDeliveriesBySlot[slot] = ActiveSlotDelivery(token: token, task: task)
+    }
 
-            var currentState = self.authorizationState
-            if !self.hasFetchedAuthorizationState
-                || (currentState == .notDetermined && !self.hasRequestedAuthorizationThisLaunch)
-            {
-                currentState = await self.refreshAuthorizationState()
-                guard self.isDeliveryStillValid(
-                    tabID: payload.tabID,
-                    clearGen: clearGen,
-                    mainDeliveryGen: mainDeliveryGen,
-                    subIdentifier: subIdentifier,
-                    subDeliveryGen: subDeliveryGen
-                ) else {
-                    return
+    private func runSlotDelivery(
+        payload: AgentNotificationPayload,
+        rendered: RenderedUserNotification,
+        slot: NotificationSlot,
+        token: UInt64,
+        previousTask: Task<Void, Never>?
+    ) async {
+        defer {
+            if activeDeliveriesBySlot[slot]?.token == token {
+                activeDeliveriesBySlot.removeValue(forKey: slot)
+            }
+        }
+
+        // Wait for any superseded in-flight delivery on the SAME slot to unwind before posting,
+        // so an older delayed `backend.post` can never land after or overwrite this newer banner.
+        if let previousTask {
+            await previousTask.value
+        }
+        guard isDeliveryCurrent(slot: slot, token: token) else { return }
+
+        let currentState = await resolveAuthorizationForDelivery()
+        guard isDeliveryCurrent(slot: slot, token: token) else { return }
+
+        // Re-check live focus after async awaits so activating Mewty during authorization does
+        // not beep, bounce, or post a banner in the user's face.
+        let liveIsAppActive = isAppActiveProvider?() ?? payload.isAppActive
+        let liveIsViewingTarget: Bool = if let activeTabProvider = activeTabIDProvider {
+            liveIsAppActive && (activeTabProvider() == payload.tabID)
+        } else {
+            payload.isViewingTargetTab
+        }
+        guard !liveIsViewingTarget else { return }
+
+        if payload.bounceDock && !liveIsAppActive {
+            backend.requestDockAttention()
+        }
+
+        if currentState.canDeliverSystemBanners {
+            let posted = await backend.post(rendered)
+            if posted {
+                // Only withdraw if the slot was explicitly cleared or closed (token == nil).
+                // If superseded by a newer token on the same slot, leave removal alone so the
+                // newer delivery cleanly overwrites the identifier instead of getting withdrawn.
+                if currentTokenBySlot[slot] == nil {
+                    backend.removeDeliveredAndPending(identifiers: [rendered.identifier])
                 }
+            } else if payload.playSound, isDeliveryCurrent(slot: slot, token: token) {
+                backend.playFallbackBeep()
             }
-            if currentState == .notDetermined
-                && (self.inFlightAuthorizationTask != nil || !self.hasRequestedAuthorizationThisLaunch)
-            {
-                currentState = await self.requestAuthorization()
-                guard self.isDeliveryStillValid(
-                    tabID: payload.tabID,
-                    clearGen: clearGen,
-                    mainDeliveryGen: mainDeliveryGen,
-                    subIdentifier: subIdentifier,
-                    subDeliveryGen: subDeliveryGen
-                ) else {
-                    return
-                }
-            }
-
-            // Re-check live focus after async authorization/fetch awaits so activating Mewty
-            // while the permission modal was up does not beep or bounce in the user's face.
-            let liveIsAppActive = self.isAppActiveProvider?() ?? payload.isAppActive
-            let liveIsViewingTarget: Bool = if let activeTabProvider = self.activeTabIDProvider {
-                liveIsAppActive && (activeTabProvider() == payload.tabID)
-            } else {
-                payload.isViewingTargetTab
-            }
-            guard !liveIsViewingTarget else { return }
-
-            if payload.bounceDock && !liveIsAppActive {
-                self.backend.requestDockAttention()
-            }
-
-            if currentState.canDeliverSystemBanners {
-                let posted = await self.backend.post(rendered)
-                if posted {
-                    if !self.isDeliveryStillValid(
-                        tabID: payload.tabID,
-                        clearGen: clearGen,
-                        mainDeliveryGen: mainDeliveryGen,
-                        subIdentifier: subIdentifier,
-                        subDeliveryGen: subDeliveryGen
-                    ) {
-                        self.backend.removeDeliveredAndPending(identifiers: [rendered.identifier])
-                        return
-                    }
-                    if let subIdentifier {
-                        self.deliveredSubagentIdentifiersByTab[payload.tabID, default: []].insert(subIdentifier)
-                    }
-                } else if payload.playSound {
-                    self.backend.playFallbackBeep()
-                }
-            } else if payload.playSound {
-                self.backend.playFallbackBeep()
-            }
+        } else if payload.playSound {
+            backend.playFallbackBeep()
         }
     }
 
-    /// Removes all delivered or pending macOS banners for a tab (including its subagents)
-    /// and cancels any in-flight asynchronous deliveries for that tab.
-    public func clearNotifications(forTabID tabID: UUID) {
-        tabClearGeneration[tabID, default: 0] &+= 1
-        var identifiers = [Self.notificationIdentifier(forTabID: tabID)]
-        if let subIDs = deliveredSubagentIdentifiersByTab.removeValue(forKey: tabID) {
-            identifiers.append(contentsOf: subIDs.sorted())
+    private func resolveAuthorizationForDelivery() async -> NotificationAuthorizationState {
+        var currentState = authorizationState
+        if !hasFetchedAuthorizationState
+            || (currentState == .notDetermined && !hasRequestedAuthorizationThisLaunch)
+        {
+            currentState = await refreshAuthorizationState()
         }
-        backend.removeDeliveredAndPending(identifiers: identifiers)
+        if currentState == .notDetermined
+            && (inFlightAuthorizationTask != nil || !hasRequestedAuthorizationThisLaunch)
+        {
+            currentState = await requestAuthorization()
+        }
+        return currentState
+    }
+
+    private func isDeliveryCurrent(slot: NotificationSlot, token: UInt64) -> Bool {
+        !Task.isCancelled && currentTokenBySlot[slot] == token
+    }
+
+    /// Removes ONLY the main tab's delivered or pending notification banner and cancels its
+    /// in-flight delivery, leaving all subagent notifications for that tab untouched.
+    public func clearMainTabNotification(forTabID tabID: UUID) {
+        let slot = NotificationSlot.main(tabID)
+        cancelAndClear(slots: [slot])
     }
 
     /// Removes a single subagent's delivered or pending notification banner and cancels
     /// any in-flight delivery for that subagent.
     public func clearNotification(forTabID tabID: UUID, subagentID: String) {
-        let identifier = Self.notificationIdentifier(forTabID: tabID, subagentID: subagentID)
-        subagentDeliveryGeneration[identifier, default: 0] &+= 1
-        deliveredSubagentIdentifiersByTab[tabID]?.remove(identifier)
-        backend.removeDeliveredAndPending(identifiers: [identifier])
+        let slot = NotificationSlot.subagent(tabID, subagentID)
+        knownSubagentSlotsByTab[tabID]?.remove(slot)
+        cancelAndClear(slots: [slot])
     }
 
-    /// Clears all notifications for a closed tab and evicts per-tab generation bookkeeping
-    /// so dictionaries stay bounded over long app sessions.
+    /// Removes all delivered or pending macOS banners for a tab (main tab + all its subagents)
+    /// and cancels every in-flight asynchronous delivery for that tab.
+    public func clearNotifications(forTabID tabID: UUID) {
+        var slots: [NotificationSlot] = [.main(tabID)]
+        if let subSlots = knownSubagentSlotsByTab.removeValue(forKey: tabID) {
+            slots.append(contentsOf: subSlots.sorted { $0.identifier < $1.identifier })
+        }
+        cancelAndClear(slots: slots)
+    }
+
+    /// Clears all notifications for a closed tab and evicts per-tab slot bookkeeping.
     public func tabDidClose(tabID: UUID) {
         clearNotifications(forTabID: tabID)
-        let prefix = "dev.mewty.tab.\(tabID.uuidString).subagent."
-        tabClearGeneration.removeValue(forKey: tabID)
-        mainTabDeliveryGeneration.removeValue(forKey: tabID)
-        for key in Array(subagentDeliveryGeneration.keys) where key.hasPrefix(prefix) {
-            subagentDeliveryGeneration.removeValue(forKey: key)
+    }
+
+    private func cancelAndClear(slots: [NotificationSlot]) {
+        guard !slots.isEmpty else { return }
+        var identifiers: [String] = []
+        identifiers.reserveCapacity(slots.count)
+        for slot in slots {
+            currentTokenBySlot.removeValue(forKey: slot)
+            activeDeliveriesBySlot[slot]?.task.cancel()
+            identifiers.append(slot.identifier)
         }
+        backend.removeDeliveredAndPending(identifiers: identifiers)
     }
 
     /// Synchronizes the Mewty Dock icon badge with the current unread attention count.
@@ -700,26 +738,6 @@ public final class AgentNotificationCenter {
     }
 
     // MARK: - Helpers
-
-    private func isDeliveryStillValid(
-        tabID: UUID,
-        clearGen: UInt64,
-        mainDeliveryGen: UInt64?,
-        subIdentifier: String?,
-        subDeliveryGen: UInt64?
-    ) -> Bool {
-        // Evicted (closed) tabs drop out of `tabClearGeneration`; match only if clearGen matches.
-        if (tabClearGeneration[tabID] ?? 0) != clearGen {
-            return false
-        }
-        if let mainDeliveryGen, mainTabDeliveryGeneration[tabID] != mainDeliveryGen {
-            return false
-        }
-        if let subIdentifier, let subDeliveryGen, subagentDeliveryGeneration[subIdentifier] != subDeliveryGen {
-            return false
-        }
-        return true
-    }
 
     private func updateAuthorizationState(_ next: NotificationAuthorizationState) {
         guard authorizationState != next else { return }

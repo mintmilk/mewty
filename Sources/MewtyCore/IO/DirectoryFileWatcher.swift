@@ -38,9 +38,6 @@ public final class DirectoryFileWatcher: @unchecked Sendable {
 
     public static let defaultMaxAncestorDepth = 8
     private static let logger = Logger(subsystem: "dev.mewty.terminal", category: "DirectoryFileWatcher")
-    private static var eventMask: DispatchSource.FileSystemEvent {
-        [.write, .extend, .link, .rename, .delete, .revoke]
-    }
 
     public let targetDirectoryPath: String
     public let maxAncestorDepth: Int
@@ -102,13 +99,10 @@ public final class DirectoryFileWatcher: @unchecked Sendable {
         }
     }
 
-    /// Cancels watching asynchronously and invokes `completion` once the underlying fd is closed.
-    public func stopAsync(completion: (@Sendable () -> Void)? = nil) {
+    /// Cancels watching asynchronously without blocking the caller.
+    public func stopAsync() {
         let work: @Sendable () -> Void = {
             self.stopOnQueue()
-            if let completion {
-                self.closeGroup.notify(queue: self.ioQueue, execute: completion)
-            }
         }
         if QueueDispatch.isCurrent(ioQueue) {
             work()
@@ -148,14 +142,17 @@ public final class DirectoryFileWatcher: @unchecked Sendable {
                 }
             }
 
-            var attachedCandidate: (dirPath: String, nextChildPath: String)?
-            for candidate in ancestorChain {
-                if VnodeMonitor.directoryExists(at: candidate.dirPath) {
-                    if attachDirectoryOnQueue(path: candidate.dirPath, isTarget: false) {
-                        attachedCandidate = candidate
-                        break
-                    }
+            let attachedCandidate = VnodeMonitor.attachDeepestAncestor(
+                for: ancestorChain,
+                existing: &monitor,
+                queue: ioQueue,
+                closeGroup: closeGroup,
+                onEvent: { [weak self] flags in
+                    self?.handleVnodeEventOnQueue(flags: flags)
                 }
+            )
+            if attachedCandidate != nil {
+                isWatchingTarget = false
             }
 
             // Post-attach TOCTOU re-check: if the next child or target appeared while attaching
@@ -173,34 +170,20 @@ public final class DirectoryFileWatcher: @unchecked Sendable {
     @discardableResult
     private func attachDirectoryOnQueue(path: String, isTarget: Bool) -> Bool {
         guard !stopped else { return false }
-
-        // Reuse existing monitor only if it still points to the same path AND same inode.
-        if let existing = monitor,
-           existing.path == path,
-           let currentIdentity = VnodeMonitor.statIdentity(at: path),
-           currentIdentity == existing.identity
-        {
-            isWatchingTarget = isTarget
-            return true
-        }
-
-        cancelCurrentMonitorOnQueue()
-
-        guard let newMonitor = VnodeMonitor(
+        let ok = VnodeMonitor.reuseOrAttach(
+            existing: &monitor,
             path: path,
-            eventMask: Self.eventMask,
+            eventMask: VnodeMonitor.directoryEventMask,
             queue: ioQueue,
             closeGroup: closeGroup,
             onEvent: { [weak self] flags in
                 self?.handleVnodeEventOnQueue(flags: flags)
             }
-        ) else {
-            return false
+        )
+        if ok {
+            isWatchingTarget = isTarget
         }
-
-        monitor = newMonitor
-        isWatchingTarget = isTarget
-        return true
+        return ok
     }
 
     private func handleVnodeEventOnQueue(flags: DispatchSource.FileSystemEvent) {

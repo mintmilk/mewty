@@ -144,6 +144,70 @@ internal final class VnodeMonitor: @unchecked Sendable {
         return (st.st_mode & S_IFMT) == S_IFDIR
     }
 
+    /// Standard kqueue event mask for watching a directory or missing-path ancestor.
+    static var directoryEventMask: DispatchSource.FileSystemEvent {
+        [.write, .extend, .link, .rename, .delete, .revoke]
+    }
+
+    /// Reuses `existing` if it still points to `path` with the exact same `(st_dev, st_ino)`.
+    /// Otherwise cancels `existing` and attempts to attach a new `VnodeMonitor` at `path`.
+    static func reuseOrAttach(
+        existing: inout VnodeMonitor?,
+        path: String,
+        eventMask: DispatchSource.FileSystemEvent,
+        queue: DispatchQueue,
+        closeGroup: DispatchGroup,
+        onEvent: @escaping @Sendable (DispatchSource.FileSystemEvent) -> Void
+    ) -> Bool {
+        if let current = existing,
+           current.path == path,
+           let liveIdentity = statIdentity(at: path),
+           liveIdentity == current.identity
+        {
+            return true
+        }
+        if let stale = existing {
+            existing = nil
+            stale.cancelOnQueue()
+        }
+        guard let fresh = VnodeMonitor(
+            path: path,
+            eventMask: eventMask,
+            queue: queue,
+            closeGroup: closeGroup,
+            onEvent: onEvent
+        ) else {
+            return false
+        }
+        existing = fresh
+        return true
+    }
+
+    /// Attaches (or reuses) a directory monitor on the deepest currently existing ancestor of
+    /// `targetPath`, returning the matched `(dirPath, nextChildPath)` pair for TOCTOU re-checking.
+    static func attachDeepestAncestor(
+        for ancestors: [(dirPath: String, nextChildPath: String)],
+        existing: inout VnodeMonitor?,
+        queue: DispatchQueue,
+        closeGroup: DispatchGroup,
+        onEvent: @escaping @Sendable (DispatchSource.FileSystemEvent) -> Void
+    ) -> (dirPath: String, nextChildPath: String)? {
+        for candidate in ancestors {
+            guard directoryExists(at: candidate.dirPath) else { continue }
+            if reuseOrAttach(
+                existing: &existing,
+                path: candidate.dirPath,
+                eventMask: directoryEventMask,
+                queue: queue,
+                closeGroup: closeGroup,
+                onEvent: onEvent
+            ) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
     /// Walks up to `maxDepth` parent directories above `path`, returning `(dirPath, nextChildPath)`
     /// pairs ordered closest-parent first so kqueue watchers can promote dynamically as directories appear.
     static func ancestorCandidates(
