@@ -1,0 +1,77 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-macos-arm64:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Swift 6.2+ toolchain
+        run: |
+          XCODE_APP="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -n "$XCODE_APP" ]]; then
+            sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          fi
+          swift --version
+
+      - name: Run unit tests
+        run: ./scripts/test.sh --no-parallel
+
+      - name: Package release artifacts
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            ./scripts/package-release.sh "${GITHUB_REF_NAME}"
+          else
+            ./scripts/package-release.sh
+          fi
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mewty-macos-arm64
+          path: build/release/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          NOTES_FILE="$(mktemp)"
+          cat > "$NOTES_FILE" <<EOF
+          ## Install (macOS 14+ · Apple Silicon)
+
+          1. Download \`Mewty-${VERSION}-macos-arm64.dmg\` (or \`.zip\`) and drag \`Mewty.app\` to \`/Applications\`.
+          2. This build is ad-hoc signed (not notarized with an Apple Developer ID). Before opening the first time, clear macOS quarantine:
+
+          \`\`\`sh
+          xattr -dr com.apple.quarantine /Applications/Mewty.app
+          \`\`\`
+
+          Optional — link the \`mew\` CLI launcher:
+
+          \`\`\`sh
+          mkdir -p "\$HOME/.local/bin"
+          ln -sf /Applications/Mewty.app/Contents/Resources/mew "\$HOME/.local/bin/mew"
+          \`\`\`
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" build/release/* --clobber
+          else
+            gh release create "$TAG" build/release/* \
+              --title "Mewty ${TAG}" \
+              --notes-file "$NOTES_FILE" \
+              --generate-notes
+          fi

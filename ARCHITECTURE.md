@@ -2,11 +2,11 @@
 
 运行 `./scripts/bundle-app.sh` 构建调试版 `build/Mewty Dev.app`（`dev.mewty.terminal.dev`），运行 `./scripts/bundle-app.sh install` 构建并安装正式版到 `/Applications/Mewty.app`（`dev.mewty.terminal`）；运行 `./scripts/test.sh` 执行全部 Swift Testing 单元测试与 Release 构建。两个版本共用 `~/.config/mewty/settings.json`。
 
-构建后可将应用自带的 `mew` 命令链接到 `PATH`（在项目根目录执行一次即可）：
+构建安装后可将应用自带的 `mew` 命令链接到 `PATH`（执行 `./scripts/bundle-app.sh install` 时若 `$HOME/.local/bin` 已存在会自动更新）：
 
 ```sh
 mkdir -p "$HOME/.local/bin"
-ln -sf "$PWD/build/Mewty.app/Contents/Resources/mew" "$HOME/.local/bin/mew"
+ln -sf /Applications/Mewty.app/Contents/Resources/mew "$HOME/.local/bin/mew"
 ```
 
 `mew .` 或 `mew` 打开当前目录，`mew "项目路径"` 打开指定目录；已有窗口时新建并选中一个标签页。移动应用位置后重新链接即可。
