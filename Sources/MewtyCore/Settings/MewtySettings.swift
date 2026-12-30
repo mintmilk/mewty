@@ -50,7 +50,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         switch raw {
         case "controls": return .general
         case "shell": return .terminal
-        case "editor", "view", "recipes": return .workspace
+        case "view": return .workspace
         case "keyBindings": return .advanced
         default: return nil
         }
@@ -60,17 +60,17 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
     public var searchKeywords: [String] {
         switch self {
         case .general:
-            ["general", "startup", "quit", "close", "closing", "confirm", "confirmation", "idle", "window", "application", "clipboard", "copy", "select", "paste", "protection"]
+            ["general", "startup", "quit", "close", "closing", "confirm", "confirmation", "idle", "window", "application"]
         case .terminal:
-            ["terminal", "shell", "zsh", "bash", "program", "custom", "start", "working directory", "cwd", "inherit", "term", "xterm", "256color", "integration", "osc", "prompt", "jump", "highlight", "seconds", "option", "alt", "macos", "scrollback"]
+            ["terminal", "shell", "zsh", "bash", "program", "custom", "start", "working directory", "cwd", "inherit", "prompt", "jump", "highlight", "seconds", "scrollback", "history", "unlimited"]
         case .appearance:
-            ["appearance", "theme", "themes", "color", "swatch", "palette", "light", "dark", "separated", "system", "mode", "font", "typography", "preview", "size", "cursor", "blink", "spacing", "padding", "thicken", "block", "bar", "underline", "jetbrains", "monospace", "retina"]
+            ["appearance", "theme", "themes", "one dark", "ink mist", "color", "palette", "font", "typography", "preview", "size", "inherit", "ghostty", "cursor", "blink", "jetbrains", "monospace"]
         case .workspace:
-            ["workspace", "view", "sidebar", "rail", "chrome", "details", "width", "tabs", "shortcut", "numbers", "title", "status", "indicator", "dot", "glow", "minimal", "accent", "bar", "launch", "editor", "preferred", "vscode", "cursor", "zed", "windsurf", "xcode", "click", "file", "finder", "info", "recipes", "snapshot", "starter", "save", "delete"]
+            ["workspace", "view", "sidebar", "rail", "chrome", "details", "width", "tabs", "shortcut", "numbers", "title", "status", "indicator", "dot", "launch"]
         case .agents:
             ["agents", "workflow", "launch", "default", "claude", "pi", "agy", "antigravity", "integration", "integrations", "sleep", "awake", "background", "alerts", "notification", "notifications", "notify", "banner", "banners", "badge", "completed", "complete", "finished", "intervention", "sound", "dock", "bell", "tracking", "session", "transcript", "transcripts", "subagent", "kqueue", "discover", "config", "home", "directory", "sessions", "claude_config_dir", "cli", "ready", "basic", "missing"]
         case .advanced:
-            ["advanced", "shortcuts", "key bindings", "hotkey", "keyboard", "cmd", "palette", "switcher", "inbox", "zoom", "clear", "fullscreen", "config", "ghostty", "reload", "json", "reset", "maintenance", "storage", "files", "reveal", "themes", "diagnostics"]
+            ["advanced", "shortcuts", "key bindings", "hotkey", "keyboard", "cmd", "palette", "switcher", "inbox", "zoom", "clear", "fullscreen", "config", "ghostty", "reload", "json", "reset", "maintenance", "storage", "files", "reveal", "diagnostics"]
         }
     }
 }
@@ -91,92 +91,25 @@ public enum WorkingDirectoryInheritance: String, CaseIterable, Codable, Sendable
     }
 }
 
-public enum ExternalEditorApp: String, CaseIterable, Codable, Sendable {
-    case vsCode
-    case cursor
-    case zed
-    case windsurf
-    case xcode
-    case finder
-
-    public var displayTitle: String {
-        switch self {
-        case .vsCode: "VS Code"
-        case .cursor: "Cursor"
-        case .zed: "Zed"
-        case .windsurf: "Windsurf"
-        case .xcode: "Xcode"
-        case .finder: "Finder"
-        }
-    }
-
-    public var bundleIdentifier: String? {
-        switch self {
-        case .vsCode: "com.microsoft.VSCode"
-        case .cursor: "com.todesktop.230313mzl4w4u92"
-        case .zed: "dev.zed.Zed"
-        case .windsurf: "com.exafunction.windsurf"
-        case .xcode: "com.apple.dt.Xcode"
-        case .finder: nil
-        }
-    }
-}
-
-public enum FileClickBehavior: String, CaseIterable, Codable, Sendable {
-    case copyPath
-    case openInEditor
-    case revealInFinder
-
-    public var displayTitle: String {
-        switch self {
-        case .copyPath: "Copy Path"
-        case .openInEditor: "Open in Editor"
-        case .revealInFinder: "Reveal in Finder"
-        }
-    }
-}
-
-public enum MewtyCursorStyle: String, CaseIterable, Codable, Sendable {
-    case block
-    case bar
-    case underline
-
-    public var displayTitle: String {
-        switch self {
-        case .block: "Block"
-        case .bar: "Bar"
-        case .underline: "Underline"
-        }
-    }
-
-    public var ghosttyStyle: TerminalCursorStyle {
-        switch self {
-        case .block: .block
-        case .bar: .bar
-        case .underline: .underline
-        }
-    }
-}
-
-public enum TabStatusIndicatorStyle: String, CaseIterable, Codable, Sendable {
-    case glowDot
-    case minimalDot
-    case accentBar
-
-    public var displayTitle: String {
-        switch self {
-        case .glowDot: "Glow Dot"
-        case .minimalDot: "Minimal Dot"
-        case .accentBar: "Accent Bar"
-        }
-    }
-}
-
 // MARK: - Serializable Settings Payload
 
 /// Every setting, with its default. The property names are the keys in the settings file.
 public struct MewtySettingsValues: Codable, Equatable, Sendable {
-    public static let currentSchemaVersion: Int = 2
+    public static let currentSchemaVersion: Int = 3
+
+    // Valid numeric bounds (shared across load, update, UI, and conversions)
+    public static let fontSizeRange: ClosedRange<Double> = 9 ... 28
+    public static let defaultFallbackFontSize: Double = 13
+    public static let unlimitedScrollbackLimitMB: Int = 0
+    public static let scrollbackLimitMBRange: ClosedRange<Int> = 1 ... 50
+    public static let defaultScrollbackLimitMB: Int = 5
+    public static let defaultCursorBlink: Bool = false
+    public static let sidebarWidthRange: ClosedRange<Double> = 168 ... 240
+    public static let defaultSidebarWidth: Double = 188
+    public static let detailsPanelWidthRange: ClosedRange<Double> = 200 ... 300
+    public static let defaultDetailsPanelWidth: Double = 220
+    public static let promptJumpHighlightSecondsRange: ClosedRange<Double> = 0.5 ... 10.0
+    public static let defaultPromptJumpHighlightSeconds: Double = 2.2
 
     // Schema
     public var settingsSchemaVersion: Int = MewtySettingsValues.currentSchemaVersion
@@ -185,24 +118,13 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
     public var quitWhenLastWindowClosed: Bool = true
     public var confirmBeforeClosingActiveTabs: Bool = true
     public var ignoreIdleAgentsOnClose: Bool = false
-    public var externalEditor: ExternalEditorApp = .vsCode
 
-    // Shell
+    // Terminal / Shell (only Mewty-owned startup & prompt jump + independent scrollback)
     public var customShellPath: String = ""
     public var workingDirectoryMode: WorkingDirectoryInheritance = .inheritActiveTab
     public var customWorkingDirectory: String = ""
-    public var termValue: String = "xterm-ghostty"
-    public var shellIntegration: Bool = true
-    public var optionAsAlt: Bool = true
-    public var scrollbackLimitMB: Int = 5
-
-    // Input & Clipboard
-    public var copyOnSelect: Bool = false
-    public var pasteProtection: Bool = false
-
-    // Editor
-    public var clickFileBehavior: FileClickBehavior = .copyPath
-    public var promptJumpHighlightSeconds: Double = 2.2
+    public var scrollbackLimitMB: Int = MewtySettingsValues.defaultScrollbackLimitMB
+    public var promptJumpHighlightSeconds: Double = MewtySettingsValues.defaultPromptJumpHighlightSeconds
 
     // Agents
     public var defaultAgent: String = AgentKind.claude.rawValue
@@ -217,28 +139,20 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
     // View
     public var showSidebarOnLaunch: Bool = true
     public var showDetailsPanelOnLaunch: Bool = false
-    public var sidebarWidth: Double = 188
-    public var detailsPanelWidth: Double = 220
+    public var sidebarWidth: Double = MewtySettingsValues.defaultSidebarWidth
+    public var detailsPanelWidth: Double = MewtySettingsValues.defaultDetailsPanelWidth
     public var showTabShortcutNumbers: Bool = true
     public var allowProgramsToSetTitle: Bool = false
-    public var statusIndicatorStyle: TabStatusIndicatorStyle = .glowDot
 
-    // Appearance — Theme Preferences
-    public var themeFollowsSystem: Bool = true
-    public var selectedThemeName: String = ThemeManager.defaultDarkThemeName
-    public var lightThemeName: String = ThemeManager.defaultLightThemeName
-    public var darkThemeName: String = ThemeManager.defaultDarkThemeName
-    public var hasInitializedThemePreferences: Bool = false
+    // Appearance — Single Theme Choice (One Dark | Ink Mist)
+    public var selectedThemeName: String = ThemeManager.defaultThemeName
 
-    // Appearance — Typography / Cursor / Spacing
+    // Appearance — Four Ghostty-overlapping controls:
+    // 1–2. Inheritable font family (empty = inherit) & font size (nil = inherit)
+    // 3–4. Mewty-controlled cursor blink & scrollbackLimitMB (always emitted after user config)
     public var fontFamily: String = ""
-    public var fontSize: Double = 13
-    public var fontThicken: Bool = false
-    public var cursorStyle: MewtyCursorStyle = .block
-    public var cursorBlink: Bool = false
-    public var windowPaddingX: Int = 10
-    public var windowPaddingY: Int = 8
-    @SortedInFile public var customizedGhosttyKeys: Set<String> = []
+    public var fontSize: Double? = nil
+    public var cursorBlink: Bool = MewtySettingsValues.defaultCursorBlink
 
     public init() {}
 
@@ -246,30 +160,87 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
         AgentKind(rawValue: defaultAgent) ?? AgentClassifier.parseAgentAlias(defaultAgent) ?? .claude
     }
 
+    /// Validated explicit font size override, or `nil` when inheriting from Ghostty.
+    public var clampedFontSize: Double? {
+        guard let fontSize else { return nil }
+        return Self.clampFontSize(fontSize)
+    }
+
+    /// Whether scrollback history is unlimited (`scrollbackLimitMB == 0`).
+    public var isScrollbackUnlimited: Bool {
+        clampedScrollbackLimitMB == Self.unlimitedScrollbackLimitMB
+    }
+
+    /// Validated scrollback ceiling in MB (`0` = unlimited; otherwise clamped to `1...50`).
+    public var clampedScrollbackLimitMB: Int {
+        Self.clampScrollbackLimitMB(scrollbackLimitMB)
+    }
+
+    /// Overflow-safe scrollback limit in bytes (`0` when unlimited; otherwise `clampedScrollbackLimitMB * 1_000_000`).
+    public var scrollbackLimitBytes: Int {
+        clampedScrollbackLimitMB * 1_000_000
+    }
+
+    /// Overflow-safe prompt jump highlight delay in nanoseconds.
+    public var promptJumpHighlightNanoseconds: UInt64 {
+        Self.promptJumpHighlightNanoseconds(for: promptJumpHighlightSeconds)
+    }
+
+    public static func clampFontSize(_ raw: Double) -> Double? {
+        guard raw.isFinite else { return nil }
+        return min(max(raw, fontSizeRange.lowerBound), fontSizeRange.upperBound)
+    }
+
+    public static func clampScrollbackLimitMB(_ raw: Int) -> Int {
+        if raw == unlimitedScrollbackLimitMB {
+            return unlimitedScrollbackLimitMB
+        }
+        return min(max(raw, scrollbackLimitMBRange.lowerBound), scrollbackLimitMBRange.upperBound)
+    }
+
+    public static func clampSidebarWidth(_ raw: Double) -> Double {
+        guard raw.isFinite else { return defaultSidebarWidth }
+        return min(max(raw, sidebarWidthRange.lowerBound), sidebarWidthRange.upperBound)
+    }
+
+    public static func clampDetailsPanelWidth(_ raw: Double) -> Double {
+        guard raw.isFinite else { return defaultDetailsPanelWidth }
+        return min(max(raw, detailsPanelWidthRange.lowerBound), detailsPanelWidthRange.upperBound)
+    }
+
+    public static func clampPromptJumpHighlightSeconds(_ raw: Double) -> Double {
+        guard raw.isFinite else { return defaultPromptJumpHighlightSeconds }
+        return min(max(raw, promptJumpHighlightSecondsRange.lowerBound), promptJumpHighlightSecondsRange.upperBound)
+    }
+
+    public static func promptJumpHighlightNanoseconds(for seconds: Double) -> UInt64 {
+        let clamped = clampPromptJumpHighlightSeconds(seconds)
+        return UInt64((clamped * 1_000_000_000).rounded())
+    }
+
+    public mutating func sanitizeNumericBounds() {
+        fontSize = fontSize.flatMap(Self.clampFontSize)
+        scrollbackLimitMB = Self.clampScrollbackLimitMB(scrollbackLimitMB)
+        sidebarWidth = Self.clampSidebarWidth(sidebarWidth)
+        detailsPanelWidth = Self.clampDetailsPanelWidth(detailsPanelWidth)
+        promptJumpHighlightSeconds = Self.clampPromptJumpHighlightSeconds(promptJumpHighlightSeconds)
+    }
+
     /// Returns `true` when every non-theme preference field matches `other`, allowing UI
-    /// observers to avoid full section rebuilds when only `ThemeManager` slot fields changed.
+    /// observers to avoid full section rebuilds when only the theme choice changed.
     public func matchesExcludingThemePreferences(_ other: MewtySettingsValues) -> Bool {
         var lhs = self
         var rhs = other
-        lhs.themeFollowsSystem = false
         lhs.selectedThemeName = ""
-        lhs.lightThemeName = ""
-        lhs.darkThemeName = ""
-        lhs.hasInitializedThemePreferences = false
-        rhs.themeFollowsSystem = false
         rhs.selectedThemeName = ""
-        rhs.lightThemeName = ""
-        rhs.darkThemeName = ""
-        rhs.hasInitializedThemePreferences = false
         return lhs == rhs
     }
 
-    /// Generates the Ghostty `TerminalConfiguration` overrides applied on top of base config.
-    ///
-    /// When `respectingUserConfig` is `true`, only keys explicitly modified by the user in Mewty
-    /// (`customizedGhosttyKeys`) plus any non-empty `fontFamily` are emitted, allowing untouched
-    /// settings to inherit cleanly from the user's native Ghostty config.
-    public func makeGhosttyOverrides(respectingUserConfig: Bool = false) -> TerminalConfiguration {
+    /// Generates the Ghostty `TerminalConfiguration` overrides applied after user Ghostty config
+    /// and pre-expanded `config-file` includes:
+    /// - `font-family` and `font-size` are emitted ONLY when explicitly set in Mewty (otherwise inherited).
+    /// - `cursor-style-blink` and `scrollback-limit` are ALWAYS explicitly controlled by Mewty.
+    public func makeGhosttyOverrides() -> TerminalConfiguration {
         TerminalConfiguration { builder in
             let trimmedFont = fontFamily.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmedFont.isEmpty {
@@ -278,31 +249,32 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
                 builder.withCustom("font-family", "")
                 builder.withFontFamily(trimmedFont)
             }
-            for setting in GhosttySetting.all where !respectingUserConfig || hasCustomized(setting) {
-                setting.write(&builder, self)
+            if let explicitSize = clampedFontSize {
+                builder.withFontSize(Float(explicitSize))
+            }
+            builder.withCursorStyleBlink(cursorBlink)
+            if isScrollbackUnlimited {
+                builder.withCustom("scrollback-limit-bytes", "unlimited")
+                builder.withCustom("scrollback-limit-lines", "unlimited")
+            } else {
+                builder.withCustom("scrollback-limit", "\(scrollbackLimitBytes)")
             }
         }
     }
 
-    func hasCustomized(_ setting: GhosttySetting) -> Bool {
-        customizedGhosttyKeys.contains(setting.key)
-    }
-
-    /// The settings after a change by the user, who from then on decides over the Ghostty settings that differ.
+    /// Produces updated settings with normalized numeric bounds.
     func changed(by mutate: (inout MewtySettingsValues) -> Void) -> MewtySettingsValues {
         var next = self
         mutate(&next)
-        next.recordCustomizedGhosttyKeys(comparedTo: self)
+        next.sanitizeNumericBounds()
         return next
-    }
-
-    private mutating func recordCustomizedGhosttyKeys(comparedTo previous: MewtySettingsValues) {
-        customizedGhosttyKeys.formUnion(GhosttySetting.all.filter { $0.differs(self, previous) }.map(\.key))
     }
 
     // MARK: - Reading a Settings File
 
     /// Reads a settings file. A setting that is missing or has an invalid value gets its default.
+    /// Legacy v1/v2 `customizedGhosttyKeys` is consulted strictly to distinguish a user who
+    /// manually chose `fontSize == 13` from an untouched legacy default `13` (which now inherits).
     ///
     /// - Throws: If `data` is not a JSON object.
     init(settingsFile data: Data) throws {
@@ -313,15 +285,40 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
         var fallback = defaults
         // Files from before schema v2 do not say so.
         fallback.settingsSchemaVersion = 1
-        fallback.hasInitializedThemePreferences = [
-            "themeFollowsSystem", "selectedThemeName", "lightThemeName", "darkThemeName",
-        ].contains { file[$0] != nil }
 
-        self = try Self.merging(file.filter { !($0.value is NSNull) }, into: fallback)
-        customizedGhosttyKeys.remove("fontFamily")
-        // Ensure Ghostty keys externally edited away from defaults in settings.json take effect
-        // even if the user did not manually maintain `customizedGhosttyKeys`.
-        recordCustomizedGhosttyKeys(comparedTo: defaults)
+        // Detect legacy schema files (`< 3` or carrying legacy `customizedGhosttyKeys`).
+        let rawVersion = (file["settingsSchemaVersion"] as? NSNumber).flatMap {
+            CFGetTypeID($0) == CFBooleanGetTypeID() ? nil : $0.intValue
+        } ?? 1
+        let legacyCustomizedKeys = Set((file["customizedGhosttyKeys"] as? [String]) ?? [])
+        let isLegacyFontSizeSchema = rawVersion < 3 || file["customizedGhosttyKeys"] != nil
+
+        var filtered = file.filter { !($0.value is NSNull) }
+        // Legacy theme slot migration: when a legacy file used Auto Light/Dark (`themeFollowsSystem == true`),
+        // carry over an explicit One Dark / Ink Mist dark slot choice into `selectedThemeName` without
+        // rewriting the user's legacy file on disk.
+        let legacyFollowsSystem = (filtered["themeFollowsSystem"] as? NSNumber).flatMap {
+            CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil
+        } ?? false
+        if legacyFollowsSystem,
+           let legacyDarkSlot = filtered["darkThemeName"] as? String,
+           let matched = ThemeManager.findTheme(named: legacyDarkSlot, in: ThemeManager.builtInThemes)
+        {
+            filtered["selectedThemeName"] = matched.name
+        }
+
+        if isLegacyFontSizeSchema, let rawFontSize = filtered["fontSize"] as? NSNumber,
+           CFGetTypeID(rawFontSize) != CFBooleanGetTypeID()
+        {
+            let value = rawFontSize.doubleValue
+            if value == Self.defaultFallbackFontSize && !legacyCustomizedKeys.contains("fontSize") {
+                // Legacy untouched default 13 -> inherit from Ghostty.
+                filtered.removeValue(forKey: "fontSize")
+            }
+        }
+
+        self = try Self.merging(filtered, into: fallback)
+        sanitizeNumericBounds()
     }
 
     private static func merging(_ file: [String: Any], into fallback: Self) throws -> Self {
@@ -329,13 +326,18 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
             try JSONDecoder().decode(Self.self, from: JSONSerialization.data(withJSONObject: object))
         }
         let base = try JSONSerialization.jsonObject(with: JSONEncoder().encode(fallback)) as? [String: Any] ?? [:]
-        if let values = try? decode(base.merging(file) { $1 }) {
+        // Include optional keys that JSONEncoder omits when nil in `fallback` (e.g. `fontSize`).
+        let knownOptionalKeys: Set<String> = ["fontSize"]
+        let allowedKeys = Set(base.keys).union(knownOptionalKeys)
+        let relevant = file.filter { allowedKeys.contains($0.key) }
+
+        if let values = try? decode(base.merging(relevant) { $1 }) {
             return values
         }
 
         // Something is invalid. Add one setting at a time to leave out only what cannot be read.
         var merged = base
-        for (key, value) in file where base[key] != nil {
+        for (key, value) in relevant {
             var candidate = merged
             candidate[key] = value
             do {
@@ -351,24 +353,6 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
     }
 }
 
-/// A set written in a stable order, so that saving the same settings again gives the same file.
-@propertyWrapper
-public struct SortedInFile: Codable, Equatable, Sendable {
-    public var wrappedValue: Set<String>
-
-    public init(wrappedValue: Set<String>) {
-        self.wrappedValue = wrappedValue
-    }
-
-    public init(from decoder: Decoder) throws {
-        wrappedValue = try Set(from: decoder)
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        try wrappedValue.sorted().encode(to: encoder)
-    }
-}
-
 // MARK: - Live Settings Store
 
 /// Single source of truth for all Mewty settings across the 6 settings categories,
@@ -379,6 +363,8 @@ public final class MewtySettings {
 
     public let configFileURL: URL
     public private(set) var values: MewtySettingsValues
+    /// Non-nil when the most recent save attempt failed; cleared on the next successful save.
+    public private(set) var lastSaveError: String?
 
     public init(configFileURL: URL? = nil) {
         let defaultURL = FileManager.default.homeDirectoryForCurrentUser
@@ -388,31 +374,38 @@ public final class MewtySettings {
             let (migrated, didMigrate) = Self.migrateIfNeeded(loaded)
             self.values = migrated
             if didMigrate {
-                save()
+                _ = save()
             }
         } else {
             self.values = MewtySettingsValues()
         }
     }
 
-    public func update(_ mutate: (inout MewtySettingsValues) -> Void) {
+    @discardableResult
+    public func update(_ mutate: (inout MewtySettingsValues) -> Void) -> Bool {
         replaceValues(with: values.changed(by: mutate))
     }
 
     /// Stores what `MewtySettingsValues.changed(by:)` returned.
-    func replaceValues(with next: MewtySettingsValues) {
-        guard next != values else { return }
-        values = next
-        save()
+    @discardableResult
+    func replaceValues(with next: MewtySettingsValues) -> Bool {
+        var sanitized = next
+        sanitized.sanitizeNumericBounds()
+        sanitized.settingsSchemaVersion = MewtySettingsValues.currentSchemaVersion
+        guard sanitized != values else { return lastSaveError == nil }
+        values = sanitized
+        let saved = save()
         NotificationCenter.default.post(name: .mewtySettingsDidChange, object: self)
+        return saved
     }
 
-    public func resetToDefaults() {
-        var next = MewtySettingsValues()
-        next.hasInitializedThemePreferences = true
+    @discardableResult
+    public func resetToDefaults() -> Bool {
+        let next = MewtySettingsValues()
         values = next
-        save()
+        let saved = save()
         NotificationCenter.default.post(name: .mewtySettingsDidChange, object: self)
+        return saved
     }
 
     public func reloadFromDisk() {
@@ -421,20 +414,20 @@ public final class MewtySettings {
             if migrated != values {
                 values = migrated
                 if didMigrate {
-                    save()
+                    _ = save()
                 }
                 NotificationCenter.default.post(name: .mewtySettingsDidChange, object: self)
             } else if didMigrate {
-                save()
+                _ = save()
             }
         }
     }
 
     /// Upgrades legacy v1 settings files that still carry the old uncustomized close defaults
-    /// (`confirmBeforeClosingActiveTabs == false && ignoreIdleAgentsOnClose == true`) to v2's
-    /// safe agent-protection defaults once, while respecting any explicit user choices afterward.
+    /// (`confirmBeforeClosingActiveTabs == false && ignoreIdleAgentsOnClose == true`) to safe
+    /// agent-protection defaults once, while NEVER rewriting v2 files automatically on startup.
     private static func migrateIfNeeded(_ raw: MewtySettingsValues) -> (values: MewtySettingsValues, didMigrate: Bool) {
-        guard raw.settingsSchemaVersion < MewtySettingsValues.currentSchemaVersion else {
+        guard raw.settingsSchemaVersion < 2 else {
             return (raw, false)
         }
         var migrated = raw
@@ -448,13 +441,16 @@ public final class MewtySettings {
 
     /// Writes the current settings JSON if the file does not yet exist on disk
     /// (so `Reveal in Finder` always works even before the first edit).
-    public func ensureConfigFileExists() {
+    @discardableResult
+    public func ensureConfigFileExists() -> Bool {
         if !FileManager.default.fileExists(atPath: configFileURL.path) {
-            save()
+            return save()
         }
+        return true
     }
 
-    private func save() {
+    @discardableResult
+    private func save() -> Bool {
         let dir = configFileURL.deletingLastPathComponent()
         do {
             try FileManager.default.createDirectory(
@@ -474,10 +470,14 @@ public final class MewtySettings {
                 [.posixPermissions: 0o600],
                 ofItemAtPath: configFileURL.path
             )
+            lastSaveError = nil
+            return true
         } catch {
+            lastSaveError = error.localizedDescription
             settingsLogger.error(
                 "Failed to save settings to \(self.configFileURL.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
             )
+            return false
         }
     }
 

@@ -1,74 +1,83 @@
 import AppKit
 import Foundation
 
-public extension ExternalEditorApp {
-    func open(path: String) {
+/// Opens a working directory in VS Code when installed, falling back to Finder otherwise.
+@MainActor
+public enum WorkingDirectoryOpener {
+    public static let vsCodeBundleIdentifier = "com.microsoft.VSCode"
+
+    public enum OpenOutcome: Equatable, Sendable {
+        case openedInVSCode(applicationURL: URL, targetURL: URL)
+        case revealedInFinder(targetURL: URL)
+    }
+
+    public static var isVSCodeInstalled: Bool {
+        NSWorkspace.shared.urlForApplication(withBundleIdentifier: vsCodeBundleIdentifier) != nil
+    }
+
+    @discardableResult
+    public static func openInVSCodeOrFinder(
+        path: String,
+        findApplication: (String) -> URL? = { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) },
+        openWithApplication: ([URL], URL) -> Void = { urls, appURL in
+            NSWorkspace.shared.open(urls, withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
+        },
+        revealInFinder: ([URL]) -> Void = { urls in
+            NSWorkspace.shared.activateFileViewerSelecting(urls)
+        }
+    ) -> OpenOutcome {
         let expanded = PathUtils.expandTilde(path)
         let url = URL(fileURLWithPath: expanded)
-        if let bundleID = bundleIdentifier,
-           let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
-        {
-            let config = NSWorkspace.OpenConfiguration()
-            NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: config)
-        } else {
-            NSWorkspace.shared.activateFileViewerSelecting([url])
+        if let appURL = findApplication(vsCodeBundleIdentifier) {
+            openWithApplication([url], appURL)
+            return .openedInVSCode(applicationURL: appURL, targetURL: url)
         }
+        revealInFinder([url])
+        return .revealedInFinder(targetURL: url)
     }
 }
 
 public extension MewtySettingsValues {
     /// Single source of truth for resolving the active terminal `NSFont` across overlays
-    /// and settings previews. Honors explicit `fontFamily` overrides, then an optional
-    /// Ghostty user-config `fallbackFontFamily`, then JetBrains Mono, and finally the
-    /// system monospaced font.
+    /// and settings previews. Honors explicit `fontFamily` / `fontSize` overrides, then
+    /// inherited Ghostty user-config values, then JetBrains Mono / system monospace.
     func resolveTerminalFont(
         clampedTo range: ClosedRange<CGFloat> = 9 ... 28,
-        fallbackFontFamily: String? = nil
+        fallbackFontFamily: String? = nil,
+        fallbackFontSize: CGFloat? = nil
     ) -> NSFont {
-        let clampedSize = min(max(CGFloat(fontSize), range.lowerBound), range.upperBound)
-        let weight: NSFont.Weight = fontThicken ? .medium : .regular
+        let rawSize: CGFloat = if let explicit = clampedFontSize {
+            CGFloat(explicit)
+        } else if let fallback = fallbackFontSize, fallback.isFinite, fallback > 0 {
+            fallback
+        } else {
+            CGFloat(MewtySettingsValues.defaultFallbackFontSize)
+        }
+        let clampedSize = min(max(rawSize, range.lowerBound), range.upperBound)
 
         let explicitFamily = fontFamily.trimmingCharacters(in: .whitespacesAndNewlines)
         let ghosttyFamily = fallbackFontFamily?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let requestedFamily = !explicitFamily.isEmpty ? explicitFamily : ghosttyFamily
 
         if !requestedFamily.isEmpty {
-            if let matched = Self.matchFont(familyOrName: requestedFamily, size: clampedSize, weight: weight) {
+            if let matched = Self.matchFont(familyOrName: requestedFamily, size: clampedSize) {
                 return matched
             }
         }
 
-        let preferred = fontThicken
-            ? ["JetBrainsMono-Medium", "JetBrains Mono Medium", "JetBrainsMono-Regular", "JetBrains Mono"]
-            : ["JetBrainsMono-Regular", "JetBrains Mono"]
-        for name in preferred {
+        for name in ["JetBrainsMono-Regular", "JetBrains Mono"] {
             if let jb = NSFont(name: name, size: clampedSize) {
                 return jb
             }
         }
 
-        return NSFont.monospacedSystemFont(ofSize: clampedSize, weight: weight)
+        return NSFont.monospacedSystemFont(ofSize: clampedSize, weight: .regular)
     }
 
     private static func matchFont(
         familyOrName family: String,
-        size: CGFloat,
-        weight: NSFont.Weight
+        size: CGFloat
     ) -> NSFont? {
-        // When requesting a non-regular weight (e.g. `fontThicken == true`), try the weighted
-        // family descriptor FIRST so families like "Menlo" or "Monaco" honor medium weight
-        // instead of short-circuiting to regular via `NSFont(name:)`.
-        if weight != .regular {
-            let weightedDescriptor = NSFontDescriptor(fontAttributes: [
-                .family: family,
-                .traits: [NSFontDescriptor.TraitKey.weight: weight],
-            ])
-            if let matched = NSFont(descriptor: weightedDescriptor, size: size),
-               matched.familyName?.caseInsensitiveCompare(family) == .orderedSame
-            {
-                return matched
-            }
-        }
         if let custom = NSFont(name: family, size: size) {
             return custom
         }

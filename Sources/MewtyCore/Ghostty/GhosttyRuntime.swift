@@ -5,15 +5,21 @@ import OSLog
 
 /// Owns the single shared `TerminalController` (`ghostty_app_t`) for the entire Mewty process.
 /// Sharing one controller across all tabs minimizes font atlas, config, and runtime overhead.
+///
+/// Startup, preflight sanitization, hot-reload, and settings preview all consume the same
+/// pre-expanded user Ghostty configuration and real libghostty read-back values.
 @MainActor
 public final class GhosttyRuntime {
     private static let _shared = GhosttyRuntime()
 
     public static var shared: GhosttyRuntime { _shared }
 
-    /// Lightweight mirror of the loaded Ghostty user-config `font-family` so overlays can
-    /// read it without forcing `GhosttyRuntime.shared` initialization in pure UI tests.
+    /// Lightweight mirrors of the loaded Ghostty user-config font family & size so overlays and
+    /// Settings previews can show real inherited values without forcing `GhosttyRuntime.shared`
+    /// initialization in pure UI tests.
     public private(set) static var cachedUserConfigFontFamily: String?
+    public private(set) static var cachedUserConfigFontSize: Double?
+    public private(set) static var cachedDefaultGhosttyFontSize: Double = MewtySettingsValues.defaultFallbackFontSize
 
     private static let logger = Logger(subsystem: "dev.mewty.terminal", category: "GhosttyRuntime")
 
@@ -21,25 +27,73 @@ public final class GhosttyRuntime {
     public private(set) var loadedConfigFiles: [URL]
     public private(set) var droppedConfigLines: [GhosttyDroppedConfigLine]
     public private(set) var userConfigFontFamily: String?
+    /// Real inherited `font-size` read back from `libghostty` when user Ghostty config (or its
+    /// expanded includes) sets `font-size`; `nil` when user config leaves `font-size` unset.
+    public private(set) var userConfigFontSize: Double?
+    /// Ghostty's own built-in default `font-size` read back from `libghostty`.
+    public private(set) var defaultGhosttyFontSize: Double
     public private(set) var currentTheme: MewtyTheme
     public private(set) var currentSettings: MewtySettingsValues
+
+    private let userConfigFilesOverride: [URL]?
+    private let homeDirectory: URL
+    private let updatesSharedCache: Bool
 
     public var backgroundColor: NSColor {
         currentTheme.terminalBackground.nsColor
     }
 
+    /// Effective font family and where it came from (Mewty override, user Ghostty config, or Ghostty default).
+    public func effectiveFontFamily(for settings: MewtySettingsValues) -> (value: String, source: GhosttyValueSource) {
+        let explicit = settings.fontFamily.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !explicit.isEmpty {
+            return (explicit, .mewtyOverride)
+        }
+        if let inherited = userConfigFontFamily, !inherited.isEmpty {
+            return (inherited, .ghosttyConfig)
+        }
+        return ("System Mono", .ghosttyDefault)
+    }
+
+    /// Effective font size and where it came from (never spoofing local default 13 as an inherited Ghostty value).
+    public func effectiveFontSize(for settings: MewtySettingsValues) -> (value: Double, source: GhosttyValueSource) {
+        if let explicit = settings.clampedFontSize {
+            return (explicit, .mewtyOverride)
+        }
+        if let inherited = userConfigFontSize {
+            return (inherited, .ghosttyConfig)
+        }
+        return (defaultGhosttyFontSize, .ghosttyDefault)
+    }
+
+    /// Reads real finalized Ghostty runtime values directly from the controller's active rendered config.
+    public func readEffectiveRuntimeValues() -> GhosttyEffectiveConfigValues {
+        GhosttyConfigLoader.readEffectiveValues(from: controller.renderedConfig)
+    }
+
     internal init(
         settings: MewtySettings = .shared,
-        themeManager: ThemeManager = .shared
+        themeManager: ThemeManager = .shared,
+        userConfigFiles: [URL]? = nil,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) {
-        Self.cleanupManagedConfigsIfSoleInstance()
+        self.userConfigFilesOverride = userConfigFiles
+        self.homeDirectory = homeDirectory
+        self.updatesSharedCache = (userConfigFiles == nil)
 
-        let initial = GhosttyConfigLoader.buildMergedConfig()
+        if userConfigFiles == nil {
+            Self.cleanupManagedConfigsIfSoleInstance()
+        }
+
+        let initial = GhosttyConfigLoader.buildMergedConfig(
+            userFiles: userConfigFiles,
+            homeDirectory: homeDirectory
+        )
         loadedConfigFiles = initial.loadedUserFiles
-        droppedConfigLines = []
-        let parsedFont = GhosttyConfigLoader.extractFontFamily(from: initial.mergedConfig)
-        userConfigFontFamily = parsedFont
-        Self.cachedUserConfigFontFamily = parsedFont
+        droppedConfigLines = initial.droppedLines
+        userConfigFontFamily = GhosttyConfigLoader.extractFontFamily(from: initial.expandedUserConfig)
+        userConfigFontSize = nil
+        defaultGhosttyFontSize = MewtySettingsValues.defaultFallbackFontSize
 
         let initialTheme = themeManager.activeTheme
         let initialSettings = settings.values
@@ -48,9 +102,7 @@ public final class GhosttyRuntime {
 
         let themeConfig = initialTheme.makeGhosttyConfiguration()
         let terminalTheme = TerminalTheme(light: themeConfig, dark: themeConfig)
-        let overrides = initialSettings.makeGhosttyOverrides(
-            respectingUserConfig: !initial.loadedUserFiles.isEmpty
-        )
+        let overrides = initialSettings.makeGhosttyOverrides()
 
         let ctrl = TerminalController(
             configSource: .generated(initial.mergedConfig),
@@ -59,6 +111,12 @@ public final class GhosttyRuntime {
         )
         controller = ctrl
 
+        // `ghostty_init` has now completed via `TerminalController`; read back real Ghostty defaults
+        // and inherited user-config font size from libghostty.
+        if let libDefault = GhosttyConfigLoader.readGhosttyDefaultValues().fontSize {
+            defaultGhosttyFontSize = Double(libDefault)
+        }
+
         if ctrl.lastConfigurationIssue != nil {
             _ = loadMergedAndSanitizedConfig(
                 prebuilt: initial,
@@ -66,6 +124,7 @@ public final class GhosttyRuntime {
                 context: "startup"
             )
         } else {
+            refreshInheritedValues(fromExpandedUserConfig: initial.expandedUserConfig)
             syncColorSchemeWithSystem()
         }
     }
@@ -83,15 +142,17 @@ public final class GhosttyRuntime {
         syncColorSchemeWithSystem()
     }
 
-    /// Hot-reloads font, cursor, padding, scrollback, and clipboard settings live,
-    /// preserving lossless user `~/.config/ghostty/config` inheritance and coalescing
+    /// Hot-reloads explicit font/font-size overrides plus Mewty-owned cursor blink and scrollback
+    /// live, preserving user Ghostty config inheritance for unset font/font-size and coalescing
     /// unchanged overrides to avoid redundant Ghostty reloads.
+    ///
+    /// Note: in libghostty, `font-family`, `font-size`, and `cursor-style-blink` hot-reload on
+    /// existing surfaces; `scrollback-limit` updates controller config immediately and applies to
+    /// newly created surfaces without restarting existing PTYs.
     public func applySettings(_ settings: MewtySettingsValues) {
         currentSettings = settings
 
-        let overrides = settings.makeGhosttyOverrides(
-            respectingUserConfig: !loadedConfigFiles.isEmpty
-        )
+        let overrides = settings.makeGhosttyOverrides()
         if overrides != controller.terminalConfiguration {
             _ = controller.setTerminalConfiguration(overrides)
         }
@@ -137,9 +198,7 @@ public final class GhosttyRuntime {
 
         let ok = loadMergedAndSanitizedConfig(context: "reload")
 
-        let overrides = currentSettings.makeGhosttyOverrides(
-            respectingUserConfig: !loadedConfigFiles.isEmpty
-        )
+        let overrides = currentSettings.makeGhosttyOverrides()
         if overrides != controller.terminalConfiguration {
             _ = controller.setTerminalConfiguration(overrides)
         }
@@ -153,7 +212,7 @@ public final class GhosttyRuntime {
         return ok
     }
 
-    // MARK: - Shared Merge & Sanitization Helper
+    // MARK: - Shared Merge, Sanitization & Inherited Value Inspection
 
     @discardableResult
     private func loadMergedAndSanitizedConfig(
@@ -161,14 +220,15 @@ public final class GhosttyRuntime {
         alreadyAttempted: Bool = false,
         context: String
     ) -> Bool {
-        let built = prebuilt ?? GhosttyConfigLoader.buildMergedConfig()
+        let built = prebuilt ?? GhosttyConfigLoader.buildMergedConfig(
+            userFiles: userConfigFilesOverride,
+            homeDirectory: homeDirectory
+        )
         loadedConfigFiles = built.loadedUserFiles
-        droppedConfigLines = []
+        droppedConfigLines = built.droppedLines
 
         if !alreadyAttempted, controller.updateConfigSource(.generated(built.mergedConfig)) {
-            let parsedFont = GhosttyConfigLoader.extractFontFamily(from: built.mergedConfig)
-            userConfigFontFamily = parsedFont
-            Self.cachedUserConfigFontFamily = parsedFont
+            refreshInheritedValues(fromExpandedUserConfig: built.expandedUserConfig)
             syncColorSchemeWithSystem()
             return true
         }
@@ -181,20 +241,62 @@ public final class GhosttyRuntime {
 
         let sanitized = GhosttyConfigLoader.sanitize(
             configText: built.mergedConfig,
-            loadedUserFiles: built.loadedUserFiles
+            loadedUserFiles: built.loadedUserFiles,
+            sourceLines: built.sourceLines,
+            priorDroppedLines: built.droppedLines,
+            expandedUserConfig: built.expandedUserConfig
         )
         droppedConfigLines = sanitized.droppedLines
-        let parsedFont = GhosttyConfigLoader.extractFontFamily(from: sanitized.mergedConfig)
-        userConfigFontFamily = parsedFont
-        Self.cachedUserConfigFontFamily = parsedFont
         for dropped in sanitized.droppedLines {
+            let loc = [dropped.sourceFile?.lastPathComponent, dropped.lineNumber.map { ":\($0)" }]
+                .compactMap { $0 }
+                .joined()
             Self.logger.notice(
-                "Dropped incompatible Ghostty config line (\(context, privacy: .public)): \(dropped.line, privacy: .public) -> \(dropped.diagnostics.joined(separator: "; "), privacy: .public)"
+                "Dropped incompatible Ghostty config line (\(context, privacy: .public) \(loc, privacy: .public)): \(dropped.line, privacy: .public) -> \(dropped.diagnostics.joined(separator: "; "), privacy: .public)"
             )
         }
 
         let ok = controller.updateConfigSource(.generated(sanitized.mergedConfig))
+        refreshInheritedValues(fromExpandedUserConfig: sanitized.expandedUserConfig)
         syncColorSchemeWithSystem()
         return ok
+    }
+
+    /// Reads inherited `font-family` and `font-size` from the exact sanitized, pre-expanded user
+    /// config using real `libghostty` so Settings UI & preview match runtime truth.
+    private func refreshInheritedValues(fromExpandedUserConfig expandedUserConfig: String) {
+        let parsedFont = GhosttyConfigLoader.extractFontFamily(from: expandedUserConfig)
+        userConfigFontFamily = parsedFont
+
+        if Self.configExplicitlySetsFontSize(expandedUserConfig),
+           let effectiveSize = GhosttyConfigLoader.readEffectiveValues(from: expandedUserConfig).fontSize
+        {
+            userConfigFontSize = Double(effectiveSize)
+        } else {
+            userConfigFontSize = nil
+        }
+
+        if updatesSharedCache {
+            Self.cachedUserConfigFontFamily = userConfigFontFamily
+            Self.cachedUserConfigFontSize = userConfigFontSize
+            Self.cachedDefaultGhosttyFontSize = defaultGhosttyFontSize
+        }
+    }
+
+    /// Distinguishes an explicit `font-size = ...` inside the expanded user Ghostty config from
+    /// Ghostty's built-in fallback default.
+    private static func configExplicitlySetsFontSize(_ configText: String) -> Bool {
+        for rawLine in configText.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty, !trimmed.hasPrefix("#"),
+                  let eqIdx = trimmed.firstIndex(of: "=")
+            else { continue }
+            let key = trimmed[..<eqIdx].trimmingCharacters(in: .whitespaces)
+            if key == "font-size" {
+                let value = trimmed[trimmed.index(after: eqIdx)...].trimmingCharacters(in: .whitespaces)
+                if !value.isEmpty { return true }
+            }
+        }
+        return false
     }
 }
