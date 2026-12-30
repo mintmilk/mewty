@@ -11,72 +11,49 @@ public extension Notification {
         userInfo?[ThemeManager.themeNotificationUserInfoKey] as? MewtyTheme
     }
 
-    /// Indicates whether the active rendered `MewtyTheme` itself changed (vs only an inactive
-    /// auto Light/Dark slot preference changing).
+    /// Indicates whether the active rendered `MewtyTheme` or accessibility material state changed.
     var mewtyActiveThemeDidChange: Bool {
         (userInfo?[ThemeManager.activeThemeChangedUserInfoKey] as? Bool) ?? true
     }
 }
 
-/// Discovers, resolves, persists, and live-switches Mewty's built-in solid themes and
-/// optional user `~/.config/mewty/themes/*.mewtytheme` overrides, using `MewtySettings`
-/// as the single source of truth for theme slot preferences.
+/// Manages Mewty's two built-in dark themes (**One Dark** solid default and **Ink Mist** frosted
+/// glass) and observes macOS accessibility display options (Reduce Transparency, Increase Contrast,
+/// Reduce Motion) so chrome material updates live without touching user theme files on disk.
 @MainActor
 public final class ThemeManager {
     public static let shared = ThemeManager()
 
-    public nonisolated static let defaultLightThemeName = "Paper"
-    public nonisolated static let defaultDarkThemeName = "Nord"
+    public nonisolated static let defaultThemeName = "One Dark"
+    public nonisolated static let inkMistThemeName = "Ink Mist"
     public nonisolated static let themeNotificationUserInfoKey = "theme"
     public nonisolated static let activeThemeChangedUserInfoKey = "activeThemeChanged"
-    public nonisolated static let supportedFileExtensions: Set<String> = ["mewtytheme"]
 
-    public let themeDirectories: [URL]
-
-    public private(set) var themes: [MewtyTheme] = []
+    public let themes: [MewtyTheme]
     public private(set) var activeTheme: MewtyTheme
 
-    // Single source of truth: delegate slot preferences directly to `settings.values`.
-    public var followSystemAppearance: Bool { settings.values.themeFollowsSystem }
+    /// Single persisted theme choice in `MewtySettings`.
     public var selectedThemeName: String { settings.values.selectedThemeName }
-    public var lightThemeName: String { settings.values.lightThemeName }
-    public var darkThemeName: String { settings.values.darkThemeName }
 
-    public var lightThemes: [MewtyTheme] {
-        themes.filter { !$0.isDark }
-    }
-
-    public var darkThemes: [MewtyTheme] {
-        themes.filter(\.isDark)
+    /// Current resolved accessibility display options (injectable for tests).
+    public var accessibilityDisplayOptions: AccessibilityDisplayOptions {
+        accessibilityOptionsProvider()
     }
 
     private let settings: MewtySettings
-    private let systemIsDarkProvider: () -> Bool
-    private var reloadGeneration: UInt64 = 0
-
-    private nonisolated(unsafe) var appearanceObservation: NSKeyValueObservation?
-    private nonisolated(unsafe) var launchObserver: (any NSObjectProtocol)?
+    private let accessibilityOptionsProvider: () -> AccessibilityDisplayOptions
     private nonisolated(unsafe) var settingsObserver: (any NSObjectProtocol)?
+    private nonisolated(unsafe) var accessibilityObserver: (any NSObjectProtocol)?
 
     public init(
-        themeDirectories: [URL]? = nil,
         settings: MewtySettings = .shared,
-        observeSystemAppearance: Bool = true,
-        systemIsDarkProvider: (() -> Bool)? = nil
+        observeAccessibility: Bool = true,
+        accessibilityOptionsProvider: (() -> AccessibilityDisplayOptions)? = nil
     ) {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        self.themeDirectories = themeDirectories ?? [
-            home.appendingPathComponent(".config/mewty/themes", isDirectory: true),
-        ]
         self.settings = settings
-        self.systemIsDarkProvider = systemIsDarkProvider ?? Self.detectSystemIsDark
-
-        let loaded = Self.loadThemes(from: self.themeDirectories)
-        self.themes = loaded
-        self.activeTheme = loaded.first ?? Self.fallbackNord
-
-        bootstrapPreferencesIfNeeded()
-        self.activeTheme = resolveActiveTheme()
+        self.accessibilityOptionsProvider = accessibilityOptionsProvider ?? { .current }
+        self.themes = Self.builtInThemes
+        self.activeTheme = Self.resolveTheme(named: settings.values.selectedThemeName, in: Self.builtInThemes)
 
         self.settingsObserver = NotificationCenter.default.addObserver(
             forName: .mewtySettingsDidChange,
@@ -95,110 +72,51 @@ public final class ThemeManager {
             }
         }
 
-        if observeSystemAppearance {
-            startObservingSystemAppearance()
+        if observeAccessibility {
+            self.accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleAccessibilityOptionsDidChange()
+                }
+            }
         }
     }
 
     deinit {
-        appearanceObservation?.invalidate()
-        appearanceObservation = nil
-        if let launchObserver {
-            NotificationCenter.default.removeObserver(launchObserver)
-            self.launchObserver = nil
-        }
         if let settingsObserver {
             NotificationCenter.default.removeObserver(settingsObserver)
             self.settingsObserver = nil
         }
-    }
-
-    /// Always returns Mewty's own user themes directory (`~/.config/mewty/themes`).
-    public func primaryUserThemesDirectory() -> URL {
-        themeDirectories.last ?? FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".config/mewty/themes", isDirectory: true)
-    }
-
-    public func reloadThemes() {
-        reloadGeneration &+= 1
-        themes = Self.loadThemes(from: themeDirectories)
-        reconcileAndApplyAfterReload()
-    }
-
-    /// Scans and parses `.mewtytheme` files off `@MainActor`, then updates active state on `@MainActor`.
-    public func reloadThemesAsync() async {
-        reloadGeneration &+= 1
-        let generation = reloadGeneration
-        let directories = themeDirectories
-        let loaded = await Task.detached(priority: .userInitiated) {
-            Self.loadThemes(from: directories)
-        }.value
-        guard generation == reloadGeneration else { return }
-        themes = loaded
-        reconcileAndApplyAfterReload()
-    }
-
-    /// Selects a theme by name (case-insensitive) and applies it immediately.
-    @discardableResult
-    public func selectTheme(named name: String, respectAutoSlots: Bool = false) -> Bool {
-        guard let target = findTheme(named: name) else { return false }
-
-        var nextFollow = followSystemAppearance
-        var nextSelected = selectedThemeName
-        var nextLight = lightThemeName
-        var nextDark = darkThemeName
-
-        if nextFollow {
-            if target.isDark {
-                nextDark = target.name
-            } else {
-                nextLight = target.name
-            }
-
-            let currentlyDark = systemIsDarkProvider()
-            if !respectAutoSlots && target.isDark != currentlyDark {
-                nextFollow = false
-                nextSelected = target.name
-            }
-        } else {
-            nextSelected = target.name
+        if let accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver)
+            self.accessibilityObserver = nil
         }
+    }
 
-        updatePreferences { values in
-            values.themeFollowsSystem = nextFollow
-            values.selectedThemeName = nextSelected
-            values.lightThemeName = nextLight
-            values.darkThemeName = nextDark
+    /// Selects a built-in theme by name or ID (case-insensitive) and persists the single choice.
+    @discardableResult
+    public func selectTheme(named name: String) -> Bool {
+        guard let target = findTheme(named: name) else { return false }
+        settings.update { values in
+            values.selectedThemeName = target.name
         }
         return true
     }
 
-    /// Explicitly assigns either the Light or Dark slot used in Auto Light/Dark mode.
-    @discardableResult
-    public func setSlotTheme(named name: String, forDark: Bool) -> Bool {
-        guard let target = findTheme(named: name) else { return false }
-        updatePreferences { values in
-            if forDark {
-                values.darkThemeName = target.name
-            } else {
-                values.lightThemeName = target.name
-            }
-        }
-        return true
-    }
-
-    public func setFollowSystemAppearance(_ enabled: Bool) {
-        guard followSystemAppearance != enabled else { return }
-        let pinnedSelection = enabled ? selectedThemeName : activeTheme.name
-        updatePreferences { values in
-            values.themeFollowsSystem = enabled
-            values.selectedThemeName = pinnedSelection
-        }
-    }
-
-    public func syncWithSystemAppearance() {
-        guard followSystemAppearance else { return }
-        applyResolvedTheme(forceNotify: false, preferencesChanged: false)
+    /// Notifies observers that macOS accessibility display options changed (e.g. Reduce Transparency,
+    /// Increase Contrast, or Reduce Motion).
+    public func handleAccessibilityOptionsDidChange() {
+        NotificationCenter.default.post(
+            name: .mewtyThemeDidChange,
+            object: self,
+            userInfo: [
+                Self.themeNotificationUserInfoKey: activeTheme,
+                Self.activeThemeChangedUserInfoKey: true,
+            ]
+        )
     }
 
     public func findTheme(named name: String) -> MewtyTheme? {
@@ -213,242 +131,71 @@ public final class ThemeManager {
         }
     }
 
-    // MARK: - Preferences Bootstrap & Sync
-
-    private func bootstrapPreferencesIfNeeded() {
-        guard !settings.values.hasInitializedThemePreferences else { return }
-        let light = resolvedDefaultLightName()
-        let dark = resolvedDefaultDarkName()
-        let selected = systemIsDarkProvider() ? dark : light
-        updatePreferences { values in
-            values.themeFollowsSystem = true
-            values.lightThemeName = light
-            values.darkThemeName = dark
-            values.selectedThemeName = selected
-        }
-    }
-
-    private func resolvedDefaultLightName() -> String {
-        findTheme(named: Self.defaultLightThemeName)?.name
-            ?? lightThemes.first?.name
-            ?? Self.defaultLightThemeName
-    }
-
-    private func resolvedDefaultDarkName() -> String {
-        findTheme(named: Self.defaultDarkThemeName)?.name
-            ?? findTheme(named: "One Dark")?.name
-            ?? darkThemes.first?.name
-            ?? Self.defaultDarkThemeName
+    private nonisolated static func resolveTheme(named name: String, in themes: [MewtyTheme]) -> MewtyTheme {
+        findTheme(named: name, in: themes) ?? fallbackOneDark
     }
 
     private func handleSettingsDidChange() {
-        applyResolvedTheme(forceNotify: false, preferencesChanged: true)
-    }
-
-    /// Stores a choice of theme, which `handleSettingsDidChange()` applies like one made elsewhere.
-    private func updatePreferences(_ change: (inout MewtySettingsValues) -> Void) {
-        settings.update { values in
-            change(&values)
-            values.hasInitializedThemePreferences = true
-        }
-    }
-
-    private func reconcileAndApplyAfterReload() {
-        let fallback = resolveActiveTheme()
-        var nextSelected = selectedThemeName
-        var nextLight = lightThemeName
-        var nextDark = darkThemeName
-
-        if followSystemAppearance {
-            if findTheme(named: nextLight) == nil {
-                nextLight = resolvedDefaultLightName()
-            }
-            if findTheme(named: nextDark) == nil {
-                nextDark = resolvedDefaultDarkName()
-            }
-        }
-        if findTheme(named: nextSelected) == nil {
-            nextSelected = fallback.name
-        }
-
-        updatePreferences { values in
-            values.selectedThemeName = nextSelected
-            values.lightThemeName = nextLight
-            values.darkThemeName = nextDark
-        }
-        applyResolvedTheme(forceNotify: true, preferencesChanged: false)
-    }
-
-    private func resolveActiveTheme() -> MewtyTheme {
-        if followSystemAppearance {
-            let slotName = systemIsDarkProvider() ? darkThemeName : lightThemeName
-            if let match = findTheme(named: slotName) {
-                return match
-            }
-        } else if let match = findTheme(named: selectedThemeName) {
-            return match
-        }
-
-        if let fallback = findTheme(named: Self.defaultDarkThemeName)
-            ?? findTheme(named: "One Dark")
-            ?? themes.first
-        {
-            return fallback
-        }
-        return Self.fallbackNord
-    }
-
-    private func applyResolvedTheme(
-        forceNotify: Bool,
-        preferencesChanged: Bool
-    ) {
-        let next = resolveActiveTheme()
+        let next = Self.resolveTheme(named: settings.values.selectedThemeName, in: themes)
         let changed = next != activeTheme
         activeTheme = next
-
-        guard changed || preferencesChanged || forceNotify else { return }
+        guard changed else { return }
         NotificationCenter.default.post(
             name: .mewtyThemeDidChange,
             object: self,
             userInfo: [
                 Self.themeNotificationUserInfoKey: next,
-                Self.activeThemeChangedUserInfoKey: changed || forceNotify,
+                Self.activeThemeChangedUserInfoKey: true,
             ]
         )
     }
 
-    // MARK: - System Appearance Observation
+    // MARK: - Built-In Dark Themes (One Dark + Ink Mist)
 
-    private func startObservingSystemAppearance() {
-        if let app = NSApp {
-            attachAppearanceObserver(to: app)
-            return
-        }
+    /// Preserved One Dark ANSI 0..15 palette in exact order.
+    public nonisolated static let oneDarkANSIPalette: [MewtyColor] = [
+        MewtyColor(r8: 0x1E, g8: 0x21, b8: 0x27),
+        MewtyColor(r8: 0xE0, g8: 0x6C, b8: 0x75),
+        MewtyColor(r8: 0x98, g8: 0xC3, b8: 0x79),
+        MewtyColor(r8: 0xD1, g8: 0x9A, b8: 0x66),
+        MewtyColor(r8: 0x61, g8: 0xAF, b8: 0xEF),
+        MewtyColor(r8: 0xC6, g8: 0x78, b8: 0xDD),
+        MewtyColor(r8: 0x56, g8: 0xB6, b8: 0xC2),
+        MewtyColor(r8: 0xAB, g8: 0xB2, b8: 0xBF),
+        MewtyColor(r8: 0x5C, g8: 0x63, b8: 0x70),
+        MewtyColor(r8: 0xE0, g8: 0x6C, b8: 0x75),
+        MewtyColor(r8: 0x98, g8: 0xC3, b8: 0x79),
+        MewtyColor(r8: 0xD1, g8: 0x9A, b8: 0x66),
+        MewtyColor(r8: 0x61, g8: 0xAF, b8: 0xEF),
+        MewtyColor(r8: 0xC6, g8: 0x78, b8: 0xDD),
+        MewtyColor(r8: 0x56, g8: 0xB6, b8: 0xC2),
+        MewtyColor(r8: 0xFF, g8: 0xFF, b8: 0xFF),
+    ]
 
-        launchObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.didFinishLaunchingNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if let observer = self.launchObserver {
-                    NotificationCenter.default.removeObserver(observer)
-                    self.launchObserver = nil
-                }
-                if let app = NSApp {
-                    self.attachAppearanceObserver(to: app)
-                    self.syncWithSystemAppearance()
-                }
-            }
-        }
-    }
-
-    private func attachAppearanceObserver(to app: NSApplication) {
-        appearanceObservation?.invalidate()
-        appearanceObservation = app.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
-            Task { @MainActor [weak self] in
-                self?.syncWithSystemAppearance()
-            }
-        }
-    }
-
-    private static func detectSystemIsDark() -> Bool {
-        if let appearance = NSApp?.effectiveAppearance {
-            return appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        }
-        return UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark"
-    }
-
-    // MARK: - Discovery & Built-in Solid Themes
-
-    public nonisolated static func loadThemes(from directories: [URL]) -> [MewtyTheme] {
-        var byKey: [String: MewtyTheme] = [:]
-        for fallback in embeddedFallbacks {
-            byKey[fallback.name.lowercased()] = fallback
-        }
-
-        for directory in directories {
-            guard let urls = try? FileManager.default.contentsOfDirectory(
-                at: directory,
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-            ) else { continue }
-
-            let themeURLs = urls
-                .filter { supportedFileExtensions.contains($0.pathExtension.lowercased()) }
-                .sorted { lhs, rhs in
-                    let lhsName = lhs.lastPathComponent
-                    let rhsName = rhs.lastPathComponent
-                    let cmp = lhsName.localizedStandardCompare(rhsName)
-                    if cmp != .orderedSame {
-                        return cmp == .orderedAscending
-                    }
-                    return lhsName < rhsName
-                }
-
-            for url in themeURLs {
-                if let theme = ThemeParser.parseFile(at: url) {
-                    byKey[theme.name.lowercased()] = theme
-                }
-            }
-        }
-
-        let sorted = byKey.values.sorted {
-            let cmp = $0.name.localizedStandardCompare($1.name)
-            if cmp != .orderedSame {
-                return cmp == .orderedAscending
-            }
-            return $0.id < $1.id
-        }
-
-        var usedIDs = Set<String>()
-        var deduplicated: [MewtyTheme] = []
-        deduplicated.reserveCapacity(sorted.count)
-        for theme in sorted {
-            if usedIDs.insert(theme.id).inserted {
-                deduplicated.append(theme)
-            } else {
-                var suffix = 2
-                var candidate = "\(theme.id)-\(suffix)"
-                while !usedIDs.insert(candidate).inserted {
-                    suffix += 1
-                    candidate = "\(theme.id)-\(suffix)"
-                }
-                deduplicated.append(theme.withID(candidate))
-            }
-        }
-        return deduplicated
-    }
-
-    private nonisolated static func makeSolidDarkTheme(
-        id: String,
-        name: String,
-        description: String,
-        background: MewtyColor,
-        foreground: MewtyColor,
-        palette: [MewtyColor],
-        cursor: MewtyColor? = nil,
-        sidebarBackground: MewtyColor? = nil,
-        accent: MewtyColor? = nil
-    ) -> MewtyTheme {
-        let panelBg = sidebarBackground ?? background.blended(withFraction: 0.14, of: .black)
+    /// One Dark — solid default and fallback dark theme (colors & ANSI order preserved verbatim).
+    public nonisolated static let fallbackOneDark: MewtyTheme = {
+        let background = MewtyColor(r8: 0x28, g8: 0x2C, b8: 0x34)
+        let foreground = MewtyColor(r8: 0xAB, g8: 0xB2, b8: 0xBF)
+        let palette = oneDarkANSIPalette
+        let panelBg = background.blended(withFraction: 0.14, of: .black)
         let panelSurface = panelBg.blended(withFraction: 0.07, of: .white)
         let panelBorder = MewtyColor.white.withAlpha(0.09)
         let secondary = foreground.blended(withFraction: 0.36, of: background)
         let tertiary = foreground.blended(withFraction: 0.58, of: background)
-        let resolvedAccent = accent ?? palette[4]
+        let accent = palette[4]
 
         return MewtyTheme(
-            metadata: .init(id: id, name: name, description: description, isDark: true),
+            metadata: .init(
+                id: "one-dark",
+                name: defaultThemeName,
+                description: "Balanced slate dark palette with crisp solid surfaces.",
+                isDark: true
+            ),
+            material: .solid,
             terminal: .init(
                 background: background,
                 foreground: foreground,
-                palette: palette,
-                cursor: cursor,
-                cursorText: cursor != nil ? background : nil,
-                selectionBackground: cursor,
-                selectionForeground: cursor != nil ? background : nil
+                palette: palette
             ),
             chrome: .init(
                 windowBackground: background,
@@ -464,7 +211,8 @@ public final class ThemeManager {
                 foreground: foreground,
                 secondary: secondary,
                 tertiary: tertiary,
-                accent: resolvedAccent,
+                neutralDot: tertiary.withAlpha(0.48),
+                accent: accent,
                 success: palette[2],
                 warning: palette[3],
                 danger: palette[1]
@@ -476,275 +224,122 @@ public final class ThemeManager {
                 hoverBackground: MewtyColor.white.withAlpha(0.055),
                 cornerRadius: 6,
                 indicator: .none,
-                indicatorColor: resolvedAccent,
+                indicatorColor: accent,
                 indicatorSize: 3,
                 activeWeight: 500
             )
         )
-    }
+    }()
 
-    public nonisolated static let fallbackOneDark: MewtyTheme = makeSolidDarkTheme(
-        id: "one-dark",
-        name: "One Dark",
-        description: "Balanced slate dark palette with crisp syntax contrast.",
-        background: MewtyColor(r8: 0x28, g8: 0x2C, b8: 0x34),
-        foreground: MewtyColor(r8: 0xAB, g8: 0xB2, b8: 0xBF),
-        palette: ThemeDefaults.darkANSIPalette
-    )
+    /// Ink Mist (墨雾) — original dark theme sampled from `Resources/Mewty.svg` with solid
+    /// ink-paper terminal and exclusive native behind-window frosted glass on auxiliary chrome.
+    public nonisolated static let inkMist: MewtyTheme = {
+        let terminalBg = MewtyColor(r8: 0x24, g8: 0x27, b8: 0x2B)
+        let primaryFg = MewtyColor(r8: 0xF6, g8: 0xF1, b8: 0xE9)
+        let secondaryFg = MewtyColor(r8: 0xC1, g8: 0xC9, b8: 0xCF)
+        let mutedFg = MewtyColor(r8: 0xA3, g8: 0xAF, b8: 0xBA)
+        let neutralDot = MewtyColor(r8: 0x89, g8: 0x97, b8: 0xA4)
 
-    public nonisolated static let fallbackNord: MewtyTheme = {
-        let termBg = MewtyColor(r8: 0x2E, g8: 0x34, b8: 0x40)
-        let termFg = MewtyColor(r8: 0xF1, g8: 0xF6, b8: 0xFF)
-        let cursor = MewtyColor(r8: 0xE5, g8: 0xE9, b8: 0xF0)
-        let surface = MewtyColor(r8: 0x3B, g8: 0x42, b8: 0x52)
-        let divider = MewtyColor(r8: 0x43, g8: 0x4C, b8: 0x5E)
-        let accent = MewtyColor(r8: 0x88, g8: 0xC0, b8: 0xD0)
-        let secondary = MewtyColor(r8: 0xC0, g8: 0xC7, b8: 0xD3)
-        let palette: [MewtyColor] = [
-            surface,
-            MewtyColor(r8: 0xBF, g8: 0x61, b8: 0x6A),
-            MewtyColor(r8: 0xA3, g8: 0xBE, b8: 0x8C),
-            MewtyColor(r8: 0xEB, g8: 0xCB, b8: 0x8B),
-            MewtyColor(r8: 0x81, g8: 0xA1, b8: 0xC1),
-            MewtyColor(r8: 0xB4, g8: 0x8E, b8: 0xAD),
-            accent,
-            cursor,
-            MewtyColor(r8: 0x4C, g8: 0x56, b8: 0x6A),
-            MewtyColor(r8: 0xBF, g8: 0x61, b8: 0x6A),
-            MewtyColor(r8: 0xA3, g8: 0xBE, b8: 0x8C),
-            MewtyColor(r8: 0xEB, g8: 0xCB, b8: 0x8B),
-            MewtyColor(r8: 0x81, g8: 0xA1, b8: 0xC1),
-            MewtyColor(r8: 0xB4, g8: 0x8E, b8: 0xAD),
-            MewtyColor(r8: 0x8F, g8: 0xBC, b8: 0xBB),
-            MewtyColor(r8: 0xEC, g8: 0xEF, b8: 0xF4),
+        let accent = MewtyColor(r8: 0xA6, g8: 0xD2, b8: 0xDE)
+        let selectionBg = MewtyColor(r8: 0x40, g8: 0x56, b8: 0x66)
+
+        let sidebarSolidFallback = MewtyColor(r8: 0x20, g8: 0x25, b8: 0x2A)
+        let panelSurface = MewtyColor(r8: 0x2B, g8: 0x2F, b8: 0x33)
+        let separator = MewtyColor(r8: 0x41, g8: 0x4A, b8: 0x51)
+
+        let selectedBg = MewtyColor(r8: 0x36, g8: 0x43, b8: 0x4D)
+        let hoverBg = MewtyColor(r8: 0x2C, g8: 0x36, b8: 0x3E)
+
+        let danger = MewtyColor(r8: 0xF1, g8: 0x9A, b8: 0x92)
+        let warning = MewtyColor(r8: 0xEA, g8: 0xC4, b8: 0x83)
+        let success = MewtyColor(r8: 0x9C, g8: 0xD3, b8: 0xAE)
+        let glassTint = MewtyColor(r8: 0x1B, g8: 0x20, b8: 0x25)
+
+        let ansiPalette: [MewtyColor] = [
+            // 0..7
+            MewtyColor(r8: 0x17, g8: 0x1A, b8: 0x1E),
+            MewtyColor(r8: 0xF1, g8: 0x9A, b8: 0x92),
+            MewtyColor(r8: 0x9C, g8: 0xD3, b8: 0xAE),
+            MewtyColor(r8: 0xEA, g8: 0xC4, b8: 0x83),
+            MewtyColor(r8: 0x94, g8: 0xBA, b8: 0xE9),
+            MewtyColor(r8: 0xCA, g8: 0xAF, b8: 0xE3),
+            MewtyColor(r8: 0x8C, g8: 0xCF, b8: 0xD1),
+            MewtyColor(r8: 0xE0, g8: 0xDF, b8: 0xDA),
+            // 8..15
+            MewtyColor(r8: 0x86, g8: 0x93, b8: 0x9E),
+            MewtyColor(r8: 0xFF, g8: 0xB2, b8: 0xA9),
+            MewtyColor(r8: 0xB3, g8: 0xE6, b8: 0xC0),
+            MewtyColor(r8: 0xFF, g8: 0xDA, b8: 0x9A),
+            MewtyColor(r8: 0xB3, g8: 0xD2, b8: 0xFA),
+            MewtyColor(r8: 0xE1, g8: 0xC7, b8: 0xF7),
+            MewtyColor(r8: 0xA6, g8: 0xE5, b8: 0xE4),
+            MewtyColor(r8: 0xFC, g8: 0xF9, b8: 0xF2),
         ]
 
         return MewtyTheme(
-            metadata: .init(id: "nord", name: "Nord", description: "Arctic, north-bluish solid dark palette.", isDark: true),
+            metadata: .init(
+                id: "ink-mist",
+                name: inkMistThemeName,
+                description: "Quiet ink-paper dark surface with translucent frosted chrome.",
+                isDark: true
+            ),
+            material: .frostedGlass(
+                tint: glassTint,
+                sidebarOpacity: 0.86,
+                popoverOpacity: 0.90
+            ),
             terminal: .init(
-                background: termBg,
-                foreground: termFg,
-                palette: palette,
-                cursor: cursor,
-                cursorText: termBg,
-                selectionBackground: cursor,
-                selectionForeground: termBg
+                background: terminalBg,
+                foreground: primaryFg,
+                palette: ansiPalette,
+                cursor: accent,
+                cursorText: terminalBg,
+                selectionBackground: selectionBg,
+                selectionForeground: primaryFg
             ),
             chrome: .init(
-                windowBackground: termBg,
-                sidebarBackground: termBg,
-                detailsBackground: termBg,
-                sidebarDivider: divider,
-                detailsDivider: divider,
-                panelBackground: termBg,
-                panelSurface: surface,
-                panelBorder: MewtyColor.white.withAlpha(0.06)
+                windowBackground: terminalBg,
+                sidebarBackground: sidebarSolidFallback,
+                detailsBackground: sidebarSolidFallback,
+                sidebarDivider: separator,
+                detailsDivider: separator,
+                panelBackground: sidebarSolidFallback,
+                panelSurface: panelSurface,
+                panelBorder: separator
             ),
             semantic: .init(
-                foreground: cursor,
-                secondary: secondary,
-                tertiary: MewtyColor(r8: 0x7B, g8: 0x82, b8: 0x94),
+                foreground: primaryFg,
+                secondary: secondaryFg,
+                tertiary: mutedFg,
+                neutralDot: neutralDot,
                 accent: accent,
-                success: MewtyColor(r8: 0xA3, g8: 0xBE, b8: 0x8C),
-                warning: MewtyColor(r8: 0xEB, g8: 0xCB, b8: 0x8B),
-                danger: MewtyColor(r8: 0xBF, g8: 0x61, b8: 0x6A)
+                success: success,
+                warning: warning,
+                danger: danger
             ),
             tabs: .init(
-                foreground: secondary,
-                activeBackground: surface,
-                activeForeground: MewtyColor(r8: 0xEC, g8: 0xEF, b8: 0xF4),
-                hoverBackground: MewtyColor.white.withAlpha(0.055),
+                foreground: secondaryFg,
+                activeBackground: selectedBg,
+                activeForeground: primaryFg,
+                activeBorder: nil,
+                hoverBackground: hoverBg,
                 cornerRadius: 6,
                 indicator: .none,
                 indicatorColor: accent,
                 indicatorSize: 3,
-                activeWeight: 500
+                activeWeight: 600
             )
         )
     }()
 
-    public nonisolated static let fallbackTokyoNight: MewtyTheme = makeSolidDarkTheme(
-        id: "tokyo-night",
-        name: "Tokyo Night",
-        description: "Deep indigo night theme with luminous accents.",
-        background: MewtyColor(r8: 0x1A, g8: 0x1B, b8: 0x26),
-        foreground: MewtyColor(r8: 0xC0, g8: 0xCA, b8: 0xF5),
-        palette: [
-            MewtyColor(r8: 0x15, g8: 0x16, b8: 0x1E),
-            MewtyColor(r8: 0xF7, g8: 0x76, b8: 0x8E),
-            MewtyColor(r8: 0x9E, g8: 0xCE, b8: 0x6A),
-            MewtyColor(r8: 0xE0, g8: 0xAF, b8: 0x68),
-            MewtyColor(r8: 0x7A, g8: 0xA2, b8: 0xF7),
-            MewtyColor(r8: 0xBB, g8: 0x9A, b8: 0xF7),
-            MewtyColor(r8: 0x7D, g8: 0xCF, b8: 0xFF),
-            MewtyColor(r8: 0xA9, g8: 0xB1, b8: 0xD6),
-            MewtyColor(r8: 0x41, g8: 0x48, b8: 0x68),
-            MewtyColor(r8: 0xF7, g8: 0x76, b8: 0x8E),
-            MewtyColor(r8: 0x9E, g8: 0xCE, b8: 0x6A),
-            MewtyColor(r8: 0xE0, g8: 0xAF, b8: 0x68),
-            MewtyColor(r8: 0x7A, g8: 0xA2, b8: 0xF7),
-            MewtyColor(r8: 0xBB, g8: 0x9A, b8: 0xF7),
-            MewtyColor(r8: 0x7D, g8: 0xCF, b8: 0xFF),
-            MewtyColor(r8: 0xC0, g8: 0xCA, b8: 0xF5),
-        ],
-        cursor: MewtyColor(r8: 0xC0, g8: 0xCA, b8: 0xF5),
-        sidebarBackground: MewtyColor(r8: 0x16, g8: 0x16, b8: 0x1E),
-        accent: MewtyColor(r8: 0x7A, g8: 0xA2, b8: 0xF7)
-    )
-
-    public nonisolated static let fallbackCatppuccinMocha: MewtyTheme = makeSolidDarkTheme(
-        id: "catppuccin-mocha",
-        name: "Catppuccin Mocha",
-        description: "Warm pastel dark palette for long coding sessions.",
-        background: MewtyColor(r8: 0x1E, g8: 0x1E, b8: 0x2E),
-        foreground: MewtyColor(r8: 0xCD, g8: 0xD6, b8: 0xF4),
-        palette: [
-            MewtyColor(r8: 0x45, g8: 0x47, b8: 0x5A),
-            MewtyColor(r8: 0xF3, g8: 0x8B, b8: 0xA8),
-            MewtyColor(r8: 0xA6, g8: 0xE3, b8: 0xA1),
-            MewtyColor(r8: 0xF9, g8: 0xE2, b8: 0xAF),
-            MewtyColor(r8: 0x89, g8: 0xB4, b8: 0xFA),
-            MewtyColor(r8: 0xF5, g8: 0xC2, b8: 0xE7),
-            MewtyColor(r8: 0x94, g8: 0xE2, b8: 0xD5),
-            MewtyColor(r8: 0xBA, g8: 0xC2, b8: 0xDE),
-            MewtyColor(r8: 0x58, g8: 0x5B, b8: 0x70),
-            MewtyColor(r8: 0xF3, g8: 0x8B, b8: 0xA8),
-            MewtyColor(r8: 0xA6, g8: 0xE3, b8: 0xA1),
-            MewtyColor(r8: 0xF9, g8: 0xE2, b8: 0xAF),
-            MewtyColor(r8: 0x89, g8: 0xB4, b8: 0xFA),
-            MewtyColor(r8: 0xF5, g8: 0xC2, b8: 0xE7),
-            MewtyColor(r8: 0x94, g8: 0xE2, b8: 0xD5),
-            MewtyColor(r8: 0xA6, g8: 0xAD, b8: 0xC8),
-        ],
-        cursor: MewtyColor(r8: 0xF5, g8: 0xE0, b8: 0xDC),
-        sidebarBackground: MewtyColor(r8: 0x18, g8: 0x18, b8: 0x25),
-        accent: MewtyColor(r8: 0x89, g8: 0xB4, b8: 0xFA)
-    )
-
-    public nonisolated static let fallbackPaper: MewtyTheme = {
-        let termBg = MewtyColor(r8: 0xFC, g8: 0xFB, b8: 0xF9)
-        let termFg = MewtyColor(r8: 0x1A, g8: 0x1A, b8: 0x1A)
-        let palette = ThemeDefaults.lightANSIPalette
-        let sidebarBg = MewtyColor(r8: 0xF5, g8: 0xF4, b8: 0xF0)
-        let border = MewtyColor(r8: 0xE0, g8: 0xDF, b8: 0xD5)
-        let secondary = MewtyColor(r8: 0x8C, g8: 0x8A, b8: 0x80)
-        let accent = MewtyColor(r8: 0x2B, g8: 0x5A, b8: 0x38)
-
-        return MewtyTheme(
-            metadata: .init(id: "paper", name: "Paper", description: "Warm archival light palette with high readability.", isDark: false),
-            terminal: .init(
-                background: termBg,
-                foreground: termFg,
-                palette: palette
-            ),
-            chrome: .init(
-                windowBackground: termBg,
-                sidebarBackground: sidebarBg,
-                detailsBackground: sidebarBg,
-                sidebarDivider: border,
-                detailsDivider: border,
-                panelBackground: sidebarBg,
-                panelSurface: termBg,
-                panelBorder: border
-            ),
-            semantic: .init(
-                foreground: termFg,
-                secondary: secondary,
-                tertiary: MewtyColor(r8: 0xC1, g8: 0xBE, b8: 0xB5),
-                accent: accent,
-                success: palette[2],
-                warning: palette[3],
-                danger: palette[1]
-            ),
-            tabs: .init(
-                foreground: secondary,
-                activeBackground: .white,
-                activeForeground: termFg,
-                activeBorder: border,
-                hoverBackground: MewtyColor(r8: 0xEB, g8: 0xEA, b8: 0xE5),
-                cornerRadius: 6,
-                indicator: .none,
-                indicatorColor: accent,
-                indicatorSize: 3,
-                activeWeight: 500
-            )
-        )
-    }()
-
-    public nonisolated static let fallbackSolarizedLight: MewtyTheme = {
-        let termBg = MewtyColor(r8: 0xFD, g8: 0xF6, b8: 0xE3)
-        let termFg = MewtyColor(r8: 0x65, g8: 0x7B, b8: 0x83)
-        let sidebarBg = MewtyColor(r8: 0xEE, g8: 0xE8, b8: 0xD5)
-        let border = MewtyColor(r8: 0xDF, g8: 0xD8, b8: 0xC4)
-        let accent = MewtyColor(r8: 0x26, g8: 0x8B, b8: 0xD2)
-        let palette: [MewtyColor] = [
-            MewtyColor(r8: 0x07, g8: 0x36, b8: 0x42),
-            MewtyColor(r8: 0xDC, g8: 0x32, b8: 0x2F),
-            MewtyColor(r8: 0x85, g8: 0x99, b8: 0x00),
-            MewtyColor(r8: 0xB5, g8: 0x89, b8: 0x00),
-            accent,
-            MewtyColor(r8: 0xD3, g8: 0x36, b8: 0x82),
-            MewtyColor(r8: 0x2A, g8: 0xA1, b8: 0x98),
-            sidebarBg,
-            MewtyColor(r8: 0x00, g8: 0x2B, b8: 0x36),
-            MewtyColor(r8: 0xCB, g8: 0x4B, b8: 0x16),
-            MewtyColor(r8: 0x58, g8: 0x6E, b8: 0x75),
-            termFg,
-            MewtyColor(r8: 0x83, g8: 0x94, b8: 0x96),
-            MewtyColor(r8: 0x6C, g8: 0x71, b8: 0xC4),
-            MewtyColor(r8: 0x93, g8: 0xA1, b8: 0xA1),
-            termBg,
-        ]
-
-        return MewtyTheme(
-            metadata: .init(id: "solarized-light", name: "Solarized Light", description: "Classic low-glare daylight theme.", isDark: false),
-            terminal: .init(
-                background: termBg,
-                foreground: termFg,
-                palette: palette,
-                cursor: termFg,
-                cursorText: termBg
-            ),
-            chrome: .init(
-                windowBackground: termBg,
-                sidebarBackground: sidebarBg,
-                detailsBackground: sidebarBg,
-                sidebarDivider: border,
-                detailsDivider: border,
-                panelBackground: sidebarBg,
-                panelSurface: termBg,
-                panelBorder: border
-            ),
-            semantic: .init(
-                foreground: MewtyColor(r8: 0x58, g8: 0x6E, b8: 0x75),
-                secondary: termFg,
-                tertiary: MewtyColor(r8: 0x93, g8: 0xA1, b8: 0xA1),
-                accent: accent,
-                success: palette[2],
-                warning: palette[3],
-                danger: palette[1]
-            ),
-            tabs: .init(
-                foreground: termFg,
-                activeBackground: termBg,
-                activeForeground: MewtyColor(r8: 0x07, g8: 0x36, b8: 0x42),
-                activeBorder: border,
-                hoverBackground: MewtyColor(r8: 0xE5, g8: 0xDF, b8: 0xCC),
-                cornerRadius: 6,
-                indicator: .none,
-                indicatorColor: accent,
-                indicatorSize: 3,
-                activeWeight: 500
-            )
-        )
-    }()
-
-    public nonisolated static let embeddedFallbacks: [MewtyTheme] = [
-        fallbackNord,
+    /// The complete set of built-in Mewty themes. Adding a new original theme only requires
+    /// appending its `MewtyTheme` definition with an explicit `material` declaration here.
+    public nonisolated static let builtInThemes: [MewtyTheme] = [
         fallbackOneDark,
-        fallbackTokyoNight,
-        fallbackCatppuccinMocha,
-        fallbackPaper,
-        fallbackSolarizedLight,
+        inkMist,
     ]
+
+    public nonisolated static var embeddedFallbacks: [MewtyTheme] {
+        builtInThemes
+    }
 }

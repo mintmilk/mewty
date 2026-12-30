@@ -32,8 +32,6 @@ public struct MewtyColor: Hashable, Sendable {
     /// Parses `#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`, `rgb(...)`, `rgba(...)`
     /// (both comma-separated and CSS Color 4 space-separated `rgb(r g b / a)`),
     /// or `transparent`.
-    /// Returns `nil` for `"none"`, `"auto"`, non-finite values, invalid alpha strings,
-    /// or unrecognized inputs.
     public init?(parsing raw: String) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -100,6 +98,17 @@ public struct MewtyColor: Hashable, Sendable {
             green: green + (other.green - green) * t,
             blue: blue + (other.blue - blue) * t,
             alpha: alpha + (other.alpha - alpha) * t
+        )
+    }
+
+    /// Alpha-composites `self` over an opaque `backdrop` color (sRGB source-over).
+    public func composited(over backdrop: MewtyColor) -> MewtyColor {
+        let a = alpha
+        return MewtyColor(
+            red: red * a + backdrop.red * (1.0 - a),
+            green: green * a + backdrop.green * (1.0 - a),
+            blue: blue * a + backdrop.blue * (1.0 - a),
+            alpha: 1.0
         )
     }
 
@@ -231,8 +240,63 @@ public enum MewtyTabIndicator: String, Hashable, Sendable {
     case bar
 }
 
-/// Complete resolved solid theme derived from a `.mewtytheme` file or built-in preset,
-/// driving both Ghostty terminal colors and every AppKit chrome surface.
+// MARK: - Theme-Driven Surface Material System
+
+/// Declares whether a theme's auxiliary chrome surfaces render solid or behind-window frosted glass.
+/// Material is strictly a property of the theme — views never compare theme names.
+public enum ThemeSurfaceMaterial: Hashable, Sendable {
+    case solid
+    case frostedGlass(tint: MewtyColor, sidebarOpacity: Double, popoverOpacity: Double)
+}
+
+/// Auxiliary chrome regions eligible for theme-driven material rendering.
+/// Center terminal header and Metal surface are always solid and never appear here.
+public enum ChromeMaterialRegion: Hashable, Sendable {
+    case sidebar
+    case details
+    case settingsSidebar
+    case commandPalette
+}
+
+/// Snapshot of relevant macOS accessibility display settings.
+public struct AccessibilityDisplayOptions: Equatable, Sendable {
+    public let reduceTransparency: Bool
+    public let increaseContrast: Bool
+    public let reduceMotion: Bool
+
+    public static let standard = AccessibilityDisplayOptions(
+        reduceTransparency: false,
+        increaseContrast: false,
+        reduceMotion: false
+    )
+
+    public init(
+        reduceTransparency: Bool = false,
+        increaseContrast: Bool = false,
+        reduceMotion: Bool = false
+    ) {
+        self.reduceTransparency = reduceTransparency
+        self.increaseContrast = increaseContrast
+        self.reduceMotion = reduceMotion
+    }
+
+    public var forcesOpaqueSurfaces: Bool {
+        reduceTransparency || increaseContrast
+    }
+}
+
+/// Resolved concrete surface material for a single chrome region after applying accessibility rules.
+public enum ResolvedSurfaceMaterial: Equatable, Sendable {
+    case solid(background: MewtyColor)
+    case frostedGlass(region: ChromeMaterialRegion, tint: MewtyColor)
+
+    public var isFrostedGlass: Bool {
+        if case .frostedGlass = self { true } else { false }
+    }
+}
+
+/// Complete resolved theme driving Ghostty terminal colors, AppKit chrome surfaces,
+/// and theme-driven auxiliary material.
 public struct MewtyTheme: Hashable, Sendable, Identifiable {
     public struct Metadata: Hashable, Sendable {
         public let id: String
@@ -322,6 +386,7 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
         public let foreground: MewtyColor
         public let secondary: MewtyColor
         public let tertiary: MewtyColor
+        public let neutralDot: MewtyColor
         public let accent: MewtyColor
         public let success: MewtyColor
         public let warning: MewtyColor
@@ -331,6 +396,7 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
             foreground: MewtyColor,
             secondary: MewtyColor,
             tertiary: MewtyColor,
+            neutralDot: MewtyColor? = nil,
             accent: MewtyColor,
             success: MewtyColor,
             warning: MewtyColor,
@@ -339,6 +405,7 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
             self.foreground = foreground
             self.secondary = secondary
             self.tertiary = tertiary
+            self.neutralDot = neutralDot ?? tertiary.withAlpha(0.55)
             self.accent = accent
             self.success = success
             self.warning = warning
@@ -384,6 +451,7 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
     }
 
     public let metadata: Metadata
+    public let material: ThemeSurfaceMaterial
     public let terminal: TerminalColors
     public let chrome: ChromeColors
     public let semantic: SemanticColors
@@ -391,16 +459,54 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
 
     public init(
         metadata: Metadata,
+        material: ThemeSurfaceMaterial = .solid,
         terminal: TerminalColors,
         chrome: ChromeColors,
         semantic: SemanticColors,
         tabs: TabStyleColors
     ) {
         self.metadata = metadata
+        self.material = material
         self.terminal = terminal
         self.chrome = chrome
         self.semantic = semantic
         self.tabs = tabs
+    }
+
+    // MARK: - Material Resolution (Single Source of Truth)
+
+    /// Returns whether this theme renders behind-window frosted glass under `accessibility`.
+    public func usesFrostedGlass(accessibility: AccessibilityDisplayOptions) -> Bool {
+        guard !accessibility.forcesOpaqueSurfaces else { return false }
+        if case .frostedGlass = material {
+            return true
+        }
+        return false
+    }
+
+    /// Resolves the concrete surface style (solid fallback or frosted glass + tint) for `region`
+    /// under `accessibility`. Views call this centrally instead of checking theme names.
+    public func resolvedSurfaceMaterial(
+        for region: ChromeMaterialRegion,
+        accessibility: AccessibilityDisplayOptions
+    ) -> ResolvedSurfaceMaterial {
+        let solidFallback: MewtyColor = switch region {
+        case .sidebar, .settingsSidebar: chrome.sidebarBackground
+        case .details: chrome.detailsBackground
+        case .commandPalette: chrome.panelBackground
+        }
+
+        guard !accessibility.forcesOpaqueSurfaces,
+              case let .frostedGlass(tint, sidebarOpacity, popoverOpacity) = material
+        else {
+            return .solid(background: solidFallback)
+        }
+
+        let opacity: Double = switch region {
+        case .sidebar, .details, .settingsSidebar: sidebarOpacity
+        case .commandPalette: popoverOpacity
+        }
+        return .frostedGlass(region: region, tint: tint.withAlpha(opacity))
     }
 
     // MARK: - Ergonomic Forwarding Properties
@@ -434,6 +540,7 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
     public var foreground: MewtyColor { semantic.foreground }
     public var secondary: MewtyColor { semantic.secondary }
     public var tertiary: MewtyColor { semantic.tertiary }
+    public var neutralDot: MewtyColor { semantic.neutralDot }
     public var primaryText: MewtyColor { semantic.foreground }
     public var secondaryText: MewtyColor { semantic.secondary }
     public var tertiaryText: MewtyColor { semantic.tertiary }
@@ -458,67 +565,44 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
     public var tabIndicatorSize: CGFloat { tabs.indicatorSize }
     public var tabActiveWeight: Int { tabs.activeWeight }
 
-    /// Five compact preview swatch colors summarizing the theme palette.
-    public var swatchColors: [MewtyColor] {
-        let red = terminalPalette.count > 1 ? terminalPalette[1] : danger
-        let green = terminalPalette.count > 2 ? terminalPalette[2] : success
-        let blue = terminalPalette.count > 4 ? terminalPalette[4] : accent
-        return [terminalBackground, accent, green, red, blue]
-    }
-
-    /// Returns a copy of this theme with a reassigned unique identifier.
-    public func withID(_ newID: String) -> MewtyTheme {
-        MewtyTheme(
-            metadata: Metadata(
-                id: newID,
-                name: metadata.name,
-                author: metadata.author,
-                description: metadata.description,
-                sourcePath: metadata.sourcePath,
-                isDark: metadata.isDark
-            ),
-            terminal: terminal,
-            chrome: chrome,
-            semantic: semantic,
-            tabs: tabs
-        )
-    }
-
     // MARK: - Semantic Status Dot Colors
 
-    /// Platform-independent status dot color derived from the theme's semantic tokens:
-    /// - `.running`: warm yellow (`warning`) — actively working
-    /// - `.idle`: calm green (`success`) — completed / ready
-    /// - `.waitingInput`: crisp red (`danger`) — needs user intervention
-    public func dotColor(for status: AgentStatus) -> MewtyColor {
-        switch status {
-        case .running:
-            return warning.withAlpha(0.96)
-        case .idle:
-            return success.withAlpha(isDark ? 0.90 : 0.92)
-        case .waitingInput:
-            return danger.withAlpha(0.98)
+    /// Single source of truth mapping `StatusDotTone` to the theme's semantic color.
+    public func dotColor(for tone: StatusDotTone) -> MewtyColor {
+        switch tone {
+        case .running: warning
+        case .attention: danger
+        case .completed: success
+        case .neutral: neutralDot
         }
     }
 
-    /// Tab-aware status dot color: plain idle `.shell` tabs stay quiet neutral gray while
-    /// coding agent tabs use the full 3-state semaphore (yellow working, green completed,
-    /// red needs intervention).
-    public func dotColor(for status: AgentStatus, agentKind: AgentKind) -> MewtyColor {
-        if agentKind == .shell && status == .idle {
-            return tertiary.withAlpha(isDark ? 0.48 : 0.55)
+    /// Platform-independent status dot color derived from the theme's semantic tokens.
+    public func dotColor(for status: AgentStatus) -> MewtyColor {
+        switch status {
+        case .running: warning
+        case .idle: success
+        case .waitingInput: danger
         }
-        return dotColor(for: status)
+    }
+
+    /// Tab-aware status dot color respecting `hasCompletedTurn` (plain `.idle` without completed
+    /// turn or shell uses neutral dot; only confirmed completion uses green).
+    public func dotColor(
+        for status: AgentStatus,
+        agentKind: AgentKind,
+        hasCompletedTurn: Bool = false
+    ) -> MewtyColor {
+        dotColor(for: StatusDotPresentation.forTab(
+            status: status,
+            agentKind: agentKind,
+            hasCompletedTurn: hasCompletedTurn
+        ))
     }
 
     /// Unified subagent status dot color shared across the left rail, details inspector,
     /// and command palette.
     public func subagentDotColor(for state: SubagentState) -> MewtyColor {
-        switch state {
-        case .running: dotColor(for: .running)
-        case .waitingInput: dotColor(for: .waitingInput)
-        case .done: success.withAlpha(isDark ? 0.88 : 0.90)
-        case .failed: danger.withAlpha(0.96)
-        }
+        dotColor(for: StatusDotPresentation.forSubagent(state))
     }
 }

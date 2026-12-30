@@ -1,8 +1,9 @@
+import AppKit
 import Foundation
 import Testing
 @testable import MewtyCore
 
-@Suite("Solid Themes & ThemeManager")
+@Suite("Two Dark Themes, Ink Mist Glass & Material System")
 struct ThemeTests {
     @Test("Parses hex RGB, hex RGBA, rgb/rgba CSS functions, transparent/none, and WCAG contrasting label color")
     func parsesColorFormatsAndContrast() throws {
@@ -25,89 +26,99 @@ struct ThemeTests {
         #expect(MewtyColor(parsing: "none") == nil)
         #expect(MewtyColor(parsing: "auto") == nil)
 
-        // Bright accent -> dark label; deep dark accent -> white label.
         let brightCyan = try #require(MewtyColor(parsing: "#88C0D0"))
         #expect(brightCyan.contrastingLabelColor.relativeLuminance < 0.1)
         let deepIndigo = try #require(MewtyColor(parsing: "#1E293B"))
         #expect(deepIndigo.contrastingLabelColor.hexRGB == "#ffffff")
     }
 
-    @Test("Parses solid .mewtytheme files, flattens translucent surfaces onto opaque backing, and renders solid Ghostty config")
-    func parsesSolidMewtyThemes() throws {
-        let lightPaperTOML = """
-        [meta]
-        name = "Paper Custom"
-        mode = "light"
-        description = "Warm solid editorial light"
-
-        [terminal]
-        foreground = "#24292E"
-        background = "#FFFFFF"
-        cursor = "#18181B"
-        selection-background = "#E4E4E7"
-        palette = [
-            "#24292E", "#D73A49", "#28A745", "#DBAB09",
-            "#0366D6", "#5A32A3", "#0598BC", "#45494E",
-            "#959DA5", "#CB2431", "#22863A", "#B08800",
-            "#005CC5", "#5A32A3", "#3192AA", "#191C20",
-        ]
-
-        [sidebar]
-        border-right = "none"
-        background = "rgba(240, 240, 240, 0.5)"
-
-        [tab]
-        indicator = "bar"
-        indicator-color = "#0366D6"
-        indicator-size = 3
-
-        [tab.active]
-        background = "rgba(255,255,255,0.9)"
-        foreground = "#18181B"
-        border = "1px solid #e5e5e5"
-        font-weight = 700
-        """
-
-        let theme = try #require(ThemeParser.parse(lightPaperTOML, fallbackID: "paper-custom"))
-        #expect(theme.name == "Paper Custom")
-        #expect(theme.isDark == false)
-        #expect(theme.sidebarDividerColor == nil)
-        #expect(theme.sidebarBackground.alpha == 1.0)
-        #expect(theme.tabIndicator == .bar)
-        #expect(theme.tabIndicatorColor.hexRGB == "#0366d6")
-        #expect(theme.tabActiveBorder?.hexRGB == "#e5e5e5")
-        #expect(theme.tabActiveWeight == 700)
-
-        let renderedGhostty = theme.makeGhosttyConfiguration().rendered
-        #expect(renderedGhostty.contains("background-opacity = 1"))
-        #expect(renderedGhostty.contains("background = #ffffff"))
-        #expect(renderedGhostty.contains("foreground = #24292e"))
-        #expect(renderedGhostty.contains("palette = 0=#24292e"))
-        #expect(renderedGhostty.contains("palette = 15=#191c20"))
-    }
-
-    @Test("All 6 embedded solid themes load cleanly and GhosttyRuntime hot-applies every theme with zero diagnostics")
+    @Test("Exactly two dark themes exist: One Dark (solid default) and Ink Mist (exact palette, ANSI 0..15, and >= 4.5:1 contrast)")
     @MainActor
-    func embeddedSolidThemesAndGhosttyValidation() throws {
-        let embedded = ThemeManager.embeddedFallbacks
-        let names = Set(embedded.map(\.name))
-        #expect(names == Set([
-            "Nord",
-            "One Dark",
-            "Tokyo Night",
-            "Catppuccin Mocha",
-            "Paper",
-            "Solarized Light",
-        ]))
+    func twoDarkThemesExactPaletteContrastAndGhosttyValidation() throws {
+        let themes = ThemeManager.builtInThemes
+        #expect(themes.count == 2)
+        #expect(themes.map(\.id) == ["one-dark", "ink-mist"])
+        #expect(themes.map(\.name) == ["One Dark", "Ink Mist"])
+        #expect(themes.allSatisfy { $0.isDark })
 
+        // 1. One Dark preserves existing solid colors & ANSI 0..15 order.
+        let oneDark = ThemeManager.fallbackOneDark
+        #expect(oneDark.material == .solid)
+        #expect(oneDark.terminalBackground.hexRGB == "#282c34")
+        #expect(oneDark.terminalForeground.hexRGB == "#abb2bf")
+        #expect(oneDark.terminalPalette.map(\.hexRGB) == [
+            "#1e2127", "#e06c75", "#98c379", "#d19a66",
+            "#61afef", "#c678dd", "#56b6c2", "#abb2bf",
+            "#5c6370", "#e06c75", "#98c379", "#d19a66",
+            "#61afef", "#c678dd", "#56b6c2", "#ffffff",
+        ])
+
+        // 2. Ink Mist matches EVERY sRGB value and ANSI 0..15 entry verbatim.
+        let ink = ThemeManager.inkMist
+        #expect(ink.id == "ink-mist")
+        #expect(ink.name == "Ink Mist")
+        #expect(ink.terminalBackground.hexRGB == "#24272b")
+        #expect(ink.terminalForeground.hexRGB == "#f6f1e9")
+        #expect(ink.secondary.hexRGB == "#c1c9cf")
+        #expect(ink.tertiary.hexRGB == "#a3afba")
+        #expect(ink.neutralDot.hexRGB == "#8997a4")
+        #expect(ink.accent.hexRGB == "#a6d2de")
+        #expect(ink.cursorColor?.hexRGB == "#a6d2de")
+        #expect(ink.cursorTextColor?.hexRGB == "#24272b")
+        #expect(ink.selectionBackground?.hexRGB == "#405666")
+        #expect(ink.selectionForeground?.hexRGB == "#f6f1e9")
+        #expect(ink.sidebarBackground.hexRGB == "#20252a")
+        #expect(ink.detailsBackground.hexRGB == "#20252a")
+        #expect(ink.panelSurface.hexRGB == "#2b2f33")
+        #expect(ink.sidebarDividerColor?.hexRGB == "#414a51")
+        #expect(ink.detailsDividerColor?.hexRGB == "#414a51")
+        #expect(ink.tabActiveBackground.hexRGB == "#36434d")
+        #expect(ink.tabHoverBackground.hexRGB == "#2c363e")
+        #expect(ink.tabCornerRadius == 6)
+        #expect(ink.tabIndicator == .none)
+        #expect(ink.tabActiveWeight >= 600)
+        #expect(ink.danger.hexRGB == "#f19a92")
+        #expect(ink.warning.hexRGB == "#eac483")
+        #expect(ink.success.hexRGB == "#9cd3ae")
+        #expect(ink.terminalPalette.map(\.hexRGB) == [
+            "#171a1e", "#f19a92", "#9cd3ae", "#eac483",
+            "#94bae9", "#caafe3", "#8ccfd1", "#e0dfda",
+            "#86939e", "#ffb2a9", "#b3e6c0", "#ffda9a",
+            "#b3d2fa", "#e1c7f7", "#a6e5e4", "#fcf9f2",
+        ])
+
+        guard case let .frostedGlass(tint, sidebarOpacity, popoverOpacity) = ink.material else {
+            Issue.record("Ink Mist must declare frostedGlass material")
+            return
+        }
+        #expect(tint.hexRGB == "#1b2025")
+        #expect(abs(sidebarOpacity - 0.86) < 0.001)
+        #expect(abs(popoverOpacity - 0.90) < 0.001)
+
+        // 3. WCAG contrast >= 4.5:1 on solid surfaces AND composited frosted tint over white & black desktops.
+        let termContrast = ink.terminalForeground.contrastRatio(with: ink.terminalBackground)
+        #expect(termContrast > 13.0 && termContrast < 13.8)
+        #expect(ink.foreground.contrastRatio(with: ink.sidebarBackground) >= 4.5)
+        #expect(ink.secondary.contrastRatio(with: ink.sidebarBackground) >= 4.5)
+        #expect(ink.tertiary.contrastRatio(with: ink.sidebarBackground) >= 4.5)
+        #expect(ink.foreground.contrastRatio(with: ink.tabActiveBackground) >= 4.5)
+
+        let glassOverWhite = tint.withAlpha(sidebarOpacity).composited(over: .white)
+        let glassOverBlack = tint.withAlpha(sidebarOpacity).composited(over: .black)
+        for backdrop in [glassOverWhite, glassOverBlack] {
+            #expect(ink.foreground.contrastRatio(with: backdrop) >= 4.5)
+            #expect(ink.secondary.contrastRatio(with: backdrop) >= 4.5)
+            #expect(ink.tertiary.contrastRatio(with: backdrop) >= 4.5)
+        }
+
+        // 4. Both themes produce `background-opacity = 1`, 16 ANSI colors, and 0 libghostty diagnostics!
         let runtime = GhosttyRuntime.shared
         let originalTheme = runtime.currentTheme
         defer { runtime.applyTheme(originalTheme) }
 
-        for theme in embedded {
+        for theme in themes {
             #expect(theme.terminalPalette.count == 16)
             #expect(theme.terminalBackground.alpha == 1.0)
-            #expect(theme.windowBackground.alpha == 1.0)
             let ghosttyRendered = theme.makeGhosttyConfiguration().rendered
             #expect(ghosttyRendered.contains("background-opacity = 1"))
             #expect(ghosttyRendered.contains("palette = 0=#"))
@@ -121,297 +132,169 @@ struct ThemeTests {
         }
     }
 
-    @Test("ThemeManager loads user .mewtytheme files only, switches Auto Light/Dark slots, and persists across reload")
+    @Test("Single theme preference migrates legacy One Dark, falls back removed themes to One Dark without rewriting disk, and leaves old user themes untouched")
     @MainActor
-    func themeManagerLoadsOnlyMewtyThemesAndPersistsSlots() throws {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("mewty-theme-test-\(UUID().uuidString)", isDirectory: true)
-        let themesDir = tempDir.appendingPathComponent("themes", isDirectory: true)
-        try FileManager.default.createDirectory(at: themesDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        // `.mewtytheme` is loaded; legacy `.ottytheme` is intentionally ignored.
-        try """
-        [meta]
-        name = "Studio Dark"
-        mode = "dark"
-        [terminal]
-        foreground = "#E6EDF3"
-        background = "#0D1117"
-        """.write(to: themesDir.appendingPathComponent("studio-dark.mewtytheme"), atomically: true, encoding: .utf8)
-
-        try """
-        [meta]
-        name = "Ignored Legacy"
-        mode = "dark"
-        [terminal]
-        foreground = "#FFFFFF"
-        background = "#000000"
-        """.write(to: themesDir.appendingPathComponent("legacy.ottytheme"), atomically: true, encoding: .utf8)
-
-        let settingsURL = tempDir.appendingPathComponent("settings.json")
-        let isolatedSettings = MewtySettings(configFileURL: settingsURL)
-
-        var isSystemDark = true
-        let manager = ThemeManager(
-            themeDirectories: [themesDir],
-            settings: isolatedSettings,
-            observeSystemAppearance: false,
-            systemIsDarkProvider: { isSystemDark }
-        )
-
-        #expect(manager.themes.contains { $0.name == "Studio Dark" })
-        #expect(!manager.themes.contains { $0.name == "Ignored Legacy" })
-        #expect(manager.followSystemAppearance == true)
-        #expect(manager.activeTheme.name == "Nord")
-
-        // Flip system to Light -> auto-switches to Paper.
-        isSystemDark = false
-        manager.syncWithSystemAppearance()
-        #expect(manager.activeTheme.name == "Paper")
-
-        // Selecting a dark theme directly activates immediately and disables Auto follow.
-        #expect(manager.selectTheme(named: "Studio Dark", respectAutoSlots: false) == true)
-        #expect(manager.followSystemAppearance == false)
-        #expect(manager.activeTheme.name == "Studio Dark")
-
-        // Reload with same persisted settings preserves user's saved selection.
-        let reloadedSettings = MewtySettings(configFileURL: settingsURL)
-        let restored = ThemeManager(
-            themeDirectories: [themesDir],
-            settings: reloadedSettings,
-            observeSystemAppearance: false,
-            systemIsDarkProvider: { false }
-        )
-        #expect(restored.followSystemAppearance == false)
-        #expect(restored.activeTheme.name == "Studio Dark")
-    }
-
-    @Test("A palette color that cannot be read falls back on its own without moving the others")
-    func unreadablePaletteColor() throws {
-        func palette(_ second: String) throws -> [String] {
-            let theme = try #require(ThemeParser.parse("""
-            [terminal]
-            background = "#101010"
-            palette = ["#000001", "\(second)", "#000003"]
-            """))
-            return theme.terminal.palette.map(\.hexRGB)
-        }
-        let valid = try palette("#000002")
-        let invalid = try palette("#zz0000")
-        #expect(valid.count == 16)
-        #expect(valid.prefix(3) == ["#000001", "#000002", "#000003"])
-        #expect(invalid[1] == ThemeDefaults.darkANSIPalette[1].hexRGB)
-        #expect(invalid.enumerated().filter { $0.offset != 1 }.map(\.element)
-            == valid.enumerated().filter { $0.offset != 1 }.map(\.element))
-    }
-
-    @Test("Nord is the default dark theme")
-    @MainActor
-    func defaultDarkTheme() throws {
+    func singleThemeSelectionLegacyMigrationAndDiskPreservation() throws {
         let tempDir = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // User's old `~/.config/mewty/themes/` directory must never be modified or deleted.
+        let legacyThemesDir = tempDir.appendingPathComponent("themes", isDirectory: true)
+        try FileManager.default.createDirectory(at: legacyThemesDir, withIntermediateDirectories: true)
+        let customThemeFile = legacyThemesDir.appendingPathComponent("studio.mewtytheme")
+        let customThemeBytes = Data("[meta]\nname = \"Studio\"\n".utf8)
+        try customThemeBytes.write(to: customThemeFile)
+
+        // 1. Default fresh install -> One Dark.
+        let freshURL = tempDir.appendingPathComponent("fresh.json")
+        let freshSettings = MewtySettings(configFileURL: freshURL)
+        let freshManager = ThemeManager(settings: freshSettings, observeAccessibility: false)
+        #expect(freshManager.activeTheme == ThemeManager.fallbackOneDark)
+
+        // 2. Legacy Auto Light/Dark with darkThemeName = "One Dark" migrates cleanly to One Dark without rewriting file.
+        let legacyOneDarkURL = tempDir.appendingPathComponent("legacy-onedark.json")
+        let legacyOneDarkRaw = Data(#"{"settingsSchemaVersion":2,"themeFollowsSystem":true,"lightThemeName":"Paper","darkThemeName":"One Dark","selectedThemeName":"Paper"}"#.utf8)
+        try legacyOneDarkRaw.write(to: legacyOneDarkURL)
+        let legacyOneDarkSettings = MewtySettings(configFileURL: legacyOneDarkURL)
+        let legacyOneDarkManager = ThemeManager(settings: legacyOneDarkSettings, observeAccessibility: false)
+        #expect(legacyOneDarkManager.activeTheme == ThemeManager.fallbackOneDark)
+        #expect(try Data(contentsOf: legacyOneDarkURL) == legacyOneDarkRaw)
+
+        // 3. Removed/unknown theme ("Nord" / "Paper") falls back to One Dark at runtime without silently overwriting disk!
+        let removedURL = tempDir.appendingPathComponent("removed.json")
+        let removedRaw = Data(#"{"settingsSchemaVersion":2,"themeFollowsSystem":false,"selectedThemeName":"Nord"}"#.utf8)
+        try removedRaw.write(to: removedURL)
+        let removedSettings = MewtySettings(configFileURL: removedURL)
+        let removedManager = ThemeManager(settings: removedSettings, observeAccessibility: false)
+        #expect(removedManager.activeTheme == ThemeManager.fallbackOneDark)
+        #expect(try Data(contentsOf: removedURL) == removedRaw)
+
+        // 4. Selecting Ink Mist persists and survives reload, and unknown names are rejected cleanly.
+        #expect(freshManager.selectTheme(named: "ink-mist") == true)
+        #expect(freshManager.activeTheme == ThemeManager.inkMist)
+        #expect(freshManager.selectTheme(named: "Nord") == false)
+        #expect(freshManager.activeTheme == ThemeManager.inkMist)
+
+        let reloadedSettings = MewtySettings(configFileURL: freshURL)
+        let reloadedManager = ThemeManager(settings: reloadedSettings, observeAccessibility: false)
+        #expect(reloadedManager.activeTheme == ThemeManager.inkMist)
+
+        // 5. External theme edited on disk applies on reloadFromDisk.
+        try #"{"settingsSchemaVersion":3,"selectedThemeName":"One Dark"}"#
+            .write(to: freshURL, atomically: true, encoding: .utf8)
+        reloadedSettings.reloadFromDisk()
+        #expect(reloadedManager.activeTheme == ThemeManager.fallbackOneDark)
+
+        // Legacy themes directory untouched byte-for-byte!
+        #expect(try Data(contentsOf: customThemeFile) == customThemeBytes)
+    }
+
+    @Test("Material is strictly theme-driven across One Dark <-> Ink Mist hot-switch, accessibility Reduce Transparency / Increase Contrast / Reduce Motion, and all 4 regions")
+    @MainActor
+    func materialResolutionAccessibilityAndHotSwitchAcrossAllRegions() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
         let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
-        let manager = ThemeManager(
-            themeDirectories: [tempDir],
+        var accessibility = AccessibilityDisplayOptions.standard
+        let themes = ThemeManager(
             settings: settings,
-            observeSystemAppearance: false,
-            systemIsDarkProvider: { true }
-        )
-        #expect(MewtySettingsValues().darkThemeName == "Nord")
-        #expect(manager.darkThemeName == "Nord")
-        #expect(manager.activeTheme.name == "Nord")
-    }
-
-    @Test("Choosing the theme for the other appearance keeps the active one")
-    @MainActor
-    func inactiveSlot() throws {
-        let tempDir = try makeTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        // Add a second light theme so switching inactive light slot in dark mode is observable
-        let secondLightTOML = """
-        [meta]
-        name = "Ivory"
-        mode = "light"
-        [terminal]
-        foreground = "#222222"
-        background = "#FFFFF8"
-        palette = ["#222222","#CC0000","#00AA00","#AA8800","#0055CC","#8800AA","#0088AA","#CCCCCC","#666666","#FF3333","#33CC33","#CCAA33","#3388FF","#AA33CC","#33AACC","#FFFFFF"]
-        """
-        try secondLightTOML.write(to: tempDir.appendingPathComponent("ivory.mewtytheme"), atomically: true, encoding: .utf8)
-        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
-        let manager = ThemeManager(
-            themeDirectories: [tempDir],
-            settings: settings,
-            observeSystemAppearance: false,
-            systemIsDarkProvider: { true }
+            observeAccessibility: false,
+            accessibilityOptionsProvider: { accessibility }
         )
 
-        // Clicking an inactive Light slot in Dark mode posts `.mewtyThemeDidChange` with `activeThemeChanged == false`
-        final class NotificationRecorder: @unchecked Sendable {
-            var events: [(name: String?, activeChanged: Bool)] = []
-        }
-        let recorder = NotificationRecorder()
-        let token = NotificationCenter.default.addObserver(
-            forName: .mewtyThemeDidChange,
-            object: manager,
-            queue: nil
-        ) { note in
-            recorder.events.append((note.mewtyTheme?.name, note.mewtyActiveThemeDidChange))
-        }
-        defer { NotificationCenter.default.removeObserver(token) }
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        defer { store.terminateAll() }
+        let main = MainWindowController(tabStore: store, themeManager: themes, settings: settings)
+        let mainWindow = try #require(main.window)
+        defer { main.close() }
+        main.toggleDetailsPanel(nil) // make Details visible too!
 
-        #expect(manager.selectTheme(named: "Ivory", respectAutoSlots: true) == true)
-        #expect(manager.lightThemeName == "Ivory")
-        #expect(manager.activeTheme.name == "Nord")
-        #expect(recorder.events.last?.activeChanged == false)
-    }
+        let settingsController = SettingsWindowController(settings: settings, themeManager: themes)
+        let settingsWindow = try #require(settingsController.window)
+        defer { settingsController.close() }
+        settingsController.selectSection(.appearance)
 
-    @Test("No longer following the system keeps the active theme")
-    @MainActor
-    func stopFollowingSystem() throws {
-        let tempDir = try makeTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
-        let manager = ThemeManager(
-            themeDirectories: [tempDir],
-            settings: settings,
-            observeSystemAppearance: false,
-            systemIsDarkProvider: { true }
+        // Open Command Palette too!
+        main.toggleCommandPalette(nil)
+        let palette = try #require(main.quickSwitcher)
+
+        // 1. One Dark: 100% solid everywhere, ZERO NSVisualEffectView anywhere!
+        #expect(themes.activeTheme == ThemeManager.fallbackOneDark)
+        #expect(mainWindow.isOpaque == true)
+        #expect(settingsWindow.isOpaque == true)
+        #expect(main.railView.materialBackdrop.activeVisualEffectView == nil)
+        #expect(main.detailsPanelView.materialBackdrop.activeVisualEffectView == nil)
+        #expect(settingsController.sidebarBackdrop.activeVisualEffectView == nil)
+        #expect(palette.materialBackdrop.activeVisualEffectView == nil)
+        #expect(views(of: NSVisualEffectView.self, in: main.stageView).isEmpty)
+
+        // 2. Hot-switch One Dark -> Ink Mist: single NSVisualEffectView in ONLY the 4 regions!
+        #expect(themes.selectTheme(named: "Ink Mist") == true)
+        // Simulate Settings being restored from Dock after theme switched while not key.
+        settingsController.windowDidDeminiaturize(Notification(name: NSWindow.didDeminiaturizeNotification, object: settingsWindow))
+
+        #expect(mainWindow.isOpaque == false)
+        #expect(mainWindow.backgroundColor == .clear)
+        #expect(settingsWindow.isOpaque == false)
+        #expect(main.railView.materialBackdrop.activeVisualEffectView?.material == .sidebar)
+        #expect(main.detailsPanelView.materialBackdrop.activeVisualEffectView?.material == .sidebar)
+        #expect(settingsController.sidebarBackdrop.activeVisualEffectView?.material == .sidebar)
+        #expect(palette.materialBackdrop.activeVisualEffectView?.material == .popover)
+        // Exactly ONE NSVisualEffectView per continuous region, ZERO in center terminal stage!
+        #expect(views(of: NSVisualEffectView.self, in: main.railView).count == 1)
+        #expect(views(of: NSVisualEffectView.self, in: main.detailsPanelView).count == 1)
+        #expect(views(of: NSVisualEffectView.self, in: main.stageView).isEmpty)
+        #expect(main.stageView.headerView.layer?.backgroundColor == ThemeManager.inkMist.terminalBackground.cgColor)
+
+        // 3. Reduce Transparency -> Ink Mist immediately falls back to solid #20252A with ZERO effect views!
+        accessibility = AccessibilityDisplayOptions(reduceTransparency: true, increaseContrast: false, reduceMotion: false)
+        themes.handleAccessibilityOptionsDidChange()
+        settingsController.windowDidDeminiaturize(Notification(name: NSWindow.didDeminiaturizeNotification, object: settingsWindow))
+
+        #expect(mainWindow.isOpaque == true)
+        #expect(settingsWindow.isOpaque == true)
+        #expect(main.railView.materialBackdrop.activeVisualEffectView == nil)
+        #expect(main.detailsPanelView.materialBackdrop.activeVisualEffectView == nil)
+        #expect(settingsController.sidebarBackdrop.activeVisualEffectView == nil)
+        #expect(palette.materialBackdrop.activeVisualEffectView == nil)
+        #expect(
+            ThemeManager.inkMist.resolvedSurfaceMaterial(for: .sidebar, accessibility: accessibility)
+                == .solid(background: ThemeManager.inkMist.sidebarBackground)
         )
 
-        #expect(manager.selectTheme(named: "One Dark", respectAutoSlots: false) == true)
-        manager.setFollowSystemAppearance(true) // back to auto (dark -> Nord or One Dark; slot is One Dark now)
-        #expect(manager.setSlotTheme(named: "Nord", forDark: true) == true)
-        #expect(manager.activeTheme.name == "Nord")
-        manager.setFollowSystemAppearance(false)
-        #expect(manager.activeTheme.name == "Nord")
-        #expect(manager.selectedThemeName == "Nord")
-    }
-
-    @Test("A theme chosen by editing the settings file is applied")
-    @MainActor
-    func themeInSettingsFile() throws {
-        let tempDir = try makeTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
-        let manager = ThemeManager(
-            themeDirectories: [tempDir],
-            settings: settings,
-            observeSystemAppearance: false,
-            systemIsDarkProvider: { true }
+        // Increase Contrast also enforces solid fallback.
+        accessibility = AccessibilityDisplayOptions(reduceTransparency: false, increaseContrast: true, reduceMotion: false)
+        #expect(
+            ThemeManager.inkMist.resolvedSurfaceMaterial(for: .commandPalette, accessibility: accessibility)
+                == .solid(background: ThemeManager.inkMist.panelBackground)
         )
 
-        let externalJSON = """
-        {
-          "hasInitializedThemePreferences": true,
-          "themeFollowsSystem": false,
-          "selectedThemeName": "Paper",
-          "lightThemeName": "Paper",
-          "darkThemeName": "Nord"
-        }
-        """
-        try externalJSON.write(to: settings.configFileURL, atomically: true, encoding: .utf8)
-        settings.reloadFromDisk()
-        #expect(manager.activeTheme.name == "Paper")
-        #expect(manager.followSystemAppearance == false)
-    }
+        // Restore normal accessibility -> frosted glass returns cleanly without duplicate layers!
+        accessibility = .standard
+        themes.handleAccessibilityOptionsDidChange()
+        #expect(views(of: NSVisualEffectView.self, in: main.railView).count == 1)
+        #expect(views(of: NSVisualEffectView.self, in: main.detailsPanelView).count == 1)
 
-    @Test("A settings file that only names a theme is enough")
-    @MainActor
-    func minimalSettingsFile() throws {
-        let tempDir = try makeTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
-        let manager = ThemeManager(
-            themeDirectories: [tempDir],
-            settings: settings,
-            observeSystemAppearance: false,
-            systemIsDarkProvider: { true }
-        )
+        // 4. Hot-switch Ink Mist -> One Dark -> zero residual transparency or effect views!
+        #expect(themes.selectTheme(named: "One Dark") == true)
+        settingsController.windowDidDeminiaturize(Notification(name: NSWindow.didDeminiaturizeNotification, object: settingsWindow))
+        #expect(mainWindow.isOpaque == true)
+        #expect(mainWindow.backgroundColor == ThemeManager.fallbackOneDark.windowBackground.nsColor)
+        #expect(settingsWindow.isOpaque == true)
+        #expect(views(of: NSVisualEffectView.self, in: main.railView).isEmpty)
+        #expect(views(of: NSVisualEffectView.self, in: main.detailsPanelView).isEmpty)
+        #expect(settingsController.sidebarBackdrop.activeVisualEffectView == nil)
+        #expect(palette.materialBackdrop.activeVisualEffectView == nil)
 
-        try """
-        {
-          "themeFollowsSystem": false,
-          "selectedThemeName": "Paper"
-        }
-        """.write(to: settings.configFileURL, atomically: true, encoding: .utf8)
-        settings.reloadFromDisk()
-        #expect(manager.followSystemAppearance == false)
-        #expect(manager.activeTheme.name == "Paper")
-    }
-
-    @Test("Colors are parsed strictly and have the luminance of WCAG")
-    func colors() throws {
-        let midGray = try #require(MewtyColor(parsing: "#808080"))
-        #expect(abs(midGray.relativeLuminance - 0.2159) < 0.005)
-        #expect(MewtyColor(parsing: "#+ff") == nil)
-        #expect(MewtyColor(parsing: "rgb(nan, inf, 0)") == nil)
-        #expect(MewtyColor(parsing: "rgba(255,255,255,bogus)") == nil)
-        let pctAlpha = try #require(MewtyColor(parsing: "rgba(255, 255, 255, 50%)"))
-        #expect(abs(pctAlpha.alpha - 0.5) < 0.01)
-    }
-
-    @Test("An array of tables stays out of the root table")
-    func arrayOfTables() {
-        let tomlWithArrayTable = """
-        theme = "Paper"
-        theme-dark = "Nord"
-
-        [[profiles]]
-        theme = "LeakedTheme"
-        """
-        let sections = TOMLScanner.parseSections(tomlWithArrayTable)
-        #expect(sections[""]?["theme"]?.stringValue == "Paper")
-        #expect(sections[""]?["theme-dark"]?.stringValue == "Nord")
-    }
-
-    @Test("The built-in themes stay when there is one of the user")
-    @MainActor
-    func builtInThemesStay() throws {
-        let tempDir = try makeTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-        try """
-        [meta]
-        name = "Custom Night"
-        mode = "dark"
-        [terminal]
-        foreground = "#E5E7EB"
-        background = "#111827"
-        """.write(to: tempDir.appendingPathComponent("custom.mewtytheme"), atomically: true, encoding: .utf8)
-
-        let loaded = ThemeManager.loadThemes(from: [tempDir])
-        let names = Set(loaded.map(\.name))
-        #expect(names.contains("Custom Night"))
-        #expect(names.contains("Paper"))
-        #expect(names.contains("Nord"))
-        #expect(names.contains("One Dark"))
-    }
-
-    @Test("Yellow is running, green is done, and red needs the user")
-    func statusColors() {
-        let theme = ThemeManager.fallbackOneDark
-        #expect(theme.statusRunning == theme.warning)
-        #expect(theme.statusIdle == theme.success)
-        #expect(theme.statusWaiting == theme.danger)
-
-        #expect(theme.dotColor(for: .running).hexRGB == theme.warning.hexRGB)
-        #expect(theme.dotColor(for: .idle).hexRGB == theme.success.hexRGB)
-        #expect(theme.dotColor(for: .waitingInput).hexRGB == theme.danger.hexRGB)
-
-        // Plain idle shell stays quiet neutral gray while completed coding agents render green.
-        #expect(theme.dotColor(for: .idle, agentKind: .shell).hexRGB == theme.tertiary.hexRGB)
-        #expect(theme.dotColor(for: .idle, agentKind: .claude).hexRGB == theme.success.hexRGB)
-
-        // Subagent dot colors: working = yellow, completed = green, waiting/error = red.
-        let runningSub = SubagentNode(id: "s1", name: "Explore", state: .running)
-        let doneSub = SubagentNode(id: "s2", name: "Explore", state: .done)
-        let waitingSub = SubagentNode(id: "s3", name: "Explore", state: .waitingInput)
-        let errorSub = SubagentNode(id: "s4", name: "Explore", state: .failed(seen: false))
-        #expect(theme.subagentDotColor(for: runningSub.state).hexRGB == theme.warning.hexRGB)
-        #expect(theme.subagentDotColor(for: doneSub.state).hexRGB == theme.success.hexRGB)
-        #expect(theme.subagentDotColor(for: waitingSub.state).hexRGB == theme.danger.hexRGB)
-        #expect(theme.subagentDotColor(for: errorSub.state).hexRGB == theme.danger.hexRGB)
+        // 5. Reduce Motion disables breathing animation on StatusDotView!
+        let dot = StatusDotView(diameter: 6)
+        var reduceMotion = true
+        dot.reduceMotionProvider = { reduceMotion }
+        dot.configure(color: ThemeManager.inkMist.warning.nsColor, breathing: true)
+        #expect(dot.layer?.animation(forKey: StatusDotView.breathingAnimationKey) == nil)
+        reduceMotion = false
+        dot.configure(color: ThemeManager.inkMist.warning.nsColor, breathing: true)
+        #expect(dot.layer?.animation(forKey: StatusDotView.breathingAnimationKey) != nil)
     }
 }

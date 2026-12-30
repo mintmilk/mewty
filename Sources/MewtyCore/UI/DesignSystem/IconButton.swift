@@ -2,18 +2,10 @@ import AppKit
 import Foundation
 import QuartzCore
 
-/// Minimal SF Symbol icon button supporting quiet borderless chrome (`.ghost`)
-/// as well as circular bordered toolbar pills (`.capsule`), optional active highlight,
-/// unread badge dot, right-click / Option-click context menus, and VoiceOver support.
+/// Minimal SF Symbol icon button supporting quiet borderless chrome (`.ghost`), optional active
+/// highlight, unread badge dot, right-click / Option-click context menus, and VoiceOver support.
 @MainActor
-public final class IconButton: HoverTrackingView, PaletteUpdatable {
-    public enum Style: Sendable {
-        /// Quiet borderless rounded hover pill used in window headers and sidebars.
-        case ghost
-        /// Circular bordered pill button used alongside Settings controls (e.g. Reload Themes).
-        case capsule
-    }
-
+public final class IconButton: HoverTrackingView {
     public var onClick: (() -> Void)? {
         get { onAction }
         set { onAction = newValue }
@@ -40,13 +32,7 @@ public final class IconButton: HoverTrackingView, PaletteUpdatable {
         }
     }
 
-    private enum ColorSource {
-        case theme(MewtyTheme)
-        case palette(SurfacePalette)
-    }
-
-    private var colorSource: ColorSource
-    private let style: Style
+    private var theme: MewtyTheme
     private let symbolView = NSImageView()
     private let badgeDot = NSView()
     private var symbolName: String
@@ -58,29 +44,10 @@ public final class IconButton: HoverTrackingView, PaletteUpdatable {
         accessibilityDescription: String,
         theme: MewtyTheme,
         symbolPointSize: CGFloat = 12,
-        pillSize: CGFloat = 24,
-        style: Style = .ghost
+        pillSize: CGFloat = 24
     ) {
         self.symbolName = symbolName
-        self.colorSource = .theme(theme)
-        self.style = style
-        self.symbolPointSize = symbolPointSize
-        self.pillSize = pillSize
-        super.init(frame: .zero)
-        setup(accessibilityDescription: accessibilityDescription)
-    }
-
-    public init(
-        symbolName: String,
-        accessibilityDescription: String,
-        palette: SurfacePalette,
-        symbolPointSize: CGFloat = 11.5,
-        pillSize: CGFloat = 28,
-        style: Style = .capsule
-    ) {
-        self.symbolName = symbolName
-        self.colorSource = .palette(palette)
-        self.style = style
+        self.theme = theme
         self.symbolPointSize = symbolPointSize
         self.pillSize = pillSize
         super.init(frame: .zero)
@@ -88,10 +55,10 @@ public final class IconButton: HoverTrackingView, PaletteUpdatable {
     }
 
     private func setup(accessibilityDescription: String) {
-        tracksOutsideKeyWindow = (style == .ghost)
+        tracksOutsideKeyWindow = true
         translatesAutoresizingMaskIntoConstraints = false
-        layer?.cornerRadius = (style == .capsule) ? UIRadius.pill(forHeight: pillSize) : 5
-        layer?.borderWidth = (style == .capsule) ? 0.5 : 0
+        layer?.cornerRadius = 5
+        layer?.borderWidth = 0
         setAccessibilityLabel(accessibilityDescription)
 
         symbolView.imageScaling = .scaleProportionallyDown
@@ -123,12 +90,7 @@ public final class IconButton: HoverTrackingView, PaletteUpdatable {
     }
 
     public func applyTheme(_ theme: MewtyTheme) {
-        colorSource = .theme(theme)
-        performAppearanceUpdate()
-    }
-
-    public func applyPalette(_ palette: SurfacePalette) {
-        colorSource = .palette(palette)
+        self.theme = theme
         performAppearanceUpdate()
     }
 
@@ -149,76 +111,24 @@ public final class IconButton: HoverTrackingView, PaletteUpdatable {
     }
 
     public override func updateAppearance() {
-        switch colorSource {
-        case let .theme(theme):
-            badgeDot.layer?.backgroundColor = (badgeColor ?? theme.danger.withAlpha(0.98)).cgColor
-            switch style {
-            case .ghost:
-                if isPressed {
-                    layer?.backgroundColor = theme.tabActiveBackground.cgColor
-                    symbolView.contentTintColor = theme.foreground.withAlpha(0.96).nsColor
-                } else if isActiveHighlight {
-                    layer?.backgroundColor = theme.tabActiveBackground.cgColor
-                    symbolView.contentTintColor = theme.tabActiveForeground.nsColor
-                } else if isHovered {
-                    layer?.backgroundColor = theme.tabHoverBackground.cgColor
-                    symbolView.contentTintColor = theme.foreground.withAlpha(0.90).nsColor
-                } else {
-                    layer?.backgroundColor = NSColor.clear.cgColor
-                    symbolView.contentTintColor = theme.secondary.withAlpha(0.86).nsColor
-                }
-            case .capsule:
-                layer?.borderColor = theme.panelBorder.cgColor
-                if isPressed {
-                    layer?.backgroundColor = theme.tabActiveBackground.cgColor
-                    symbolView.contentTintColor = theme.foreground.nsColor
-                } else if isHovered {
-                    layer?.backgroundColor = theme.tabHoverBackground.cgColor
-                    symbolView.contentTintColor = theme.foreground.withAlpha(0.90).nsColor
-                } else {
-                    layer?.backgroundColor = theme.panelSurface.cgColor
-                    symbolView.contentTintColor = theme.secondary.nsColor
-                }
-            }
-
-        case let .palette(palette):
-            badgeDot.layer?.backgroundColor = (badgeColor ?? palette.danger.withAlpha(0.98)).cgColor
-            switch style {
-            case .ghost:
-                if isPressed {
-                    layer?.backgroundColor = palette.controlPressedFill.cgColor
-                    symbolView.contentTintColor = palette.primaryText.nsColor
-                } else if isActiveHighlight {
-                    layer?.backgroundColor = palette.sidebarSelectionFill.cgColor
-                    symbolView.contentTintColor = palette.primaryText.nsColor
-                } else if isHovered {
-                    layer?.backgroundColor = palette.sidebarHoverFill.cgColor
-                    symbolView.contentTintColor = palette.primaryText.withAlpha(0.90).nsColor
-                } else {
-                    layer?.backgroundColor = NSColor.clear.cgColor
-                    symbolView.contentTintColor = palette.secondaryText.nsColor
-                }
-            case .capsule:
-                if isPressed {
-                    layer?.backgroundColor = palette.controlPressedFill.cgColor
-                    layer?.borderColor = palette.controlHighlightBorder.cgColor
-                    symbolView.contentTintColor = palette.primaryText.nsColor
-                } else if isHovered {
-                    layer?.backgroundColor = palette.controlHoverFill.cgColor
-                    layer?.borderColor = palette.controlHighlightBorder.cgColor
-                    symbolView.contentTintColor = palette.primaryText.nsColor
-                } else {
-                    layer?.backgroundColor = palette.controlFill.cgColor
-                    layer?.borderColor = palette.controlBorder.cgColor
-                    symbolView.contentTintColor = palette.secondaryText.nsColor
-                }
-            }
+        badgeDot.layer?.backgroundColor = (badgeColor ?? theme.danger.withAlpha(0.98)).cgColor
+        if isPressed {
+            layer?.backgroundColor = theme.tabActiveBackground.cgColor
+            symbolView.contentTintColor = theme.foreground.withAlpha(0.96).nsColor
+        } else if isActiveHighlight {
+            layer?.backgroundColor = theme.tabActiveBackground.cgColor
+            symbolView.contentTintColor = theme.accent.nsColor
+        } else if isHovered {
+            layer?.backgroundColor = theme.tabHoverBackground.cgColor
+            symbolView.contentTintColor = theme.foreground.withAlpha(0.90).nsColor
+        } else {
+            layer?.backgroundColor = NSColor.clear.cgColor
+            symbolView.contentTintColor = theme.secondary.nsColor
         }
     }
 
     public override func mouseDown(with event: NSEvent) {
         if event.modifierFlags.contains(.option), let menu = rightClickMenuProvider?() {
-            setPressedState(false)
             NSMenu.popUpContextMenu(menu, with: event, for: self)
             return
         }
@@ -226,11 +136,15 @@ public final class IconButton: HoverTrackingView, PaletteUpdatable {
     }
 
     public override func rightMouseDown(with event: NSEvent) {
-        setPressedState(false)
         if let menu = rightClickMenuProvider?() {
+            setPressedState(false)
             NSMenu.popUpContextMenu(menu, with: event, for: self)
-        } else {
-            super.rightMouseDown(with: event)
+            return
         }
+        super.rightMouseDown(with: event)
+    }
+
+    public override func menu(for _: NSEvent) -> NSMenu? {
+        rightClickMenuProvider?()
     }
 }

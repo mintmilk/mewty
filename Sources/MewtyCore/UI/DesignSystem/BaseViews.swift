@@ -616,11 +616,15 @@ public final class StatusDotView: NSView {
 
     /// Whether this dot is configured to breathe slowly (true for active `.running` states).
     public private(set) var isBreathing: Bool = false
+    /// Injectable Reduce Motion check (defaults to macOS system accessibility preference).
+    public var reduceMotionProvider: () -> Bool = {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
 
-    private var configuredGlowOpacity: Float = 0
     private var wasDetachedFromWindow = false
     private weak var observedWindow: NSWindow?
     private var observedWindowID: ObjectIdentifier?
+    private nonisolated(unsafe) var accessibilityObserver: (any NSObjectProtocol)?
 
     public init(diameter: CGFloat = 6) {
         self.diameter = diameter
@@ -634,6 +638,16 @@ public final class StatusDotView: NSView {
             widthAnchor.constraint(equalToConstant: diameter),
             heightAnchor.constraint(equalToConstant: diameter),
         ])
+
+        self.accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncBreathingAnimation(forceRestart: false)
+            }
+        }
     }
 
     @available(*, unavailable)
@@ -643,6 +657,9 @@ public final class StatusDotView: NSView {
 
     deinit {
         NotificationCenter.default.removeObserver(self)
+        if let accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver)
+        }
     }
 
     public override func viewWillMove(toWindow newWindow: NSWindow?) {
@@ -734,28 +751,18 @@ public final class StatusDotView: NSView {
         layer?.removeAnimation(forKey: Self.breathingAnimationKey)
     }
 
+    /// Configures the unified ~6 pt status dot with zero decorative glow; only `.running` breathes.
     public func configure(
         color: NSColor,
-        glowOpacity: Float = 0,
-        glowRadius: CGFloat = 0,
         breathing: Bool = false
     ) {
-        let glowChanged = abs(configuredGlowOpacity - glowOpacity) > 0.001
         let breathingChanged = (isBreathing != breathing)
-        configuredGlowOpacity = glowOpacity
         isBreathing = breathing
 
         CATransaction.withoutActions {
             layer?.backgroundColor = color.cgColor
-            if glowOpacity > 0 && glowRadius > 0 {
-                layer?.shadowColor = color.cgColor
-                layer?.shadowOpacity = glowOpacity
-                layer?.shadowRadius = glowRadius
-                layer?.shadowOffset = .zero
-            } else {
-                layer?.shadowOpacity = 0
-                layer?.shadowRadius = 0
-            }
+            layer?.shadowOpacity = 0
+            layer?.shadowRadius = 0
         }
 
         if breathing {
@@ -767,62 +774,35 @@ public final class StatusDotView: NSView {
         }
 
         if breathing || breathingChanged {
-            syncBreathingAnimation(forceRestart: breathing && glowChanged)
+            syncBreathingAnimation(forceRestart: false)
         } else {
             layer?.removeAnimation(forKey: Self.breathingAnimationKey)
         }
     }
 
+    public func configure(tone: StatusDotTone, theme: MewtyTheme) {
+        configure(color: theme.dotColor(for: tone).nsColor, breathing: tone.isBreathing)
+    }
+
     public func configure(
         status: AgentStatus,
         theme: MewtyTheme,
-        indicatorStyle: TabStatusIndicatorStyle = .glowDot,
-        hasUnreadNotification: Bool = false,
-        isActiveTab: Bool = false,
-        agentKind: AgentKind? = nil
+        agentKind: AgentKind = .shell,
+        hasCompletedTurn: Bool = false
     ) {
-        let isPlainIdleShell = (agentKind == .shell && status == .idle)
-        let hasUnreadIdle = !isActiveTab && status == .idle && hasUnreadNotification
-        let dotColor: NSColor
-        if let agentKind {
-            dotColor = theme.statusColor(for: status, agentKind: agentKind)
-        } else {
-            dotColor = theme.statusColor(for: status)
-        }
-
-        let (glowOpacity, glowRadius): (Float, CGFloat) = switch status {
-        case _ where indicatorStyle != .glowDot: (0, 0)
-        case .waitingInput: (0.80, 3.5)
-        case .running: (0.65, 3.2)
-        case .idle where hasUnreadIdle: (0.55, 2.8)
-        case .idle: isPlainIdleShell ? (0, 0) : (0.28, 2.0)
-        }
-
-        configure(
-            color: dotColor,
-            glowOpacity: glowOpacity,
-            glowRadius: glowRadius,
-            breathing: status == .running
+        let tone = StatusDotPresentation.forTab(
+            status: status,
+            agentKind: agentKind,
+            hasCompletedTurn: hasCompletedTurn
         )
+        configure(tone: tone, theme: theme)
     }
 
     public func configure(
         subagentState: SubagentState,
-        theme: MewtyTheme,
-        indicatorStyle: TabStatusIndicatorStyle = .glowDot
+        theme: MewtyTheme
     ) {
-        let (glowOpacity, glowRadius): (Float, CGFloat) = switch subagentState {
-        case _ where indicatorStyle != .glowDot: (0, 0)
-        case .waitingInput, .failed: (0.80, 3.2)
-        case .running: (0.65, 2.8)
-        case .done: (0, 0)
-        }
-        configure(
-            color: theme.subagentStatusColor(for: subagentState),
-            glowOpacity: glowOpacity,
-            glowRadius: glowRadius,
-            breathing: subagentState == .running
-        )
+        configure(tone: StatusDotPresentation.forSubagent(subagentState), theme: theme)
     }
 
     private func syncBreathingAnimation(forceRestart: Bool) {
@@ -840,7 +820,7 @@ public final class StatusDotView: NSView {
         let shouldAnimate = isBreathing
             && !isHiddenOrHasHiddenAncestor
             && windowAllowsAnimation
-            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            && !reduceMotionProvider()
 
         guard shouldAnimate else {
             layer.removeAnimation(forKey: Self.breathingAnimationKey)
@@ -856,33 +836,22 @@ public final class StatusDotView: NSView {
         let opacityAnim = CABasicAnimation(keyPath: "opacity")
         opacityAnim.fromValue = 1.0
         opacityAnim.toValue = 0.34
+        opacityAnim.duration = Self.breathingHalfCycleDuration
+        opacityAnim.autoreverses = true
+        opacityAnim.repeatCount = .infinity
+        opacityAnim.timingFunction = timing
+        opacityAnim.isRemovedOnCompletion = false
 
-        var animations: [CAAnimation] = [opacityAnim]
-        if configuredGlowOpacity > 0 {
-            let shadowAnim = CABasicAnimation(keyPath: "shadowOpacity")
-            shadowAnim.fromValue = configuredGlowOpacity
-            shadowAnim.toValue = configuredGlowOpacity * 0.22
-            animations.append(shadowAnim)
-        }
-
-        let group = CAAnimationGroup()
-        group.animations = animations
-        group.duration = Self.breathingHalfCycleDuration
-        group.autoreverses = true
-        group.repeatCount = .infinity
-        group.timingFunction = timing
-        group.isRemovedOnCompletion = false
-
-        layer.add(group, forKey: Self.breathingAnimationKey)
+        layer.add(opacityAnim, forKey: Self.breathingAnimationKey)
     }
 }
 
 // MARK: - Reusable Recessed Capsule Search Field
 
 /// Recessed search box with magnifying glass icon, live text callback, focus ring,
-/// and one-click clear button shared across Settings, Theme Swatches, and Details Panel.
+/// and one-click clear button used in the Details Panel Prompts search.
 @MainActor
-public final class CapsuleSearchField: NSView, NSTextFieldDelegate, PaletteUpdatable {
+public final class CapsuleSearchField: NSView, NSTextFieldDelegate {
     public enum Shape: Sendable {
         case pill
         case rounded(CGFloat)
@@ -1013,15 +982,6 @@ public final class CapsuleSearchField: NSView, NSTextFieldDelegate, PaletteUpdat
             }
         }
         onFocusChange?(focused)
-    }
-
-    public func applyPalette(_ palette: SurfacePalette) {
-        applyColors(
-            fill: palette.sidebarSearchFill,
-            focusBorder: palette.sidebarSearchFocusBorder,
-            text: palette.primaryText,
-            placeholder: palette.tertiaryText
-        )
     }
 
     public func applyTheme(_ theme: MewtyTheme) {
