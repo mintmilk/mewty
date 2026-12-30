@@ -94,6 +94,8 @@ final class CloseConfirmation {
             "is waiting for your input"
         } else if first.subagents.contains(where: \.isActive) {
             "still has active subagents running"
+        } else if !first.activeBackgroundTasks.isEmpty {
+            "still has active background tasks running"
         } else if first.agentKind != .shell {
             "still has an open \(first.agentKind.displayName) agent session"
         } else {

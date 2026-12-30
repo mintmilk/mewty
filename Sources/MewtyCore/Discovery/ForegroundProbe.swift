@@ -16,6 +16,9 @@ struct ForegroundProbe: Sendable {
         var discoveredTranscriptIsExact: Bool = false
         let didAttemptTranscriptDiscovery: Bool
         var currentTranscript: CurrentTranscript = .unknown
+        /// Optional path to a process-owned session record file (e.g. Claude `sessions/<pid>.json`)
+        /// watched via `kqueue` for zero-polling `/clear` and `/resume` detection.
+        var sessionRecordWatchPath: String? = nil
         /// Monotonic conversation epoch captured before probing so stale async results are rejected.
         var probeEpoch: UInt64? = nil
     }
@@ -60,6 +63,7 @@ struct ForegroundProbe: Sendable {
         var discoveredPath: String?
         var discoveredIsExact = false
         var currentTranscript = CurrentTranscript.unknown
+        var sessionRecordWatchPath: String?
         if let detectedAgent = inspection.detectedAgent, let descriptor = detectedAgent.descriptor,
            let adapter = AgentLogAdapterRegistry.adapter(for: detectedAgent),
            settings.autoDiscoverTranscriptPrompts
@@ -99,6 +103,9 @@ struct ForegroundProbe: Sendable {
                 isResuming: resuming
             )
             currentTranscript = adapter.currentTranscript(context: context)
+            if let claudeAdapter = adapter as? ClaudeLogAdapter {
+                sessionRecordWatchPath = claudeAdapter.sessionRecordWatchPath(context: context)
+            }
             if findsTranscript, currentTranscript == .unknown {
                 if let found = adapter.discoverLatestTranscript(context: context) {
                     discoveredPath = found.path
@@ -116,6 +123,7 @@ struct ForegroundProbe: Sendable {
             discoveredTranscriptIsExact: discoveredIsExact,
             didAttemptTranscriptDiscovery: findsTranscript && inspection.detectedAgent?.descriptor != nil,
             currentTranscript: currentTranscript,
+            sessionRecordWatchPath: sessionRecordWatchPath,
             probeEpoch: probeEpoch
         )
     }

@@ -38,8 +38,7 @@ public final class StageHeaderView: WindowDragHeaderView {
         let displayTitle: String
         let workingDirectory: String
         let agentKind: AgentKind
-        let status: AgentStatus
-        let hasCompletedTurn: Bool
+        let dotTone: StatusDotTone
     }
 
     public var onShowLeftSidebar: (() -> Void)?
@@ -239,8 +238,7 @@ public final class StageHeaderView: WindowDragHeaderView {
             displayTitle: snapshot.displayTitle,
             workingDirectory: snapshot.workingDirectory,
             agentKind: snapshot.agentKind,
-            status: snapshot.status,
-            hasCompletedTurn: snapshot.hasCompletedTurn
+            dotTone: StatusDotPresentation.forTab(snapshot)
         )
         guard signature != lastHeaderSignature else { return }
         lastHeaderSignature = signature

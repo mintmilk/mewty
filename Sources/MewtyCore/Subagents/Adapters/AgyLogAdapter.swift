@@ -19,19 +19,31 @@ public struct AgyLogAdapter: AgentLogAdapter {
     /// What the process with this ID has open, and what others that run the same program do.
     typealias OpenPaths = @Sendable (pid_t) -> (own: [String], others: [String])
 
-    private let openPaths: OpenPaths
+    private let ownOpenPaths: @Sendable (pid_t) -> [String]
+    private let otherInstancesOpenPaths: @Sendable (pid_t) -> [String]
 
     public init() {
-        self.init { pid in
-            (
-                ProcessInspector.openPaths(pid: pid),
+        self.init(
+            ownOpenPaths: ProcessInspector.openPaths(pid:),
+            otherInstancesOpenPaths: { pid in
                 ProcessInspector.otherInstances(of: pid).flatMap(ProcessInspector.openPaths)
-            )
-        }
+            }
+        )
     }
 
     init(openPaths: @escaping OpenPaths) {
-        self.openPaths = openPaths
+        self.init(
+            ownOpenPaths: { openPaths($0).own },
+            otherInstancesOpenPaths: { openPaths($0).others }
+        )
+    }
+
+    init(
+        ownOpenPaths: @escaping @Sendable (pid_t) -> [String],
+        otherInstancesOpenPaths: @escaping @Sendable (pid_t) -> [String]
+    ) {
+        self.ownOpenPaths = ownOpenPaths
+        self.otherInstancesOpenPaths = otherInstancesOpenPaths
     }
 
     public func makeSessionParser(mainTranscriptPath: String) -> any AgentSessionParser {
@@ -99,12 +111,25 @@ public struct AgyLogAdapter: AgentLogAdapter {
         let agyHome = context.agentDirectory
         let brainDir = agyHome.appendingPathComponent("brain", isDirectory: true)
         var filter = TranscriptFilter(context, maxAge: Self.maxTranscriptAge)
-        let open = openPaths(agentPID)
-        filter.excludeOccupied(Self.transcripts(ofConversationsIn: open.others, brainDir: brainDir))
 
-        let ownTranscripts = Self.transcripts(ofConversationsIn: open.own, brainDir: brainDir)
+        // Inspect only this process's own open descriptors first. Skip the full-system
+        // `PROC_ALL_PIDS` scan of other Agy instances when this process has no main transcript open
+        // or is still on its already-recorded session ID.
+        let ownCandidates = Self.transcripts(ofConversationsIn: ownOpenPaths(agentPID), brainDir: brainDir)
             .filter { !filter.isOccupied($0) && Self.isMainTranscript($0) }
-        guard let latest = ownTranscripts.max(by: { Self.modificationDate($0) < Self.modificationDate($1) }),
+        guard let latestOwn = ownCandidates.max(by: { Self.modificationDate($0) < Self.modificationDate($1) }),
+              let latestCID = sessionID(forMainTranscriptPath: latestOwn.path)
+        else {
+            return .unknown
+        }
+
+        if context.isExactSessionID, let existingID = context.sessionID, existingID == latestCID {
+            return .at(path: latestOwn.path, sessionID: latestCID)
+        }
+
+        filter.excludeOccupied(Self.transcripts(ofConversationsIn: otherInstancesOpenPaths(agentPID), brainDir: brainDir))
+        let unoccupied = ownCandidates.filter { !filter.isOccupied($0) }
+        guard let latest = unoccupied.max(by: { Self.modificationDate($0) < Self.modificationDate($1) }),
               let cid = sessionID(forMainTranscriptPath: latest.path)
         else {
             return .unknown
@@ -117,9 +142,11 @@ public struct AgyLogAdapter: AgentLogAdapter {
         let brainDir = agyHome.appendingPathComponent("brain", isDirectory: true)
 
         var filter = TranscriptFilter(context, maxAge: Self.maxTranscriptAge)
-        let open = context.agentPID.map(openPaths)
-        if let open {
-            filter.excludeOccupied(Self.transcripts(ofConversationsIn: open.others, brainDir: brainDir))
+        var didLoadOtherInstances = false
+        func excludeOtherInstancesIfNeeded() {
+            guard !didLoadOtherInstances, let pid = context.agentPID else { return }
+            didLoadOtherInstances = true
+            filter.excludeOccupied(Self.transcripts(ofConversationsIn: otherInstancesOpenPaths(pid), brainDir: brainDir))
         }
 
         // Tier 0: Exact conversation ID match (from CLI `-r <uuid>` / `--conversation <id>`).
@@ -128,24 +155,30 @@ public struct AgyLogAdapter: AgentLogAdapter {
         if context.isExactSessionID {
             guard let explicitID = Self.validatedConversationID(context.sessionID) else { return nil }
             let direct = Self.transcriptURL(forConversationID: explicitID, agyHome: agyHome)
-            if FileManager.default.fileExists(atPath: direct.path), !filter.isOccupied(direct) {
-                return direct
+            guard FileManager.default.fileExists(atPath: direct.path), !filter.isOccupied(direct) else {
+                return nil
             }
-            return nil
+            excludeOtherInstancesIfNeeded()
+            return filter.isOccupied(direct) ? nil : direct
         }
 
         // Tier 1: The conversation the process itself has open (authoritative across parallel
         // Agy processes in the same workspace).
-        if let open {
-            let ownTranscripts = Self.transcripts(ofConversationsIn: open.own, brainDir: brainDir)
+        if let pid = context.agentPID {
+            let ownCandidates = Self.transcripts(ofConversationsIn: ownOpenPaths(pid), brainDir: brainDir)
                 .filter { !filter.isOccupied($0) && Self.isMainTranscript($0) }
-            if let latest = ownTranscripts.max(by: { Self.modificationDate($0) < Self.modificationDate($1) }) {
-                return latest
+            if !ownCandidates.isEmpty {
+                excludeOtherInstancesIfNeeded()
+                let ownTranscripts = ownCandidates.filter { !filter.isOccupied($0) }
+                if let latest = ownTranscripts.max(by: { Self.modificationDate($0) < Self.modificationDate($1) }) {
+                    return latest
+                }
             }
         }
 
         let workingDirectories = PathUtils.spellings(of: context.workingDirectory)
         guard !workingDirectories.isEmpty else { return nil }
+        excludeOtherInstancesIfNeeded()
 
         // Tier 2: Tail `~/.gemini/antigravity-cli/history.jsonl` (written immediately on every
         // submitted prompt with exact `workspace` + `conversationId`, even when the transcript
@@ -308,35 +341,73 @@ public struct AgyLogAdapter: AgentLogAdapter {
     }
 
     public func readSessionTitleLookup(forMainTranscriptPath mainPath: String) -> SessionTitleLookup? {
-        guard let ctx = Self.conversationContext(fromMainTranscriptPath: mainPath) else {
-            return nil
-        }
-        let dbPath = ctx.agyHome.appendingPathComponent("conversation_summaries.db").path
-        let query = """
-        SELECT title, preview
-        FROM conversation_summaries
-        WHERE conversation_id = ?
-        LIMIT 1
-        """
-        return SQLiteReadOnly.withDatabase(atPath: dbPath) { db in
-            SQLiteReadOnly.withStatement(db: db, sql: query) { stmt in
-                guard SQLiteReadOnly.bindText(stmt, index: 1, value: ctx.conversationID),
-                      sqlite3_step(stmt) == SQLITE_ROW
-                else { return nil }
+        readSessionTitleLookups(forMainTranscriptPaths: [mainPath])[mainPath]
+    }
 
-                if let rawTitle = SQLiteReadOnly.columnString(stmt, index: 0),
-                   let cleaned = AdapterJSON.compactSummary(rawTitle, maxLength: 120)
-                {
-                    return SessionTitleLookup(title: cleaned, isProvisional: false)
+    public func readSessionTitleLookups(forMainTranscriptPaths mainPaths: [String]) -> [String: SessionTitleLookup] {
+        var groupedByDB: [String: [String: [String]]] = [:]
+        for mainPath in mainPaths {
+            guard let ctx = Self.conversationContext(fromMainTranscriptPath: mainPath) else { continue }
+            let dbPath = ctx.agyHome.appendingPathComponent("conversation_summaries.db").path
+            groupedByDB[dbPath, default: [:]][ctx.conversationID, default: []].append(mainPath)
+        }
+        guard !groupedByDB.isEmpty else { return [:] }
+
+        var results: [String: SessionTitleLookup] = [:]
+        results.reserveCapacity(mainPaths.count)
+
+        for (dbPath, pathsByCID) in groupedByDB {
+            let allCIDs = Array(pathsByCID.keys)
+            SQLiteReadOnly.withDatabase(atPath: dbPath) { db in
+                // Chunk IN clauses safely below SQLite's default parameter limit (999).
+                let chunkSize = 400
+                var start = 0
+                while start < allCIDs.count {
+                    let end = min(start + chunkSize, allCIDs.count)
+                    let chunk = Array(allCIDs[start ..< end])
+                    start = end
+
+                    let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                    let query = """
+                    SELECT conversation_id, title, preview
+                    FROM conversation_summaries
+                    WHERE conversation_id IN (\(placeholders))
+                    """
+                    SQLiteReadOnly.withStatement(db: db, sql: query) { stmt in
+                        for (offset, cid) in chunk.enumerated() {
+                            guard SQLiteReadOnly.bindText(stmt, index: Int32(offset + 1), value: cid) else {
+                                return
+                            }
+                        }
+                        while sqlite3_step(stmt) == SQLITE_ROW {
+                            guard let cid = SQLiteReadOnly.columnString(stmt, index: 0),
+                                  let targetPaths = pathsByCID[cid]
+                            else { continue }
+
+                            let lookup: SessionTitleLookup?
+                            if let rawTitle = SQLiteReadOnly.columnString(stmt, index: 1),
+                               let cleaned = AdapterJSON.compactSummary(rawTitle, maxLength: 120)
+                            {
+                                lookup = SessionTitleLookup(title: cleaned, isProvisional: false)
+                            } else if let rawPreview = SQLiteReadOnly.columnString(stmt, index: 2),
+                                      let cleaned = AdapterJSON.compactSummary(rawPreview, maxLength: 120)
+                            {
+                                lookup = SessionTitleLookup(title: cleaned, isProvisional: true)
+                            } else {
+                                lookup = nil
+                            }
+
+                            if let lookup {
+                                for path in targetPaths {
+                                    results[path] = lookup
+                                }
+                            }
+                        }
+                    }
                 }
-                if let rawPreview = SQLiteReadOnly.columnString(stmt, index: 1),
-                   let cleaned = AdapterJSON.compactSummary(rawPreview, maxLength: 120)
-                {
-                    return SessionTitleLookup(title: cleaned, isProvisional: true)
-                }
-                return nil
             }
         }
+        return results
     }
 
     public func sessionTitleWatchPaths(forMainTranscriptPath mainPath: String) -> [String] {
@@ -657,7 +728,21 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
     /// The ID of each worker in the swarm by its name, which serves as the ID until the swarm tells
     /// the worker's conversation.
     private var swarmWorkerIDs: [String: String] = [:]
+    private enum TimerCancelCondition: Equatable {
+        case never
+        case any
+        case sender(String)
+    }
+
+    private enum BackgroundTaskKind: Equatable {
+        case command
+        case oneShotTimer(condition: TimerCancelCondition)
+        case cron(maxIterations: Int?)
+    }
+
     private var knownSubagentIDs: Set<String> = []
+    private var pendingSchedules: [BackgroundTaskKind] = []
+    private var trackedBackgroundTasks: [String: BackgroundTaskKind] = [:]
     private var sequence: Int = 0
 
     init(mainTranscriptPath: String) {
@@ -686,6 +771,7 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
             switch type {
             case "PLANNER_RESPONSE":
                 events.append(contentsOf: endUnansweredInvocations(timestamp: timestamp))
+                pendingSchedules.removeAll()
                 let parsed = AgyLogAdapter.inspectPlannerResponse(obj)
                 let upperStatus = parsed.status?.uppercased()
                 if upperStatus == "CANCELED" || upperStatus == "CANCELLED" || upperStatus == "ABORTED" {
@@ -740,12 +826,18 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
                                 }
                             }
 
+                        case "schedule":
+                            if let spec = Self.parseScheduleSpec(args: call.args) {
+                                pendingSchedules.append(spec)
+                            }
+
                         case "manage_task":
                             let action = AdapterJSON.unquoteJSONString(call.args["Action"])?.lowercased()
                             if action == "kill",
                                let taskID = AdapterJSON.unquoteJSONString(call.args["TaskId"]),
                                !taskID.isEmpty
                             {
+                                trackedBackgroundTasks.removeValue(forKey: taskID)
                                 events.append(.backgroundTaskUpsert(.finished(id: taskID, timestamp: timestamp)))
                             }
 
@@ -770,7 +862,7 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
                         events.append(contentsOf: parseAddedSwarmWorker(result, timestamp: timestamp))
                         events.append(contentsOf: parseBackgroundTaskToolResult(result, timestamp: timestamp))
                     }
-                    events.append(contentsOf: parseGenericContent(content, timestamp: timestamp))
+                    events.append(contentsOf: parseGenericContent(content, recordType: type, timestamp: timestamp))
                 }
                 if type == "GENERIC", upperStatus == "CANCELED" || upperStatus == "CANCELLED" {
                     // User cancelled the active tool / `ask_question` step (`Step was canceled`),
@@ -995,6 +1087,7 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
             let rawID = afterPrefix.prefix { !$0.isNewline }.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !rawID.isEmpty else { return [] }
             let description = Self.extractTaskDescription(from: afterPrefix)
+            trackedBackgroundTasks[rawID] = consumeBackgroundTaskKind(forDescription: description)
             return [.backgroundTaskUpsert(.started(
                 id: rawID,
                 summary: description,
@@ -1004,6 +1097,7 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
 
         // 2. `No background tasks are currently running.` (`manage_task(Action: "list")`)
         if result.hasPrefix(Self.noBackgroundTasksPrefix) {
+            trackedBackgroundTasks.removeAll()
             return [.backgroundTaskSyncActive([], timestamp)]
         }
 
@@ -1016,19 +1110,24 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
                let data = extracted.json.data(using: .utf8),
                let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
             {
+                var nextTracked: [String: BackgroundTaskKind] = [:]
                 let active: [BackgroundTaskUpdate] = array.compactMap { item in
                     guard let taskID = AdapterJSON.string(item["taskId"]) else { return nil }
+                    let rawDescription = AdapterJSON.string(item["description"])
                     let summary = AdapterJSON.compactSummary(
                         AdapterJSON.firstString(in: item, keys: ["toolSummary", "description"]),
                         maxLength: 72
                     )
+                    nextTracked[taskID] = trackedBackgroundTasks[taskID]
+                        ?? Self.inferredBackgroundTaskKind(fromDescription: rawDescription ?? summary)
                     return .started(id: taskID, summary: summary, timestamp: timestamp)
                 }
+                trackedBackgroundTasks = nextTracked
                 return [.backgroundTaskSyncActive(active, timestamp)]
             }
         }
 
-        // 4. `Task "<taskID>" cancelled.` / `canceled.` (`manage_task(Action: "kill")`)
+        // 4. `Task "<taskID>" cancelled.` / `canceled.` / `is not running ...` (`manage_task(Action: "kill")`)
         if result.hasPrefix("Task \"") {
             let rest = result.dropFirst("Task \"".count)
             if let closingQuote = rest.firstIndex(of: "\"") {
@@ -1037,7 +1136,12 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
                     .prefix { !$0.isNewline }
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .lowercased()
-                if !taskID.isEmpty, suffix.hasPrefix("cancelled") || suffix.hasPrefix("canceled") {
+                if !taskID.isEmpty,
+                   suffix.hasPrefix("cancelled")
+                   || suffix.hasPrefix("canceled")
+                   || suffix.hasPrefix("is not running")
+                {
+                    trackedBackgroundTasks.removeValue(forKey: taskID)
                     return [.backgroundTaskUpsert(.finished(id: taskID, timestamp: timestamp))]
                 }
             }
@@ -1057,8 +1161,12 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
             guard !taskID.isEmpty, !rawStatus.isEmpty else { return [] }
             switch rawStatus {
             case "running", "pending", "in_progress":
+                if trackedBackgroundTasks[taskID] == nil {
+                    trackedBackgroundTasks[taskID] = .command
+                }
                 return [.backgroundTaskUpsert(.started(id: taskID, timestamp: timestamp))]
             case "done", "completed", "finished", "failed", "error", "cancelled", "canceled":
+                trackedBackgroundTasks.removeValue(forKey: taskID)
                 return [.backgroundTaskUpsert(.finished(id: taskID, timestamp: timestamp))]
             default:
                 return []
@@ -1066,6 +1174,77 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
         }
 
         return []
+    }
+
+    private static func parseScheduleSpec(args: [String: Any]) -> BackgroundTaskKind? {
+        if args["DurationSeconds"] != nil {
+            let rawCondition = AdapterJSON.unquoteJSONString(args["TimerCondition"])
+            let condition: TimerCancelCondition = if let rawCondition, !rawCondition.isEmpty {
+                switch rawCondition.lowercased() {
+                case "never": .never
+                case "any": .any
+                default: .sender(rawCondition)
+                }
+            } else {
+                .never
+            }
+            return .oneShotTimer(condition: condition)
+        }
+        if args["CronExpression"] != nil {
+            return .cron(maxIterations: AdapterJSON.int(args["MaxIterations"]))
+        }
+        return nil
+    }
+
+    private func consumeBackgroundTaskKind(forDescription description: String?) -> BackgroundTaskKind {
+        let inferred = Self.inferredBackgroundTaskKind(fromDescription: description)
+        switch inferred {
+        case .oneShotTimer:
+            if let idx = pendingSchedules.firstIndex(where: {
+                if case .oneShotTimer = $0 { return true }
+                return false
+            }) {
+                return pendingSchedules.remove(at: idx)
+            }
+            return inferred
+        case .cron:
+            if let idx = pendingSchedules.firstIndex(where: {
+                if case .cron = $0 { return true }
+                return false
+            }) {
+                return pendingSchedules.remove(at: idx)
+            }
+            return inferred
+        case .command:
+            return .command
+        }
+    }
+
+    private static func inferredBackgroundTaskKind(fromDescription description: String?) -> BackgroundTaskKind {
+        guard let description else { return .command }
+        let trimmed = description.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("Timer:") {
+            return .oneShotTimer(condition: .never)
+        }
+        if trimmed.hasPrefix("Cron:") {
+            return .cron(maxIterations: nil)
+        }
+        return .command
+    }
+
+    private static func cronIterationNumber(in messageBody: String?) -> Int? {
+        guard var body = messageBody?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !body.isEmpty
+        else { return nil }
+        if body.hasSuffix("</SYSTEM_MESSAGE>") {
+            body = String(body.dropLast("</SYSTEM_MESSAGE>".count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard body.hasSuffix(")"),
+              let marker = body.range(of: "(iteration ", options: .backwards)
+        else { return nil }
+        let numberText = body[marker.upperBound ..< body.index(before: body.endIndex)]
+        return Int(numberText)
     }
 
     private static func extractTaskDescription(from text: Substring) -> String? {
@@ -1078,7 +1257,11 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
 
     // MARK: - Messages and Lists
 
-    private func parseGenericContent(_ content: String, timestamp: Date) -> [LogStreamEvent] {
+    private func parseGenericContent(
+        _ content: String,
+        recordType: String,
+        timestamp: Date
+    ) -> [LogStreamEvent] {
         var events: [LogStreamEvent] = []
 
         // 1. `You have N active subagent(s):\n[{"role":...,"type":...,"conversationId":...,"state":...}]`
@@ -1145,7 +1328,10 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
 
         // 3. Incoming `[Message] timestamp=<date> sender=<id> ... content=<text>` from a subagent,
         //    background task (`<conv>/task-<N>`), or system restart notice.
-        if content.contains("[Message]"),
+        //    Only inspect real message envelopes (`SYSTEM_MESSAGE` / `USER_INPUT`), never `GENERIC`
+        //    tool outputs (which may quote logs or source files containing `[Message]` text).
+        if recordType != "GENERIC",
+           content.contains("[Message]"),
            let senderID = Self.value(after: "sender=", upTo: \.isWhitespace, in: content)
         {
             let messageBody = Self.extractMessageContentBody(from: content)
@@ -1155,14 +1341,56 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
             {
                 swarmGroups.removeAll()
                 swarmWorkerIDs.removeAll()
+                trackedBackgroundTasks.removeAll()
                 events.append(.subagentMarkAllFinished(timestamp))
                 events.append(.backgroundTaskSyncActive([], timestamp))
-            } else if senderID.contains("/task-") {
-                let lowerBody = (messageBody ?? content).lowercased()
-                if Self.backgroundTaskTerminalCues.contains(where: { lowerBody.contains($0) }) {
-                    events.append(.backgroundTaskUpsert(.finished(id: senderID, timestamp: timestamp)))
+            } else {
+                // Early cancellation of conditional one-shot timers (`TimerCondition: "any"` or
+                // `<senderID>`): Agy cancels matching timers silently without writing a separate
+                // task-cancellation record.
+                if senderID != "system" {
+                    let cancelledTimerIDs = trackedBackgroundTasks.compactMap { taskID, kind -> String? in
+                        guard taskID != senderID, case let .oneShotTimer(condition) = kind else {
+                            return nil
+                        }
+                        switch condition {
+                        case .never: return nil
+                        case .any: return taskID
+                        case let .sender(expected): return expected == senderID ? taskID : nil
+                        }
+                    }.sorted()
+                    for timerID in cancelledTimerIDs {
+                        trackedBackgroundTasks.removeValue(forKey: timerID)
+                        events.append(.backgroundTaskUpsert(.finished(id: timerID, timestamp: timestamp)))
+                    }
                 }
-            } else if knownSubagentIDs.contains(senderID) {
+
+                if senderID.contains("/task-") {
+                    let lowerBody = (messageBody ?? content).lowercased()
+                    let hasTerminalCue = Self.backgroundTaskTerminalCues.contains(where: { lowerBody.contains($0) })
+                    let taskFinished: Bool = switch trackedBackgroundTasks[senderID] {
+                    case .oneShotTimer:
+                        // One-shot `schedule(DurationSeconds)` timers fire once with their raw Prompt
+                        // text (no `"finished with result:"` wrapper) and terminate immediately.
+                        true
+                    case let .cron(maxIterations):
+                        if hasTerminalCue {
+                            true
+                        } else if let maxIterations,
+                                  let iteration = Self.cronIterationNumber(in: messageBody)
+                        {
+                            iteration >= maxIterations
+                        } else {
+                            false
+                        }
+                    case .command, nil:
+                        hasTerminalCue
+                    }
+                    if taskFinished {
+                        trackedBackgroundTasks.removeValue(forKey: senderID)
+                        events.append(.backgroundTaskUpsert(.finished(id: senderID, timestamp: timestamp)))
+                    }
+                } else if knownSubagentIDs.contains(senderID) {
                 let sentAt = AdapterJSON.parseTimestamp(
                     Self.value(after: "[Message] timestamp=", upTo: \.isWhitespace, in: content)
                 )
@@ -1214,6 +1442,7 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
                         timestamp: timestamp
                     )))
                 }
+            }
             }
         }
 

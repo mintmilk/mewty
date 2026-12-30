@@ -278,6 +278,45 @@ struct TranscriptDiscoveryTests {
         ])
         #expect(resumedAdapter.currentTranscript(context: ctx10)
             == .at(path: convB, sessionID: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"))
+
+        // Steady-state check on an already-recorded session ID must NOT invoke the full-system
+        // `otherInstancesOpenPaths` scan; switching to a different conversation DOES invoke it.
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func inc() { lock.withLock { value += 1 } }
+            var count: Int { lock.withLock { value } }
+        }
+        let otherScanCounter = Counter()
+        let lazyAdapter = AgyLogAdapter(
+            ownOpenPaths: { pid in
+                pid == 10 ? ["\(brainCanon)/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/scratch"] : []
+            },
+            otherInstancesOpenPaths: { _ in
+                otherScanCounter.inc()
+                return []
+            }
+        )
+        let steadyCtx = TranscriptDiscoveryContext(
+            workingDirectory: workspace,
+            sessionID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            isExactSessionID: true,
+            agentDirectory: agyHome,
+            agentPID: 10
+        )
+        #expect(lazyAdapter.currentTranscript(context: steadyCtx)
+            == .at(path: convA, sessionID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"))
+        #expect(otherScanCounter.count == 0)
+
+        // When no open brain files exist on this PID, also skip scanning other instances.
+        let emptyCtx = TranscriptDiscoveryContext(workingDirectory: workspace, agentDirectory: agyHome, agentPID: 99)
+        #expect(lazyAdapter.currentTranscript(context: emptyCtx) == .unknown)
+        #expect(otherScanCounter.count == 0)
+
+        // Switching to a different ID (or initial discovery without matching ID) checks other instances.
+        #expect(lazyAdapter.currentTranscript(context: ctx10)
+            == .at(path: convA, sessionID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"))
+        #expect(otherScanCounter.count == 1)
     }
 
     @Test("Pi explicit paths and unrecognized explicit targets never fall back to a more recent project log")

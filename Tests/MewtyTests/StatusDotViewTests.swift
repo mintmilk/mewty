@@ -131,5 +131,51 @@ struct StatusDotViewTests {
         #expect(StatusDotPresentation.forTab(parentDoneSubagentWaiting) == .completed)
         #expect(StatusDotPresentation.forInboxTab(parentDoneSubagentWaiting) == .attention)
         #expect(StatusDotPresentation.forSubagent(.waitingInput) == .attention)
+
+        // Idle coding agent with active background command/timer or running subagent -> running (yellow breathing, NOT gray!)
+        let backgroundCommandActive = TabSnapshot(
+            id: UUID(),
+            displayTitle: "repo · agy",
+            projectName: "repo",
+            workingDirectory: "/tmp/repo",
+            agentKind: .agy,
+            status: .idle,
+            hasCompletedTurn: false,
+            subagents: [],
+            activeBackgroundTasks: [BackgroundTaskInfo(id: "conv/task-1", summary: "Timer: 8m 55s")],
+            isSubagentTreeExpanded: true,
+            isActive: false
+        )
+        #expect(StatusDotPresentation.forTab(backgroundCommandActive) == .running)
+
+        let runningSubagentActive = TabSnapshot(
+            id: UUID(),
+            displayTitle: "repo · agy",
+            projectName: "repo",
+            workingDirectory: "/tmp/repo",
+            agentKind: .agy,
+            status: .idle,
+            hasCompletedTurn: false,
+            subagents: [SubagentNode(id: "w1", name: "Worker", state: .running)],
+            isSubagentTreeExpanded: true,
+            isActive: false
+        )
+        #expect(StatusDotPresentation.forTab(runningSubagentActive) == .running)
+
+        // Main waitingInput always takes precedence over active background tasks -> attention (red).
+        let waitingWithBackground = TabSnapshot(
+            id: UUID(),
+            displayTitle: "repo · agy",
+            projectName: "repo",
+            workingDirectory: "/tmp/repo",
+            agentKind: .agy,
+            status: .waitingInput,
+            hasCompletedTurn: false,
+            subagents: [],
+            activeBackgroundTasks: [BackgroundTaskInfo(id: "conv/task-1", summary: "ssh audit.py")],
+            isSubagentTreeExpanded: true,
+            isActive: false
+        )
+        #expect(StatusDotPresentation.forTab(waitingWithBackground) == .attention)
     }
 }

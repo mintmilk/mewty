@@ -468,6 +468,120 @@ struct SubagentTrackerAndUITests {
         try await expectAllFilesClosed(under: tempHome.path)
     }
 
+    @Test("SharedTitleWatchHub shares one kqueue watcher and batches SQLite title queries across multiple Agy tabs")
+    @MainActor
+    func sharedTitleWatchHubBatchesAcrossMultipleAgyTabs() async throws {
+        let tempHome = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempHome) }
+
+        let agyHome = tempHome.appendingPathComponent(".gemini/antigravity-cli", isDirectory: true)
+        let dbURL = agyHome.appendingPathComponent("conversation_summaries.db")
+        try FileManager.default.createDirectory(at: agyHome, withIntermediateDirectories: true)
+
+        let path1 = agyHome.appendingPathComponent("brain/conv-1/.system_generated/logs/transcript.jsonl").path
+        let path2 = agyHome.appendingPathComponent("brain/conv-2/.system_generated/logs/transcript.jsonl").path
+
+        var db: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &db) == SQLITE_OK)
+        defer { if let db { sqlite3_close(db) } }
+
+        let setupSQL = """
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT "",
+            preview TEXT NOT NULL DEFAULT ""
+        );
+        INSERT INTO conversation_summaries (conversation_id, title, preview)
+        VALUES ('conv-1', '', 'first preview'), ('conv-2', '', 'second preview');
+        """
+        #expect(sqlite3_exec(db, setupSQL, nil, nil, nil) == SQLITE_OK)
+
+        final class Box: @unchecked Sendable {
+            private let lock = NSLock()
+            private var batchCalls = 0
+            private var maxBatchSize = 0
+            private var titles1: [String] = []
+            private var titles2: [String] = []
+
+            func recordBatch(size: Int) {
+                lock.withLock {
+                    batchCalls += 1
+                    maxBatchSize = max(maxBatchSize, size)
+                }
+            }
+            func addTitle1(_ t: String) { lock.withLock { titles1.append(t) } }
+            func addTitle2(_ t: String) { lock.withLock { titles2.append(t) } }
+            var stats: (calls: Int, maxSize: Int, t1: [String], t2: [String]) {
+                lock.withLock { (batchCalls, maxBatchSize, titles1, titles2) }
+            }
+        }
+
+        let adapter = AgyLogAdapter()
+        let hub = SharedTitleWatchHub(label: "dev.mewty.test.title-hub.\(UUID().uuidString)")
+        let box = Box()
+
+        let watchPaths = adapter.sessionTitleWatchPaths(forMainTranscriptPath: path1)
+        let batchRead: @Sendable ([String]) -> [String: SessionTitleLookup] = { paths in
+            box.recordBatch(size: paths.count)
+            return adapter.readSessionTitleLookups(forMainTranscriptPaths: paths)
+        }
+
+        let monitor1 = SessionTitleMonitor(
+            transcriptPath: path1,
+            pathsProvider: { watchPaths },
+            batchReadLookups: batchRead,
+            onTitle: { title, _ in box.addTitle1(title) },
+            hub: hub
+        )
+        let monitor2 = SessionTitleMonitor(
+            transcriptPath: path2,
+            pathsProvider: { watchPaths },
+            batchReadLookups: batchRead,
+            onTitle: { title, _ in box.addTitle2(title) },
+            hub: hub
+        )
+        defer {
+            monitor1.stop()
+            monitor2.stop()
+        }
+
+        monitor1.start()
+        monitor2.start()
+
+        for _ in 0 ..< 100 where box.stats.t1.isEmpty || box.stats.t2.isEmpty {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(hub.activeWatchGroupCount == 1)
+        #expect(box.stats.t1 == ["first preview"])
+        #expect(box.stats.t2 == ["second preview"])
+
+        let callsBeforeUpdate = box.stats.calls
+        let updateSQL = """
+        UPDATE conversation_summaries SET title = 'Alpha title' WHERE conversation_id = 'conv-1';
+        UPDATE conversation_summaries SET title = 'Beta title' WHERE conversation_id = 'conv-2';
+        """
+        #expect(sqlite3_exec(db, updateSQL, nil, nil, nil) == SQLITE_OK)
+
+        for _ in 0 ..< 120 where box.stats.t1.last != "Alpha title" || box.stats.t2.last != "Beta title" {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let afterUpdate = box.stats
+        #expect(afterUpdate.t1.last == "Alpha title")
+        #expect(afterUpdate.t2.last == "Beta title")
+        // Both tabs were resolved together in a single batched SQLite lookup.
+        #expect(afterUpdate.maxSize == 2)
+        #expect(afterUpdate.calls == callsBeforeUpdate + 1)
+
+        sqlite3_close(db)
+        db = nil
+        monitor1.stop()
+        #expect(hub.activeWatchGroupCount == 1)
+        monitor2.stop()
+        #expect(hub.activeWatchGroupCount == 0)
+        try await expectAllFilesClosed(under: tempHome.path)
+    }
+
     @Test("Claude and Pi parsers emit .sessionTitle")
     func claudeAndPiSessionTitles() {
         // 1. Claude JSONL title records
@@ -497,6 +611,7 @@ struct SubagentTrackerAndUITests {
     @MainActor
     func backgroundTaskBadgeAndHiddenFinishedSubagents() throws {
         let stub = StubSession(profile: .agent(.agy, workingDirectory: "/tmp/Mewty"))
+        stub.status = .idle
         stub.activeBackgroundTasks = [
             BackgroundTaskInfo(id: "conv/task-1", summary: "wait_job.py 6421026"),
             BackgroundTaskInfo(id: "conv/task-2", summary: "sync_stats.sh"),
@@ -517,17 +632,20 @@ struct SubagentTrackerAndUITests {
         let row = try #require(controller.railView.rowViewsByID[stub.id])
         #expect(row.subagentDisclosureView.isHidden == true)
 
-        // Lightweight background task badge is visible with count "2" and tooltip listing descriptions.
+        // Lightweight background task badge is visible with count "2" and tooltip listing descriptions,
+        // and both tab row & stage header dots breathe yellow (no meaningless gray while tasks run).
         #expect(row.backgroundTaskBadgeView.isHidden == false)
+        #expect(row.statusDotView.isBreathing == true)
         #expect(labels(in: row.backgroundTaskBadgeView).contains("2"))
         #expect(row.backgroundTaskBadgeView.toolTip?.contains("wait_job.py 6421026") == true)
         #expect(!row.titleTextField.frame.intersects(row.backgroundTaskBadgeView.frame))
         #expect(!row.backgroundTaskBadgeView.frame.intersects(row.closeButtonView.frame))
 
-        // Once background tasks finish, the lightweight badge hides cleanly.
+        // Once background tasks finish, the lightweight badge hides and the dot stops breathing cleanly.
         stub.activeBackgroundTasks = []
         stub.onChange?(stub)
         window.contentView?.layoutSubtreeIfNeeded()
         #expect(row.backgroundTaskBadgeView.isHidden == true)
+        #expect(row.statusDotView.isBreathing == false)
     }
 }

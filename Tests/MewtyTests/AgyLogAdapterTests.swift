@@ -313,6 +313,7 @@ struct AgyLogAdapterTests {
         #expect(session.activeBackgroundTasks.count == 1)
         #expect(session.hasCompletedTurn == false)
         #expect(session.hasUnreadNotification == false)
+        #expect(StatusDotPresentation.forTab(store.snapshots[0]) == .running)
         #expect(presenter.notifications.isEmpty)
         #expect(store.shouldConfirmClosing(session: session, ignoreIdleAgents: true) == true)
         #expect(store.isPreventingSleep == true)
@@ -326,10 +327,110 @@ struct AgyLogAdapterTests {
         #expect(session.activeBackgroundTasks.isEmpty)
         #expect(session.status == .idle)
         #expect(session.hasCompletedTurn == true)
+        #expect(StatusDotPresentation.forTab(store.snapshots[0]) == .completed)
         #expect(session.hasUnreadNotification == true)
         #expect(presenter.notifications.count == 1)
         #expect(presenter.notifications.first?.trigger == .completed(message: nil))
         #expect(store.isPreventingSleep == false)
+    }
+
+    @Test("One-shot schedule timers, conditional timers, bounded crons, and quoted tool logs keep background task counts exact")
+    func scheduleTimersConditionalCancellationCronMaxIterationsAndQuotedMessages() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        let session = TerminalSession(
+            profile: TabLaunchProfile(agentKind: .agy, command: "/bin/cat"),
+            settings: settings
+        )
+        defer { session.terminate() }
+        let store = TabStore(settings: settings) { _ in session }
+        _ = store.createTab(profile: TabLaunchProfile(agentKind: .agy, command: "/bin/cat"))
+
+        let localParser = AgyLogAdapter().makeSessionParser(
+            mainTranscriptPath: "/Users/dev/.gemini/antigravity-cli/brain/conv-sched/.system_generated/logs/transcript.jsonl"
+        )
+        func feed(_ records: [String: Any]...) {
+            let events = records.flatMap { localParser.parseMainTranscriptLine(line($0)) }
+            session.logFollower.receive(AgentLogBatch(events, origin: .liveLog))
+        }
+
+        // 1. One-shot timer starts -> badge count 1 and main status dot breathes yellow while waiting.
+        feed(
+            ["type": "USER_INPUT", "status": "DONE", "content": "<USER_REQUEST>Wake T620</USER_REQUEST>"],
+            ["type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [
+                ["name": "schedule", "args": ["DurationSeconds": "535", "Prompt": "\"Wake beacon open!\"", "TimerCondition": "\"never\""]],
+            ]],
+            ["type": "GENERIC", "status": "RUNNING", "content": "Created At: 2026-12-30T20:51:43+09:00\nTool is running as a background task with task id: conv-sched/task-143\nTask Description: Timer: 8m 55s, Prompt: Wake beacon open!"],
+            ["type": "PLANNER_RESPONSE", "status": "DONE", "content": "Timer scheduled."]
+        )
+        #expect(session.activeBackgroundTasks.map(\.id) == ["conv-sched/task-143"])
+        #expect(StatusDotPresentation.forTab(store.snapshots[0]) == .running)
+
+        // 2. One-shot timer fires with raw prompt text (NO "finished with result:") -> clears task-143,
+        //    then a new background command launches -> count is 1 (not 2!).
+        feed(
+            ["type": "SYSTEM_MESSAGE", "status": "DONE", "content": "The following is a <SYSTEM_MESSAGE>\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-30T12:00:38Z sender=conv-sched/task-143 priority=MESSAGE_PRIORITY_HIGH content=Wake beacon open!\n</SYSTEM_MESSAGE>"],
+            ["type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [
+                ["name": "run_command", "args": ["CommandLine": "\"ssh t620 python audit.py\""]],
+            ]],
+            ["type": "GENERIC", "status": "RUNNING", "content": "Created At: 2026-12-30T21:01:10+09:00\nTool is running as a background task with task id: conv-sched/task-150\nTask Description: ssh t620 python audit.py"],
+            ["type": "PLANNER_RESPONSE", "status": "DONE", "content": "Audit running on T620."]
+        )
+        #expect(session.activeBackgroundTasks.map(\.id) == ["conv-sched/task-150"])
+        #expect(StatusDotPresentation.forTab(store.snapshots[0]) == .running)
+
+        // 3. A GENERIC tool output quoting a `[Message]` restart line from another log must NOT clear live tasks.
+        feed(
+            ["type": "GENERIC", "status": "DONE", "content": "Created At: 2026-12-30T21:02:00+09:00\nCommand exited with code 0.\n\nCommand output:\n[Message] timestamp=2026-12-30T10:00:00Z sender=system content=[Notice] All your subagents and background tasks have been stopped due to server restart."]
+        )
+        #expect(session.activeBackgroundTasks.map(\.id) == ["conv-sched/task-150"])
+
+        // 4. Conditional watchdog timers (`TimerCondition: "<taskID>"` and `"any"`) clear automatically
+        //    when the watched command finishes, even though Agy writes no cancellation line for them.
+        feed(
+            ["type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [
+                ["name": "schedule", "args": ["DurationSeconds": "90", "Prompt": "\"Watch task-150\"", "TimerCondition": "\"conv-sched/task-150\""]],
+                ["name": "schedule", "args": ["DurationSeconds": "120", "Prompt": "\"Watch any\"", "TimerCondition": "\"any\""]],
+            ]],
+            ["type": "GENERIC", "status": "RUNNING", "content": "Created At: 2026-12-30T21:02:05+09:00\nTool is running as a background task with task id: conv-sched/task-151\nTask Description: Timer: 1m 30s, Prompt: Watch task-150"],
+            ["type": "GENERIC", "status": "RUNNING", "content": "Created At: 2026-12-30T21:02:05+09:00\nTool is running as a background task with task id: conv-sched/task-152\nTask Description: Timer: 2m, Prompt: Watch any"]
+        )
+        #expect(session.activeBackgroundTasks.count == 3)
+
+        feed(
+            ["type": "SYSTEM_MESSAGE", "status": "DONE", "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-30T12:03:00Z sender=conv-sched/task-150 content=Task id \"conv-sched/task-150\" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>"]
+        )
+        #expect(session.activeBackgroundTasks.isEmpty)
+
+        // 5. Cron with MaxIterations stays active on iteration 1 and clears on final iteration 2.
+        feed(
+            ["type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [
+                ["name": "schedule", "args": ["CronExpression": "\"*/5 * * * *\"", "MaxIterations": "2", "Prompt": "\"Check health\""]],
+            ]],
+            ["type": "GENERIC", "status": "RUNNING", "content": "Created At: 2026-12-30T21:04:00+09:00\nTool is running as a background task with task id: conv-sched/task-160\nTask Description: Cron: */5 * * * *, Prompt: Check health"]
+        )
+        #expect(session.activeBackgroundTasks.map(\.id) == ["conv-sched/task-160"])
+
+        feed(
+            ["type": "SYSTEM_MESSAGE", "status": "DONE", "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-30T12:09:00Z sender=conv-sched/task-160 content=Check health (iteration 1)\n</SYSTEM_MESSAGE>"]
+        )
+        #expect(session.activeBackgroundTasks.map(\.id) == ["conv-sched/task-160"])
+
+        feed(
+            ["type": "SYSTEM_MESSAGE", "status": "DONE", "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-30T12:14:00Z sender=conv-sched/task-160 content=Check health (iteration 2)\n</SYSTEM_MESSAGE>"]
+        )
+        #expect(session.activeBackgroundTasks.isEmpty)
+
+        // 6. `Task "<id>" is not running (status: DONE); nothing to kill.` also clears stale tasks.
+        feed(
+            ["type": "GENERIC", "status": "RUNNING", "content": "Created At: 2026-12-30T21:15:00+09:00\nTool is running as a background task with task id: conv-sched/task-170\nTask Description: sleep 30"]
+        )
+        #expect(session.activeBackgroundTasks.map(\.id) == ["conv-sched/task-170"])
+        feed(
+            ["type": "GENERIC", "status": "DONE", "content": "Created At: 2026-12-30T21:15:10+09:00\nTask \"conv-sched/task-170\" is not running (status: DONE); nothing to kill."]
+        )
+        #expect(session.activeBackgroundTasks.isEmpty)
     }
 
     @Test("Agy abnormal termination records map to cancellation or retryable request failure instead of stranding or false completion")

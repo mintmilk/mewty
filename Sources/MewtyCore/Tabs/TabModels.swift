@@ -360,7 +360,8 @@ public enum StatusDotPresentation {
     public static func forTab(
         status: AgentStatus,
         agentKind: AgentKind,
-        hasCompletedTurn: Bool
+        hasCompletedTurn: Bool,
+        hasActiveBackgroundWork: Bool = false
     ) -> StatusDotTone {
         switch status {
         case .waitingInput:
@@ -368,6 +369,9 @@ public enum StatusDotPresentation {
         case .running:
             return .running
         case .idle:
+            if agentKind != .shell && hasActiveBackgroundWork {
+                return .running
+            }
             if agentKind != .shell && hasCompletedTurn {
                 return .completed
             }
@@ -379,7 +383,9 @@ public enum StatusDotPresentation {
         forTab(
             status: snapshot.status,
             agentKind: snapshot.agentKind,
-            hasCompletedTurn: snapshot.hasCompletedTurn
+            hasCompletedTurn: snapshot.hasCompletedTurn,
+            hasActiveBackgroundWork: !snapshot.activeBackgroundTasks.isEmpty
+                || snapshot.subagents.contains(where: { $0.state == .running })
         )
     }
 

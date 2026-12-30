@@ -3,10 +3,87 @@ import Dispatch
 import Foundation
 
 /// Zero-polling `kqueue` (`EVFILT_VNODE`) watcher for out-of-band agent title stores
-/// (such as Agy's `conversation_summaries.db` + `-wal`).
-/// Resolves watch paths off `@MainActor`, guards SQLite reads with `stat` fingerprints
-/// so streaming output never triggers repeated reads, and closes all descriptors via `closeGroup`.
+/// (such as Agy's shared `conversation_summaries.db` + `-wal`).
+///
+/// Tabs watching the same backing store share a single `VnodeMonitor` group and a single debounced
+/// batched SQLite query (`WHERE conversation_id IN (...)`) instead of multiplying file descriptors
+/// and database connections by the number of open tabs. All descriptors close deterministically
+/// when the last subscriber for a store stops.
 final class SessionTitleMonitor: @unchecked Sendable {
+    private let subscriberID = UUID()
+    private let transcriptPath: String
+    private let pathsProvider: @Sendable () -> [String]
+    private let batchReadLookups: @Sendable ([String]) -> [String: SessionTitleLookup]
+    private let onTitle: @Sendable (String, Bool) -> Void
+    private let hub: SharedTitleWatchHub
+
+    init(
+        transcriptPath: String,
+        pathsProvider: @escaping @Sendable () -> [String],
+        batchReadLookups: @escaping @Sendable ([String]) -> [String: SessionTitleLookup],
+        onTitle: @escaping @Sendable (String, Bool) -> Void,
+        hub: SharedTitleWatchHub = .shared
+    ) {
+        self.transcriptPath = transcriptPath
+        self.pathsProvider = pathsProvider
+        self.batchReadLookups = batchReadLookups
+        self.onTitle = onTitle
+        self.hub = hub
+    }
+
+    convenience init(
+        pathsProvider: @escaping @Sendable () -> [String],
+        queue _: DispatchQueue,
+        readTitleLookup: @escaping @Sendable () -> SessionTitleLookup?,
+        onTitle: @escaping @Sendable (String, Bool) -> Void
+    ) {
+        let syntheticPath = UUID().uuidString
+        self.init(
+            transcriptPath: syntheticPath,
+            pathsProvider: pathsProvider,
+            batchReadLookups: { paths in
+                guard paths.contains(syntheticPath), let lookup = readTitleLookup() else { return [:] }
+                return [syntheticPath: lookup]
+            },
+            onTitle: onTitle
+        )
+    }
+
+    deinit {
+        stop()
+    }
+
+    func start() {
+        hub.start(
+            subscriberID: subscriberID,
+            transcriptPath: transcriptPath,
+            pathsProvider: pathsProvider,
+            batchReadLookups: batchReadLookups,
+            onTitle: onTitle
+        )
+    }
+
+    /// Nudges a throttled title lookup from the main transcript stream while no authoritative
+    /// (non-provisional) title has been resolved yet. Once an authoritative title is resolved,
+    /// subsequent renames arrive directly from the shared sidecar `VnodeMonitor`.
+    func scheduleRefreshFromMainStream() {
+        hub.scheduleRefreshFromMainStream(subscriberID: subscriberID)
+    }
+
+    func stop() {
+        hub.stop(subscriberID: subscriberID, waitForClose: true)
+    }
+
+    func stopAsync() {
+        hub.stop(subscriberID: subscriberID, waitForClose: false)
+    }
+}
+
+/// Process-wide coordinator sharing `VnodeMonitor` descriptors and batched read-only lookups
+/// across all `SessionTitleMonitor` instances pointing at the same title store paths.
+final class SharedTitleWatchHub: @unchecked Sendable {
+    static let shared = SharedTitleWatchHub()
+
     private struct FileFingerprint: Equatable {
         let dev: dev_t
         let ino: ino_t
@@ -15,166 +92,224 @@ final class SessionTitleMonitor: @unchecked Sendable {
         let mtimeNsec: Int
     }
 
+    private struct WatchKey: Hashable {
+        let paths: [String]
+    }
+
+    private struct Subscriber {
+        let id: UUID
+        let transcriptPath: String
+        let onTitle: @Sendable (String, Bool) -> Void
+        var lastEmittedTitle: String?
+        var lastTitleWasProvisional = false
+        var lastMainStreamNudgeAt: Date = .distantPast
+    }
+
+    private final class WatchGroup {
+        let id = UUID()
+        let key: WatchKey
+        let batchReadLookups: @Sendable ([String]) -> [String: SessionTitleLookup]
+        let closeGroup = DispatchGroup()
+
+        var subscribers: [UUID: Subscriber] = [:]
+        var fileMonitors: [String: VnodeMonitor] = [:]
+        var parentMonitors: [String: VnodeMonitor] = [:]
+        var lastFingerprints: [String: FileFingerprint] = [:]
+        var pendingRefresh: DispatchWorkItem?
+
+        init(
+            key: WatchKey,
+            batchReadLookups: @escaping @Sendable ([String]) -> [String: SessionTitleLookup]
+        ) {
+            self.key = key
+            self.batchReadLookups = batchReadLookups
+        }
+
+        func teardownMonitors() {
+            pendingRefresh?.cancel()
+            pendingRefresh = nil
+            for monitor in fileMonitors.values {
+                monitor.cancelOnQueue()
+            }
+            fileMonitors.removeAll()
+            for monitor in parentMonitors.values {
+                monitor.cancelOnQueue()
+            }
+            parentMonitors.removeAll()
+        }
+    }
+
     private static let debounceDelay: DispatchTimeInterval = .milliseconds(250)
     private static let mainStreamRetryInterval: TimeInterval = 1.5
     private static let maxParentAncestorDepth = 6
+    private static var fileEventMask: DispatchSource.FileSystemEvent {
+        [.write, .extend, .attrib, .delete, .rename, .revoke]
+    }
 
-    private let pathsProvider: @Sendable () -> [String]
     private let queue: DispatchQueue
-    private let readTitleLookup: @Sendable () -> SessionTitleLookup?
-    private let onTitle: @Sendable (String, Bool) -> Void
-    private let closeGroup = DispatchGroup()
+    private var groups: [WatchKey: WatchGroup] = [:]
+    private var keyBySubscriber: [UUID: WatchKey] = [:]
+    private var stoppedSubscribers: Set<UUID> = []
 
-    private var paths: [String] = []
-    private var fileMonitors: [String: VnodeMonitor] = [:]
-    private var parentMonitors: [String: VnodeMonitor] = [:]
-    private var lastFingerprints: [String: FileFingerprint] = [:]
-    private var pendingRefresh: DispatchWorkItem?
-    private var lastEmittedTitle: String?
-    private var lastTitleWasProvisional = false
-    private var lastMainStreamNudgeAt: Date = .distantPast
-    private var isStopped = false
+    init(label: String = "dev.mewty.session-title-hub") {
+        let q = DispatchQueue(label: label, qos: .utility)
+        QueueDispatch.mark(q)
+        self.queue = q
+    }
 
-    init(
+    /// Number of currently active shared watch groups (for diagnostics & unit tests).
+    var activeWatchGroupCount: Int {
+        QueueDispatch.sync(on: queue) { groups.count }
+    }
+
+    func start(
+        subscriberID: UUID,
+        transcriptPath: String,
         pathsProvider: @escaping @Sendable () -> [String],
-        queue: DispatchQueue,
-        readTitleLookup: @escaping @Sendable () -> SessionTitleLookup?,
+        batchReadLookups: @escaping @Sendable ([String]) -> [String: SessionTitleLookup],
         onTitle: @escaping @Sendable (String, Bool) -> Void
     ) {
-        self.pathsProvider = pathsProvider
-        self.queue = queue
-        self.readTitleLookup = readTitleLookup
-        self.onTitle = onTitle
-    }
+        queue.async { [self] in
+            guard !stoppedSubscribers.contains(subscriberID) else { return }
+            let paths = normalizedUniquePaths(pathsProvider())
+            guard !paths.isEmpty else { return }
 
-    deinit {
-        stop()
-    }
+            let key = WatchKey(paths: paths)
+            let group: WatchGroup
+            if let existing = groups[key] {
+                group = existing
+            } else {
+                group = WatchGroup(key: key, batchReadLookups: batchReadLookups)
+                groups[key] = group
+                reconcileMonitorsOnQueue(for: group)
+                group.lastFingerprints = captureFingerprintsOnQueue(for: paths)
+            }
 
-    func start() {
-        queue.async { [weak self] in
-            guard let self, !self.isStopped else { return }
-            self.refreshPathsOnQueue()
-            guard !self.paths.isEmpty else { return }
-            self.reconcileMonitorsOnQueue()
-            self.lastFingerprints = self.captureFingerprintsOnQueue()
-            self.performLookupOnQueue(isInitial: true)
+            let subscriber = Subscriber(
+                id: subscriberID,
+                transcriptPath: transcriptPath,
+                onTitle: onTitle
+            )
+            group.subscribers[subscriberID] = subscriber
+            keyBySubscriber[subscriberID] = key
+
+            // Perform initial lookup for just this newly attached subscriber.
+            let lookups = group.batchReadLookups([transcriptPath])
+            if let lookup = lookups[transcriptPath] {
+                deliverLookupOnQueue(lookup, to: subscriberID, in: group, isInitial: true)
+            }
         }
     }
 
-    /// Nudges a throttled title lookup from the main transcript stream while no authoritative
-    /// (non-provisional) title has been resolved yet. Once an authoritative title is resolved,
-    /// subsequent renames arrive directly from the sidecar `VnodeMonitor` without waking on every
-    /// streaming assistant token.
-    func scheduleRefreshFromMainStream() {
-        queue.async { [weak self] in
-            guard let self, !self.isStopped else { return }
-            if self.lastEmittedTitle != nil && !self.lastTitleWasProvisional {
+    func scheduleRefreshFromMainStream(subscriberID: UUID) {
+        queue.async { [self] in
+            guard let key = keyBySubscriber[subscriberID],
+                  let group = groups[key],
+                  var subscriber = group.subscribers[subscriberID]
+            else { return }
+
+            if subscriber.lastEmittedTitle != nil && !subscriber.lastTitleWasProvisional {
                 return
             }
             let now = Date()
-            guard now.timeIntervalSince(self.lastMainStreamNudgeAt) >= Self.mainStreamRetryInterval else {
+            guard now.timeIntervalSince(subscriber.lastMainStreamNudgeAt) >= Self.mainStreamRetryInterval else {
                 return
             }
-            self.lastMainStreamNudgeAt = now
-            self.refreshPathsOnQueue()
-            guard !self.paths.isEmpty else { return }
-            self.reconcileMonitorsOnQueue()
-            let current = self.captureFingerprintsOnQueue()
-            if current != self.lastFingerprints || self.lastEmittedTitle == nil || self.lastTitleWasProvisional {
-                self.lastFingerprints = current
-                self.scheduleDebouncedLookupOnQueue(forceLookup: true)
+            subscriber.lastMainStreamNudgeAt = now
+            group.subscribers[subscriberID] = subscriber
+
+            reconcileMonitorsOnQueue(for: group)
+            let current = captureFingerprintsOnQueue(for: group.key.paths)
+            if current != group.lastFingerprints || subscriber.lastEmittedTitle == nil || subscriber.lastTitleWasProvisional {
+                group.lastFingerprints = current
+                scheduleDebouncedLookupOnQueue(for: group, forceLookup: true)
             }
         }
     }
 
-    private func refreshPathsOnQueue() {
+    func stop(subscriberID: UUID, waitForClose: Bool) {
+        if waitForClose {
+            let onQueue = QueueDispatch.isCurrent(queue)
+            let closedGroup: DispatchGroup? = QueueDispatch.sync(on: queue) {
+                self.removeSubscriberOnQueue(subscriberID)
+            }
+            if !onQueue, let closedGroup {
+                _ = closedGroup.wait(timeout: .now() + .milliseconds(250))
+            }
+        } else {
+            let work: @Sendable () -> Void = {
+                _ = self.removeSubscriberOnQueue(subscriberID)
+            }
+            if QueueDispatch.isCurrent(queue) {
+                work()
+            } else {
+                queue.async(execute: work)
+            }
+        }
+    }
+
+    // MARK: - Queue-Confined Internals
+
+    private func removeSubscriberOnQueue(_ subscriberID: UUID) -> DispatchGroup? {
+        stoppedSubscribers.insert(subscriberID)
+        // Bound tombstones so long-lived sessions never accumulate IDs.
+        if stoppedSubscribers.count > 2048 {
+            stoppedSubscribers.removeAll(keepingCapacity: false)
+            stoppedSubscribers.insert(subscriberID)
+        }
+
+        guard let key = keyBySubscriber.removeValue(forKey: subscriberID),
+              let group = groups[key]
+        else { return nil }
+
+        group.subscribers.removeValue(forKey: subscriberID)
+        guard group.subscribers.isEmpty else { return nil }
+
+        group.teardownMonitors()
+        groups.removeValue(forKey: key)
+        return group.closeGroup
+    }
+
+    private func normalizedUniquePaths(_ rawPaths: [String]) -> [String] {
         var unique: [String] = []
-        for raw in pathsProvider() {
+        for raw in rawPaths {
             let normalized = PathUtils.normalize(raw)
             if !normalized.isEmpty, !unique.contains(normalized) {
                 unique.append(normalized)
             }
         }
-        if unique != paths {
-            let retained = Set(unique)
-            for stalePath in Array(fileMonitors.keys) where !retained.contains(stalePath) {
-                fileMonitors.removeValue(forKey: stalePath)?.cancelOnQueue()
-            }
-            paths = unique
-        }
+        return unique
     }
 
-    /// Stops watching synchronously and waits deterministically for all `O_EVTONLY` fds to close.
-    /// Safe to invoke from `deinit` without capturing `self` in an escaping closure or deadlocking.
-    func stop() {
-        let onQueue = QueueDispatch.isCurrent(queue)
-        QueueDispatch.sync(on: queue) {
-            self.stopOnQueue()
-        }
-        if !onQueue {
-            _ = closeGroup.wait(timeout: .now() + .milliseconds(250))
-        }
-    }
-
-    func stopAsync() {
-        let teardown: @Sendable () -> Void = {
-            self.stopOnQueue()
-        }
-        if QueueDispatch.isCurrent(queue) {
-            teardown()
-        } else {
-            queue.async(execute: teardown)
-        }
-    }
-
-    private func stopOnQueue() {
-        guard !isStopped else { return }
-        isStopped = true
-        pendingRefresh?.cancel()
-        pendingRefresh = nil
-        for monitor in fileMonitors.values {
-            monitor.cancelOnQueue()
-        }
-        fileMonitors.removeAll()
-        for monitor in parentMonitors.values {
-            monitor.cancelOnQueue()
-        }
-        parentMonitors.removeAll()
-    }
-
-    private static var fileEventMask: DispatchSource.FileSystemEvent {
-        [.write, .extend, .attrib, .delete, .rename, .revoke]
-    }
-
-    private func attachTargetMonitorOnQueue(for path: String) -> Bool {
-        var existing = fileMonitors[path]
+    private func attachTargetMonitorOnQueue(for path: String, in group: WatchGroup) -> Bool {
+        let key = group.key
+        let groupID = group.id
+        var existing = group.fileMonitors[path]
         let ok = VnodeMonitor.reuseOrAttach(
             existing: &existing,
             path: path,
             eventMask: Self.fileEventMask,
             queue: queue,
-            closeGroup: closeGroup,
+            closeGroup: group.closeGroup,
             onEvent: { [weak self] events in
-                guard let self, !self.isStopped else { return }
+                guard let self, let group = self.groups[key], group.id == groupID else { return }
                 if events.contains(.delete) || events.contains(.rename) || events.contains(.revoke) {
-                    self.fileMonitors.removeValue(forKey: path)?.cancelOnQueue()
-                    self.refreshPathsOnQueue()
-                    self.reconcileMonitorsOnQueue()
+                    group.fileMonitors.removeValue(forKey: path)?.cancelOnQueue()
+                    self.reconcileMonitorsOnQueue(for: group)
                 }
-                self.scheduleDebouncedLookupOnQueue(forceLookup: false)
+                self.scheduleDebouncedLookupOnQueue(for: group, forceLookup: false)
             }
         )
-        fileMonitors[path] = existing
+        group.fileMonitors[path] = existing
         return ok
     }
 
-    private func reconcileMonitorsOnQueue() {
-        guard !isStopped else { return }
+    private func reconcileMonitorsOnQueue(for group: WatchGroup) {
+        guard groups[group.key] === group else { return }
         var neededParents = Set<String>()
 
-        for path in paths {
-            if !attachTargetMonitorOnQueue(for: path) {
+        for path in group.key.paths {
+            if !attachTargetMonitorOnQueue(for: path, in: group) {
                 let ancestors = VnodeMonitor.ancestorCandidates(
                     for: path,
                     maxDepth: Self.maxParentAncestorDepth
@@ -185,56 +320,61 @@ final class SessionTitleMonitor: @unchecked Sendable {
             }
         }
 
-        for parent in Array(parentMonitors.keys) where !neededParents.contains(parent) {
-            parentMonitors.removeValue(forKey: parent)?.cancelOnQueue()
+        for parent in Array(group.parentMonitors.keys) where !neededParents.contains(parent) {
+            group.parentMonitors.removeValue(forKey: parent)?.cancelOnQueue()
         }
 
+        let key = group.key
+        let groupID = group.id
         for parent in neededParents {
-            var existing = parentMonitors[parent]
+            var existing = group.parentMonitors[parent]
             _ = VnodeMonitor.reuseOrAttach(
                 existing: &existing,
                 path: parent,
                 eventMask: VnodeMonitor.directoryEventMask,
                 queue: queue,
-                closeGroup: closeGroup,
+                closeGroup: group.closeGroup,
                 onEvent: { [weak self] events in
-                    guard let self, !self.isStopped else { return }
+                    guard let self, let group = self.groups[key], group.id == groupID else { return }
                     if events.contains(.delete) || events.contains(.rename) || events.contains(.revoke) {
-                        self.parentMonitors.removeValue(forKey: parent)?.cancelOnQueue()
+                        group.parentMonitors.removeValue(forKey: parent)?.cancelOnQueue()
                     }
-                    self.refreshPathsOnQueue()
-                    self.reconcileMonitorsOnQueue()
-                    self.scheduleDebouncedLookupOnQueue(forceLookup: false)
+                    self.reconcileMonitorsOnQueue(for: group)
+                    self.scheduleDebouncedLookupOnQueue(for: group, forceLookup: false)
                 }
             )
-            parentMonitors[parent] = existing
+            group.parentMonitors[parent] = existing
         }
 
-        // Close TOCTOU window: if any previously missing target appeared while attaching parent
-        // watches, promote immediately.
-        for path in paths where fileMonitors[path] == nil && VnodeMonitor.statIdentity(at: path) != nil {
-            _ = attachTargetMonitorOnQueue(for: path)
+        for path in group.key.paths where group.fileMonitors[path] == nil && VnodeMonitor.statIdentity(at: path) != nil {
+            _ = attachTargetMonitorOnQueue(for: path, in: group)
         }
     }
 
-    private func scheduleDebouncedLookupOnQueue(forceLookup: Bool) {
-        guard !isStopped else { return }
-        pendingRefresh?.cancel()
+    private func scheduleDebouncedLookupOnQueue(for group: WatchGroup, forceLookup: Bool) {
+        guard groups[group.key] === group else { return }
+        let key = group.key
+        let groupID = group.id
+        group.pendingRefresh?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.isStopped else { return }
-            self.pendingRefresh = nil
-            let current = self.captureFingerprintsOnQueue()
-            if !forceLookup && current == self.lastFingerprints && self.lastEmittedTitle != nil && !self.lastTitleWasProvisional {
+            guard let self, let group = self.groups[key], group.id == groupID else { return }
+            group.pendingRefresh = nil
+
+            let current = self.captureFingerprintsOnQueue(for: group.key.paths)
+            let anyNeedsTitle = group.subscribers.values.contains {
+                $0.lastEmittedTitle == nil || $0.lastTitleWasProvisional
+            }
+            if !forceLookup && current == group.lastFingerprints && !anyNeedsTitle {
                 return
             }
-            self.lastFingerprints = current
-            self.performLookupOnQueue(isInitial: false)
+            group.lastFingerprints = current
+            self.performBatchLookupOnQueue(for: group)
         }
-        pendingRefresh = work
+        group.pendingRefresh = work
         queue.asyncAfter(deadline: .now() + Self.debounceDelay, execute: work)
     }
 
-    private func captureFingerprintsOnQueue() -> [String: FileFingerprint] {
+    private func captureFingerprintsOnQueue(for paths: [String]) -> [String: FileFingerprint] {
         var result: [String: FileFingerprint] = [:]
         result.reserveCapacity(paths.count)
         for path in paths {
@@ -252,17 +392,39 @@ final class SessionTitleMonitor: @unchecked Sendable {
         return result
     }
 
-    private func performLookupOnQueue(isInitial: Bool) {
-        guard !isStopped else { return }
-        guard let lookup = readTitleLookup() else { return }
+    private func performBatchLookupOnQueue(for group: WatchGroup) {
+        guard !group.subscribers.isEmpty else { return }
+        var uniquePaths: [String] = []
+        var seen = Set<String>()
+        for sub in group.subscribers.values {
+            if seen.insert(sub.transcriptPath).inserted {
+                uniquePaths.append(sub.transcriptPath)
+            }
+        }
+        let lookups = group.batchReadLookups(uniquePaths)
+        for (id, sub) in group.subscribers {
+            if let lookup = lookups[sub.transcriptPath] {
+                deliverLookupOnQueue(lookup, to: id, in: group, isInitial: false)
+            }
+        }
+    }
+
+    private func deliverLookupOnQueue(
+        _ lookup: SessionTitleLookup,
+        to subscriberID: UUID,
+        in group: WatchGroup,
+        isInitial: Bool
+    ) {
+        guard var subscriber = group.subscribers[subscriberID] else { return }
         let title = lookup.title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { return }
 
-        let upgradedFromProvisional = lastTitleWasProvisional && !lookup.isProvisional
-        guard title != lastEmittedTitle || upgradedFromProvisional else { return }
+        let upgradedFromProvisional = subscriber.lastTitleWasProvisional && !lookup.isProvisional
+        guard title != subscriber.lastEmittedTitle || upgradedFromProvisional else { return }
 
-        lastEmittedTitle = title
-        lastTitleWasProvisional = lookup.isProvisional
-        onTitle(title, isInitial)
+        subscriber.lastEmittedTitle = title
+        subscriber.lastTitleWasProvisional = lookup.isProvisional
+        group.subscribers[subscriberID] = subscriber
+        subscriber.onTitle(title, isInitial)
     }
 }

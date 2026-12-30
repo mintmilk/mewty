@@ -56,6 +56,34 @@ public final class TerminalSession: TabSessionProviding {
             && AgentLogAdapterRegistry.adapter(for: agentKind) != nil
     }
 
+    /// `true` once transcript tracking is enabled AND the session's transcript file is actively
+    /// tailed via `kqueue`, so new turns arrive authoritatively from the log without guessing from
+    /// Return keypresses inside TUI overlays/menus.
+    private var hasAuthoritativeAttachedLog: Bool {
+        usesLogForCompletionAuthority && logFollower.transcriptPath != nil
+    }
+
+    /// Screen monitoring mode needed while `.running`:
+    /// - Retryable failures (`loggedTurn == .failed`) or turns without an open log need periodic
+    ///   confirmation so the screen can detect when retries stop or an unlogged turn ends.
+    /// - Attached Agy logs deliver turn start/end, `ask_question`, and background tasks over
+    ///   `kqueue` while approvals arrive via OSC 0/2 (`⚑`) and BEL, so no screen read is needed.
+    /// - Other logged turns (e.g. Claude) only run a single debounced approval check after output
+    ///   settles — zero periodic heartbeat loop during silent thinking.
+    var screenMonitorModeWhileRunning: ScreenTurnMonitor.Mode? {
+        guard isScreenWorthReading else { return nil }
+        if stateMachine.loggedTurn == .failed {
+            return .periodic
+        }
+        if stateMachine.loggedTurn == .open {
+            if agentKind == .agy && hasAuthoritativeAttachedLog {
+                return nil
+            }
+            return .singleSettledCheck
+        }
+        return .periodic
+    }
+
     public var isSubagentTreeExpanded: Bool {
         get { subagentTracker.isExpanded }
         set { setSubagentTreeExpanded(newValue, notify: true) }
@@ -75,6 +103,8 @@ public final class TerminalSession: TabSessionProviding {
     private let screenTextProvider: (@MainActor () -> String?)?
     private let sessionCreatedAt: Date
     private let exitWatcher = ProcessExitWatcher()
+    private var sessionRecordWatcher: SessionRecordWatcher?
+    private(set) var watchedSessionRecordPath: String?
     let promptController = PromptHistoryController()
     let location: TabLocation
     let alerts: TabAlerts
@@ -211,6 +241,9 @@ public final class TerminalSession: TabSessionProviding {
         }
         logFollower.onPrompts = { [weak self] entries in
             guard let self, !self.hasExited else { return }
+            if self.activeLogBatch?.origin != .initialReplay {
+                self.run.mayBeSwitchingConversation = false
+            }
             if self.mergePromptEntries(entries) {
                 self.recordBatchOrEmitChange()
             }
@@ -240,7 +273,11 @@ public final class TerminalSession: TabSessionProviding {
             } else {
                 self.handleTransitionOutcome(outcome, notifyChange: true)
                 if self.status == .running {
-                    self.screenMonitor.start(afterMs: 900, isQuickProbe: false)
+                    if let mode = self.screenMonitorModeWhileRunning {
+                        self.screenMonitor.start(afterMs: 900, mode: mode)
+                    } else {
+                        self.screenMonitor.stop()
+                    }
                 }
             }
         }
@@ -282,6 +319,7 @@ public final class TerminalSession: TabSessionProviding {
         location.cancelRefresh()
         promptController.cancelTasks()
         exitWatcher.stop()
+        stopSessionRecordWatcher()
         logFollower.stop()
         attachedSurface = nil
         terminalView.onWillSubmitReturnKey = nil
@@ -302,6 +340,7 @@ public final class TerminalSession: TabSessionProviding {
         if !settings.values.autoDiscoverTranscriptPrompts {
             probeEpoch &+= 1
             stateMachine.forgetLoggedTurn()
+            stopSessionRecordWatcher()
             logFollower.stop()
             inspections.cancel()
             let deactivatedSubagents = subagentTracker.deactivateLiveStates()
@@ -426,13 +465,25 @@ public final class TerminalSession: TabSessionProviding {
         if consumeCommandFinished {
             pendingCommandFinishedReset = false
         }
+        let previousPath = transcriptPath
+        let previousSessionID = sessionID
         applyForegroundInspection(
             result,
             triggeredByCommandFinished: consumeCommandFinished,
             isFinalDiscoveryAttempt: isLastAttempt
         )
         let needsTranscript = settings.values.autoDiscoverTranscriptPrompts && isMissingTranscript
-        return trackedAgentPID != nil && !needsTranscript && !run.isTranscriptRecorded
+        let conversationSwitched = (transcriptPath != previousPath || sessionID != previousSessionID)
+        if conversationSwitched {
+            run.mayBeSwitchingConversation = false
+        }
+        if trackedAgentPID == nil || needsTranscript {
+            return false
+        }
+        if run.isTranscriptRecorded && run.mayBeSwitchingConversation && !conversationSwitched {
+            return false
+        }
+        return true
     }
 
     /// Public entry point for deterministic telemetry simulation tests.
@@ -554,11 +605,12 @@ public final class TerminalSession: TabSessionProviding {
         }
 
         changed = followTranscript(in: result, of: detectedAgent, isFinalAttempt: isFinalDiscoveryAttempt) || changed
+        syncSessionRecordWatcher(path: result.sessionRecordWatchPath)
         if hasReplacedAgent, settings.values.autoDiscoverTranscriptPrompts, isMissingTranscript {
             scheduleForegroundInspection(.agentStarting)
         }
-        if isNewAgent, status != .waitingInput {
-            screenMonitor.start(afterMs: 0, isQuickProbe: false)
+        if isNewAgent, status != .waitingInput, !(agentKind == .agy && hasAuthoritativeAttachedLog) {
+            screenMonitor.start(afterMs: 0, mode: .periodic)
         }
         return changed
     }
@@ -687,6 +739,7 @@ public final class TerminalSession: TabSessionProviding {
         probeEpoch &+= 1
         cancelPendingTitleAttention()
         retireCurrentTranscriptPath()
+        stopSessionRecordWatcher()
         screenMonitor.stop()
         alerts.withdrawAll()
         alerts.reset()
@@ -855,21 +908,39 @@ public final class TerminalSession: TabSessionProviding {
             cancelPendingTitleAttention()
             var changed = markAttentionSeen()
             let wasStoppedOnError = hasFailedRequest && status == .waitingInput
-            stateMachine.noteUserSubmission()
-            if wasStoppedOnError, applyTelemetry(.idle(.cancelled), from: .inferred, notifyChange: false) {
-                changed = true
-            }
-
-            if !stateMachine.hasProgressOwnership {
-                if status == .waitingInput {
-                    screenMonitor.start(afterMs: 180, isQuickProbe: true)
-                } else if let submitted, !submitted.isEmpty, !AgentStatusTelemetry.isExitCommand(submitted) {
-                    if applyTelemetry(.running, from: .inferred, notifyChange: false) {
+            if hasAuthoritativeAttachedLog {
+                // With a live `kqueue`-tailed transcript, Return on an idle (or already running)
+                // tab may be a local TUI action (viewing a background command, `/tasks`, `/help`).
+                // Never clear `loggedTurn` or guess `.running` from screen text; real prompts
+                // immediately write `USER_INPUT` / `user` to the log and drive `.running` cleanly.
+                if wasStoppedOnError {
+                    stateMachine.noteUserSubmission()
+                    if applyTelemetry(.idle(.cancelled), from: .inferred, notifyChange: false) {
                         changed = true
                     }
-                    screenMonitor.start(afterMs: 900, isQuickProbe: false)
-                } else {
-                    screenMonitor.start(afterMs: 200, isQuickProbe: true)
+                } else if status == .waitingInput {
+                    stateMachine.noteUserSubmission()
+                    if !stateMachine.hasProgressOwnership {
+                        screenMonitor.start(afterMs: 180, isQuickProbe: true)
+                    }
+                }
+            } else {
+                stateMachine.noteUserSubmission()
+                if wasStoppedOnError, applyTelemetry(.idle(.cancelled), from: .inferred, notifyChange: false) {
+                    changed = true
+                }
+
+                if !stateMachine.hasProgressOwnership {
+                    if status == .waitingInput {
+                        screenMonitor.start(afterMs: 180, isQuickProbe: true)
+                    } else if let submitted, !submitted.isEmpty, !AgentStatusTelemetry.isExitCommand(submitted) {
+                        if applyTelemetry(.running, from: .inferred, notifyChange: false) {
+                            changed = true
+                        }
+                        screenMonitor.start(afterMs: 900, isQuickProbe: false)
+                    } else {
+                        screenMonitor.start(afterMs: 200, isQuickProbe: true)
+                    }
                 }
             }
 
@@ -895,6 +966,12 @@ public final class TerminalSession: TabSessionProviding {
         }
 
         let isExitingAgent = agentKind != .shell && (submitted.map(AgentStatusTelemetry.isExitCommand) ?? false)
+        let isSlashCommand = agentKind != .shell
+            && submitted?.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") == true
+        if isSlashCommand && !isExitingAgent {
+            run.mayBeSwitchingConversation = true
+        }
+
         if isExitingAgent {
             run.transcriptSearch.suppress(until: Date().addingTimeInterval(Self.exitDiscoverySuppressionSeconds))
             scheduleForegroundInspection(.exitRequested)
@@ -903,9 +980,22 @@ public final class TerminalSession: TabSessionProviding {
             scheduleForegroundInspection(.agentStarting)
         } else if run.transcriptSearch.isForced {
             scheduleForegroundInspection(.logExpected)
-        } else {
-            // Any key press may have moved the agent to another conversation, as in a list of them.
-            scheduleForegroundInspection(run.isTranscriptRecorded ? .recordedLogMayChange : .agentActive)
+        } else if isMissingTranscript {
+            scheduleForegroundInspection(.agentActive)
+        } else if watchedSessionRecordPath != nil {
+            // Process session record (`sessions/<pid>.json`) is watched via `kqueue`, so ordinary
+            // prompts need zero `libproc` probing; only probe on explicit slash commands.
+            if isSlashCommand {
+                scheduleForegroundInspection(.recordedLogMayChange)
+            }
+        } else if run.isTranscriptRecorded {
+            if isSlashCommand || run.mayBeSwitchingConversation {
+                scheduleForegroundInspection(.recordedLogMayChange)
+            } else if submitted == nil {
+                scheduleForegroundInspection(.agentActive)
+            }
+        } else if isSlashCommand || run.mayBeSwitchingConversation || submitted == nil {
+            scheduleForegroundInspection(.agentActive)
         }
     }
 
@@ -1042,8 +1132,12 @@ public final class TerminalSession: TabSessionProviding {
         if let outcome = batch.statusOutcome {
             handleTransitionOutcome(outcome, notifyChange: false)
         }
-        if batch.origin == .liveLog && status == .running && !stateMachine.hasProgressOwnership {
-            screenMonitor.start(afterMs: 900, isQuickProbe: false)
+        if batch.origin == .liveLog && status == .running {
+            if let mode = screenMonitorModeWhileRunning {
+                screenMonitor.start(afterMs: 900, mode: mode)
+            } else {
+                screenMonitor.stop()
+            }
         }
         if batch.subagentsChanged {
             alerts.reviewSubagents(origin: batch.origin)
@@ -1111,6 +1205,41 @@ public final class TerminalSession: TabSessionProviding {
         settings.values.autoDiscoverTranscriptPrompts && run.transcriptSearch.canAttempt()
     }
 
+    private func syncSessionRecordWatcher(path: String?) {
+        guard settings.values.autoDiscoverTranscriptPrompts,
+              let path, !path.isEmpty
+        else {
+            stopSessionRecordWatcher()
+            return
+        }
+        let normalized = PathUtils.normalize(path)
+        guard !normalized.isEmpty else {
+            stopSessionRecordWatcher()
+            return
+        }
+        guard watchedSessionRecordPath != normalized else { return }
+        watchedSessionRecordPath = normalized
+        if sessionRecordWatcher == nil {
+            sessionRecordWatcher = SessionRecordWatcher { [weak self] in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, !self.hasExited, self.settings.values.autoDiscoverTranscriptPrompts else {
+                            return
+                        }
+                        self.scheduleForegroundInspection(.logDiscoveryEnabled)
+                    }
+                }
+            }
+        }
+        sessionRecordWatcher?.watch(path: normalized)
+    }
+
+    private func stopSessionRecordWatcher() {
+        watchedSessionRecordPath = nil
+        sessionRecordWatcher?.stopAsync()
+        sessionRecordWatcher = nil
+    }
+
     private func startTranscriptWatcherIfNeeded(
         path: String,
         agentKind: AgentKind
@@ -1176,6 +1305,7 @@ extension TerminalSession: TerminalSurfaceLifecycleDelegate {
         cancelPendingInspections()
         promptController.cancelTasks()
         exitWatcher.stop()
+        stopSessionRecordWatcher()
         logFollower.stop()
         stateMachine.forgetLoggedTurn()
     }

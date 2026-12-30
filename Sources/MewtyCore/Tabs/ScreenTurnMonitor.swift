@@ -17,17 +17,32 @@ protocol ScreenTurnMonitorHost: AnyObject {
     func endTurn(ifConfirmedBy confirmation: inout ScreenIdleConfirmation)
 }
 
-/// Reads the screen every so often while a turn is under way, to notice approval prompts, which no
-/// log mentions, and turns whose end went unreported.
+/// Inspects the terminal screen on demand to catch approval prompts (which logs do not record)
+/// and, only when no authoritative log turn is open, unreported turn ends or stopped retries.
 @MainActor
 final class ScreenTurnMonitor {
+    enum Mode: Equatable {
+        /// One debounced screen read after terminal output settles, then stops completely.
+        /// Used while a turn is open in the session log so approval prompts are caught once
+        /// output pauses without running a periodic heartbeat during silent model thinking.
+        case singleSettledCheck
+        /// Periodic screen confirmation (1.2s -> 5s -> 8s), used only when no open log turn can
+        /// declare turn end (tracking disabled, transcript not yet created, or retryable failure).
+        case periodic
+        /// Bounded 2-attempt check after user interruption (`Esc`/`Ctrl+C`) or prompt dismissal.
+        case quickProbe
+    }
+
     private static let backoffThreshold: Duration = .seconds(180)
     private static let quickProbeAttempts = 2
 
     weak var host: (any ScreenTurnMonitorHost)?
 
+    private(set) var activeMode: Mode?
     private var task: Task<Void, Never>?
     private var lastOutputAt: ContinuousClock.Instant?
+
+    var isRunning: Bool { task != nil }
 
     deinit {
         task?.cancel()
@@ -38,24 +53,46 @@ final class ScreenTurnMonitor {
         lastOutputAt = .now
     }
 
-    /// - Parameter isQuickProbe: The user just answered or interrupted, so an idle screen is
-    ///   believed immediately. Replaces a monitor that is running, which otherwise carries on.
-    func start(afterMs delay: UInt64, isQuickProbe: Bool) {
-        guard host?.isScreenWorthReading == true, task == nil || isQuickProbe else { return }
-        task?.cancel()
-        task = Task { [weak self] in
-            await self?.run(afterMs: delay, isQuickProbe: isQuickProbe)
+    func start(afterMs delay: UInt64, mode: Mode) {
+        guard host?.isScreenWorthReading == true else { return }
+        if task != nil {
+            switch (activeMode, mode) {
+            case (_, .quickProbe):
+                // Quick probes always take precedence over an existing monitor.
+                break
+            case (.singleSettledCheck, .periodic):
+                // Upgrade single settled check to periodic when a retryable failure or unlogged
+                // state needs ongoing confirmation.
+                break
+            case (.singleSettledCheck, .singleSettledCheck),
+                 (.periodic, .periodic),
+                 (.periodic, .singleSettledCheck),
+                 (.quickProbe, _):
+                return
+            case (nil, _):
+                break
+            }
         }
+        task?.cancel()
+        activeMode = mode
+        task = Task { [weak self] in
+            await self?.run(afterMs: delay, mode: mode)
+        }
+    }
+
+    func start(afterMs delay: UInt64, isQuickProbe: Bool) {
+        start(afterMs: delay, mode: isQuickProbe ? .quickProbe : .periodic)
     }
 
     func stop() {
         task?.cancel()
         task = nil
+        activeMode = nil
     }
 
-    private func run(afterMs delay: UInt64, isQuickProbe: Bool) async {
+    private func run(afterMs delay: UInt64, mode initialMode: Mode) async {
         let backoffStart = ContinuousClock.now.advanced(by: Self.backoffThreshold)
-        var isQuickProbe = isQuickProbe
+        var mode = initialMode
         var attempts = 0
         var idleConfirmation = ScreenIdleConfirmation()
         var intervalMs: UInt64 = 1_200
@@ -63,7 +100,7 @@ final class ScreenTurnMonitor {
 
         while !Task.isCancelled {
             guard let host, host.isScreenWorthReading,
-                  isQuickProbe || host.status != .waitingInput else { return stop() }
+                  mode == .quickProbe || host.status != .waitingInput else { return stop() }
 
             // Skip screen read right in the middle of an active output burst.
             if hadOutput(within: .milliseconds(350)) {
@@ -73,13 +110,23 @@ final class ScreenTurnMonitor {
                 continue
             }
 
+            if mode == .singleSettledCheck {
+                if host.inferStatusFromScreen() == .waitingInput {
+                    host.applyScreenSignal(.waitingInput)
+                }
+                return stop()
+            }
+
             switch host.inferStatusFromScreen() {
             case .waitingInput:
                 host.applyScreenSignal(.waitingInput)
 
             case .running:
                 idleConfirmation.reset()
-                isQuickProbe = false
+                if mode == .quickProbe {
+                    mode = .periodic
+                    activeMode = .periodic
+                }
                 if host.status != .running {
                     host.applyScreenSignal(.running)
                 }
@@ -89,9 +136,12 @@ final class ScreenTurnMonitor {
 
             case .idle, nil:
                 if host.status == .running && !host.canInferTurnEnd {
-                    isQuickProbe = false
+                    if mode == .quickProbe {
+                        mode = .periodic
+                        activeMode = .periodic
+                    }
                 }
-                if isQuickProbe {
+                if mode == .quickProbe {
                     host.applyScreenSignal(.idle(.cancelled))
                 } else {
                     host.endTurn(ifConfirmedBy: &idleConfirmation)
@@ -103,13 +153,13 @@ final class ScreenTurnMonitor {
 
             if host.status != .running {
                 attempts += 1
-                guard isQuickProbe, attempts < Self.quickProbeAttempts else { return stop() }
+                guard mode == .quickProbe, attempts < Self.quickProbeAttempts else { return stop() }
                 try? await Task.sleep(for: .milliseconds(500))
                 continue
             }
 
-            // For long-running turns (>3 min), drop to a low-cost 8s heartbeat instead of dying
-            // permanently and stranding the tab in `.running` / holding sleep prevention forever.
+            // For long-running unlogged turns (>3 min), drop to a low-cost 8s heartbeat instead of
+            // dying permanently and stranding the tab in `.running` / holding sleep prevention forever.
             if ContinuousClock.now >= backoffStart {
                 intervalMs = 8_000
             } else if hadOutput(within: .seconds(5)) {

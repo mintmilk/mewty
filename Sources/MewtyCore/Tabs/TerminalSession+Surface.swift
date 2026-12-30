@@ -23,7 +23,9 @@ extension TerminalSession: TerminalSurfaceScrollbarDelegate {
         }
         if status == .running {
             screenMonitor.noteOutput()
-            screenMonitor.start(afterMs: 600, isQuickProbe: false)
+            if let mode = screenMonitorModeWhileRunning {
+                screenMonitor.start(afterMs: 600, mode: mode)
+            }
         } else if status == .waitingInput,
                   !hasFailedRequest,
                   !stateMachine.isWaitingFromLog,
@@ -31,7 +33,9 @@ extension TerminalSession: TerminalSurfaceScrollbarDelegate {
         {
             applyScreenSignal(.running)
             screenMonitor.noteOutput()
-            screenMonitor.start(afterMs: 600, isQuickProbe: false)
+            if let mode = screenMonitorModeWhileRunning {
+                screenMonitor.start(afterMs: 600, mode: mode)
+            }
         }
     }
 }
@@ -103,9 +107,11 @@ extension TerminalSession: TerminalSurfaceTitleDelegate {
 
         if wasWaitingFromTitle && status != .waitingInput && !stateMachine.hasProgressOwnership {
             if status == .running {
-                screenMonitor.start(afterMs: 900, isQuickProbe: false)
+                if let mode = screenMonitorModeWhileRunning {
+                    screenMonitor.start(afterMs: 900, mode: mode)
+                }
             } else {
-                screenMonitor.start(afterMs: 180, isQuickProbe: true)
+                screenMonitor.start(afterMs: 180, mode: .quickProbe)
             }
         }
     }
@@ -133,15 +139,15 @@ extension TerminalSession: TerminalSurfaceBellDelegate {
             if !stateMachine.hasProgressOwnership, let inferred = inferStatusFromScreen() {
                 if inferred == .running {
                     // Actively working screen: do not falsely force red on a stray bell.
-                    if status == .running {
-                        screenMonitor.start(afterMs: 600, isQuickProbe: false)
+                    if status == .running, let mode = screenMonitorModeWhileRunning {
+                        screenMonitor.start(afterMs: 600, mode: mode)
                     }
                     return
                 }
                 if inferred == .idle {
                     // A bell is not a dismissal. Let the monitor confirm an idle screen.
-                    if status == .running {
-                        screenMonitor.start(afterMs: 0, isQuickProbe: false)
+                    if status == .running, let mode = screenMonitorModeWhileRunning {
+                        screenMonitor.start(afterMs: 0, mode: mode)
                     }
                     return
                 }

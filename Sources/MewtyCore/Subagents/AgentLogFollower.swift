@@ -392,9 +392,9 @@ public final class AgentLogFollower {
         deliver: @escaping @Sendable (AgentLogBatch) -> Void
     ) -> SessionTitleMonitor {
         SessionTitleMonitor(
+            transcriptPath: transcriptPath,
             pathsProvider: { adapter.sessionTitleWatchPaths(forMainTranscriptPath: transcriptPath) },
-            queue: ioQueue,
-            readTitleLookup: { adapter.readSessionTitleLookup(forMainTranscriptPath: transcriptPath) },
+            batchReadLookups: { adapter.readSessionTitleLookups(forMainTranscriptPaths: $0) },
             onTitle: { title, isInitial in
                 deliver(AgentLogBatch([.sessionTitle(title)], origin: isInitial ? .initialReplay : .liveLog))
             }

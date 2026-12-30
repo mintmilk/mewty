@@ -7,6 +7,13 @@ struct ClaudeProcessRecords: Sendable {
     struct Record: Equatable {
         let sessionID: String
         let workingDirectory: String?
+        let filePath: String?
+
+        init(sessionID: String, workingDirectory: String?, filePath: String? = nil) {
+            self.sessionID = sessionID
+            self.workingDirectory = workingDirectory
+            self.filePath = filePath
+        }
     }
 
     struct ProcessTable: Sendable {
@@ -63,7 +70,16 @@ struct ClaudeProcessRecords: Sendable {
               let startedAt = processes.startTime(pid),
               recordedAt >= startedAt.addingTimeInterval(-Self.clockTolerance)
         else { return nil }
-        return Record(sessionID: sessionID, workingDirectory: AdapterJSON.pathString(object["cwd"]))
+        return Record(
+            sessionID: sessionID,
+            workingDirectory: AdapterJSON.pathString(object["cwd"]),
+            filePath: path
+        )
+    }
+
+    /// Expected path of the session record file for `pid` (even before Claude writes it).
+    func expectedRecordPath(forProcess pid: pid_t) -> String {
+        directory.appendingPathComponent("\(pid).json").path
     }
 
     /// Nearest first.

@@ -110,11 +110,61 @@ final class ClaudeSessionDiscoveryTests {
         try record(mine, on: "moved")
         #expect(current(mine) == .at(path: moved, sessionID: "moved"))
 
+        // Repeated `.notWrittenYet` retries for a brand-new non-resumed session skip scanning
+        // unrelated project folders while still finding the file once written in its own directory.
+        var retryCtx = context(mine)
+        retryCtx.sessionID = "moved"
+        retryCtx.isExactSessionID = true
+        retryCtx.isResuming = false
+        #expect(adapter.currentTranscript(context: retryCtx) == .notWrittenYet(sessionID: "moved"))
+        // Resumed sessions still scan across project directories.
+        retryCtx.isResuming = true
+        if case let .at(path, sid) = adapter.currentTranscript(context: retryCtx) {
+            #expect(PathUtils.canonicalPath(path) == moved)
+            #expect(sid == "moved")
+        } else {
+            Issue.record("Expected resumed session to be found across project directories")
+        }
+
         let launched = try makeTranscript("launched")
         try record(202, on: "launched")
         #expect(current(npx) == .at(path: launched, sessionID: "launched"))
         #expect(current(201) == .at(path: launched, sessionID: "launched"))
         #expect(current(other) == .unknown)
+    }
+
+    @Test("SessionRecordWatcher wakes via kqueue when Claude's sessions/<pid>.json is created or atomically replaced")
+    func sessionRecordWatcherDetectsChangesViaKqueue() async throws {
+        final class SignalCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func inc() { lock.withLock { value += 1 } }
+            var count: Int { lock.withLock { value } }
+        }
+
+        let recordURL = config.appendingPathComponent("sessions/4242.json")
+        let counter = SignalCounter()
+        let watcher = SessionRecordWatcher {
+            counter.inc()
+        }
+        defer { watcher.stop() }
+        watcher.watch(path: recordURL.path)
+
+        try await Task.sleep(for: .milliseconds(60))
+        _ = try write(#"{"pid":4242,"sessionId":"s1","cwd":"/w","startedAt":1000}"#, to: "sessions/4242.json")
+
+        for _ in 0 ..< 100 where counter.count == 0 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let afterCreate = counter.count
+        #expect(afterCreate >= 1)
+
+        // Atomic replacement (as Claude performs on `/clear` or `/resume`) wakes the watcher again.
+        _ = try write(#"{"pid":4242,"sessionId":"s2","cwd":"/w","startedAt":2000}"#, to: "sessions/4242.json")
+        for _ in 0 ..< 100 where counter.count == afterCreate {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(counter.count > afterCreate)
     }
 
     @Test("Without a valid record of its own, a process gets the latest log that no other one is on")

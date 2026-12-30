@@ -306,6 +306,10 @@ public protocol AgentLogAdapter: Sendable {
     /// Structured sidecar title lookup distinguishing provisional previews from final titles.
     func readSessionTitleLookup(forMainTranscriptPath mainPath: String) -> SessionTitleLookup?
 
+    /// Batched sidecar title lookup so multiple tabs backed by a shared title database (e.g. Agy
+    /// `conversation_summaries.db`) resolve in a single read-only query.
+    func readSessionTitleLookups(forMainTranscriptPaths mainPaths: [String]) -> [String: SessionTitleLookup]
+
     /// Optional file paths watched via `kqueue` for live out-of-band title updates.
     func sessionTitleWatchPaths(forMainTranscriptPath mainPath: String) -> [String]
 }
@@ -327,6 +331,17 @@ public extension AgentLogAdapter {
     func readSessionTitleLookup(forMainTranscriptPath mainPath: String) -> SessionTitleLookup? {
         guard let title = readSessionTitle(forMainTranscriptPath: mainPath) else { return nil }
         return SessionTitleLookup(title: title, isProvisional: false)
+    }
+
+    func readSessionTitleLookups(forMainTranscriptPaths mainPaths: [String]) -> [String: SessionTitleLookup] {
+        var result: [String: SessionTitleLookup] = [:]
+        result.reserveCapacity(mainPaths.count)
+        for path in mainPaths {
+            if let lookup = readSessionTitleLookup(forMainTranscriptPath: path) {
+                result[path] = lookup
+            }
+        }
+        return result
     }
 
     func sessionTitleWatchPaths(forMainTranscriptPath _: String) -> [String] {

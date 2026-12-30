@@ -24,6 +24,10 @@ struct AgentRun {
     private(set) var isTranscriptRecorded = false
     /// The user typed `/resume`, and the transcript it switches to has not been found yet.
     private(set) var isAwaitingResumedTranscript = false
+    /// Set briefly after a slash command (`/resume`, `/clear`, `/new`) so the following Enter
+    /// inside an interactive session picker still checks for a conversation switch without
+    /// scanning `libproc` on every ordinary chat prompt.
+    var mayBeSwitchingConversation = false
 
     var isResuming: Bool {
         wasLaunchedToResume || isAwaitingResumedTranscript
@@ -66,6 +70,7 @@ struct AgentRun {
             }
         }
         isAwaitingResumedTranscript = false
+        mayBeSwitchingConversation = false
         transcriptSearch = TranscriptSearch()
     }
 
@@ -78,6 +83,7 @@ struct AgentRun {
         sessionID = newSessionID
         hasExactSessionID = (newSessionID?.isEmpty == false)
         lastLogStatusAt = nil
+        mayBeSwitchingConversation = false
         transcriptSearch = .forced
     }
 
@@ -94,6 +100,7 @@ struct AgentRun {
         sessionID = nil
         hasExactSessionID = false
         lastLogStatusAt = nil
+        mayBeSwitchingConversation = false
         transcriptSearch = TranscriptSearch()
     }
 }

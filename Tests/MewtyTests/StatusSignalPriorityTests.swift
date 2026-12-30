@@ -710,4 +710,76 @@ struct StatusSignalPriorityTests {
         #expect(titleOutcome.notificationTrigger == nil)
         #expect(titleMachine.hasUnreadNotification == false)
     }
+
+    @Test("Return inside an idle Agy TUI with an attached transcript does not clear loggedTurn, force running, or start screen polling")
+    func returnInTUIWithAttachedLogDoesNotForceRunningOrPollScreen() async throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let transcriptURL = tempDir.appendingPathComponent("transcript.jsonl")
+        try "".write(to: transcriptURL, atomically: true, encoding: .utf8)
+
+        let screen = FakeScreen("❯ Run forensic audit\n⠋ 1 background task running")
+        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        let session = TerminalSession(
+            profile: TabLaunchProfile(agentKind: .agy, command: "/bin/cat"),
+            settings: settings,
+            screenTextProvider: { screen.text }
+        )
+        defer { session.terminate() }
+
+        session.logFollower.follow(transcriptPath: transcriptURL.path, agentKind: .agy)
+        log(.running, in: session)
+        // Normal open Agy turn with attached transcript does not need screen reads at all.
+        #expect(session.screenMonitorModeWhileRunning == nil)
+        #expect(session.screenMonitor.isRunning == false)
+
+        // Failed request temporarily re-enables periodic screen monitoring to confirm whether retries stop.
+        session.logFollower.receive(AgentLogBatch([.sessionRequestFailed], origin: .liveLog))
+        #expect(session.screenMonitorModeWhileRunning == .periodic)
+
+        // Turn recovers and finishes cleanly.
+        log(.running, in: session)
+        #expect(session.screenMonitorModeWhileRunning == nil)
+        #expect(session.screenMonitor.isRunning == false)
+        log(.idle, in: session)
+        #expect(session.status == .idle)
+        #expect(session.hasCompletedTurn == true)
+
+        // Pressing Return (e.g. entering `/tasks` or selecting a background command to view) and Esc
+        // to exit must NOT wipe loggedTurn or flip status to `.running` from screen text.
+        session.terminalView.onWillSubmitReturnKey?()
+        session.terminalView.onSubmitReturnKey?()
+        session.applySimulatedScreenTail(screen.text)
+        try press(KeyCode.escape, characters: "\u{1B}", in: session)
+        try await Task.sleep(for: .milliseconds(350))
+
+        #expect(session.status == .idle)
+        #expect(session.hasCompletedTurn == true)
+
+        // A genuine new prompt written to the transcript still transitions immediately via log.
+        log(.running, in: session)
+        #expect(session.status == .running)
+    }
+
+    @Test("Claude logged turn runs one settled approval check and stops polling during silent thinking, then re-checks once on new output")
+    func claudeLoggedTurnUsesSingleSettledCheckWithoutPollingLoop() async throws {
+        let screen = FakeScreen(Self.workingScreen)
+        let session = makeSession(.claude, showing: screen)
+        defer { session.terminate() }
+
+        log(.running, in: session)
+        #expect(session.screenMonitorModeWhileRunning == .singleSettledCheck)
+        #expect(session.screenMonitor.isRunning == true)
+
+        // Once the single settled check completes on a working screen, the monitor stops completely
+        // instead of keeping a 1.2s-8s polling loop alive while Claude thinks silently.
+        #expect(try await waitUntil { !session.screenMonitor.isRunning })
+        #expect(session.status == .running)
+
+        // When Claude prints an approval prompt (scrollback update), one debounced check catches it.
+        screen.text = Self.approvalScreen
+        session.terminalDidUpdateScrollbar(TerminalScrollbar(total: 120, offset: 80, len: 40))
+        #expect(try await waitUntil { session.status == .waitingInput })
+        #expect(session.screenMonitor.isRunning == false)
+    }
 }
