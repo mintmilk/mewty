@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import GhosttyKit
 import GhosttyTerminal
 import OSLog
@@ -498,5 +498,32 @@ struct GhosttyConfigLoaderTests {
                 && $0.composedMessage.contains(missingName)
         }
         #expect(!matchingEntries.isEmpty)
+    }
+
+    @Test("A tab starts its command although the user's Ghostty has a light and a dark theme")
+    @MainActor
+    func themePairLeavesTheCommandAlone() async throws {
+        let dir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let light = dir.appendingPathComponent("light"), dark = dir.appendingPathComponent("dark"), config = dir.appendingPathComponent("config")
+        try "background = #ffffff\n".write(to: light, atomically: true, encoding: .utf8)
+        try "background = #000000\n".write(to: dark, atomically: true, encoding: .utf8)
+        try "theme = light:\(light.path),dark:\(dark.path)\n".write(to: config, atomically: true, encoding: .utf8)
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let stage = TerminalStageView(frame: NSRect(x: 0, y: 0, width: 600, height: 300))
+        window.contentView = stage
+        let session = TerminalSession(
+            profile: TabLaunchProfile(agentKind: .shell, command: "echo STARTED; sleep 20", workingDirectory: "/tmp"),
+            runtime: GhosttyRuntime(userConfigFiles: [config], homeDirectory: dir)
+        )
+        defer { session.terminate() }
+        stage.sync(sessions: [session], activeID: session.id)
+        stage.layoutSubtreeIfNeeded()
+        func screen() -> String { session.attachedSurface?.readScreenText(fromRow: 0) ?? "" }
+        for _ in 0 ..< 60 where !screen().contains("STARTED") { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(screen().contains("STARTED"))
     }
 }

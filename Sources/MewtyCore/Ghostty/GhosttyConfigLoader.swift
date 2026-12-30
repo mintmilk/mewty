@@ -581,7 +581,9 @@ public enum GhosttyConfigLoader {
                                 : baseDir.appendingPathComponent(expandedPath).standardizedFileURL
                             queuedIncludes.append((childURL, isOptional, line, lineNumber))
                         }
-                    } else {
+                    } else if !line.contains(/^\s*theme\s*=/) {
+                        // Mewty has its own theme. One for light and one for dark would also make Ghostty
+                        // forget the command of a new tab.
                         userLines.append(GhosttyConfigSourceLine(
                             text: line,
                             sourceFile: entry.fileURL,
@@ -625,13 +627,7 @@ public enum GhosttyConfigLoader {
         // Dropping a line may bring up the next problem, so check again until there is none left.
         while true {
             let diagnostics = validate(text(of: kept))
-            var reported = extractReportedLineNumbers(from: diagnostics, totalLineCount: kept.count)
-            // An unusable theme is the one problem Ghostty reports without a line number.
-            if reported.isEmpty, diagnostics.contains(where: { $0.contains("theme") }),
-               let index = kept.lastIndex(where: { $0.text.contains(/^\s*theme\s*=/) })
-            {
-                reported[index] = diagnostics
-            }
+            let reported = extractReportedLineNumbers(from: diagnostics, totalLineCount: kept.count)
             guard !reported.isEmpty else { break }
 
             for (index, diagnostics) in reported.sorted(by: { $0.key < $1.key }) {

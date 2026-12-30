@@ -42,7 +42,7 @@ ln -sf "$PWD/build/Mewty.app/Contents/Resources/mew" "$HOME/.local/bin/mew"
 
 `GhosttyConfigLoader` 对用户基础配置文件（`~/.config/ghostty/config(.ghostty)` 与 `~/Library/Application Support/com.mitchellh.ghostty/config(.ghostty)`）按与 `libghostty` 一致的规则 **先加载全部根配置、再按 BFS 展开 `config-file` 引用且每文件至多加载一次**（支持相对引用文件目录、引号与空格、可选 `?` 前缀、嵌套、环路与深度/数量上限保护；缺失引用写入日志），保留来源文件与行号，再按以下严格顺序合成最终配置：
 
-1. **用户基础 Ghostty 配置及其递归 `config-file` 引用**（有错行按行号剔除后重新校验；主题错误没有行号，剔除 `theme` 行，保留所有有效行）。
+1. **用户基础 Ghostty 配置及其递归 `config-file` 引用**（不含 `theme` 行，配色由 Mewty 主题决定；有错行按行号剔除后重新校验，保留所有有效行）。
 2. **活动主题终端配色**（`One Dark` 或 `Ink Mist` 的背景、前景、光标、选区与 16 色 ANSI，始终 `background-opacity = 1`）。
 3. **Mewty 与 Ghostty 重叠的 4 项设置**：
    - **`fontFamily` / `fontSize`（可继承）**：未设置（`""` / `nil`）时不输出对应键，完整继承用户 Ghostty 主文件与引用文件的值；显式设置才覆盖；在 Settings 中显示有效值与来源（`Mewty` / `Ghostty` / `Default`），提供显式 `Inherit Ghostty` 恢复继承。
