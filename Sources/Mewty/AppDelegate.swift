@@ -20,10 +20,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = builtMenu.menu
 
         configureNotifications()
+        configureSettingsErrorReporting()
 
         // Launch Services may already have delivered the initial folder.
         ensurePrimaryWindowVisible()
         NSApp.activate(ignoringOtherApps: true)
+
+        if let startupError = settings.lastLoadError {
+            presentSettingsFileError(startupError)
+        }
+    }
+
+    private func configureSettingsErrorReporting() {
+        settings.onFileError = { [weak self] error in
+            self?.presentSettingsFileError(error)
+        }
+    }
+
+    private func presentSettingsFileError(_ error: SettingsFileError) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.window.appearance = themeManager.activeTheme.appearance
+        alert.messageText = error.alertTitle
+        alert.informativeText = error.alertMessage
+        alert.addButton(withTitle: "OK")
+
+        if let window = [NSApp.keyWindow, settingsWindowController?.window, activePrimaryWindowController()?.window]
+            .compactMap({ $0 })
+            .first(where: { $0.isVisible && !$0.isMiniaturized && $0.attachedSheet == nil })
+        {
+            alert.beginSheetModal(for: window, completionHandler: nil)
+        } else {
+            alert.runModal()
+        }
     }
 
     private func configureNotifications() {

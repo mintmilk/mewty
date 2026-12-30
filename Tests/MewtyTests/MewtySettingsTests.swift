@@ -396,4 +396,139 @@ struct MewtySettingsTests {
         #expect(settings.values.ignoreIdleAgentsOnClose == false)
         #expect(try Data(contentsOf: fileURL) == originalBytes)
     }
+
+    @Test("Reloading corrupt JSON keeps previous values, reports load error with backup path, and leaves file untouched")
+    @MainActor
+    func reloadCorruptJSONReportsErrorAndKeepsPreviousValues() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let fileURL = tempDir.appendingPathComponent("settings.json")
+        try #"{"fontSize": 17, "cursorBlink": true}"#.write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let settings = MewtySettings(configFileURL: fileURL)
+        #expect(settings.values.fontSize == 17)
+        #expect(settings.values.cursorBlink == true)
+        #expect(settings.lastLoadError == nil)
+
+        var reported: [SettingsFileError] = []
+        settings.onFileError = { reported.append($0) }
+
+        let badBytes = Data("{ not valid json".utf8)
+        try badBytes.write(to: fileURL)
+
+        settings.reloadFromDisk()
+
+        #expect(settings.values.fontSize == 17)
+        #expect(settings.values.cursorBlink == true)
+        #expect(try Data(contentsOf: fileURL) == badBytes)
+        #expect(reported.count == 1)
+
+        let error = try #require(reported.first)
+        #expect(settings.lastLoadError == error)
+        guard case let .loadFailed(source, reportedURL, backupURL, _) = error else {
+            Issue.record("Expected loadFailed, got \(error)")
+            return
+        }
+        #expect(source == .reload)
+        #expect(reportedURL == fileURL)
+        let unwrappedBackup = try #require(backupURL)
+        #expect(FileManager.default.fileExists(atPath: unwrappedBackup.path))
+        #expect(error.alertMessage.contains(PathUtils.abbreviateHome(unwrappedBackup.path)))
+        #expect(error.alertMessage.contains("not applied"))
+        #expect(error.alertMessage.contains("previous settings"))
+        #expect(error.alertMessage.contains("overwrite"))
+    }
+
+    @Test("Initializing with corrupt JSON falls back to defaults, records load error, and clears once fixed and reloaded")
+    @MainActor
+    func corruptStartupErrorRecordedAndClearedOnValidReload() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let fileURL = tempDir.appendingPathComponent("settings.json")
+        let badBytes = Data("{ broken".utf8)
+        try badBytes.write(to: fileURL)
+
+        let settings = MewtySettings(configFileURL: fileURL)
+        #expect(settings.values == MewtySettingsValues())
+        #expect(try Data(contentsOf: fileURL) == badBytes)
+
+        let startupError = try #require(settings.lastLoadError)
+        guard case let .loadFailed(source, reportedURL, backupURL, _) = startupError else {
+            Issue.record("Expected startup loadFailed, got \(startupError)")
+            return
+        }
+        #expect(source == .startup)
+        #expect(reportedURL == fileURL)
+        let unwrappedBackup = try #require(backupURL)
+        #expect(FileManager.default.fileExists(atPath: unwrappedBackup.path))
+        #expect(startupError.alertMessage.contains(PathUtils.abbreviateHome(unwrappedBackup.path)))
+        #expect(startupError.alertMessage.contains("Default settings"))
+
+        var reported: [SettingsFileError] = []
+        settings.onFileError = { reported.append($0) }
+
+        try #"{"fontSize": 19, "cursorBlink": true}"#.write(to: fileURL, atomically: true, encoding: .utf8)
+        settings.reloadFromDisk()
+
+        #expect(settings.lastLoadError == nil)
+        #expect(settings.values.fontSize == 19)
+        #expect(settings.values.cursorBlink == true)
+        #expect(reported.isEmpty)
+    }
+
+    @Test("Consecutive save failures report only once until a save succeeds, then report again on next failure")
+    @MainActor
+    func consecutiveSaveFailuresDeduplicatedUntilSuccess() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let blockingURL = tempDir.appendingPathComponent("settings.json")
+        try FileManager.default.createDirectory(at: blockingURL, withIntermediateDirectories: true)
+
+        let settings = MewtySettings(configFileURL: blockingURL)
+        var reported: [SettingsFileError] = []
+        settings.onFileError = { reported.append($0) }
+
+        #expect(settings.update { $0.cursorBlink = true } == false)
+        #expect(settings.update { $0.scrollbackLimitMB = 12 } == false)
+        #expect(reported.count == 1)
+        if case let .saveFailed(url, _) = reported[0] {
+            #expect(url == blockingURL)
+        } else {
+            Issue.record("Expected saveFailed, got \(reported[0])")
+        }
+
+        // Remove the directory blocker so the next save succeeds and resets deduplication.
+        try FileManager.default.removeItem(at: blockingURL)
+        #expect(settings.update { $0.scrollbackLimitMB = 15 } == true)
+        #expect(settings.lastSaveError == nil)
+        #expect(reported.count == 1)
+
+        // Break saving again: the next failure must report once more.
+        try FileManager.default.removeItem(at: blockingURL)
+        try FileManager.default.createDirectory(at: blockingURL, withIntermediateDirectories: true)
+        #expect(settings.update { $0.scrollbackLimitMB = 20 } == false)
+        #expect(reported.count == 2)
+    }
+
+    @Test("Missing settings file does not report an error on init or reload")
+    @MainActor
+    func missingSettingsFileProducesNoError() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let missingURL = tempDir.appendingPathComponent("settings.json")
+        let settings = MewtySettings(configFileURL: missingURL)
+        #expect(settings.lastLoadError == nil)
+        #expect(settings.values == MewtySettingsValues())
+
+        var reported: [SettingsFileError] = []
+        settings.onFileError = { reported.append($0) }
+
+        settings.reloadFromDisk()
+        #expect(settings.lastLoadError == nil)
+        #expect(reported.isEmpty)
+    }
 }

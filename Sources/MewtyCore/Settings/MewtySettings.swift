@@ -353,27 +353,92 @@ public struct MewtySettingsValues: Codable, Equatable, Sendable {
     }
 }
 
+// MARK: - Settings File Errors
+
+public enum SettingsFileError: Equatable, Sendable {
+    public enum LoadSource: Equatable, Sendable {
+        case startup
+        case reload
+    }
+
+    case loadFailed(source: LoadSource, fileURL: URL, backupURL: URL?, reason: String)
+    case saveFailed(fileURL: URL, reason: String)
+
+    public var alertTitle: String {
+        switch self {
+        case .loadFailed(source: .startup, _, _, _):
+            "Could Not Load Settings"
+        case .loadFailed(source: .reload, _, _, _):
+            "Could Not Reload Settings"
+        case .saveFailed:
+            "Could Not Save Settings"
+        }
+    }
+
+    public var alertMessage: String {
+        switch self {
+        case let .loadFailed(source, fileURL, backupURL, reason):
+            let filePath = PathUtils.abbreviateHome(fileURL.path)
+            let activeSettingsNote = switch source {
+            case .startup:
+                "Default settings are currently in use."
+            case .reload:
+                "Your previous settings remain in use."
+            }
+            let backupNote = if let backupURL {
+                "The next change made in Settings will overwrite this file. A backup was saved to \(PathUtils.abbreviateHome(backupURL.path))."
+            } else {
+                "The next change made in Settings will overwrite this file. A backup could not be saved."
+            }
+            return "Mewty could not read \(filePath), so the file was not applied (\(reason)). \(activeSettingsNote)\n\n\(backupNote)"
+
+        case let .saveFailed(fileURL, reason):
+            let filePath = PathUtils.abbreviateHome(fileURL.path)
+            return "Mewty could not save changes to \(filePath) (\(reason)). Your changes remain active for this session, but may not be preserved after quitting."
+        }
+    }
+}
+
 // MARK: - Live Settings Store
 
 /// Single source of truth for all Mewty settings across the 6 settings categories,
 /// persisted atomically as human-readable JSON at `~/.config/mewty/settings.json`.
 @MainActor
 public final class MewtySettings {
+    private enum LoadOutcome {
+        case missing
+        case loaded(MewtySettingsValues)
+        case failed(SettingsFileError)
+    }
+
     public static let shared = MewtySettings()
 
     public let configFileURL: URL
     public private(set) var values: MewtySettingsValues
+    /// Non-nil when the most recent load attempt failed; cleared on a successful reload or save.
+    public private(set) var lastLoadError: SettingsFileError?
     /// Non-nil when the most recent save attempt failed; cleared on the next successful save.
     public private(set) var lastSaveError: String?
+    /// Called when loading or saving `settings.json` fails. Consecutive save failures fire only once
+    /// until a save succeeds. Startup load happens before this callback can be set; inspect `lastLoadError`.
+    public var onFileError: ((SettingsFileError) -> Void)?
+
+    private var hasReportedSaveError = false
 
     public init(configFileURL: URL? = nil) {
         let defaultURL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".config/mewty/settings.json")
         self.configFileURL = configFileURL ?? defaultURL
-        if let loaded = Self.load(from: self.configFileURL) {
-            self.values = Self.migrated(loaded)
-        } else {
+        switch Self.load(from: self.configFileURL, source: .startup) {
+        case .missing:
             self.values = MewtySettingsValues()
+            self.lastLoadError = nil
+        case let .loaded(loaded):
+            self.values = Self.migrated(loaded)
+            self.lastLoadError = nil
+        case let .failed(error):
+            self.values = MewtySettingsValues()
+            self.lastLoadError = error
         }
     }
 
@@ -405,12 +470,19 @@ public final class MewtySettings {
     }
 
     public func reloadFromDisk() {
-        if let loaded = Self.load(from: configFileURL) {
+        switch Self.load(from: configFileURL, source: .reload) {
+        case .missing:
+            lastLoadError = nil
+        case let .loaded(loaded):
+            lastLoadError = nil
             let migrated = Self.migrated(loaded)
             if migrated != values {
                 values = migrated
                 NotificationCenter.default.post(name: .mewtySettingsDidChange, object: self)
             }
+        case let .failed(error):
+            lastLoadError = error
+            onFileError?(error)
         }
     }
 
@@ -459,42 +531,64 @@ public final class MewtySettings {
                 [.posixPermissions: 0o600],
                 ofItemAtPath: configFileURL.path
             )
+            lastLoadError = nil
             lastSaveError = nil
+            hasReportedSaveError = false
             return true
         } catch {
             lastSaveError = error.localizedDescription
             settingsLogger.error(
                 "Failed to save settings to \(self.configFileURL.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
             )
+            if !hasReportedSaveError, let onFileError {
+                hasReportedSaveError = true
+                onFileError(.saveFailed(fileURL: configFileURL, reason: error.localizedDescription))
+            }
             return false
         }
     }
 
-    private static func load(from url: URL) -> MewtySettingsValues? {
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+    private static func load(from url: URL, source: SettingsFileError.LoadSource) -> LoadOutcome {
+        guard FileManager.default.fileExists(atPath: url.path) else { return .missing }
         do {
             let data = try Data(contentsOf: url)
-            return try MewtySettingsValues(settingsFile: data)
+            return .loaded(try MewtySettingsValues(settingsFile: data))
         } catch {
             settingsLogger.error(
                 "Failed to load settings from \(url.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
             )
-            backupCorruptSettingsFileIfNeeded(at: url)
-            return nil
+            let backupURL = backupCorruptSettingsFileIfNeeded(at: url)
+            return .failed(.loadFailed(
+                source: source,
+                fileURL: url,
+                backupURL: backupURL,
+                reason: error.localizedDescription
+            ))
         }
     }
 
     /// Preserves a corrupt `settings.json` alongside a timestamped `.corrupt` backup before
     /// any subsequent defaults persistence can overwrite the file.
-    private static func backupCorruptSettingsFileIfNeeded(at url: URL) {
+    private static func backupCorruptSettingsFileIfNeeded(at url: URL) -> URL? {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
+              !isDirectory.boolValue
+        else { return nil }
         let timestamp = Int(Date().timeIntervalSince1970)
         let backupURL = url.deletingLastPathComponent()
             .appendingPathComponent("\(url.lastPathComponent).corrupt.\(timestamp)")
-        guard !FileManager.default.fileExists(atPath: backupURL.path) else { return }
-        try? FileManager.default.copyItem(at: url, to: backupURL)
-        try? FileManager.default.setAttributes(
-            [.posixPermissions: 0o600],
-            ofItemAtPath: backupURL.path
-        )
+        if FileManager.default.fileExists(atPath: backupURL.path) {
+            return backupURL
+        }
+        do {
+            try FileManager.default.copyItem(at: url, to: backupURL)
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o600],
+                ofItemAtPath: backupURL.path
+            )
+            return backupURL
+        } catch {
+            return nil
+        }
     }
 }
