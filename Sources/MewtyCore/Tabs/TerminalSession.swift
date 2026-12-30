@@ -417,15 +417,7 @@ public final class TerminalSession: TabSessionProviding {
         guard let inferred = AgentStatusTelemetry.classifyScreenTail(screenTail, agentKind: agentKind) else {
             return false
         }
-        return applyTelemetry(screenSignal(for: inferred), from: .inferred)
-    }
-
-    func screenSignal(for inferred: AgentStatus, idleReason: IdleReason = .completed) -> StatusSignal {
-        switch inferred {
-        case .running: .running
-        case .waitingInput: .waitingInput
-        case .idle: .idle(idleReason)
-        }
+        return applyTelemetry(StatusSignal(inferred), from: .inferred)
     }
 
     private func makeForegroundProbe(foregroundPID: pid_t) -> ForegroundProbe {
@@ -637,7 +629,7 @@ public final class TerminalSession: TabSessionProviding {
     private func readScreenStatus() -> Bool {
         guard stateMachine.authority == .none, let inferred = inferStatusFromScreen() else { return false }
         let changed = applyTelemetry(
-            screenSignal(for: inferred, idleReason: .cancelled),
+            StatusSignal(inferred, idleReason: .cancelled),
             from: .inferred,
             notifyChange: false
         )

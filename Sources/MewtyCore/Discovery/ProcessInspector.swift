@@ -95,7 +95,7 @@ public enum ProcessInspector {
         // 1. BFS across the foreground process group and its bounded descendants.
         //    Real agent processes (direct binary or Node/Bun runtime running an agent script)
         //    take strict priority and stop BFS immediately; outer wrappers (`sh -c`, `env`, `npx`)
-        //    only record a launch hint so BFS keeps descending into the real child process.
+        //    are not agents, so BFS keeps descending into the real child process.
         //    Direct executable shell scripts (`/bin/sh /path/to/claude`) are kept as fallback so
         //    a real binary/runtime child spawned by the script still wins.
         var visited = Set<pid_t>()

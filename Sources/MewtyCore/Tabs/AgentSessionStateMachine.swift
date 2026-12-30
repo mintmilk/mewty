@@ -102,6 +102,14 @@ public enum StatusSignal: Equatable, Sendable {
     case waitingInput
     case idle(IdleReason)
 
+    public init(_ status: AgentStatus, idleReason: IdleReason = .completed) {
+        self = switch status {
+        case .running: .running
+        case .waitingInput: .waitingInput
+        case .idle: .idle(idleReason)
+        }
+    }
+
     public var status: AgentStatus {
         switch self {
         case .running: .running
@@ -466,13 +474,8 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
         if agentKind != .shell {
             let wasWaiting = (status == .waitingInput)
             let previousNotification = latestNotification
-            let signal: StatusSignal = switch inferred {
-            case .running: .running
-            case .waitingInput: .waitingInput
-            case .idle: .idle(.completed)
-            }
             let result = transitionStatus(
-                to: signal,
+                to: StatusSignal(inferred),
                 notification: summary,
                 context: context
             )
@@ -598,18 +601,7 @@ public struct AgentSessionStateMachine: Equatable, Sendable {
     // MARK: - Single Unified Status Transition Reducer
 
     private func resolveSignal(for nextStatus: AgentStatus) -> StatusSignal {
-        switch nextStatus {
-        case .running:
-            .running
-        case .waitingInput:
-            .waitingInput
-        case .idle:
-            if status == .waitingInput || pendingUserInterruption {
-                .idle(.cancelled)
-            } else {
-                .idle(.completed)
-            }
-        }
+        StatusSignal(nextStatus, idleReason: pendingUserInterruption ? .cancelled : .completed)
     }
 
     private mutating func transitionStatus(

@@ -107,7 +107,6 @@ public final class GhosttyRuntime {
         } else {
             Self.logDroppedLines(initial.droppedLines, context: "startup")
             refreshInheritedValues(fromExpandedUserConfig: initial.expandedUserConfig)
-            syncColorSchemeWithSystem()
         }
     }
 
@@ -121,7 +120,6 @@ public final class GhosttyRuntime {
         if let issue = controller.lastConfigurationIssue {
             Self.logger.warning("Theme \(theme.name, privacy: .public) reported Ghostty diagnostic: \(issue, privacy: .public)")
         }
-        syncColorSchemeWithSystem()
     }
 
     /// Hot-reloads explicit font/font-size overrides plus Mewty-owned cursor blink and scrollback
@@ -142,10 +140,6 @@ public final class GhosttyRuntime {
         if let issue = controller.lastConfigurationIssue {
             Self.logger.warning("Settings update reported Ghostty diagnostic: \(issue, privacy: .public)")
         }
-    }
-
-    public func syncColorSchemeWithSystem() {
-        controller.setColorScheme(.dark)
     }
 
     /// Removes generated Ghostty config files in `TerminalController.managedConfigDirectory`
@@ -189,7 +183,6 @@ public final class GhosttyRuntime {
         if nextTheme != controller.theme {
             _ = controller.setTheme(nextTheme)
         }
-        syncColorSchemeWithSystem()
         return ok
     }
 
@@ -210,7 +203,6 @@ public final class GhosttyRuntime {
         if !alreadyAttempted, controller.updateConfigSource(.generated(built.mergedConfig)) {
             Self.logDroppedLines(built.droppedLines, context: context)
             refreshInheritedValues(fromExpandedUserConfig: built.expandedUserConfig)
-            syncColorSchemeWithSystem()
             return true
         }
 
@@ -231,7 +223,6 @@ public final class GhosttyRuntime {
 
         let ok = controller.updateConfigSource(.generated(sanitized.mergedConfig))
         refreshInheritedValues(fromExpandedUserConfig: sanitized.expandedUserConfig)
-        syncColorSchemeWithSystem()
         return ok
     }
 

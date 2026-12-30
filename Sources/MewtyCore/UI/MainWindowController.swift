@@ -350,7 +350,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             hasSidebarDivider: lastAppliedTheme.sidebarDividerColor != nil,
             hasDetailsDivider: lastAppliedTheme.detailsDividerColor != nil,
             minTerminalWidth: minTerminalWidth,
-            keeping: openedPanel?.windowWidth == availableWidth ? openedPanel?.panel : nil
+            keeping: openedPanel?.panel
         )
     }
 

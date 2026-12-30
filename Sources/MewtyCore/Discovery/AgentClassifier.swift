@@ -296,7 +296,7 @@ public enum AgentClassifier {
 
     /// Classifies a process descriptor, distinguishing real agent processes (direct binaries,
     /// script runtimes running real agent scripts, and direct executable script shims) from outer
-    /// launchers (`sh -c`, `env`, `npx`, etc.) that only provide launch hints.
+    /// launchers (`sh -c`, `env`, `npx`, etc.), which are not agents.
     public static func classifyProcess(_ process: ProcessDescriptor) -> ProcessClassification? {
         let execBasename = normalizedBasename(process.executablePath)
         let arg0Basename = normalizedBasename(process.arguments.first)
