@@ -75,6 +75,44 @@ public enum AgentClassifier {
         return knownShells.contains(cleaned)
     }
 
+    /// Returns `true` when a known shell invocation is running a command (`-c`) or script file
+    /// rather than sitting as an interactive login shell.
+    public static func isShellRunningCommand(arguments: [String]) -> Bool {
+        guard arguments.count > 1 else { return false }
+        let shellName = normalizedBasename(arguments[0]) ?? ""
+        var idx = 1
+        while idx < arguments.count {
+            let arg = arguments[idx]
+            if arg == "--" {
+                return idx + 1 < arguments.count
+            }
+            if arg == "-o" || arg == "+o" || arg == "-O" || arg == "+O"
+                || arg == "--rcfile" || arg == "--init-file"
+                || arg == "--config" || arg == "--env-config"
+                || (shellName == "fish" && (arg == "-C" || arg == "--init-command"))
+            {
+                idx += 2
+                continue
+            }
+            if arg == "-c" || arg == "--command" {
+                return true
+            }
+            if arg.hasPrefix("-") && !arg.hasPrefix("--") {
+                if arg.dropFirst().contains("c") {
+                    return true
+                }
+                idx += 1
+                continue
+            }
+            if arg.hasPrefix("+") || arg.hasPrefix("--") {
+                idx += 1
+                continue
+            }
+            return true
+        }
+        return false
+    }
+
     /// Result of classifying a single process descriptor.
     public enum ProcessClassification: Equatable, Sendable {
         /// The process itself is a direct agent binary or a script runtime (Node/Bun/etc.)

@@ -58,7 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func configureNotifications() {
         AgentNotificationCenter.shared.configure(
             activeTabIDProvider: { [weak self] in
-                self?.mainWindowController?.tabStore.activeTabID
+                self?.mainWindowController?.viewedTabID
             },
             onSelectTarget: { [weak self] tabID, subagentID in
                 guard let self else { return }

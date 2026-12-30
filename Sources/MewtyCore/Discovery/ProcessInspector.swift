@@ -446,6 +446,22 @@ public enum ProcessInspector {
         )
     }
 
+    /// Checked only at close time. A pipeline can outlive its group leader, and a foreground
+    /// shell running `-c` or a script file counts as a job while an idle interactive shell does not.
+    static func hasForegroundJob(_ pgid: pid_t) -> Bool {
+        guard pgid > 1 else { return false }
+        func isJob(_ pid: pid_t) -> Bool {
+            guard let name = basicInfo(pid: pid)?.name, name != "login",
+                  isProcessAlive(pid: pid)
+            else { return false }
+            if AgentClassifier.isKnownShell(name) {
+                return AgentClassifier.isShellRunningCommand(arguments: arguments(pid: pid))
+            }
+            return true
+        }
+        return isJob(pgid) || processGroupPIDs(pgid: pgid).contains { $0 != pgid && isJob($0) }
+    }
+
     /// Checks whether `pid` is currently alive and non-zombie in the kernel process table.
     public static func isProcessAlive(pid: pid_t) -> Bool {
         guard pid > 0 else { return false }

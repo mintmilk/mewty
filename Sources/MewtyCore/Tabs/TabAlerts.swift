@@ -74,14 +74,15 @@ final class TabAlerts {
         if isMainAlert {
             ledger.recordMainDelivery()
         }
+        let attention = session.attention
         session.presenter?.session(session, didEmitNotification: AgentNotificationPayload(
             tabID: session.id,
             subagentID: trigger.subagentID,
             tabTitle: session.displayTitle,
             agentKind: session.agentKind,
             trigger: trigger,
-            isAppActive: session.attention.isAppActive,
-            isTabSelected: session.isTabSelected,
+            isAppActive: attention.isAppActive,
+            isTabSelected: attention.isTabSelected,
             playSound: settings.values.notificationSoundEnabled,
             bounceDock: bounceDock
         ))

@@ -627,7 +627,7 @@ public protocol TabSessionProviding: AnyObject, Identifiable where ID == UUID {
     var promptHistory: [PromptHistoryEntry] { get }
     var latestNotification: String? { get }
     var hasUnreadNotification: Bool { get }
-    /// Whether the agent has finished a turn, or been given prompts in an earlier run of its session.
+    /// Whether the latest turn finished successfully.
     var hasCompletedTurn: Bool { get }
     var isTabSelected: Bool { get set }
     var subagents: [SubagentNode] { get }
@@ -636,8 +636,8 @@ public protocol TabSessionProviding: AnyObject, Identifiable where ID == UUID {
     var onChange: ((any TabSessionProviding) -> Void)? { get set }
     var onExited: ((any TabSessionProviding) -> Void)? { get set }
 
-    func markNotificationsRead()
-    func markNotificationsRead(notify: Bool)
+    @discardableResult
+    func markNotificationsRead(notify: Bool) -> Bool
     func setCustomTitle(_ title: String?)
     func setSubagentTreeExpanded(_ expanded: Bool, notify: Bool)
     @discardableResult
@@ -648,8 +648,8 @@ public protocol TabSessionProviding: AnyObject, Identifiable where ID == UUID {
 }
 
 public extension TabSessionProviding {
-    func markNotificationsRead(notify _: Bool) {
-        markNotificationsRead()
+    func markNotificationsRead() {
+        markNotificationsRead(notify: true)
     }
 
     func setSubagentTreeExpanded(_ expanded: Bool, notify _: Bool) {

@@ -92,7 +92,7 @@ public final class TerminalSession: TabSessionProviding {
 
     var attention: AttentionContext {
         AttentionContext(
-            isTabSelected: isTabSelected,
+            isTabSelected: isTabSelected && (presenter?.isTerminalWindowFocused ?? true),
             isAppActive: isAppActiveProvider(),
             notifyWhenWaitingInput: settings.values.notifyWhenWaitingInput,
             notifyWhenCompleted: settings.values.notifyWhenCompleted
@@ -305,15 +305,13 @@ public final class TerminalSession: TabSessionProviding {
         return hadTranscript
     }
 
-    public func markNotificationsRead() {
-        markNotificationsRead(notify: true)
-    }
-
-    public func markNotificationsRead(notify: Bool) {
+    @discardableResult
+    public func markNotificationsRead(notify: Bool) -> Bool {
         let changed = markAttentionSeen()
         if changed && notify {
             onChange?(self)
         }
+        return changed
     }
 
     private func markAttentionSeen() -> Bool {

@@ -114,12 +114,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             name: .mewtySettingsDidChange,
             object: settings
         )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleApplicationDidResignActive(_:)),
-            name: NSApplication.didResignActiveNotification,
-            object: nil
-        )
+        for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(syncWindowAttention), name: name, object: nil
+            )
+        }
         keyMonitor = LocalKeyMonitor { [weak self] in
             self?.handleKeyDown($0) ?? false
         }
@@ -179,7 +178,20 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         return true
     }
 
-    @objc private func handleApplicationDidResignActive(_: Notification) {
+    public var isTerminalWindowFocused: Bool {
+        guard let window else { return false }
+        return window.isKeyWindow && window.isVisible && !window.isMiniaturized
+            && window.occlusionState.contains(.visible) && quickSwitcherPanel?.isVisible != true
+    }
+
+    public var viewedTabID: UUID? {
+        NSApp?.isActive == true && isTerminalWindowFocused ? tabStore.activeTabID : nil
+    }
+
+    @objc private func syncWindowAttention() {
+        if !suppressBecomeKeyMarkRead, let viewedTabID {
+            tabStore.acknowledgeTabRead(tabID: viewedTabID)
+        }
         syncDockBadge()
     }
 
@@ -462,9 +474,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     }
 
     private func syncDockBadge() {
-        let appIsActive = NSApp?.isActive ?? false
         notificationCenter.syncDockBadge(
-            attentionCount: tabStore.attentionCount(excludingActiveTab: appIsActive),
+            attentionCount: tabStore.attentionCount(excludingActiveTab: viewedTabID != nil),
             enabled: settings.values.showDockBadge
         )
     }
@@ -653,6 +664,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             defaultAgent: settings.values.resolvedDefaultAgent,
             accessibility: themeManager.accessibilityDisplayOptions
         )
+        syncDockBadge()
     }
 
     private func makeQuickSwitcherPanel() -> QuickSwitcherPanel {
@@ -661,6 +673,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             self?.executeQuickSwitcherAction(action)
         }
         palette.onDismiss = { [weak self] in
+            self?.syncWindowAttention()
             self?.stageView.focusActiveTerminal()
         }
         return palette
@@ -784,7 +797,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     }
 
     public func requestCloseTab(id targetID: UUID) {
-        guard let blocking = sessionsToConfirmClosing.first(where: { $0.id == targetID }) else {
+        guard settings.values.confirmBeforeClosingActiveTabs,
+              let blocking = tabStore.sessions.first(where: { $0.id == targetID }),
+              tabStore.shouldConfirmClosing(session: blocking, ignoreIdleAgents: settings.values.ignoreIdleAgentsOnClose)
+        else {
             tabStore.closeTab(id: targetID)
             return
         }
@@ -811,7 +827,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     }
 
     /// Prompts for confirmation before quitting the application (`⌘Q` / menu / Dock) whenever
-    /// any open tab has a running or live coding agent session.
+    /// any open tab has an active command or agent session.
     public func confirmApplicationTermination() -> Bool {
         let blocking = sessionsToConfirmClosing
         guard !blocking.isEmpty else { return true }
@@ -923,9 +939,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     public func windowDidBecomeKey(_: Notification) {
         syncWindowChromeMetrics()
         stageView.setWindowOccluded(false)
-        if !suppressBecomeKeyMarkRead {
-            tabStore.activeSession?.markNotificationsRead()
-        }
+        syncWindowAttention()
+    }
+
+    public func windowDidResignKey(_: Notification) {
         syncDockBadge()
     }
 
@@ -941,6 +958,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         guard let window else { return }
         let isVisible = window.occlusionState.contains(.visible) && !window.isMiniaturized
         stageView.setWindowOccluded(!isVisible)
+        syncWindowAttention()
         if !isVisible {
             quickSwitcherPanel?.dismiss(restoreParentFocus: false)
         }
@@ -949,10 +967,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     public func windowDidMiniaturize(_: Notification) {
         quickSwitcherPanel?.dismiss(restoreParentFocus: false)
         stageView.setWindowOccluded(true)
+        syncDockBadge()
     }
 
     public func windowDidDeminiaturize(_: Notification) {
         stageView.setWindowOccluded(false)
+        syncWindowAttention()
         if updatePanels() {
             layOutTerminal()
         }

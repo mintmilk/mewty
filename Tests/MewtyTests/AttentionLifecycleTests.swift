@@ -24,6 +24,44 @@ struct AttentionLifecycleTests {
         tracker.apply(updates.map { .updated($0) }, origin: .liveLog)
     }
 
+    @Test("A selected tab behind another window still receives alerts without a Dock bounce")
+    func selectedTabNeedsWindowFocus() {
+        let presenter = PresenterSpy()
+        let session = TerminalSession(
+            profile: TabLaunchProfile(agentKind: .pi, command: "/bin/cat"),
+            presenter: presenter, isAppActiveProvider: { true }
+        )
+        defer { session.terminate() }
+        session.isTabSelected = true
+        for focused in [false, true] {
+            presenter.isTerminalWindowFocused = focused
+            session.applyTelemetry(.running, from: .log)
+            session.applyTelemetry(.idle(.completed), from: .log)
+            #expect(session.hasUnreadNotification == !focused)
+            #expect(session.attention.isViewedByUser == focused)
+        }
+        #expect(presenter.notifications.count == 1)
+        #expect(presenter.notifications.first?.isViewingTargetTab == false)
+        #expect(presenter.notifications.first?.bounceDock == false)
+    }
+
+    @Test("Reading a failed child refreshes once even when its parent is still waiting")
+    func readUnderWaitingParent() throws {
+        let (store, first, _) = try makeStore()
+        defer { store.terminateAll() }
+        first.applyTelemetry(.waitingInput, from: .log)
+        store.acknowledgeTabRead(tabID: first.id)
+        apply(.finished(id: "child", isError: true), to: first.subagentTracker)
+        #expect(first.subagents.first?.hasUnseenError == true)
+        var changes = 0
+        store.onScopedChange = { _ in changes += 1 }
+        store.acknowledgeTabRead(tabID: first.id)
+        store.acknowledgeTabRead(tabID: first.id)
+        #expect(changes == 1)
+        #expect(first.subagents.first?.hasUnseenError == false)
+        #expect(first.status == .waitingInput)
+    }
+
     @Test("Cancelling after an unread completion clears both green dot and unread alert")
     func cancelClearsUnreadCompletion() {
         let bg = AttentionContext(

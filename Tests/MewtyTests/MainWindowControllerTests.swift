@@ -5,6 +5,45 @@ import Testing
 @Suite("Main Window")
 @MainActor
 struct MainWindowControllerTests {
+    @Test("Shell foreground jobs are protected on tab, window and app close without changing status")
+    func shellCloseProtection() throws {
+        let dir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = MewtySettings(configFileURL: dir.appendingPathComponent("settings.json"))
+        settings.update { $0.ignoreIdleAgentsOnClose = true }
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        let tab = try #require(store.createTab(profile: .shell()) as? StubSession)
+        let controller = MainWindowController(tabStore: store, settings: settings)
+        defer { controller.close() }
+        let window = try #require(controller.window)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/cat")
+        let input = Pipe()
+        process.standardInput = input
+        try process.run()
+        defer { if process.isRunning { process.terminate() } }
+        tab.foregroundPID = process.processIdentifier
+        var prompts: [String] = []
+        controller.closeConfirmation.answer = { _, message, _ in
+            prompts.append(message)
+            return false
+        }
+        controller.closeActiveTab(nil)
+        #expect(!controller.windowShouldClose(window))
+        #expect(!controller.confirmApplicationTermination())
+        #expect(prompts.count == 3)
+        #expect(prompts.allSatisfy { $0.contains("running command") })
+        #expect(tab.status == .idle)
+        #expect(!tab.hasExited)
+        settings.update { $0.confirmBeforeClosingActiveTabs = false }
+        #expect(controller.windowShouldClose(window))
+        settings.update { $0.confirmBeforeClosingActiveTabs = true }
+        try input.fileHandleForWriting.close()
+        process.waitUntilExit()
+        #expect(controller.confirmApplicationTermination())
+        #expect(prompts.count == 3)
+    }
+
     @Test("A window for tabs that exist opens no other")
     func existingTabs() throws {
         let tempDir = try makeTemporaryDirectory()

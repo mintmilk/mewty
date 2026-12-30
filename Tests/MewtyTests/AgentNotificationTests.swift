@@ -717,4 +717,76 @@ struct AgentNotificationTests {
         #expect(unavailable.badgeText == "App Bundle Required")
         #expect(unavailable.actionTitle == nil)
     }
+
+    @Test("Viewed tab excludes minimized, unfocused, and command-palette states while notification click switches without clearing the old tab")
+    @MainActor
+    func viewedTabVisibilityAcrossWindowStatesAndNotificationClick() async throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        let backend = MockNotificationBackend(isAvailable: true, authState: .authorized)
+        let center = AgentNotificationCenter(backend: backend)
+        let store = TabStore(settings: settings) { profile in
+            TerminalSession(profile: profile, settings: settings, isAppActiveProvider: { true })
+        }
+        let tabA = try #require(store.createTab(profile: TabLaunchProfile(agentKind: .pi, command: "/bin/cat")) as? TerminalSession)
+        let tabB = try #require(store.createTab(profile: TabLaunchProfile(agentKind: .pi, command: "/bin/cat")) as? TerminalSession)
+        store.selectTab(id: tabA.id)
+
+        let controller = MainWindowController(
+            tabStore: store,
+            runtime: .shared,
+            themeManager: .shared,
+            settings: settings,
+            notificationCenter: center
+        )
+        defer { controller.window?.close() }
+
+        center.configure(
+            activeTabIDProvider: { [weak controller] in controller?.viewedTabID },
+            isAppActiveProvider: { true },
+            onSelectTarget: { [weak controller] tabID, subagentID in
+                controller?.navigateToNotificationTarget(tabID: tabID, subagentID: subagentID)
+            }
+        )
+
+        // 1. Main window not focused (e.g. minimized or behind Settings): selected tabA is NOT viewed.
+        #expect(controller.viewedTabID == nil)
+        tabA.applyTelemetry(.running, from: .log)
+        tabA.applyTelemetry(.idle(.completed), from: .log)
+        #expect(tabA.hasUnreadNotification == true)
+        #expect(center.lastDockBadgeLabel == "1")
+        for _ in 0 ..< 50 where backend.postedNotifications.isEmpty {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(backend.postedNotifications.contains { $0.tabID == tabA.id })
+        #expect(backend.dockAttentionCount == 0)
+
+        // 2. Command Palette open: active tab is never considered viewed, and Dock badge stays synced.
+        controller.toggleCommandPalette(nil)
+        #expect(controller.quickSwitcher?.isVisible == true)
+        #expect(!controller.isTerminalWindowFocused)
+        #expect(controller.viewedTabID == nil)
+        #expect(center.lastDockBadgeLabel == "1")
+        controller.quickSwitcher?.dismiss(restoreParentFocus: true)
+        #expect(controller.quickSwitcher?.isVisible != true)
+
+        // 3. Background tabB completes while tabA is still unread and selected; clicking tabB's
+        //    notification navigates to tabB and clears tabB WITHOUT clearing tabA's unread state.
+        tabB.applyTelemetry(.running, from: .log)
+        tabB.applyTelemetry(.idle(.completed), from: .log)
+        #expect(tabB.hasUnreadNotification == true)
+        #expect(center.lastDockBadgeLabel == "2")
+        for _ in 0 ..< 50 where !backend.postedNotifications.contains(where: { $0.tabID == tabB.id }) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+
+        backend.installedOnSelectTarget?(tabB.id, nil)
+        #expect(store.activeTabID == tabB.id)
+        #expect(tabB.hasUnreadNotification == false)
+        #expect(tabA.hasUnreadNotification == true)
+        #expect(center.lastDockBadgeLabel == "1")
+        #expect(backend.removedIdentifierBatches.contains { $0.contains(AgentNotificationCenter.notificationIdentifier(forTabID: tabB.id)) })
+    }
 }

@@ -1,6 +1,6 @@
 import AppKit
 
-/// Asks before something is closed that an agent is still working in.
+/// Confirms before interrupting a command or agent session.
 @MainActor
 final class CloseConfirmation {
     enum Target {
@@ -78,12 +78,12 @@ final class CloseConfirmation {
 
     static func message(for sessions: [any TabSessionProviding]) -> String {
         guard let first = sessions.first else {
-            return "One or more tabs still have an active coding agent."
+            return "Closing these tabs may interrupt active work."
         }
         guard sessions.count == 1 else {
             let listedNames = sessions.prefix(3).map(\.displayTitle).joined(separator: ", ")
             let overflow = sessions.count > 3 ? " and \(sessions.count - 3) more" : ""
-            return "\(sessions.count) tabs still have active coding agents (\(listedNames)\(overflow))."
+            return "\(sessions.count) tabs still have active commands or agents (\(listedNames)\(overflow))."
         }
 
         let reason = if first.status == .running {
@@ -97,7 +97,7 @@ final class CloseConfirmation {
         } else if first.agentKind != .shell {
             "still has an open \(first.agentKind.displayName) agent session"
         } else {
-            "still has an active session"
+            "still has a running command"
         }
         return "\"\(first.displayTitle)\" \(reason)."
     }

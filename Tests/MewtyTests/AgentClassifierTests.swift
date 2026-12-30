@@ -502,4 +502,32 @@ struct AgentClassifierTests {
         // Whitespace in resume query is rejected as a session ID.
         #expect(AgentClassifier.resumedSessionID(arguments: ["claude", "--resume", "fix login bug"]) == nil)
     }
+
+    @Test("Distinguishes idle interactive login shells from shells running commands or scripts")
+    func shellCommandDetection() throws {
+        #expect(!AgentClassifier.isShellRunningCommand(arguments: ["-zsh"]))
+        #expect(!AgentClassifier.isShellRunningCommand(arguments: ["/bin/zsh", "-l"]))
+        #expect(!AgentClassifier.isShellRunningCommand(arguments: ["/bin/bash", "--login", "-i"]))
+        #expect(!AgentClassifier.isShellRunningCommand(arguments: ["/bin/bash", "--rcfile", "/tmp/ghostty.bash"]))
+        #expect(!AgentClassifier.isShellRunningCommand(arguments: ["/opt/homebrew/bin/fish", "-C", "source init.fish"]))
+
+        #expect(AgentClassifier.isShellRunningCommand(arguments: ["/bin/sh", "-c", "sleep 60"]))
+        #expect(AgentClassifier.isShellRunningCommand(arguments: ["/bin/zsh", "-lc", "read x"]))
+        #expect(AgentClassifier.isShellRunningCommand(arguments: ["/bin/bash", "./deploy.sh"]))
+        #expect(AgentClassifier.isShellRunningCommand(arguments: ["/bin/sh", "-o", "pipefail", "./build.sh"]))
+
+        // Live shell running `-c` counts as an active foreground job until it exits.
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = ["-c", "read line"]
+        let pipe = Pipe()
+        proc.standardInput = pipe
+        try proc.run()
+        defer { if proc.isRunning { proc.terminate() } }
+
+        #expect(ProcessInspector.hasForegroundJob(proc.processIdentifier))
+        try pipe.fileHandleForWriting.close()
+        proc.waitUntilExit()
+        #expect(!ProcessInspector.hasForegroundJob(proc.processIdentifier))
+    }
 }

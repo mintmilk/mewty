@@ -382,10 +382,10 @@ public final class TabStore {
         {
             return true
         }
-        if !ignoreIdleAgents && (session.agentKind != .shell || session.trackedAgentPID != nil) {
-            return true
+        if session.agentKind != .shell || session.trackedAgentPID != nil {
+            return !ignoreIdleAgents
         }
-        return false
+        return session.foregroundPID.map(ProcessInspector.hasForegroundJob) ?? false
     }
 
     /// Returns every open tab that requires user confirmation prior to closing the window or quitting.
@@ -444,17 +444,10 @@ public final class TabStore {
         activeTabID = id
         selectedSubagent = nil
         syncSelectionFlags()
-        var attentionChanged = false
-        var hadUnread = false
-        if markRead {
-            hadUnread = target.hasUnreadNotification
-            let neededAttention = Self.sessionNeedsAttention(target)
-            target.markNotificationsRead(notify: false)
-            attentionChanged = neededAttention != Self.sessionNeedsAttention(target)
-        }
+        let attentionChanged = markRead && target.markNotificationsRead(notify: false)
         if groupExpanded {
             emitChange(.structural)
-        } else if !wasActive || hadUnread || attentionChanged || hadSelectedSubagent {
+        } else if !wasActive || attentionChanged || hadSelectedSubagent {
             emitChange(.activeSelection)
         }
     }
@@ -500,11 +493,7 @@ public final class TabStore {
     /// subagent failures while leaving still-waiting items in attention/Inbox).
     public func acknowledgeTabRead(tabID: UUID) {
         guard let target = sessions.first(where: { $0.id == tabID }) else { return }
-        let beforeUnread = target.hasUnreadNotification
-        let beforeAttention = Self.sessionAttention(target)
-        target.markNotificationsRead(notify: false)
-        let afterAttention = Self.sessionAttention(target)
-        if beforeUnread != target.hasUnreadNotification || beforeAttention != afterAttention {
+        if target.markNotificationsRead(notify: false) {
             emitChange(.tabMetadata(tabID: tabID))
         }
     }
@@ -764,7 +753,7 @@ public final class TabStore {
             activeTabID = neighbor?.id
             if let neighbor {
                 _ = expandGroupContaining(tabID: neighbor.id)
-                if NSApp?.isActive ?? false {
+                if NSApp?.isActive == true, sessionPresenter?.isTerminalWindowFocused != false {
                     neighbor.markNotificationsRead(notify: false)
                 }
             }

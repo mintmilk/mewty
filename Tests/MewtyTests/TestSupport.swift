@@ -101,11 +101,15 @@ final class StubSession: TabSessionProviding {
         onChange?(self)
     }
 
-    func markNotificationsRead() {
+    @discardableResult
+    func markNotificationsRead(notify: Bool) -> Bool {
+        let changed = hasUnreadNotification || subagents.contains(where: \.hasUnseenError)
         hasUnreadNotification = false
         for i in subagents.indices where subagents[i].state == .failed(seen: false) {
             subagents[i].state = .failed(seen: true)
         }
+        if changed && notify { onChange?(self) }
+        return changed
     }
 
     func jumpToPrompt(id: String) -> Bool {
@@ -132,6 +136,7 @@ final class StubSession: TabSessionProviding {
 /// Records what a session asks its presenter for.
 @MainActor
 final class PresenterSpy: TerminalSessionPresenter {
+    var isTerminalWindowFocused = true
     private(set) var notifications: [AgentNotificationPayload] = []
     private(set) var clearMainCount = 0
     private(set) var clearCount = 0

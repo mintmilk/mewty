@@ -6,6 +6,7 @@ import GhosttyTerminal
 /// `UNUserNotificationCenter`, or `NSWorkspace.shared.open` directly.
 @MainActor
 public protocol TerminalSessionPresenter: AnyObject {
+    var isTerminalWindowFocused: Bool { get }
     func session(_ session: TerminalSession, requestClipboardConfirmation request: TerminalClipboardConfirmationRequest)
     func session(_ session: TerminalSession, openExternalURL url: URL)
     func session(_ session: TerminalSession, didEmitNotification payload: AgentNotificationPayload)
@@ -16,6 +17,7 @@ public protocol TerminalSessionPresenter: AnyObject {
 }
 
 public extension TerminalSessionPresenter {
+    var isTerminalWindowFocused: Bool { true }
     func session(_: TerminalSession, didEmitNotification _: AgentNotificationPayload) {}
     func sessionDidClearMainNotification(_: TerminalSession) {}
     func sessionDidClearNotifications(_: TerminalSession) {}
