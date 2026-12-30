@@ -1617,36 +1617,16 @@ struct TabInteractionsTests {
         #expect(scrolledInRow.closeButtonView.isHidden == false)
         #expect((scrolledInRow.closeButtonView as? HoverTrackingView)?.isHovered == true)
 
-        // 7. Theme with bright active pill vs dark active pill adapts close-button hover overlay contrast!
+        // 7. The highlight behind × is as visible on the active tab as on the others, in both themes.
         do {
-            let base = ThemeManager.inkMist
-            let brightActiveTheme = MewtyTheme(
-                metadata: .init(id: "bright-test", name: "Bright Test"),
-                terminal: base.terminal,
-                chrome: base.chrome,
-                semantic: base.semantic,
-                tabs: MewtyTheme.TabStyleColors(
-                    foreground: base.tabs.foreground,
-                    activeBackground: .white,
-                    activeForeground: .black,
-                    activeBorder: nil,
-                    hoverBackground: base.tabs.hoverBackground,
-                    cornerRadius: base.tabs.cornerRadius,
-                    activeWeight: base.tabs.activeWeight
-                )
-            )
             let activeRow = try #require(controller.railView.rowViewsByID[extraTabs.last!.id])
             let activeClose = try #require(activeRow.closeButtonView as? HoverTrackingView)
             activeRow.mouseEntered(with: try makeEnterExitEvent(type: .mouseEntered, in: activeRow, localPoint: NSPoint(x: activeRow.bounds.midX, y: activeRow.bounds.midY)))
             activeClose.mouseEntered(with: try makeEnterExitEvent(type: .mouseEntered, in: activeClose, localPoint: NSPoint(x: 9, y: 9)))
-
-            activeRow.applyTheme(base)
-            let darkActiveHover = activeClose.layer?.backgroundColor
-            activeRow.applyTheme(brightActiveTheme)
-            let brightActiveHover = activeClose.layer?.backgroundColor
-            #expect(darkActiveHover != nil)
-            #expect(brightActiveHover != nil)
-            #expect(darkActiveHover != brightActiveHover)
+            for theme in [ThemeManager.fallbackOneDark, ThemeManager.inkMist] {
+                activeRow.applyTheme(theme)
+                #expect(activeClose.layer?.backgroundColor == MewtyColor.white.withAlpha(0.10).cgColor)
+            }
             #expect(close5.isHidden == true)
         }
     }

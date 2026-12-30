@@ -404,23 +404,17 @@ private final class TabCloseButton: TabRowAccessoryButton {
     }
 
     override func updateAppearance() {
-        let activeTint = isActiveRow ? theme.tabActiveForeground : theme.foreground
-        let useLightOverlay = !isActiveRow || (theme.tabActiveForeground.relativeLuminance > 0.5)
-        let overlayBase = useLightOverlay ? MewtyColor.white : MewtyColor.black
+        let tint = isActiveRow ? theme.tabActiveForeground : theme.foreground
 
         if isPressed {
-            layer?.backgroundColor = overlayBase.withAlpha(useLightOverlay ? 0.16 : 0.12).cgColor
-            symbolView.contentTintColor = activeTint.withAlpha(0.96).nsColor
+            layer?.backgroundColor = MewtyColor.white.withAlpha(0.16).cgColor
+            symbolView.contentTintColor = tint.withAlpha(0.96).nsColor
         } else if isHovered {
-            layer?.backgroundColor = overlayBase.withAlpha(useLightOverlay ? 0.10 : 0.07).cgColor
-            symbolView.contentTintColor = activeTint.withAlpha(0.92).nsColor
+            layer?.backgroundColor = MewtyColor.white.withAlpha(0.10).cgColor
+            symbolView.contentTintColor = tint.withAlpha(0.92).nsColor
         } else {
             layer?.backgroundColor = NSColor.clear.cgColor
-            if isActiveRow {
-                symbolView.contentTintColor = theme.tabActiveForeground.withAlpha(useLightOverlay ? 0.66 : 0.60).nsColor
-            } else {
-                symbolView.contentTintColor = theme.secondary.withAlpha(0.84).nsColor
-            }
+            symbolView.contentTintColor = (isActiveRow ? tint.withAlpha(0.66) : theme.secondary.withAlpha(0.84)).nsColor
         }
     }
 

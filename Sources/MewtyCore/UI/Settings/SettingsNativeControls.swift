@@ -445,9 +445,14 @@ final class NativeSettingsStatusBadge: NSView {
     }
 
     private func applyTone(_ tone: SettingsStatusTone) {
-        let color = tone.color
-        dotView.configure(color: color)
-        label.textColor = color
+        // The dot is a layer, whose color does not follow the appearance by itself.
+        effectiveAppearance.performAsCurrentDrawingAppearance { dotView.configure(color: tone.color) }
+        label.textColor = tone.color
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyTone(tone)
     }
 }
 

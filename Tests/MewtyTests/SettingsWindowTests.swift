@@ -372,6 +372,23 @@ final class SettingsWindowTests {
         #expect(applied.isSet)
         #expect(subtitle().contains(claude.path))
     }
+
+    @Test("The dot of a neutral badge is light, although the system is")
+    func neutralBadgeDotFollowsTheWindow() throws {
+        let app = NSApplication.shared, previous = app.appearance
+        app.appearance = NSAppearance(named: .aqua)
+        defer { app.appearance = previous }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 60), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .darkAqua)
+        defer { window.close() }
+        let badge = NativeSettingsStatusBadge(text: "Not Installed", tone: .neutral)
+        window.contentView?.addSubview(badge)
+        func fill(_ layer: CALayer?) -> CGColor? { layer.flatMap { $0.backgroundColor ?? $0.sublayers?.lazy.compactMap { fill($0) }.first } }
+        let dot = try #require(badge.subviews.first { $0 is StatusDotView })
+        let color = try #require(fill(dot.layer).flatMap { NSColor(cgColor: $0)?.usingColorSpace(.sRGB) })
+        #expect(color.redComponent > 0.8)
+    }
 }
 
 @MainActor private final class LockedFlag {
