@@ -116,7 +116,7 @@ private final class QuickSwitcherRowView: HoverTrackingView {
         self.theme = theme
 
         let hasSubtitle = !(item.subtitle?.isEmpty ?? true)
-        let usesDot = (item.category == .tab || item.category == .subagent)
+        let usesDot = (item.category == .tab || item.category == .subagent) && item.symbolName == nil
         let leadingIndent: CGFloat = item.category == .subagent ? 22 : 12
 
         titleField.stringValue = item.title
@@ -198,7 +198,8 @@ private final class QuickSwitcherRowView: HoverTrackingView {
             titleField.textColor = theme.foreground.withAlpha(isFinished ? 0.62 : 0.88).nsColor
             subtitleField.textColor = theme.tertiary.nsColor
             shortcutField.textColor = theme.tertiary.withAlpha(0.85).nsColor
-            iconView.contentTintColor = theme.secondary.withAlpha(0.82).nsColor
+            let iconTint = (currentItem?.category == .tab) ? theme.accent : theme.secondary
+            iconView.contentTintColor = iconTint.withAlpha(0.82).nsColor
         }
 
         switch currentItem?.indicator {

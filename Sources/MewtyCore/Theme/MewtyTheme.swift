@@ -521,7 +521,7 @@ public struct MewtyTheme: Hashable, Sendable, Identifiable {
     /// Single source of truth mapping `StatusDotTone` to the theme's semantic color.
     public func dotColor(for tone: StatusDotTone) -> MewtyColor {
         switch tone {
-        case .running: warning
+        case .running, .waitingBackground: warning
         case .attention: danger
         case .completed: success
         case .neutral: neutralDot

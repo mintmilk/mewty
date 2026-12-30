@@ -98,6 +98,8 @@ final class CloseConfirmation {
             "still has active background tasks running"
         } else if first.agentKind != .shell {
             "still has an open \(first.agentKind.displayName) agent session"
+        } else if first.sshConnection != nil {
+            "still has an active SSH connection"
         } else {
             "still has a running command"
         }

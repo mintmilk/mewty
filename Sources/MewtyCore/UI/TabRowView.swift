@@ -10,25 +10,21 @@ enum TabRowFormatter {
     }
 
     /// Centralized group project-name deduplication rule:
-    /// When a tab belongs to a group (outside Inbox mode), has no custom title, and the group's
-    /// name matches `projectName` case-insensitively, omit the redundant project name on Line 1.
+    /// When a coding-agent tab belongs to a group (outside Inbox mode), has no custom title, and the
+    /// group's name matches `projectName` case-insensitively, omit the redundant project name on Line 1.
+    /// Plain shell tabs always keep their directory name (or SSH host) rather than collapsing to "shell".
     static func deduplicatedGroupTitle(
         for snapshot: TabSnapshot,
         isInboxMode: Bool
     ) -> String? {
         guard !isInboxMode,
+              snapshot.agentKind != .shell,
               snapshot.customTitle?.isEmpty != false,
               let groupName = snapshot.group?.name,
               groupName.caseInsensitiveCompare(snapshot.projectName) == .orderedSame
         else { return nil }
 
-        if snapshot.agentKind != .shell {
-            return snapshot.agentKind.displayName
-        }
-        if snapshot.displayTitle.caseInsensitiveCompare(snapshot.projectName) == .orderedSame {
-            return AgentKind.shell.displayName
-        }
-        return nil
+        return snapshot.agentKind.displayName
     }
 
     static func primaryLineText(for snapshot: TabSnapshot) -> String {
@@ -74,6 +70,9 @@ enum TabRowFormatter {
         }
         if let agentSubtitle = resolvedAgentSubtitle(for: snapshot, isInboxMode: true) {
             return agentSubtitle
+        }
+        if snapshot.isSSHActive, let ssh = snapshot.sshConnection {
+            return "SSH · \(ssh.displayTarget)"
         }
         return PathUtils.abbreviateHome(snapshot.workingDirectory)
     }
@@ -165,7 +164,11 @@ enum TabRowFormatter {
     }
 
     static func accessibilityDescription(for snapshot: TabSnapshot, isInboxMode: Bool = false) -> String {
-        var parts = [primaryLineText(for: snapshot)]
+        let primary = primaryLineText(for: snapshot)
+        var parts = [primary]
+        if snapshot.isSSHActive, let ssh = snapshot.sshConnection {
+            parts.append(primary == ssh.host ? "SSH" : "SSH \(ssh.host)")
+        }
         if isInboxMode, let attention = snapshot.attention {
             parts.append(attention.inboxDetail)
         } else if let agentSubtitle = resolvedAgentSubtitle(for: snapshot) {
@@ -181,7 +184,15 @@ enum TabRowFormatter {
     static func tooltipText(for snapshot: TabSnapshot) -> String {
         let statusText = statusLabel(for: snapshot)
         if snapshot.agentKind == .shell {
-            return snapshot.displayTitle == snapshot.projectName
+            if let ssh = snapshot.sshConnection {
+                let target = "SSH: \(ssh.displayTarget)"
+                if let custom = snapshot.customTitle, !custom.isEmpty {
+                    return "\(custom)\n\(target) — \(snapshot.workingDirectory)"
+                }
+                return "\(target) — \(snapshot.workingDirectory)"
+            }
+            let dirName = PathUtils.directoryDisplayName(snapshot.workingDirectory)
+            return snapshot.displayTitle == dirName
                 ? snapshot.workingDirectory
                 : "\(snapshot.displayTitle) — \(snapshot.workingDirectory)"
         }
@@ -540,6 +551,7 @@ final class TabRowView: HoverTrackingView {
         let subtitle: String?
         let subtitleTone: SubtitleTone
         let dotTone: StatusDotTone
+        let showsSSHIcon: Bool
         let isActive: Bool
         let isInboxMode: Bool
         let shortcutBadge: String
@@ -570,6 +582,7 @@ final class TabRowView: HoverTrackingView {
 
     let pillBackgroundView = NSView()
     private let dotView = StatusDotView(diameter: 6)
+    private let sshIconView = NSImageView()
     private let titleField = NSTextField(labelWithString: "")
     private let renameController = InlineRenameController(
         font: UITypography.compactRowTitle,
@@ -594,6 +607,7 @@ final class TabRowView: HoverTrackingView {
     private var availableGroups: [TabGroup] = []
     private var lastRenderSignature: RenderSignature?
     private var dotTone: StatusDotTone = .neutral
+    private var showsSSHIcon = false
     private var subtitleTone: SubtitleTone = .normal
     private var isInboxMode = false
     private var showsTwoLines = false
@@ -606,6 +620,7 @@ final class TabRowView: HoverTrackingView {
 
     var presentContextMenu: (NSMenu, NSEvent, NSView) -> Void = { NSMenu.popUpContextMenu($0, with: $1, for: $2) }
     var statusDotView: StatusDotView { dotView }
+    var sshIconImageView: NSImageView { sshIconView }
     var titleTextField: NSTextField { titleField }
     var renameContainerView: NSView { renameController.containerView }
     var renameTextField: NSTextField { renameController.textField }
@@ -663,6 +678,16 @@ final class TabRowView: HoverTrackingView {
         pillBackgroundView.setAccessibilityIdentifier("tabRow.pillBackground")
 
         dotView.setAccessibilityIdentifier("tabRow.dotView")
+
+        sshIconView.imageScaling = .scaleProportionallyDown
+        let sshSymbolConfig = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium)
+        sshIconView.image = NSImage(
+            systemSymbolName: "server.rack",
+            accessibilityDescription: "SSH connection"
+        )?.withSymbolConfiguration(sshSymbolConfig)
+        sshIconView.isHidden = true
+        sshIconView.translatesAutoresizingMaskIntoConstraints = false
+        sshIconView.setAccessibilityIdentifier("tabRow.sshIconView")
 
         titleField.lineBreakMode = .byTruncatingTail
         titleField.maximumNumberOfLines = 1
@@ -749,6 +774,7 @@ final class TabRowView: HoverTrackingView {
 
         addSubview(pillBackgroundView)
         addSubview(dotView)
+        addSubview(sshIconView)
         addSubview(titleField)
         addSubview(renameContainerView)
         addSubview(subtitleField)
@@ -789,6 +815,11 @@ final class TabRowView: HoverTrackingView {
 
             dotView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
             dotView.centerYAnchor.constraint(equalTo: titleField.centerYAnchor),
+
+            sshIconView.centerXAnchor.constraint(equalTo: dotView.centerXAnchor),
+            sshIconView.centerYAnchor.constraint(equalTo: titleField.centerYAnchor),
+            sshIconView.widthAnchor.constraint(equalToConstant: 12),
+            sshIconView.heightAnchor.constraint(equalToConstant: 12),
 
             titleField.leadingAnchor.constraint(equalTo: dotView.trailingAnchor, constant: 8),
             titleCenterY,
@@ -876,6 +907,7 @@ final class TabRowView: HoverTrackingView {
         let dotTone = isInboxMode
             ? StatusDotPresentation.forInboxTab(snapshot)
             : StatusDotPresentation.forTab(snapshot)
+        let showsSSHIcon = snapshot.isSSHActive && (!isInboxMode || dotTone == .neutral)
 
         let subtitleTone: SubtitleTone = if isInboxMode {
             if snapshot.isWaitingForIntervention {
@@ -904,6 +936,7 @@ final class TabRowView: HoverTrackingView {
             subtitle: subtitle,
             subtitleTone: subtitleTone,
             dotTone: dotTone,
+            showsSSHIcon: showsSSHIcon,
             isActive: snapshot.isActive,
             isInboxMode: isInboxMode,
             shortcutBadge: badge,
@@ -921,6 +954,7 @@ final class TabRowView: HoverTrackingView {
         currentSnapshot = snapshot
         self.displayPreferences = displayPreferences
         self.dotTone = dotTone
+        self.showsSSHIcon = showsSSHIcon
         self.subtitleTone = subtitleTone
         isActive = snapshot.isActive
         self.isInboxMode = isInboxMode
@@ -930,6 +964,8 @@ final class TabRowView: HoverTrackingView {
 
         let nextShowsTwoLines = (subtitle != nil)
 
+        dotView.isHidden = showsSSHIcon
+        sshIconView.isHidden = !showsSSHIcon
         titleField.attributedStringValue = attributedTitle
         indexField.stringValue = badge
         closeButton.setTabTitle(TabRowFormatter.primaryLineText(for: snapshot))
@@ -1025,7 +1061,13 @@ final class TabRowView: HoverTrackingView {
 
         guard currentSnapshot != nil else { return }
 
-        dotView.configure(tone: dotTone, theme: theme)
+        if showsSSHIcon {
+            sshIconView.contentTintColor = isActive
+                ? theme.accent.nsColor
+                : theme.accent.withAlpha(0.76).nsColor
+        } else {
+            dotView.configure(tone: dotTone, theme: theme)
+        }
         subtitleField.textColor = switch subtitleTone {
         case .attention:
             theme.danger.withAlpha(0.94).nsColor

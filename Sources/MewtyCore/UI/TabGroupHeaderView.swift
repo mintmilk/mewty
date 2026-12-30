@@ -41,14 +41,17 @@ final class TabGroupHeaderView: HoverTrackingView {
 
     static let rowHeight: CGFloat = 22
 
-    /// Resolves the highest-priority collapsed status dot for a group's member tabs using
-    /// `TabSnapshot`'s existing `isWaitingForIntervention`, `isRunningOrActive`, and `hasUnreadNotification`.
+    /// Resolves the highest-priority collapsed status dot for a group's member tabs:
+    /// attention (red) > running main/subagent (yellow breathing) > waiting on background scripts (yellow static) > unread completed (green) > none.
     static func collapsedStatus(for members: [TabSnapshot]) -> StatusDotTone? {
         if members.contains(where: \.isWaitingForIntervention) {
             return .attention
         }
-        if members.contains(where: \.isRunningOrActive) {
+        if members.contains(where: { $0.status == .running || $0.subagents.contains(where: { $0.state == .running }) }) {
             return .running
+        }
+        if members.contains(where: { !$0.activeBackgroundTasks.isEmpty }) {
+            return .waitingBackground
         }
         if members.contains(where: \.hasUnreadNotification) {
             return .completed

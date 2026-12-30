@@ -34,6 +34,8 @@ public struct ForegroundInspection: Equatable, Sendable {
     public let resumedSessionPath: String?
     /// `true` when the CLI named a specific target (path, ID, or `--session`/`--session-id` flag).
     public let hasExplicitSessionTarget: Bool
+    public let sshConnection: SSHConnectionInfo?
+    public let sshPID: pid_t?
     public let foregroundProcess: ProcessDescriptor?
 
     public init(
@@ -47,6 +49,8 @@ public struct ForegroundInspection: Equatable, Sendable {
         resumedSessionID: String? = nil,
         resumedSessionPath: String? = nil,
         hasExplicitSessionTarget: Bool? = nil,
+        sshConnection: SSHConnectionInfo? = nil,
+        sshPID: pid_t? = nil,
         foregroundProcess: ProcessDescriptor?
     ) {
         self.foregroundPID = foregroundPID
@@ -59,6 +63,8 @@ public struct ForegroundInspection: Equatable, Sendable {
         self.resumedSessionID = resumedSessionID
         self.resumedSessionPath = resumedSessionPath
         self.hasExplicitSessionTarget = hasExplicitSessionTarget ?? (resumedSessionID != nil || resumedSessionPath != nil)
+        self.sshConnection = sshConnection
+        self.sshPID = sshPID
         self.foregroundProcess = foregroundProcess
     }
 }
@@ -108,6 +114,7 @@ public enum ProcessInspector {
         var foregroundDescriptors: [ProcessDescriptor] = []
         var matchedAgent: (kind: AgentKind, process: ProcessDescriptor)?
         var fallbackScriptAgent: (kind: AgentKind, process: ProcessDescriptor)?
+        var matchedSSH: (connection: SSHConnectionInfo, pid: pid_t)?
 
         var head = 0
         while head < queue.count && visited.count < maxVisitedProcesses {
@@ -143,7 +150,23 @@ public enum ProcessInspector {
                 break
             }
 
-            if depth < maxTraversalDepth {
+            // Lazily inspect `argv` only for OpenSSH client processes (BFS order prefers the
+            // outer target `ssh` over any child `ProxyJump`/`ProxyCommand` `ssh -W` helper).
+            if matchedSSH == nil,
+               SSHClassifier.isSSHProcess(
+                   executablePath: descriptor.executablePath,
+                   processName: descriptor.processName
+               )
+            {
+                let sshArgs = descriptor.arguments.isEmpty
+                    ? arguments(pid: pid)
+                    : descriptor.arguments
+                if let connection = SSHClassifier.parseConnection(arguments: sshArgs) {
+                    matchedSSH = (connection, pid)
+                }
+            }
+
+            if depth < maxTraversalDepth, matchedSSH?.pid != pid {
                 let isForegroundShell = depth == 0 && AgentClassifier.isKnownShell(
                     basic.executablePath.map { ($0 as NSString).lastPathComponent } ?? basic.processName ?? ""
                 )
@@ -256,6 +279,8 @@ public enum ProcessInspector {
             resumedSessionID: resumeInfo?.sessionID,
             resumedSessionPath: matchedAgent?.kind == .pi ? resumeInfo?.sessionPath : nil,
             hasExplicitSessionTarget: resumeInfo?.hasExplicitSessionTarget ?? false,
+            sshConnection: matchedAgent == nil ? matchedSSH?.connection : nil,
+            sshPID: matchedAgent == nil ? matchedSSH?.pid : nil,
             foregroundProcess: primaryProcess
         )
     }

@@ -100,4 +100,23 @@ public enum PathUtils {
         }
         return path
     }
+
+    /// Concise display name for a working directory in plain shell tabs:
+    /// `~` for the home directory, `/` for root, or the current directory's basename.
+    public static func directoryDisplayName(
+        _ path: String,
+        homeDirectory: String = NSHomeDirectory()
+    ) -> String {
+        let normalizedPath = normalize(path)
+        guard !normalizedPath.isEmpty else { return "~" }
+        let normalizedHome = normalize(homeDirectory)
+        if !normalizedHome.isEmpty && normalizedPath == normalizedHome {
+            return "~"
+        }
+        if normalizedPath == "/" {
+            return "/"
+        }
+        let last = (normalizedPath as NSString).lastPathComponent
+        return last.isEmpty ? normalizedPath : last
+    }
 }

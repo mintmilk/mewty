@@ -519,7 +519,15 @@ struct TabGroupTests {
         #expect(abs(dot.frame.midX - (header.bounds.maxX - 13)) <= 0.5)
         #expect(abs(dot.frame.midX - rowC.indexTextField.frame.midX) <= 0.5)
 
-        // 3. Running (or active subagent) beats unread completed -> yellow breathing dot.
+        // 3. Waiting on background scripts beats unread completed -> static yellow dot (not breathing).
+        b.activeBackgroundTasks = [BackgroundTaskInfo(id: "conv/task-1", summary: "build.sh")]
+        b.onChange?(b)
+        window.contentView?.layoutSubtreeIfNeeded()
+        #expect(dot.isHidden == false)
+        #expect(dot.isBreathing == false)
+        #expect(dot.layer?.backgroundColor == theme.dotColor(for: .waitingBackground).cgColor)
+
+        // 4. Running (main or subagent) beats waiting on background scripts -> yellow breathing dot.
         b.subagents = [SubagentNode(id: "s1", name: "Worker", state: .running)]
         b.onChange?(b)
         window.contentView?.layoutSubtreeIfNeeded()
@@ -527,7 +535,7 @@ struct TabGroupTests {
         #expect(dot.isBreathing == true)
         #expect(dot.layer?.backgroundColor == theme.dotColor(for: StatusDotTone.running).cgColor)
 
-        // 4. Waiting / intervention (or subagent needing attention) beats running -> red non-breathing dot.
+        // 5. Waiting / intervention (or subagent needing attention) beats running -> red non-breathing dot.
         a.subagents = [SubagentNode(id: "s2", name: "Blocked", state: .waitingInput)]
         a.onChange?(a)
         window.contentView?.layoutSubtreeIfNeeded()
@@ -601,11 +609,12 @@ struct TabGroupTests {
         let shellRow = try #require(controller.railView.rowViewsByID[shellTab.id])
         let programShellRow = try #require(controller.railView.rowViewsByID[customShellTab.id])
 
-        // 1. Deduplicated rail titles: `claude` for agent, `shell` for plain shell, untouched for `vim Package.swift`.
+        // 1. Deduplicated rail titles: `claude` for agent; plain shell keeps its directory name (`mewty`)
+        //    rather than collapsing to `shell`; program-set title (`vim Package.swift`) stays untouched.
         #expect(agentRow.titleTextField.stringValue == "claude")
         #expect(agentRow.subtitleTextField.isHidden == false)
         #expect(agentRow.subtitleTextField.stringValue == "Implement colored subheadings")
-        #expect(shellRow.titleTextField.stringValue == "shell")
+        #expect(shellRow.titleTextField.stringValue == "mewty")
         #expect(programShellRow.titleTextField.stringValue == "vim Package.swift")
 
         // Redundant agentTitle equal to deduplicated Line 1 ("claude") or projectName ("mewty") collapses Line 2.

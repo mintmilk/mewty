@@ -55,6 +55,7 @@ final class StubSession: TabSessionProviding {
     var projectName: String
     var gitBranch: String? = "main"
     var agentKind: AgentKind
+    var sshConnection: SSHConnectionInfo?
     var status: AgentStatus
     var baseTitle: String
     var customTitle: String?
@@ -83,6 +84,7 @@ final class StubSession: TabSessionProviding {
     var displayTitle: String {
         if let customTitle, !customTitle.isEmpty { return customTitle }
         if agentKind != .shell, let agentTitle, !agentTitle.isEmpty { return agentTitle }
+        if agentKind == .shell, let sshConnection { return sshConnection.host }
         return baseTitle
     }
 

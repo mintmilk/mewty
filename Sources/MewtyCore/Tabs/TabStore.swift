@@ -186,6 +186,7 @@ public final class TabStore {
             workingDirectory: session.workingDirectory,
             gitBranch: session.gitBranch,
             agentKind: session.agentKind,
+            sshConnection: session.sshConnection,
             status: session.status,
             ttyName: session.ttyName,
             foregroundPID: session.foregroundPID,
@@ -795,7 +796,9 @@ public final class TabStore {
     }
 
     private func nextDefaultGroupName(for session: any TabSessionProviding) -> String {
-        let base = StringSanitizers.sanitizedSingleLineName(session.projectName)
+        let preferred = (session.agentKind == .shell ? session.sshConnection?.host : nil)
+            ?? session.projectName
+        let base = StringSanitizers.sanitizedSingleLineName(preferred)
             ?? StringSanitizers.sanitizedSingleLineName(session.displayTitle)
             ?? "Group"
         let existingLower = Set(groups.map { $0.name.lowercased() })

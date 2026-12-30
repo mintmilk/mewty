@@ -21,10 +21,13 @@ struct ForegroundProbe: Sendable {
         var sessionRecordWatchPath: String? = nil
         /// Monotonic conversation epoch captured before probing so stale async results are rejected.
         var probeEpoch: UInt64? = nil
+        var isWatchedSSHAlive: Bool = false
+        var probedForegroundPID: pid_t? = nil
     }
 
     let foregroundPID: pid_t
     let watchedPID: pid_t?
+    var watchedSSHPID: pid_t? = nil
     let currentWorkingDirectory: String
     let settings: MewtySettingsValues
     let findsTranscript: Bool
@@ -43,6 +46,7 @@ struct ForegroundProbe: Sendable {
     func run() -> Result {
         let inspection = ProcessInspector.inspectForeground(pgidOrPID: foregroundPID)
         let isWatchedAlive = watchedPID.map { ProcessInspector.isProcessAlive(pid: $0) } ?? false
+        let isWatchedSSHAlive = watchedSSHPID.map { ProcessInspector.isProcessAlive(pid: $0) } ?? false
 
         guard let inspection else {
             return Result(
@@ -52,7 +56,9 @@ struct ForegroundProbe: Sendable {
                 project: nil,
                 discoveredTranscriptPath: nil,
                 didAttemptTranscriptDiscovery: false,
-                probeEpoch: probeEpoch
+                probeEpoch: probeEpoch,
+                isWatchedSSHAlive: isWatchedSSHAlive,
+                probedForegroundPID: foregroundPID
             )
         }
 
@@ -124,7 +130,9 @@ struct ForegroundProbe: Sendable {
             didAttemptTranscriptDiscovery: findsTranscript && inspection.detectedAgent?.descriptor != nil,
             currentTranscript: currentTranscript,
             sessionRecordWatchPath: sessionRecordWatchPath,
-            probeEpoch: probeEpoch
+            probeEpoch: probeEpoch,
+            isWatchedSSHAlive: isWatchedSSHAlive,
+            probedForegroundPID: foregroundPID
         )
     }
 }

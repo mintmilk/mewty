@@ -319,6 +319,7 @@ public enum QuickSwitcherSearchEngine {
             let statusTag: String = switch tabTone {
             case .attention: "waiting attention needs attention input"
             case .running: "running working active"
+            case .waitingBackground: "background waiting running active"
             case .completed: snapshot.hasUnreadNotification ? "completed unread attention needs attention" : "completed done ready"
             case .neutral: snapshot.hasUnreadNotification ? "idle unread attention needs attention" : "idle ready"
             }
@@ -334,11 +335,23 @@ public enum QuickSwitcherSearchEngine {
             var subParts: [String] = []
             if snapshot.agentKind != .shell {
                 subParts.append(snapshot.agentKind.displayName)
+            } else if let ssh = snapshot.sshConnection {
+                subParts.append("SSH")
+                if ssh.displayTarget != snapshot.displayTitle {
+                    subParts.append(ssh.displayTarget)
+                }
             }
-            if let branch = snapshot.gitBranch, !branch.isEmpty {
+            if let branch = snapshot.gitBranch, !branch.isEmpty, !snapshot.isSSHActive {
                 subParts.append(branch)
             }
             subParts.append(PathUtils.abbreviateHome(snapshot.workingDirectory))
+
+            let tabSymbolName: String? = (snapshot.isSSHActive && tabTone == .neutral) ? "server.rack" : nil
+            let sshKeywords: String = if snapshot.isSSHActive, let ssh = snapshot.sshConnection {
+                " ssh remote \(ssh.host) \(ssh.user ?? "")"
+            } else {
+                ""
+            }
 
             items.append(QuickSwitcherItem(
                 id: "tab:\(snapshot.id.uuidString)",
@@ -349,8 +362,9 @@ public enum QuickSwitcherSearchEngine {
                 indicator: .tab(tabTone),
                 needsAttention: tabNeedsAttentionItself,
                 attentionPriority: tabAttentionPriority,
+                symbolName: tabSymbolName,
                 shortcutHint: KeyCombination.tabSlots.contains(slot) ? KeyCombination.goToTab(slot).description : nil,
-                keywords: "\(snapshot.projectName) \(snapshot.agentTitle ?? "") \(snapshot.agentKind.displayName) \(snapshot.agentKind.displayTitle) \(snapshot.workingDirectory) \(snapshot.gitBranch ?? "") \(statusTag) \(snapshot.latestNotification ?? "")",
+                keywords: "\(snapshot.projectName) \(snapshot.agentTitle ?? "") \(snapshot.agentKind.displayName) \(snapshot.agentKind.displayTitle) \(snapshot.workingDirectory) \(snapshot.gitBranch ?? "") \(statusTag) \(snapshot.latestNotification ?? "")\(sshKeywords)",
                 action: .selectTab(snapshot.id)
             ))
 
@@ -553,6 +567,8 @@ public enum QuickSwitcherSearchEngine {
             total += 45
         } else if item.indicator == .tab(.running) || item.indicator == .subagent(.running) {
             total += 20
+        } else if item.indicator == .tab(.waitingBackground) {
+            total += 15
         }
         switch item.category {
         case .tab: total += 24

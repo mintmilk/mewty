@@ -38,6 +38,7 @@ public final class StageHeaderView: WindowDragHeaderView {
         let displayTitle: String
         let workingDirectory: String
         let agentKind: AgentKind
+        let sshConnection: SSHConnectionInfo?
         let dotTone: StatusDotTone
     }
 
@@ -62,8 +63,12 @@ public final class StageHeaderView: WindowDragHeaderView {
     let toggleDetailsButton: IconButton
     let titleStack = NSStackView()
     private let statusDot = StatusDotView(diameter: 6)
+    private let sshIconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
     private let agentSuffixLabel = NSTextField(labelWithString: "")
+
+    var sshIconImageView: NSImageView { sshIconView }
+    var statusDotView: StatusDotView { statusDot }
 
     private var heightConstraint: NSLayoutConstraint?
     private var leftButtonLeadingConstraint: NSLayoutConstraint?
@@ -121,6 +126,16 @@ public final class StageHeaderView: WindowDragHeaderView {
 
         statusDot.setAccessibilityIdentifier("stageHeader.statusDot")
 
+        sshIconView.imageScaling = .scaleProportionallyDown
+        let sshSymbolConfig = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium)
+        sshIconView.image = NSImage(
+            systemSymbolName: "server.rack",
+            accessibilityDescription: "SSH connection"
+        )?.withSymbolConfiguration(sshSymbolConfig)
+        sshIconView.isHidden = true
+        sshIconView.translatesAutoresizingMaskIntoConstraints = false
+        sshIconView.setAccessibilityIdentifier("stageHeader.sshIcon")
+
         titleLabel.font = UITypography.panelHeader
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.maximumNumberOfLines = 1
@@ -139,9 +154,11 @@ public final class StageHeaderView: WindowDragHeaderView {
 
         titleStack.orientation = .horizontal
         titleStack.alignment = .centerY
+        titleStack.detachesHiddenViews = true
         titleStack.spacing = 6
         titleStack.translatesAutoresizingMaskIntoConstraints = false
         titleStack.addArrangedSubview(statusDot)
+        titleStack.addArrangedSubview(sshIconView)
         titleStack.addArrangedSubview(titleLabel)
         titleStack.addArrangedSubview(agentSuffixLabel)
         addSubview(titleStack)
@@ -180,6 +197,9 @@ public final class StageHeaderView: WindowDragHeaderView {
 
         NSLayoutConstraint.activate([
             height,
+
+            sshIconView.widthAnchor.constraint(equalToConstant: 12),
+            sshIconView.heightAnchor.constraint(equalToConstant: 12),
 
             leftLeading,
             leftCenterY,
@@ -230,6 +250,7 @@ public final class StageHeaderView: WindowDragHeaderView {
             titleLabel.stringValue = currentTitleText
             agentSuffixLabel.isHidden = true
             statusDot.isHidden = true
+            sshIconView.isHidden = true
             toolTip = nil
             return
         }
@@ -238,12 +259,15 @@ public final class StageHeaderView: WindowDragHeaderView {
             displayTitle: snapshot.displayTitle,
             workingDirectory: snapshot.workingDirectory,
             agentKind: snapshot.agentKind,
+            sshConnection: snapshot.sshConnection,
             dotTone: StatusDotPresentation.forTab(snapshot)
         )
         guard signature != lastHeaderSignature else { return }
         lastHeaderSignature = signature
 
-        statusDot.isHidden = false
+        let showSSH = snapshot.isSSHActive
+        statusDot.isHidden = showSSH
+        sshIconView.isHidden = !showSSH
         currentTitleText = snapshot.displayTitle
         titleLabel.stringValue = snapshot.displayTitle
 
@@ -260,7 +284,11 @@ public final class StageHeaderView: WindowDragHeaderView {
             agentSuffixLabel.isHidden = true
         }
 
-        toolTip = "\(snapshot.displayTitle) — \(snapshot.workingDirectory)"
+        if showSSH, let ssh = snapshot.sshConnection {
+            toolTip = "SSH: \(ssh.displayTarget) — \(snapshot.workingDirectory)"
+        } else {
+            toolTip = "\(snapshot.displayTitle) — \(snapshot.workingDirectory)"
+        }
         applyStatusStyle(for: snapshot)
     }
 
@@ -282,10 +310,14 @@ public final class StageHeaderView: WindowDragHeaderView {
     }
 
     private func applyStatusStyle(for snapshot: TabSnapshot) {
-        statusDot.configure(
-            tone: StatusDotPresentation.forTab(snapshot),
-            theme: theme
-        )
+        if snapshot.isSSHActive {
+            sshIconView.contentTintColor = theme.accent.nsColor
+        } else {
+            statusDot.configure(
+                tone: StatusDotPresentation.forTab(snapshot),
+                theme: theme
+            )
+        }
     }
 
     private func updateTitleLeadingClearance() {

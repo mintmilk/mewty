@@ -34,6 +34,7 @@ public final class TerminalSession: TabSessionProviding {
     public var gitBranch: String? { location.gitBranch }
 
     public var agentKind: AgentKind { stateMachine.agentKind }
+    public private(set) var sshConnection: SSHConnectionInfo?
     public var status: AgentStatus { stateMachine.status }
     public var oscTitle: String? { stateMachine.oscTitle }
     public var agentTitle: String? { stateMachine.agentTitle }
@@ -103,6 +104,9 @@ public final class TerminalSession: TabSessionProviding {
     private let screenTextProvider: (@MainActor () -> String?)?
     private let sessionCreatedAt: Date
     private let exitWatcher = ProcessExitWatcher()
+    private let sshExitWatcher = ProcessExitWatcher()
+    private var trackedSSHPID: pid_t?
+    private var trackedSSHForegroundPGID: pid_t?
     private var sessionRecordWatcher: SessionRecordWatcher?
     private(set) var watchedSessionRecordPath: String?
     let promptController = PromptHistoryController()
@@ -174,6 +178,9 @@ public final class TerminalSession: TabSessionProviding {
         if agentKind != .shell, let agentTitle, !agentTitle.isEmpty {
             return agentTitle
         }
+        if agentKind == .shell, let sshConnection {
+            return sshConnection.host
+        }
         if agentKind == .shell,
            settings.values.allowProgramsToSetTitle,
            let oscTitle, !oscTitle.isEmpty
@@ -183,7 +190,18 @@ public final class TerminalSession: TabSessionProviding {
         if agentKind != .shell {
             return "\(projectName) · \(agentKind.displayName)"
         }
-        return projectName
+        return PathUtils.directoryDisplayName(workingDirectory)
+    }
+
+    /// `true` while an active SSH session still owns the controlling foreground process group.
+    /// Avoids re-scanning `libproc` on remote keystrokes/OSC signals while immediately noticing
+    /// `~^Z` suspension back to the local shell (whose PGID differs).
+    var isForegroundStillInTrackedSSH: Bool {
+        guard sshConnection != nil,
+              let trackedPGID = trackedSSHForegroundPGID,
+              let currentPGID = foregroundPID
+        else { return false }
+        return currentPGID == trackedPGID
     }
 
     public init(
@@ -319,6 +337,9 @@ public final class TerminalSession: TabSessionProviding {
         location.cancelRefresh()
         promptController.cancelTasks()
         exitWatcher.stop()
+        sshExitWatcher.stop()
+        trackedSSHPID = nil
+        trackedSSHForegroundPGID = nil
         stopSessionRecordWatcher()
         logFollower.stop()
         attachedSurface = nil
@@ -445,7 +466,9 @@ public final class TerminalSession: TabSessionProviding {
     /// A signal from the terminal may be the first sign of an agent, or come just after it created its log.
     func inspectForegroundAfterSignal(_ policy: InspectionPolicy) {
         if trackedAgentPID == nil {
-            scheduleForegroundInspection(policy)
+            if !isForegroundStillInTrackedSSH {
+                scheduleForegroundInspection(policy)
+            }
         } else if agentKind != .shell, isMissingTranscript, !inspections.isPending, canAttemptTranscriptDiscoveryNow() {
             scheduleForegroundInspection(.agentActive)
         }
@@ -477,7 +500,10 @@ public final class TerminalSession: TabSessionProviding {
         if conversationSwitched {
             run.mayBeSwitchingConversation = false
         }
-        if trackedAgentPID == nil || needsTranscript {
+        if trackedAgentPID == nil {
+            return sshConnection != nil
+        }
+        if needsTranscript {
             return false
         }
         if run.isTranscriptRecorded && run.mayBeSwitchingConversation && !conversationSwitched {
@@ -508,6 +534,7 @@ public final class TerminalSession: TabSessionProviding {
         return ForegroundProbe(
             foregroundPID: foregroundPID,
             watchedPID: trackedAgentPID,
+            watchedSSHPID: trackedSSHPID,
             currentWorkingDirectory: workingDirectory,
             settings: settings.values,
             findsTranscript: findsTranscript,
@@ -537,6 +564,11 @@ public final class TerminalSession: TabSessionProviding {
             if let watchedPID = trackedAgentPID, !result.isWatchedAgentAlive {
                 handleWatchedAgentExit(pid: watchedPID)
             }
+            if trackedSSHPID != nil, !result.isWatchedSSHAlive {
+                if clearSSHConnection() {
+                    onChange?(self)
+                }
+            }
             return
         }
 
@@ -546,6 +578,9 @@ public final class TerminalSession: TabSessionProviding {
         }
 
         if let detectedAgent = inspection.detectedAgent {
+            if clearSSHConnection() {
+                changed = true
+            }
             if trackAgent(detectedAgent, found: inspection, result: result, isFinalDiscoveryAttempt: isFinalDiscoveryAttempt) {
                 changed = true
             }
@@ -564,6 +599,18 @@ public final class TerminalSession: TabSessionProviding {
             if launchAgentKind == .shell, hasLeftAgent,
                resetActiveAgentRun(fallbackAgentKind: .shell, clearOSCTitle: true)
             {
+                changed = true
+            }
+
+            if agentKind == .shell,
+               let ssh = inspection.sshConnection,
+               let sshPID = inspection.sshPID
+            {
+                let fgPGID = result.probedForegroundPID ?? foregroundPID ?? sshPID
+                if trackSSHConnection(ssh, pid: sshPID, foregroundPGID: fgPGID) {
+                    changed = true
+                }
+            } else if clearSSHConnection() {
                 changed = true
             }
         }
@@ -881,6 +928,43 @@ public final class TerminalSession: TabSessionProviding {
         scheduleForegroundInspection(.agentExited)
     }
 
+    // MARK: - Tracking an SSH Session
+
+    @discardableResult
+    private func trackSSHConnection(
+        _ connection: SSHConnectionInfo,
+        pid: pid_t,
+        foregroundPGID: pid_t
+    ) -> Bool {
+        let changed = (sshConnection != connection)
+        sshConnection = connection
+        trackedSSHPID = pid
+        trackedSSHForegroundPGID = foregroundPGID
+        sshExitWatcher.watch(pid: pid) { [weak self] exitedPID in
+            self?.handleWatchedSSHExit(pid: exitedPID)
+        }
+        return changed
+    }
+
+    @discardableResult
+    private func clearSSHConnection() -> Bool {
+        sshExitWatcher.stop()
+        trackedSSHPID = nil
+        trackedSSHForegroundPGID = nil
+        guard sshConnection != nil else { return false }
+        sshConnection = nil
+        return true
+    }
+
+    private func handleWatchedSSHExit(pid: pid_t) {
+        guard !hasExited, trackedSSHPID == pid else { return }
+        if clearSSHConnection() {
+            onChange?(self)
+        }
+        // Refresh local shell CWD once after SSH exits.
+        scheduleForegroundInspection(.agentExited)
+    }
+
     // MARK: - Keyboard Submission & Post-Key Feedback
 
     private func handleWillSubmitReturnKey() {
@@ -976,8 +1060,10 @@ public final class TerminalSession: TabSessionProviding {
             run.transcriptSearch.suppress(until: Date().addingTimeInterval(Self.exitDiscoverySuppressionSeconds))
             scheduleForegroundInspection(.exitRequested)
         } else if trackedAgentPID == nil {
-            pendingEarlyProgress = nil
-            scheduleForegroundInspection(.agentStarting)
+            if !isForegroundStillInTrackedSSH {
+                pendingEarlyProgress = nil
+                scheduleForegroundInspection(.agentStarting)
+            }
         } else if run.transcriptSearch.isForced {
             scheduleForegroundInspection(.logExpected)
         } else if isMissingTranscript {
@@ -1305,6 +1391,9 @@ extension TerminalSession: TerminalSurfaceLifecycleDelegate {
         cancelPendingInspections()
         promptController.cancelTasks()
         exitWatcher.stop()
+        sshExitWatcher.stop()
+        trackedSSHPID = nil
+        trackedSSHForegroundPGID = nil
         stopSessionRecordWatcher()
         logFollower.stop()
         stateMachine.forgetLoggedTurn()
@@ -1313,6 +1402,7 @@ extension TerminalSession: TerminalSurfaceLifecycleDelegate {
 
 extension TerminalSession: TerminalSurfaceCommandFinishedDelegate {
     public func terminalDidFinishCommand(exitCode _: Int?, durationNanos _: UInt64) {
+        guard !isForegroundStillInTrackedSSH else { return }
         pendingEarlyProgress = nil
         pendingCommandFinishedReset = true
         scheduleForegroundInspection(.commandFinished)

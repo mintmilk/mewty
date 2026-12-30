@@ -633,19 +633,24 @@ struct SubagentTrackerAndUITests {
         #expect(row.subagentDisclosureView.isHidden == true)
 
         // Lightweight background task badge is visible with count "2" and tooltip listing descriptions,
-        // and both tab row & stage header dots breathe yellow (no meaningless gray while tasks run).
+        // and both tab row & stage header dots show static yellow (not breathing, not gray) while waiting on scripts.
+        let activeTheme = ThemeManager.shared.activeTheme
         #expect(row.backgroundTaskBadgeView.isHidden == false)
-        #expect(row.statusDotView.isBreathing == true)
+        #expect(row.statusDotView.isBreathing == false)
+        #expect(row.statusDotView.layer?.backgroundColor == activeTheme.dotColor(for: .waitingBackground).cgColor)
+        #expect(controller.stageView.headerView.statusDotView.isBreathing == false)
+        #expect(controller.stageView.headerView.statusDotView.layer?.backgroundColor == activeTheme.dotColor(for: .waitingBackground).cgColor)
         #expect(labels(in: row.backgroundTaskBadgeView).contains("2"))
         #expect(row.backgroundTaskBadgeView.toolTip?.contains("wait_job.py 6421026") == true)
         #expect(!row.titleTextField.frame.intersects(row.backgroundTaskBadgeView.frame))
         #expect(!row.backgroundTaskBadgeView.frame.intersects(row.closeButtonView.frame))
 
-        // Once background tasks finish, the lightweight badge hides and the dot stops breathing cleanly.
+        // Once background tasks finish, the lightweight badge hides and the dot returns to neutral.
         stub.activeBackgroundTasks = []
         stub.onChange?(stub)
         window.contentView?.layoutSubtreeIfNeeded()
         #expect(row.backgroundTaskBadgeView.isHidden == true)
         #expect(row.statusDotView.isBreathing == false)
+        #expect(row.statusDotView.layer?.backgroundColor == activeTheme.dotColor(for: .neutral).cgColor)
     }
 }

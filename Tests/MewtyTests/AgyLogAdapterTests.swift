@@ -313,7 +313,7 @@ struct AgyLogAdapterTests {
         #expect(session.activeBackgroundTasks.count == 1)
         #expect(session.hasCompletedTurn == false)
         #expect(session.hasUnreadNotification == false)
-        #expect(StatusDotPresentation.forTab(store.snapshots[0]) == .running)
+        #expect(StatusDotPresentation.forTab(store.snapshots[0]) == .waitingBackground)
         #expect(presenter.notifications.isEmpty)
         #expect(store.shouldConfirmClosing(session: session, ignoreIdleAgents: true) == true)
         #expect(store.isPreventingSleep == true)
@@ -355,7 +355,7 @@ struct AgyLogAdapterTests {
             session.logFollower.receive(AgentLogBatch(events, origin: .liveLog))
         }
 
-        // 1. One-shot timer starts -> badge count 1 and main status dot breathes yellow while waiting.
+        // 1. One-shot timer starts -> badge count 1 and main status dot stays static yellow while waiting.
         feed(
             ["type": "USER_INPUT", "status": "DONE", "content": "<USER_REQUEST>Wake T620</USER_REQUEST>"],
             ["type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [
@@ -365,7 +365,7 @@ struct AgyLogAdapterTests {
             ["type": "PLANNER_RESPONSE", "status": "DONE", "content": "Timer scheduled."]
         )
         #expect(session.activeBackgroundTasks.map(\.id) == ["conv-sched/task-143"])
-        #expect(StatusDotPresentation.forTab(store.snapshots[0]) == .running)
+        #expect(StatusDotPresentation.forTab(store.snapshots[0]) == .waitingBackground)
 
         // 2. One-shot timer fires with raw prompt text (NO "finished with result:") -> clears task-143,
         //    then a new background command launches -> count is 1 (not 2!).
@@ -378,7 +378,7 @@ struct AgyLogAdapterTests {
             ["type": "PLANNER_RESPONSE", "status": "DONE", "content": "Audit running on T620."]
         )
         #expect(session.activeBackgroundTasks.map(\.id) == ["conv-sched/task-150"])
-        #expect(StatusDotPresentation.forTab(store.snapshots[0]) == .running)
+        #expect(StatusDotPresentation.forTab(store.snapshots[0]) == .waitingBackground)
 
         // 3. A GENERIC tool output quoting a `[Message]` restart line from another log must NOT clear live tasks.
         feed(

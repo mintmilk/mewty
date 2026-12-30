@@ -64,6 +64,7 @@ extension TerminalSession: TerminalSurfaceSearchDelegate {
 extension TerminalSession: TerminalSurfaceTitleDelegate {
     public func terminalDidChangeTitle(_ title: String) {
         guard !hasExited else { return }
+        guard !isForegroundStillInTrackedSSH else { return }
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         guard oscTitle != trimmed || (agentKind != .shell && agentTitle == nil) else { return }
@@ -120,6 +121,7 @@ extension TerminalSession: TerminalSurfaceTitleDelegate {
 extension TerminalSession: TerminalSurfacePwdDelegate {
     public func terminalDidChangeWorkingDirectory(_ path: String) {
         guard !hasExited else { return }
+        guard !isForegroundStillInTrackedSSH else { return }
         guard TerminalLaunchConfiguration.isUsableDirectory(path) else { return }
         if location.report(path) {
             onChange?(self)

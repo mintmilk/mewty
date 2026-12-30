@@ -40,6 +40,13 @@ struct StatusDotViewTests {
             #expect(anim?.autoreverses == true)
         }
 
+        // Waiting on background script/timer output uses static yellow (no breathing, zero glow).
+        dot.configure(tone: .waitingBackground, theme: theme)
+        #expect(dot.isBreathing == false)
+        #expect(dot.layer?.backgroundColor == theme.warning.cgColor)
+        #expect(dot.layer?.shadowOpacity == 0)
+        #expect(dot.layer?.animation(forKey: StatusDotView.breathingAnimationKey) == nil)
+
         // Confirmed completion uses static green with zero glow.
         dot.configure(tone: .completed, theme: theme)
         #expect(dot.isBreathing == false)
@@ -132,7 +139,7 @@ struct StatusDotViewTests {
         #expect(StatusDotPresentation.forInboxTab(parentDoneSubagentWaiting) == .attention)
         #expect(StatusDotPresentation.forSubagent(.waitingInput) == .attention)
 
-        // Idle coding agent with active background command/timer or running subagent -> running (yellow breathing, NOT gray!)
+        // Idle coding agent waiting only on background script/timer -> static yellow (waitingBackground).
         let backgroundCommandActive = TabSnapshot(
             id: UUID(),
             displayTitle: "repo · agy",
@@ -146,8 +153,10 @@ struct StatusDotViewTests {
             isSubagentTreeExpanded: true,
             isActive: false
         )
-        #expect(StatusDotPresentation.forTab(backgroundCommandActive) == .running)
+        #expect(StatusDotPresentation.forTab(backgroundCommandActive) == .waitingBackground)
+        #expect(StatusDotPresentation.forTab(backgroundCommandActive).isBreathing == false)
 
+        // Idle coding agent with a running subagent (even alongside background scripts) -> breathing yellow (running).
         let runningSubagentActive = TabSnapshot(
             id: UUID(),
             displayTitle: "repo · agy",
@@ -157,10 +166,12 @@ struct StatusDotViewTests {
             status: .idle,
             hasCompletedTurn: false,
             subagents: [SubagentNode(id: "w1", name: "Worker", state: .running)],
+            activeBackgroundTasks: [BackgroundTaskInfo(id: "conv/task-1", summary: "Timer: 8m 55s")],
             isSubagentTreeExpanded: true,
             isActive: false
         )
         #expect(StatusDotPresentation.forTab(runningSubagentActive) == .running)
+        #expect(StatusDotPresentation.forTab(runningSubagentActive).isBreathing == true)
 
         // Main waitingInput always takes precedence over active background tasks -> attention (red).
         let waitingWithBackground = TabSnapshot(

@@ -178,6 +178,31 @@ public struct BackgroundTaskInfo: Identifiable, Equatable, Sendable {
     }
 }
 
+/// Active foreground OpenSSH connection metadata observed via Darwin `libproc`.
+public struct SSHConnectionInfo: Equatable, Hashable, Sendable {
+    public let host: String
+    public let user: String?
+    public let port: Int?
+
+    public init(host: String, user: String? = nil, port: Int? = nil) {
+        self.host = host
+        self.user = user
+        self.port = port
+    }
+
+    /// Human-readable target summary such as `deploy@prod-api:2222` or `prod-api`.
+    public var displayTarget: String {
+        var result = host
+        if let user, !user.isEmpty {
+            result = "\(user)@\(result)"
+        }
+        if let port {
+            result = "\(result):\(port)"
+        }
+        return result
+    }
+}
+
 public struct SubagentNode: Identifiable, Equatable, Sendable {
     public let id: String
     public var name: String
@@ -332,8 +357,10 @@ public struct TabGroup: Identifiable, Equatable, Sendable {
 /// Unified ~6 pt status dot semantics shared across TabRowView, SubagentRowView,
 /// StageHeaderView, TabGroupHeaderView, Details Info, QuickSwitcherPanel, and accessibility.
 public enum StatusDotTone: Equatable, Sendable {
-    /// Yellow, gentle breathing — actively working.
+    /// Yellow, gentle breathing — main agent or subagent actively working.
     case running
+    /// Yellow, static — main agent idle while waiting on background script/timer output.
+    case waitingBackground
     /// Red, static — waiting for user input or failed/errored.
     case attention
     /// Green, static — ONLY confirmed completed turn (never plain `.idle` alone).
@@ -348,6 +375,7 @@ public enum StatusDotTone: Equatable, Sendable {
     public var accessibilityLabel: String {
         switch self {
         case .running: "running"
+        case .waitingBackground: "waiting for background task"
         case .attention: "needs attention"
         case .completed: "completed"
         case .neutral: "idle"
@@ -361,7 +389,8 @@ public enum StatusDotPresentation {
         status: AgentStatus,
         agentKind: AgentKind,
         hasCompletedTurn: Bool,
-        hasActiveBackgroundWork: Bool = false
+        hasRunningSubagent: Bool = false,
+        hasActiveBackgroundTasks: Bool = false
     ) -> StatusDotTone {
         switch status {
         case .waitingInput:
@@ -369,11 +398,16 @@ public enum StatusDotPresentation {
         case .running:
             return .running
         case .idle:
-            if agentKind != .shell && hasActiveBackgroundWork {
-                return .running
-            }
-            if agentKind != .shell && hasCompletedTurn {
-                return .completed
+            if agentKind != .shell {
+                if hasRunningSubagent {
+                    return .running
+                }
+                if hasActiveBackgroundTasks {
+                    return .waitingBackground
+                }
+                if hasCompletedTurn {
+                    return .completed
+                }
             }
             return .neutral
         }
@@ -384,8 +418,8 @@ public enum StatusDotPresentation {
             status: snapshot.status,
             agentKind: snapshot.agentKind,
             hasCompletedTurn: snapshot.hasCompletedTurn,
-            hasActiveBackgroundWork: !snapshot.activeBackgroundTasks.isEmpty
-                || snapshot.subagents.contains(where: { $0.state == .running })
+            hasRunningSubagent: snapshot.subagents.contains(where: { $0.state == .running }),
+            hasActiveBackgroundTasks: !snapshot.activeBackgroundTasks.isEmpty
         )
     }
 
@@ -537,6 +571,7 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
     public let workingDirectory: String
     public let gitBranch: String?
     public let agentKind: AgentKind
+    public let sshConnection: SSHConnectionInfo?
     public let status: AgentStatus
     public let ttyName: String?
     public let foregroundPID: pid_t?
@@ -583,6 +618,11 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
         return subagents.filter { $0.isActive || $0.needsAttention || !$0.hiddenInRail }
     }
 
+    /// Whether this tab is actively displaying a foreground SSH connection (plain shell running `ssh`).
+    public var isSSHActive: Bool {
+        agentKind == .shell && sshConnection != nil
+    }
+
     /// Whether this tab, any of its subagents, or any background command/timer is actively running.
     public var isRunningOrActive: Bool {
         status == .running
@@ -599,6 +639,7 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
         workingDirectory: String,
         gitBranch: String? = nil,
         agentKind: AgentKind,
+        sshConnection: SSHConnectionInfo? = nil,
         status: AgentStatus,
         ttyName: String? = nil,
         foregroundPID: pid_t? = nil,
@@ -624,6 +665,7 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
         self.workingDirectory = workingDirectory
         self.gitBranch = gitBranch
         self.agentKind = agentKind
+        self.sshConnection = sshConnection
         self.status = status
         self.ttyName = ttyName
         self.foregroundPID = foregroundPID
@@ -652,6 +694,7 @@ public protocol TabSessionProviding: AnyObject, Identifiable where ID == UUID {
     var projectName: String { get }
     var gitBranch: String? { get }
     var agentKind: AgentKind { get }
+    var sshConnection: SSHConnectionInfo? { get }
     var status: AgentStatus { get }
     var displayTitle: String { get }
     var customTitle: String? { get }
@@ -686,6 +729,7 @@ public protocol TabSessionProviding: AnyObject, Identifiable where ID == UUID {
 }
 
 public extension TabSessionProviding {
+    var sshConnection: SSHConnectionInfo? { nil }
     var activeBackgroundTasks: [BackgroundTaskInfo] { [] }
 
     func markNotificationsRead() {
