@@ -6,14 +6,12 @@ import Testing
 @MainActor
 final class SettingsWindowTests {
     private let directory: URL
-    private let defaultsName = "dev.mewty.tests.\(UUID().uuidString)"
-    private let defaults: UserDefaults
+    private let defaults = MemoryDefaults()
     private let settings: MewtySettings
     private let themes: ThemeManager
 
     init() throws {
         directory = try makeTemporaryDirectory()
-        defaults = try #require(UserDefaults(suiteName: defaultsName))
         settings = MewtySettings(configFileURL: directory.appendingPathComponent("settings.json"))
         themes = ThemeManager(
             settings: settings,
@@ -22,7 +20,6 @@ final class SettingsWindowTests {
     }
 
     deinit {
-        UserDefaults.standard.removePersistentDomain(forName: defaultsName)
         try? FileManager.default.removeItem(at: directory)
     }
 

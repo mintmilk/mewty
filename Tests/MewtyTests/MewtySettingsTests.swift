@@ -291,10 +291,6 @@ struct MewtySettingsTests {
     @Test("SettingsWindowController renders all 6 streamlined sections cleanly across both built-in themes without polluting host UserDefaults")
     @MainActor
     func settingsWindowLayoutSmokeTest() async throws {
-        let suiteName = "dev.mewty.tests.\(UUID().uuidString)"
-        let isolatedDefaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
-
         #expect(SettingsSection.allCases.count == 6)
         #expect(SettingsSection.fromStoredRawValue("shell") == .terminal)
         #expect(SettingsSection.fromStoredRawValue("controls") == .general)
@@ -314,7 +310,7 @@ struct MewtySettingsTests {
         let controller = SettingsWindowController(
             settings: isolatedSettings,
             themeManager: isolatedThemes,
-            userDefaults: isolatedDefaults
+            userDefaults: MemoryDefaults()
         )
         defer { controller.close() }
         let window = try #require(controller.window)

@@ -424,6 +424,21 @@ struct StatusSignalPriorityTests {
             #expect(dotAfterKey != .attention)
         }
 
+        // Return counts as a key too, also with nothing typed.
+        do {
+            let screen = FakeScreen("── ⠹ Working ─────────")
+            let session = makePiSession(showing: screen, presenter: PresenterSpy())
+            defer { session.terminate() }
+            session.applySimulatedScreenTail(screen.text)
+            session.terminalDidUpdateScrollbar(TerminalScrollbar(total: 100, offset: 60, len: 40))
+            feedPi(errorLine, to: session)
+            screen.text = "Error: API overloaded\n──────────────────────"
+            #expect(try await waitUntil { session.status == .waitingInput })
+            session.terminalView.onWillSubmitReturnKey?()
+            session.terminalView.onSubmitReturnKey?()
+            #expect(try await waitUntil { session.status == .idle })
+        }
+
         // 3. Pressing Esc during retry returns to idle without alert or completion mark.
         do {
             let screen = FakeScreen("── ⠋ Retrying (1/3) in 2s... ──────")

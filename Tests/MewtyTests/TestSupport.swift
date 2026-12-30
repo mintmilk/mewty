@@ -181,3 +181,12 @@ enum TestCursor {
         states[ObjectIdentifier(window)] = nil
     }
 }
+
+/// Keeps its values in memory. A named suite would leave an empty file in `~/Library/Preferences`.
+final class MemoryDefaults: UserDefaults {
+    private nonisolated(unsafe) var values: [String: Any] = [:]
+
+    override func object(forKey key: String) -> Any? { values[key] }
+    override func string(forKey key: String) -> String? { values[key] as? String }
+    override func set(_ value: Any?, forKey key: String) { values[key] = value }
+}
