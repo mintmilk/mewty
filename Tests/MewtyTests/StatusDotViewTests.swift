@@ -5,7 +5,7 @@ import Testing
 @Suite("Status Dot")
 @MainActor
 struct StatusDotViewTests {
-    private let theme = ThemeManager.fallbackNord
+    private let theme = ThemeManager.fallbackOneDark
 
     @Test("A dot in a hidden view does not breathe")
     func hiddenDot() {
@@ -13,11 +13,11 @@ struct StatusDotViewTests {
         let dot = StatusDotView(diameter: 6)
         parent.addSubview(dot)
 
-        dot.configure(status: .running, theme: theme, indicatorStyle: .glowDot, agentKind: .claude)
+        dot.configure(tone: .running, theme: theme)
         #expect(dot.isBreathing == true)
 
         parent.isHidden = true
-        dot.configure(status: .running, theme: theme, indicatorStyle: .glowDot, agentKind: .claude)
+        dot.configure(tone: .running, theme: theme)
         #expect(dot.layer?.animation(forKey: StatusDotView.breathingAnimationKey) == nil)
 
         parent.isHidden = false
@@ -27,11 +27,12 @@ struct StatusDotViewTests {
         }
     }
 
-    @Test("Only the dot of something running breathes")
-    func breathing() {
+    @Test("Only the dot of something running breathes, with zero decorative glow across all tones")
+    func breathingAndUnifiedDotWithoutGlow() {
         let dot = StatusDotView(diameter: 6)
-        dot.configure(status: .running, theme: theme, indicatorStyle: .glowDot, agentKind: .claude)
+        dot.configure(tone: .running, theme: theme)
         #expect(dot.isBreathing == true)
+        #expect(dot.layer?.shadowOpacity == 0)
         if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             let anim = dot.layer?.animation(forKey: StatusDotView.breathingAnimationKey)
             #expect(anim != nil)
@@ -39,21 +40,96 @@ struct StatusDotViewTests {
             #expect(anim?.autoreverses == true)
         }
 
-        // Transitioning to completed (.idle) stops breathing and removes animation cleanly.
-        dot.configure(status: .idle, theme: theme, indicatorStyle: .glowDot, agentKind: .claude)
+        // Confirmed completion uses static green with zero glow.
+        dot.configure(tone: .completed, theme: theme)
         #expect(dot.isBreathing == false)
+        #expect(dot.layer?.shadowOpacity == 0)
         #expect(dot.layer?.animation(forKey: StatusDotView.breathingAnimationKey) == nil)
 
-        // Transitioning to intervention (.waitingInput) stays crisp static red (non-breathing).
-        dot.configure(status: .waitingInput, theme: theme, indicatorStyle: .glowDot, agentKind: .claude)
+        // Attention uses static red with zero glow.
+        dot.configure(tone: .attention, theme: theme)
         #expect(dot.isBreathing == false)
+        #expect(dot.layer?.shadowOpacity == 0)
         #expect(dot.layer?.animation(forKey: StatusDotView.breathingAnimationKey) == nil)
 
-        // Subagent active running breathes; finished subagent stops breathing.
-        dot.configure(subagentState: .running, theme: theme, indicatorStyle: .glowDot)
+        // Neutral uses static neutral color with zero glow.
+        dot.configure(tone: .neutral, theme: theme)
+        #expect(dot.isBreathing == false)
+        #expect(dot.layer?.shadowOpacity == 0)
+
+        // Subagent running breathes; finished subagent stops breathing.
+        dot.configure(subagentState: .running, theme: theme)
         #expect(dot.isBreathing == true)
-        dot.configure(subagentState: .done, theme: theme, indicatorStyle: .glowDot)
+        #expect(dot.layer?.shadowOpacity == 0)
+        dot.configure(subagentState: .done, theme: theme)
         #expect(dot.isBreathing == false)
+        #expect(dot.layer?.shadowOpacity == 0)
         #expect(dot.layer?.animation(forKey: StatusDotView.breathingAnimationKey) == nil)
+    }
+
+    @Test("StatusDotPresentation never maps fresh idle agents to green and separates normal vs Inbox tone")
+    func sharedDotPresentationSemantics() {
+        // Plain shell -> neutral
+        let shell = TabSnapshot(
+            id: UUID(),
+            displayTitle: "shell",
+            projectName: "shell",
+            workingDirectory: "/tmp",
+            agentKind: .shell,
+            status: .idle,
+            subagents: [],
+            isSubagentTreeExpanded: true,
+            isActive: false
+        )
+        #expect(StatusDotPresentation.forTab(shell) == .neutral)
+
+        // Fresh idle coding agent (never completed a turn) -> neutral (NOT green!)
+        let freshClaude = TabSnapshot(
+            id: UUID(),
+            displayTitle: "repo · claude",
+            projectName: "repo",
+            workingDirectory: "/tmp/repo",
+            agentKind: .claude,
+            status: .idle,
+            hasCompletedTurn: false,
+            subagents: [],
+            isSubagentTreeExpanded: true,
+            isActive: false
+        )
+        #expect(StatusDotPresentation.forTab(freshClaude) == .neutral)
+        #expect(StatusDotPresentation.forTab(freshClaude).accessibilityLabel == "idle")
+
+        // Confirmed completion -> green
+        let completedClaude = TabSnapshot(
+            id: UUID(),
+            displayTitle: "repo · claude",
+            projectName: "repo",
+            workingDirectory: "/tmp/repo",
+            agentKind: .claude,
+            status: .idle,
+            hasCompletedTurn: true,
+            subagents: [],
+            isSubagentTreeExpanded: true,
+            isActive: false
+        )
+        #expect(StatusDotPresentation.forTab(completedClaude) == .completed)
+        #expect(StatusDotPresentation.forTab(completedClaude).accessibilityLabel == "completed")
+
+        // Parent completed + subagent waiting -> normal list shows green for parent, Inbox shows red!
+        let parentDoneSubagentWaiting = TabSnapshot(
+            id: UUID(),
+            displayTitle: "repo · claude",
+            projectName: "repo",
+            workingDirectory: "/tmp/repo",
+            agentKind: .claude,
+            status: .idle,
+            hasCompletedTurn: true,
+            subagents: [SubagentNode(id: "rev", name: "Reviewer", task: "Approve push?", state: .waitingInput)],
+            isSubagentTreeExpanded: true,
+            isActive: false
+        )
+        #expect(StatusDotPresentation.forTab(parentDoneSubagentWaiting) == .completed)
+        #expect(StatusDotPresentation.forInboxTab(parentDoneSubagentWaiting) == .attention)
+        #expect(StatusDotPresentation.forSubagent(.waitingInput) == .attention)
     }
 }

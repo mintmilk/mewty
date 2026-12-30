@@ -23,7 +23,6 @@ private final class PaletteFloatingPanel: NSPanel {
 private final class QuickSwitcherRowView: HoverTrackingView {
     private(set) var currentItem: QuickSwitcherItem?
     private var theme: MewtyTheme
-    private var indicatorStyle: TabStatusIndicatorStyle = .glowDot
     private var isSelected: Bool = false
     private var lastSymbolName: String?
 
@@ -110,13 +109,11 @@ private final class QuickSwitcherRowView: HoverTrackingView {
     func configure(
         item: QuickSwitcherItem,
         isSelected: Bool,
-        theme: MewtyTheme,
-        indicatorStyle: TabStatusIndicatorStyle
+        theme: MewtyTheme
     ) {
         self.currentItem = item
         self.isSelected = isSelected
         self.theme = theme
-        self.indicatorStyle = indicatorStyle
 
         let hasSubtitle = !(item.subtitle?.isEmpty ?? true)
         let usesDot = (item.category == .tab || item.category == .subagent)
@@ -170,9 +167,8 @@ private final class QuickSwitcherRowView: HoverTrackingView {
         performAppearanceUpdate()
     }
 
-    func applyTheme(_ theme: MewtyTheme, indicatorStyle: TabStatusIndicatorStyle) {
+    func applyTheme(_ theme: MewtyTheme) {
         self.theme = theme
-        self.indicatorStyle = indicatorStyle
         performAppearanceUpdate()
     }
 
@@ -206,15 +202,10 @@ private final class QuickSwitcherRowView: HoverTrackingView {
         }
 
         switch currentItem?.indicator {
-        case let .tab(status):
-            dotView.configure(
-                status: status,
-                theme: theme,
-                indicatorStyle: indicatorStyle,
-                agentKind: currentItem?.agentKind ?? .shell
-            )
+        case let .tab(tone):
+            dotView.configure(tone: tone, theme: theme)
         case let .subagent(state):
-            dotView.configure(subagentState: state, theme: theme, indicatorStyle: indicatorStyle)
+            dotView.configure(subagentState: state, theme: theme)
         case nil:
             break
         }
@@ -245,21 +236,21 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
     public private(set) var selectedIndex: Int = 0
 
     private let panel: PaletteFloatingPanel
-    private let backdrop = NSVisualEffectView()
-    private let tintOverlay = NSView()
+    let materialBackdrop = ChromeMaterialBackdropView(region: .commandPalette)
     private let searchIcon = NSImageView()
     private let searchField = NSTextField()
     private let topDivider = NSView()
-    private let scrollView = NSScrollView()
+    let scrollView = NSScrollView()
     private let documentView = FlippedView()
     private let resultsStack = NSStackView()
     private let emptyLabel = NSTextField(labelWithString: "No matching tabs, subagents, or commands")
     private let bottomDivider = NSView()
-    private let footerLabel = NSTextField(labelWithString: "↑↓ Navigate   ↵ Open   ! Waiting   > Commands   Esc Close")
+    private let footerLabel = NSTextField(labelWithString: "↑↓ Navigate   ↵ Open   ! Needs Attention   > Commands   Esc Close")
 
     private var catalog: [QuickSwitcherItem] = []
     private lazy var rowPool = StackRowPool<QuickSwitcherRowView>(in: resultsStack)
     private var theme: MewtyTheme
+    private var accessibilityOptions: AccessibilityDisplayOptions = .current
     private var displayPreferences: ChromeDisplayPreferences
     private var hasAppliedInitialTheme = false
     private var isDismissing = false
@@ -311,15 +302,7 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
         root.layer?.masksToBounds = true
         root.layer?.borderWidth = 1
 
-        backdrop.blendingMode = .behindWindow
-        backdrop.material = .popover
-        backdrop.state = .active
-        backdrop.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(backdrop)
-
-        tintOverlay.wantsLayer = true
-        tintOverlay.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(tintOverlay)
+        root.addSubview(materialBackdrop)
 
         let searchCfg = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
         searchIcon.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "Search")?
@@ -374,15 +357,10 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
         root.addSubview(footerLabel)
 
         NSLayoutConstraint.activate([
-            backdrop.topAnchor.constraint(equalTo: root.topAnchor),
-            backdrop.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            backdrop.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            backdrop.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-
-            tintOverlay.topAnchor.constraint(equalTo: root.topAnchor),
-            tintOverlay.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            tintOverlay.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            tintOverlay.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            materialBackdrop.topAnchor.constraint(equalTo: root.topAnchor),
+            materialBackdrop.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            materialBackdrop.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            materialBackdrop.bottomAnchor.constraint(equalTo: root.bottomAnchor),
 
             searchIcon.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
             searchIcon.topAnchor.constraint(equalTo: root.topAnchor, constant: 16),
@@ -428,15 +406,20 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
         panel.contentView = root
     }
 
-    public func applyTheme(_ theme: MewtyTheme) {
-        guard !hasAppliedInitialTheme || self.theme != theme else { return }
+    public func applyTheme(
+        _ theme: MewtyTheme,
+        accessibility: AccessibilityDisplayOptions = .current
+    ) {
+        guard !hasAppliedInitialTheme || self.theme != theme || self.accessibilityOptions != accessibility else { return }
         hasAppliedInitialTheme = true
         self.theme = theme
+        self.accessibilityOptions = accessibility
         panel.appearance = theme.appearance
+
+        materialBackdrop.apply(theme: theme, accessibility: accessibility)
 
         CATransaction.withoutActions {
             panel.contentView?.layer?.borderColor = theme.panelBorder.cgColor
-            tintOverlay.layer?.backgroundColor = theme.panelBackground.withAlpha(theme.isDark ? 0.86 : 0.90).cgColor
             topDivider.layer?.backgroundColor = theme.panelBorder.cgColor
             bottomDivider.layer?.backgroundColor = theme.panelBorder.cgColor
 
@@ -455,21 +438,21 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
         }
 
         for row in rowPool.rows {
-            row.applyTheme(theme, indicatorStyle: displayPreferences.statusIndicatorStyle)
+            row.applyTheme(theme)
         }
     }
 
     public func applyDisplayPreferences(_ preferences: ChromeDisplayPreferences) {
         guard displayPreferences != preferences else { return }
         displayPreferences = preferences
-        for row in rowPool.rows {
-            row.applyTheme(theme, indicatorStyle: preferences.statusIndicatorStyle)
-        }
     }
 
-    /// Refreshes the open palette's item list in place when tabs/subagents change underneath it.
+    /// Refreshes the open palette's item list in place when tabs/subagents change underneath it,
+    /// preserving stable selected item ID and scroll anchor so background updates never yank
+    /// the viewport back to the top.
     public func refreshCatalog(snapshots: [TabSnapshot], defaultAgent: AgentKind = .claude) {
         guard isVisible else { return }
+        let savedOrigin = scrollView.contentView.bounds.origin
         let previouslySelectedID = filteredItems.indices.contains(selectedIndex)
             ? filteredItems[selectedIndex].id
             : nil
@@ -482,10 +465,12 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
            let preservedIdx = filteredItems.firstIndex(where: { $0.id == previouslySelectedID })
         {
             selectedIndex = preservedIdx
+        } else if !filteredItems.isEmpty {
+            selectedIndex = min(max(selectedIndex, 0), filteredItems.count - 1)
         } else {
             selectedIndex = 0
         }
-        syncRows()
+        syncRows(resetScrollToTop: false, preservedOrigin: savedOrigin)
         resizePanelHeightForCurrentResults()
     }
 
@@ -494,7 +479,8 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
         in parentWindow: NSWindow,
         snapshots: [TabSnapshot],
         activeTheme: MewtyTheme,
-        defaultAgent: AgentKind = .claude
+        defaultAgent: AgentKind = .claude,
+        accessibility: AccessibilityDisplayOptions = .current
     ) {
         if isVisible {
             dismiss(restoreParentFocus: true)
@@ -504,6 +490,7 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
             snapshots: snapshots,
             defaultAgent: defaultAgent,
             theme: activeTheme,
+            accessibility: accessibility,
             in: parentWindow
         )
     }
@@ -513,11 +500,12 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
         snapshots: [TabSnapshot],
         defaultAgent: AgentKind = .claude,
         theme: MewtyTheme,
+        accessibility: AccessibilityDisplayOptions = .current,
         in parentWindow: NSWindow,
         initialQuery: String = ""
     ) {
         self.parentWindow = parentWindow
-        applyTheme(theme)
+        applyTheme(theme, accessibility: accessibility)
         catalog = QuickSwitcherSearchEngine.buildCatalog(
             snapshots: snapshots,
             defaultAgent: defaultAgent
@@ -575,8 +563,17 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
     public func applyQuery(_ query: String) {
         filteredItems = QuickSwitcherSearchEngine.filter(items: catalog, query: query)
         selectedIndex = 0
-        syncRows()
+        syncRows(resetScrollToTop: true, preservedOrigin: .zero)
         resizePanelHeightForCurrentResults()
+    }
+
+    var selectedItemID: String? {
+        guard selectedIndex >= 0, selectedIndex < filteredItems.count else { return nil }
+        return filteredItems[selectedIndex].id
+    }
+
+    var scrollOriginY: CGFloat {
+        scrollView.contentView.bounds.origin.y
     }
 
     public func moveSelection(by delta: Int) {
@@ -664,7 +661,7 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
 
     // MARK: - Pooled Row Rendering
 
-    private func syncRows() {
+    private func syncRows(resetScrollToTop: Bool, preservedOrigin: NSPoint) {
         emptyLabel.isHidden = !filteredItems.isEmpty
 
         rowPool.show(Array(filteredItems.enumerated())) {
@@ -678,13 +675,34 @@ public final class QuickSwitcherPanel: NSObject, NSTextFieldDelegate, NSWindowDe
             row.configure(
                 item: entry.element,
                 isSelected: entry.offset == selectedIndex,
-                theme: theme,
-                indicatorStyle: displayPreferences.statusIndicatorStyle
+                theme: theme
             )
         }
 
-        scrollView.contentView.scroll(to: .zero)
+        if resetScrollToTop {
+            scrollView.contentView.scroll(to: .zero)
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+            return
+        }
+
+        // Preserve scroll anchor on background updates with minimal clamp when the list shrinks,
+        // and keep the selected item visible if background reordering moved it out of view.
+        documentView.layoutSubtreeIfNeeded()
+        let clipHeight = scrollView.contentView.bounds.height
+        let docHeight = documentView.bounds.height
+        let maxY = max(0, docHeight - clipHeight)
+        let clampedOrigin = NSPoint(x: 0, y: min(max(preservedOrigin.y, 0), maxY))
+        scrollView.contentView.scroll(to: clampedOrigin)
         scrollView.reflectScrolledClipView(scrollView.contentView)
+
+        if rowPool.visibleRows.indices.contains(selectedIndex) {
+            let selectedRow = rowPool.visibleRows[selectedIndex]
+            let rowRect = selectedRow.convert(selectedRow.bounds, to: documentView)
+            if !scrollView.contentView.documentVisibleRect.intersects(rowRect) {
+                documentView.scrollToVisible(rowRect)
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+            }
+        }
     }
 
     private func updateSelectionHighlight() {

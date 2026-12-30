@@ -103,6 +103,9 @@ final class StubSession: TabSessionProviding {
 
     func markNotificationsRead() {
         hasUnreadNotification = false
+        for i in subagents.indices where subagents[i].state == .failed(seen: false) {
+            subagents[i].state = .failed(seen: true)
+        }
     }
 
     func jumpToPrompt(id: String) -> Bool {
@@ -132,7 +135,9 @@ final class StubSession: TabSessionProviding {
 @MainActor
 final class PresenterSpy: TerminalSessionPresenter {
     private(set) var notifications: [AgentNotificationPayload] = []
+    private(set) var clearMainCount = 0
     private(set) var clearCount = 0
+    private(set) var clearedSubagentIDs: [String] = []
 
     func session(_: TerminalSession, requestClipboardConfirmation request: TerminalClipboardConfirmationRequest) {
         request.respond(allow: false)
@@ -144,8 +149,16 @@ final class PresenterSpy: TerminalSessionPresenter {
         notifications.append(payload)
     }
 
+    func sessionDidClearMainNotification(_: TerminalSession) {
+        clearMainCount += 1
+    }
+
     func sessionDidClearNotifications(_: TerminalSession) {
         clearCount += 1
+    }
+
+    func session(_: TerminalSession, didClearSubagentNotification subagentID: String) {
+        clearedSubagentIDs.append(subagentID)
     }
 }
 

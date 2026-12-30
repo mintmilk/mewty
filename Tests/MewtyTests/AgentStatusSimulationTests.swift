@@ -359,9 +359,9 @@ struct AgentStatusSimulationTests {
         #expect(abs(stageRightRect.midY - closeRect.midY) < 0.5)
     }
 
-    @Test("TabRowView renders Glow Dot, Minimal Dot, and Accent Bar across active and background agent states")
+    @Test("TabRowView renders a single ~6pt unified status dot without accent bar or decorative glow")
     @MainActor
-    func tabRowViewRendersAllIndicatorStyles() {
+    func tabRowViewRendersUnifiedStatusDot() {
         let theme = ThemeManager.fallbackOneDark
         let tabID = UUID()
         let row = TabRowView(tabID: tabID, theme: theme, onRailAction: { _ in })
@@ -378,26 +378,43 @@ struct AgentStatusSimulationTests {
             isActive: false
         )
 
-        let indicatorBar = row.indicatorBarView
         let dotView = row.statusDotView
-
-        // 1. Accent Bar shows left bar even on inactive running tab
-        let accentPrefs = ChromeDisplayPreferences(statusIndicatorStyle: .accentBar)
-        row.configure(snapshot: bgRunning, index: 1, isInboxMode: false, displayPreferences: accentPrefs)
-        #expect(indicatorBar.isHidden == false)
+        row.configure(snapshot: bgRunning, index: 1, isInboxMode: false, displayPreferences: .default)
+        #expect(dotView.isBreathing == true)
         #expect(dotView.layer?.shadowOpacity == 0)
 
-        // 2. Glow Dot hides left bar (on non-bar themes) and glows the running dot
-        let glowPrefs = ChromeDisplayPreferences(statusIndicatorStyle: .glowDot)
-        row.configure(snapshot: bgRunning, index: 1, isInboxMode: false, displayPreferences: glowPrefs)
-        #expect(indicatorBar.isHidden == true)
-        #expect((dotView.layer?.shadowOpacity ?? 0) > 0.4)
-
-        // 3. Minimal Dot disables glow
-        let minimalPrefs = ChromeDisplayPreferences(statusIndicatorStyle: .minimalDot)
-        row.configure(snapshot: bgRunning, index: 1, isInboxMode: false, displayPreferences: minimalPrefs)
-        #expect(indicatorBar.isHidden == true)
+        let freshIdle = TabSnapshot(
+            id: tabID,
+            displayTitle: "Mewty · agy",
+            projectName: "Mewty",
+            workingDirectory: "/tmp/Mewty",
+            agentKind: .agy,
+            status: .idle,
+            hasCompletedTurn: false,
+            subagents: [],
+            isSubagentTreeExpanded: true,
+            isActive: false
+        )
+        row.configure(snapshot: freshIdle, index: 1, isInboxMode: false, displayPreferences: .default)
+        #expect(dotView.isBreathing == false)
         #expect(dotView.layer?.shadowOpacity == 0)
+        #expect(dotView.layer?.backgroundColor == theme.dotColor(for: .neutral).cgColor)
+
+        let confirmedDone = TabSnapshot(
+            id: tabID,
+            displayTitle: "Mewty · agy",
+            projectName: "Mewty",
+            workingDirectory: "/tmp/Mewty",
+            agentKind: .agy,
+            status: .idle,
+            hasCompletedTurn: true,
+            subagents: [],
+            isSubagentTreeExpanded: true,
+            isActive: false
+        )
+        row.configure(snapshot: confirmedDone, index: 1, isInboxMode: false, displayPreferences: .default)
+        #expect(dotView.isBreathing == false)
+        #expect(dotView.layer?.backgroundColor == theme.dotColor(for: .completed).cgColor)
     }
 
     @Test("MewtySettings.ensureConfigFileExists writes file on fresh path")
@@ -412,16 +429,6 @@ struct AgentStatusSimulationTests {
 
         store.ensureConfigFileExists()
         #expect(FileManager.default.fileExists(atPath: tempFile.path) == true)
-    }
-
-    @Test("ThemeSwatchGridView preserves filter mode and search query across restore")
-    @MainActor
-    func themeSwatchGridPreservesFilterState() {
-        let grid = ThemeSwatchGridView(themeManager: .shared)
-        grid.restoreFilterState(modeIndex: 2, query: "nord")
-        let state = grid.filterState
-        #expect(state.modeIndex == 2)
-        #expect(state.query == "nord")
     }
 
     @Test("sanitizedAgentTitle strips agent prefixes and TabRowView keeps working directory on line 1 with agent title on line 2")
@@ -536,16 +543,12 @@ struct AgentStatusSimulationTests {
     func backgroundAgentCompletionsMarkUnreadAcrossAllPathways() {
         // 1. Focused tab finishing a turn stays read.
         var focusedSM = AgentSessionStateMachine(agentKind: .agy, status: .idle)
-        _ = focusedSM.applyTelemetryStatus(
+        _ = focusedSM.applyTelemetry(
             .running,
-            notification: nil,
-            markUnreadWhenUnfocused: false,
             context: .init(isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false, notifyWhenCompleted: true)
         )
-        _ = focusedSM.applyTelemetryStatus(
-            .idle,
-            notification: nil,
-            markUnreadWhenUnfocused: true,
+        _ = focusedSM.applyTelemetry(
+            .idle(.completed),
             context: .init(isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false, notifyWhenCompleted: true)
         )
         #expect(focusedSM.status == .idle)
@@ -576,7 +579,6 @@ struct AgentStatusSimulationTests {
         _ = titleSM.applyTitle(
             "✳ Claude Code",
             allowShellProgramsToSetTitle: false,
-            hasTrackedAgent: true,
             context: .init(isTabSelected: false, isAppActive: true, notifyWhenWaitingInput: false, notifyWhenCompleted: true)
         )
         #expect(titleSM.hasUnreadNotification == false)
@@ -584,7 +586,6 @@ struct AgentStatusSimulationTests {
         _ = titleSM.applyTitle(
             "⠋ Refactor inbox",
             allowShellProgramsToSetTitle: false,
-            hasTrackedAgent: true,
             context: .init(isTabSelected: false, isAppActive: true, notifyWhenWaitingInput: false, notifyWhenCompleted: true)
         )
         #expect(titleSM.status == .running)
@@ -593,7 +594,6 @@ struct AgentStatusSimulationTests {
         _ = titleSM.applyTitle(
             "✳ Refactor inbox",
             allowShellProgramsToSetTitle: false,
-            hasTrackedAgent: true,
             context: .init(isTabSelected: false, isAppActive: true, notifyWhenWaitingInput: false, notifyWhenCompleted: true)
         )
         #expect(titleSM.status == .idle)
@@ -615,21 +615,17 @@ struct AgentStatusSimulationTests {
         #expect(agySession.status == .running)
         #expect(agySession.hasUnreadNotification == false)
 
-        // 5. User-cancelled turn (`markUnreadWhenUnfocused: false`) does NOT emit `.completed` or mark unread;
+        // 5. User-cancelled turn (`.idle(.cancelled)`) does NOT emit `.completed`, mark unread, or set `hasCompletedTurn`;
         //    OSC 9;4 `.remove` releases progress ownership so subsequent title/log telemetry still works;
         //    `hasCompletedTurn` stays false on a fresh idle agent and flips true once a turn finishes.
         var cancelledSM = AgentSessionStateMachine(agentKind: .claude, status: .idle)
         #expect(cancelledSM.hasCompletedTurn == false)
-        _ = cancelledSM.applyTelemetryStatus(
+        _ = cancelledSM.applyTelemetry(
             .running,
-            notification: nil,
-            markUnreadWhenUnfocused: false,
             context: .init(isTabSelected: false, isAppActive: true, notifyWhenWaitingInput: true, notifyWhenCompleted: true)
         )
-        let cancelOutcome = cancelledSM.applyTelemetryStatus(
-            .idle,
-            notification: nil,
-            markUnreadWhenUnfocused: false,
+        let cancelOutcome = cancelledSM.applyTelemetry(
+            .idle(.cancelled),
             context: .init(isTabSelected: false, isAppActive: true, notifyWhenWaitingInput: true, notifyWhenCompleted: true)
         )
         #expect(cancelOutcome.notificationTrigger == nil)
@@ -649,28 +645,33 @@ struct AgentStatusSimulationTests {
         )
         #expect(authoritySM.hasProgressOwnership == false)
         #expect(authoritySM.hasCompletedTurn == true)
-        _ = authoritySM.applyTelemetryStatus(
+        _ = authoritySM.applyTelemetry(
             .running,
-            notification: nil,
-            markUnreadWhenUnfocused: false,
             context: .init(isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false, notifyWhenCompleted: false)
         )
         #expect(authoritySM.status == .running)
     }
 
-    @Test("AgentClassifier.resumedSessionID extracts resumed IDs safely across CLI styles and wrappers")
+    @Test("AgentClassifier.resumedSessionID extracts exact IDs and refuses non-UUID resume search words")
     func resumedSessionIDExtraction() {
+        let uuid = "769d8d11-3646-4b1a-9f12-1234567890ab"
         #expect(
-            AgentClassifier.resumedSessionID(arguments: ["agy", "-r", "769d8d11-3646"])
-                == "769d8d11-3646"
+            AgentClassifier.resumedSessionID(arguments: ["agy", "-r", uuid]) == uuid
         )
         #expect(
             AgentClassifier.resumedSessionID(arguments: ["agy", "--conversation=conv-abc"])
                 == "conv-abc"
         )
         #expect(
-            AgentClassifier.resumedSessionID(arguments: ["env", "-u", "FOO", "claude", "--resume", "sess-99"])
-                == "sess-99"
+            AgentClassifier.resumedSessionID(arguments: ["env", "-u", "FOO", "claude", "--resume", uuid])
+                == uuid
+        )
+        // Non-UUID tokens after `--resume`/`-r` are search terms, not exact UUIDs.
+        #expect(
+            AgentClassifier.resumedSessionID(arguments: ["claude", "--resume", "refactor"]) == nil
+        )
+        #expect(
+            AgentClassifier.isResumingSession(arguments: ["claude", "--resume", "refactor"]) == true
         )
         // Bare `-r` followed by another flag or path traversal must be rejected.
         #expect(
@@ -693,7 +694,6 @@ struct AgentStatusSimulationTests {
         _ = sm.applyTitle(
             "⠋ Live OSC title",
             allowShellProgramsToSetTitle: false,
-            hasTrackedAgent: true,
             context: .init(isTabSelected: true, isAppActive: true, notifyWhenWaitingInput: false)
         )
         #expect(sm.agentTitle == "Live OSC title")

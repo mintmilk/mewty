@@ -28,6 +28,7 @@ public final class TabRailView: NSView {
     private var theme: MewtyTheme
     private var displayPreferences: ChromeDisplayPreferences
 
+    let materialBackdrop = ChromeMaterialBackdropView(region: .sidebar)
     private let dragHeader = WindowDragHeaderView()
     let hoverToolbar = NSStackView()
     let addButton: IconButton
@@ -94,6 +95,14 @@ public final class TabRailView: NSView {
         wantsLayer = true
         setAccessibilityIdentifier("tabRail.container")
         hover.onChange = { [weak self] in self?.updateHoverToolbarVisibility(animated: $0) }
+
+        addSubview(materialBackdrop)
+        NSLayoutConstraint.activate([
+            materialBackdrop.topAnchor.constraint(equalTo: topAnchor),
+            materialBackdrop.leadingAnchor.constraint(equalTo: leadingAnchor),
+            materialBackdrop.trailingAnchor.constraint(equalTo: trailingAnchor),
+            materialBackdrop.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
 
         dragHeader.translatesAutoresizingMaskIntoConstraints = false
         addSubview(dragHeader)
@@ -283,6 +292,31 @@ public final class TabRailView: NSView {
         rows[.subagent(tabID: tabID, subagentID: subagentID)] as? SubagentRowView
     }
 
+    /// Scrolls the specified tab (or subagent row) into the visible scroll viewport after layout,
+    /// without altering scroll position on unrelated background updates.
+    public func revealEntry(tabID: UUID, subagentID: String? = nil) {
+        layoutSubtreeIfNeeded()
+        let entryID: TabRailContent.EntryID = if let subagentID,
+            rows[.subagent(tabID: tabID, subagentID: subagentID)] != nil
+        {
+            .subagent(tabID: tabID, subagentID: subagentID)
+        } else {
+            .tab(tabID)
+        }
+        guard let targetRow = rows[entryID] else { return }
+        let rowFrameInDoc = targetRow.convert(targetRow.bounds, to: documentContainer)
+        documentContainer.scrollToVisible(rowFrameInDoc.insetBy(dx: 0, dy: -4))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+    }
+
+    /// Returns whether `tabID` (and optional `subagentID`) is currently listed in the rail.
+    public func containsVisibleEntry(tabID: UUID, subagentID: String? = nil) -> Bool {
+        if let subagentID {
+            return rows[.subagent(tabID: tabID, subagentID: subagentID)] != nil
+        }
+        return rows[.tab(tabID)] != nil
+    }
+
     // MARK: - Theme & Preferences
 
     public func applyDisplayPreferences(_ preferences: ChromeDisplayPreferences) {
@@ -293,20 +327,22 @@ public final class TabRailView: NSView {
         if previous.defaultAgent != preferences.defaultAgent {
             updateAddButtonTooltip()
         }
-        if previous.statusIndicatorStyle != preferences.statusIndicatorStyle
-            || previous.showTabShortcutNumbers != preferences.showTabShortcutNumbers
-        {
+        if previous.showTabShortcutNumbers != preferences.showTabShortcutNumbers {
             renderRows()
         }
     }
 
-    public func applyTheme(_ theme: MewtyTheme) {
+    public func applyTheme(
+        _ theme: MewtyTheme,
+        accessibility: AccessibilityDisplayOptions = .current
+    ) {
         let changed = (self.theme != theme)
         self.theme = theme
         updateAddButtonTooltip()
 
+        materialBackdrop.apply(theme: theme, accessibility: accessibility)
         CATransaction.withoutActions {
-            layer?.backgroundColor = theme.sidebarBackground.cgColor
+            layer?.backgroundColor = NSColor.clear.cgColor
             inboxTitleField.textColor = theme.tertiary.nsColor
             emptyInboxLabel.textColor = theme.tertiary.nsColor
         }

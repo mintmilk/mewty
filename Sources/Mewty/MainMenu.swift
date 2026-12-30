@@ -78,8 +78,8 @@ enum MainMenu {
     private static func configureApp(_ menu: NSMenu) {
         menu.command(AboutWindow.menuTitle, #selector(AppDelegate.showAbout(_:)))
         menu.addItem(.separator())
-        menu.command("Settings…", #selector(MainWindowController.openGeneralSettings(_:)), .openSettings)
-        menu.command("Reload Configuration", #selector(MainWindowController.reloadConfiguration(_:)), .reloadConfiguration)
+        menu.command("Settings…", #selector(AppDelegate.openGeneralSettings(_:)), .openSettings)
+        menu.paletteCommand(.reloadConfig)
         menu.addItem(.separator())
         NSApp.servicesMenu = menu.submenu("Services")
         menu.addItem(.separator())
@@ -92,8 +92,10 @@ enum MainMenu {
 
     private static func configureTabs(_ menu: NSMenu, delegate: MainMenuDelegate) {
         menu.delegate = delegate
-        menu.command("Open Terminal", #selector(AppDelegate.newWindow(_:)), .openTerminal)
         menu.command("New Tab", #selector(MainWindowController.newTab(_:)), .newTab)
+        let newTabAlias = menu.command("New Tab", #selector(MainWindowController.newTab(_:)), .openTerminal)
+        newTabAlias.isHidden = true
+        newTabAlias.allowsKeyEquivalentWhenHidden = true
         menu.command(delegate.newAgentTitle, #selector(MainWindowController.newDefaultAgentTab(_:)), .newDefaultAgentTab)
         let agents = menu.submenu("New Agent Tab")
         for agent in AgentKind.codingAgents {
@@ -104,7 +106,7 @@ enum MainMenu {
         menu.addItem(.separator())
         menu.command("Previous Tab", #selector(MainWindowController.selectPreviousTab(_:)), .previousTab)
         menu.command("Next Tab", #selector(MainWindowController.selectNextTab(_:)), .nextTab)
-        menu.command("Next Waiting Tab", #selector(MainWindowController.selectNextWaitingTab(_:)), .nextWaitingTab)
+        menu.paletteCommand(.nextWaitingTab)
         let jump = menu.submenu("Go to Tab")
         for slot in KeyCombination.tabSlots {
             let title = slot == 9 ? "Last Tab" : "Tab \(slot)"
@@ -129,7 +131,7 @@ enum MainMenu {
         menu.command("Paste", #selector(NSText.paste(_:)), KeyCombination("v"))
         menu.command("Select All", #selector(NSResponder.selectAll(_:)), KeyCombination("a"))
         menu.addItem(.separator())
-        menu.command("Clear Screen", #selector(MainWindowController.clearScreen(_:)), .clearScreen)
+        menu.paletteCommand(.clearScreen)
     }
 
     private static func configureView(_ menu: NSMenu, delegate: MainMenuDelegate) {
@@ -145,13 +147,13 @@ enum MainMenu {
         details.command("Prompts", #selector(MainWindowController.showDetailsPrompts(_:)))
 
         menu.addItem(.separator())
-        menu.command("Increase Font Size", #selector(MainWindowController.increaseFontSize(_:)), .increaseFontSize)
-        let plus = menu.command("Increase Font Size", #selector(MainWindowController.increaseFontSize(_:)), KeyCombination("+"))
+        menu.paletteCommand(.increaseFontSize)
+        let plus = menu.command(PaletteCommand.increaseFontSize.title, PaletteCommand.increaseFontSize.selector, KeyCombination("+"))
         plus.isHidden = true
         plus.allowsKeyEquivalentWhenHidden = true
-        menu.command("Decrease Font Size", #selector(MainWindowController.decreaseFontSize(_:)), .decreaseFontSize)
-        menu.command("Reset Font Size", #selector(MainWindowController.resetFontSize(_:)), .resetFontSize)
-        menu.command("Appearance & Themes…", #selector(MainWindowController.openAppearanceSettings(_:)))
+        menu.paletteCommand(.decreaseFontSize)
+        menu.paletteCommand(.resetFontSize)
+        menu.command("\(PaletteCommand.openThemes.title)…", PaletteCommand.openThemes.selector)
         menu.addItem(.separator())
         menu.command("Enter Full Screen", #selector(MainWindowController.toggleWindowFullScreen(_:)), .toggleFullScreen)
     }
@@ -162,6 +164,11 @@ private extension NSMenu {
         let menu = NSMenu(title: title)
         addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = menu
         return menu
+    }
+
+    @discardableResult
+    func paletteCommand(_ cmd: PaletteCommand, title: String? = nil) -> NSMenuItem {
+        command(title ?? cmd.title, cmd.selector, cmd.shortcut?.keys)
     }
 
     @discardableResult

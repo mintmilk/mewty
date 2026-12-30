@@ -46,4 +46,221 @@ struct MainWindowControllerTests {
         stage.layoutSubtreeIfNeeded()
         #expect(!stage.headerView.subviews.contains { $0.frame.height == 1 && $0.frame.width > 100 })
     }
+
+    @Test("⌘9 with 30 tabs at 360pt window height scrolls the last tab into visible rail bounds and background updates preserve scroll")
+    func lastTabShortcutScrollsIntoVisibleRailAt360ptHeight() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        let sessions = (1 ... 30).map { i in
+            store.createTab(profile: .shell(workingDirectory: "/tmp/tab-\(i)")) as! StubSession
+        }
+        store.selectTab(id: sessions[0].id)
+
+        let controller = MainWindowController(tabStore: store, settings: settings)
+        defer { controller.close() }
+        let window = try #require(controller.window)
+        window.setContentSize(NSSize(width: 900, height: 360))
+        window.layoutIfNeeded()
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        // Jump to last tab (⌘9) -> must select tab 30 AND scroll it into the rail's visible rect!
+        controller.selectTabShortcut(slot: 9)
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        let lastSession = try #require(sessions.last)
+        #expect(store.activeTabID == lastSession.id)
+        let lastRow = try #require(controller.railView.rowViewsByID[lastSession.id])
+        let docView = try #require(controller.railView.scrollView.documentView)
+        let rowRectInDoc = lastRow.convert(lastRow.bounds, to: docView)
+        let visibleRect = controller.railView.scrollView.contentView.documentVisibleRect
+        #expect(visibleRect.origin.y > 0)
+        #expect(visibleRect.intersects(rowRectInDoc))
+
+        // Background metadata update on tab 1 must NOT reset rail scroll position back to top!
+        let originBefore = controller.railView.scrollView.contentView.bounds.origin.y
+        sessions[0].status = .running
+        sessions[0].onChange?(sessions[0])
+        window.contentView?.layoutSubtreeIfNeeded()
+        #expect(abs(controller.railView.scrollView.contentView.bounds.origin.y - originBefore) < 2)
+    }
+
+    @Test("Locate-first navigation expands collapsed group & subagent tree, exits Inbox when filtered, and clears finished failures while keeping waiting items")
+    func locateFirstNavigationForNotificationsShortcutAndPalette() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+
+        let tab1 = store.createTab(profile: .shell(workingDirectory: "/tmp/one")) as! StubSession
+        let tab2 = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/two")) as! StubSession
+        tab2.status = .idle
+        tab2.hasCompletedTurn = true
+        tab2.subagents = [
+            SubagentNode(id: "rev", name: "Reviewer", task: "Approve PR?", state: .waitingInput),
+        ]
+        tab2.isSubagentTreeExpanded = false
+
+        let tab3 = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/three")) as! StubSession
+        tab3.status = .idle
+        tab3.hasCompletedTurn = true
+        tab3.subagents = [
+            SubagentNode(id: "bld", name: "Builder", task: "Compile failed", state: .failed(seen: false)),
+        ]
+        tab3.isSubagentTreeExpanded = false
+
+        let group2 = try #require(store.createGroup(forTabID: tab2.id))
+        store.setGroupCollapsed(id: group2.id, collapsed: true)
+        store.selectTab(id: tab1.id)
+
+        let controller = MainWindowController(tabStore: store, settings: settings)
+        defer { controller.close() }
+        let window = try #require(controller.window)
+        window.layoutIfNeeded()
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        // 1. ⌘⇧U jumps to tab2 + Reviewer subagent, expanding both collapsed group and subagent tree;
+        //    because Reviewer is still waiting input, tab2 remains in attention!
+        controller.selectNextWaitingTab(nil)
+        #expect(store.activeTabID == tab2.id)
+        #expect(store.selectedSubagentID == "rev")
+        #expect(tab2.isSubagentTreeExpanded == true)
+        #expect(store.group(forTabID: tab2.id)?.isCollapsed == false)
+        #expect(TabStore.sessionAttention(tab2)?.reason == .subagentWaiting(subagentID: "rev", name: "Reviewer", detail: "Approve PR?"))
+
+        // 2. Notification click on tab3 + Builder (finished failed subagent) expands tree and clears unread failure!
+        controller.navigateToNotificationTarget(tabID: tab3.id, subagentID: "bld")
+        #expect(store.activeTabID == tab3.id)
+        #expect(store.selectedSubagentID == "bld")
+        #expect(tab3.isSubagentTreeExpanded == true)
+        #expect(TabStore.sessionAttention(tab3) == nil)
+
+        // 3. In Inbox mode, jumping to tab1 (filtered out) or creating a new tab exits Inbox & reveals target!
+        controller.railView.setInboxMode(true)
+        #expect(controller.railView.isInboxMode == true)
+        #expect(!controller.railView.containsVisibleEntry(tabID: tab1.id))
+        controller.executeQuickSwitcherAction(.selectTab(tab1.id))
+        #expect(controller.railView.isInboxMode == false)
+        #expect(controller.railView.containsVisibleEntry(tabID: tab1.id))
+
+        controller.railView.setInboxMode(true)
+        controller.newTab(nil)
+        #expect(controller.railView.isInboxMode == false)
+        let newlyCreated = try #require(store.activeTabID)
+        #expect(controller.railView.containsVisibleEntry(tabID: newlyCreated))
+    }
+
+    @Test("WindowColumnsLayout allocates terminal-first space across 560pt, 188/220pt, 240/300pt, and large fonts without polluting user panel preferences")
+    func terminalFirstColumnAllocationAndAutoRestore() throws {
+        // Pure solver checks:
+        let defaultMin = WindowColumnsLayout.minimumTerminalWidth(forFontPointSize: 13)
+        #expect(defaultMin >= 320)
+
+        // 560pt width with default 188 / 220 -> Details auto-collapses first, Sidebar stays, terminal never crushed to ~150pt!
+        let narrowDefault = WindowColumnsLayout.resolve(
+            availableWidth: 560,
+            wantSidebar: true,
+            preferredSidebarWidth: 188,
+            wantDetails: true,
+            preferredDetailsWidth: 220,
+            hasSidebarDivider: true,
+            hasDetailsDivider: true,
+            minTerminalWidth: defaultMin
+        )
+        #expect(narrowDefault.showsDetails == false)
+        #expect(narrowDefault.autoCollapsedDetails == true)
+        #expect(narrowDefault.showsSidebar == true)
+        #expect(narrowDefault.terminalWidth >= defaultMin)
+
+        // 560pt width with max 240 / 300 -> BOTH Details and Sidebar auto-collapse, zero overflow!
+        let narrowMax = WindowColumnsLayout.resolve(
+            availableWidth: 560,
+            wantSidebar: true,
+            preferredSidebarWidth: 240,
+            wantDetails: true,
+            preferredDetailsWidth: 300,
+            hasSidebarDivider: true,
+            hasDetailsDivider: true,
+            minTerminalWidth: defaultMin
+        )
+        #expect(narrowMax.showsDetails == false)
+        #expect(narrowMax.showsSidebar == false)
+        #expect(narrowMax.terminalWidth == 560)
+
+        // Large font (20pt) at 800pt width -> Details auto-collapses first; at 700pt -> both auto-collapse.
+        let largeFontMin = WindowColumnsLayout.minimumTerminalWidth(forFontPointSize: 20)
+        #expect(largeFontMin > defaultMin)
+        let largeFont800 = WindowColumnsLayout.resolve(
+            availableWidth: 800,
+            wantSidebar: true,
+            preferredSidebarWidth: 188,
+            wantDetails: true,
+            preferredDetailsWidth: 220,
+            hasSidebarDivider: true,
+            hasDetailsDivider: true,
+            minTerminalWidth: largeFontMin
+        )
+        #expect(largeFont800.showsDetails == false)
+        #expect(largeFont800.showsSidebar == true)
+        #expect(largeFont800.terminalWidth >= largeFontMin)
+
+        // Live MainWindowController resize auto-collapses Details -> Sidebar and auto-restores on widen
+        // WITHOUT mutating user's manual sidebar/details preferences!
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        settings.update {
+            $0.sidebarWidth = 240
+            $0.detailsPanelWidth = 300
+            $0.showSidebarOnLaunch = true
+            $0.showDetailsPanelOnLaunch = true
+        }
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        let controller = MainWindowController(tabStore: store, settings: settings)
+        defer { controller.close() }
+        let window = try #require(controller.window)
+
+        window.setContentSize(NSSize(width: 1120, height: 720))
+        controller.windowDidResize(Notification(name: NSWindow.didResizeNotification, object: window))
+        #expect(controller.resolvedColumnsLayout.showsSidebar == true)
+        #expect(controller.resolvedColumnsLayout.showsDetails == true)
+
+        // Narrow to 560pt -> both auto-collapse, yet user preferences remain intact!
+        window.setContentSize(NSSize(width: 560, height: 360))
+        controller.windowDidResize(Notification(name: NSWindow.didResizeNotification, object: window))
+        #expect(controller.resolvedColumnsLayout.showsDetails == false)
+        #expect(controller.resolvedColumnsLayout.showsSidebar == false)
+        #expect(controller.resolvedColumnsLayout.terminalWidth >= 558)
+        #expect(controller.prefersSidebarVisible == true)
+        #expect(controller.prefersDetailsPanelVisible == true)
+
+        // Widen back to 1120pt -> both panels automatically restore!
+        window.setContentSize(NSSize(width: 1120, height: 720))
+        controller.windowDidResize(Notification(name: NSWindow.didResizeNotification, object: window))
+        #expect(controller.resolvedColumnsLayout.showsSidebar == true)
+        #expect(controller.resolvedColumnsLayout.showsDetails == true)
+    }
+
+    @Test("newTab inherits active tab group and working directory policy cleanly")
+    func newTabInheritsGroupAndWorkingDirectory() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        settings.update { $0.workingDirectoryMode = .inheritActiveTab }
+
+        let store = TabStore(settings: settings) { StubSession(profile: $0) }
+        let first = store.createTab(profile: .shell(workingDirectory: "/tmp/workspace-a")) as! StubSession
+        first.resolvedWorkingDirectory = "/tmp/workspace-a/sub"
+        let group = try #require(store.createGroup(forTabID: first.id))
+
+        let controller = MainWindowController(tabStore: store, settings: settings)
+        defer { controller.close() }
+
+        controller.newTab(nil)
+        #expect(store.sessions.count == 2)
+        let second = try #require(store.activeSession)
+        #expect(second.workingDirectory == "/tmp/workspace-a/sub")
+        #expect(store.group(forTabID: second.id)?.id == group.id)
+    }
 }

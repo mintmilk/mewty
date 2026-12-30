@@ -3,6 +3,19 @@ import Foundation
 // MARK: - Command Palette & Quick Switcher Domain Models
 
 public enum PaletteCommand: String, CaseIterable, Equatable, Sendable {
+    public struct Descriptor: Sendable {
+        public let title: String
+        public let subtitle: String
+        public let shortcut: Shortcut?
+        public let symbolName: String
+        public let keywords: String
+        public let selectorName: String
+        public let opensSettings: Bool
+        public let requiresActiveGroup: Bool
+
+        public var selector: Selector { Selector(selectorName) }
+    }
+
     case nextWaitingTab
     case toggleSubagentTree
     case toggleSidebar
@@ -20,112 +33,202 @@ public enum PaletteCommand: String, CaseIterable, Equatable, Sendable {
     case removeFromGroup
     case closeActiveTab
 
+    /// Single source of truth for command title, subtitle, shortcut, SF Symbol, search keywords,
+    /// AppKit responder-chain selector, and availability requirements across Menus, Command Palette,
+    /// and Settings Shortcuts.
+    public var descriptor: Descriptor {
+        switch self {
+        case .nextWaitingTab:
+            Descriptor(
+                title: "Next Tab Needing Attention",
+                subtitle: "Jump to the next tab or subagent that needs attention",
+                shortcut: .nextWaitingTab,
+                symbolName: "bell.badge",
+                keywords: "needs attention unread waiting input permission notification next",
+                selectorName: "selectNextWaitingTab:",
+                opensSettings: false,
+                requiresActiveGroup: false
+            )
+        case .toggleSubagentTree:
+            Descriptor(
+                title: "Toggle Subagent Tree",
+                subtitle: "Expand or collapse subagents under the active tab",
+                shortcut: .toggleSubagentTree,
+                symbolName: "list.bullet.indent",
+                keywords: "subagent tree expand collapse fold children",
+                selectorName: "toggleSubagentTree:",
+                opensSettings: false,
+                requiresActiveGroup: false
+            )
+        case .toggleSidebar:
+            Descriptor(
+                title: "Toggle Left Sidebar",
+                subtitle: "Show or hide the conversation tabs rail",
+                shortcut: .toggleSidebar,
+                symbolName: "sidebar.left",
+                keywords: "sidebar rail hide show fullscreen zen",
+                selectorName: "toggleSidebar:",
+                opensSettings: false,
+                requiresActiveGroup: false
+            )
+        case .toggleInbox:
+            Descriptor(
+                title: "Toggle Inbox",
+                subtitle: "Filter sidebar to tabs needing attention or unread",
+                shortcut: .toggleInbox,
+                symbolName: "tray",
+                keywords: "inbox notifications unread needs attention filter",
+                selectorName: "toggleInbox:",
+                opensSettings: false,
+                requiresActiveGroup: false
+            )
+        case .toggleDetailsPanel:
+            Descriptor(
+                title: "Toggle Details Panel",
+                subtitle: "Show or hide right-side Info & Prompts inspector",
+                shortcut: .toggleDetailsPanel,
+                symbolName: "sidebar.right",
+                keywords: "details inspector info prompts right panel",
+                selectorName: "toggleDetailsPanel:",
+                opensSettings: false,
+                requiresActiveGroup: false
+            )
+        case .clearScreen:
+            Descriptor(
+                title: "Clear Screen",
+                subtitle: "Ghostty native clear_screen on active surface",
+                shortcut: .clearScreen,
+                symbolName: "sparkles",
+                keywords: "clear screen scrollback reset ghostty",
+                selectorName: "clearScreen:",
+                opensSettings: false,
+                requiresActiveGroup: false
+            )
+        case .reloadConfig:
+            Descriptor(
+                title: "Reload Configuration",
+                subtitle: "Hot-reload Ghostty config and Mewty settings",
+                shortcut: .reloadConfiguration,
+                symbolName: "arrow.clockwise",
+                keywords: "reload config ghostty settings refresh",
+                selectorName: "reloadConfiguration:",
+                opensSettings: false,
+                requiresActiveGroup: false
+            )
+        case .openSettings:
+            Descriptor(
+                title: "Open Settings",
+                subtitle: "Open Mewty Settings window",
+                shortcut: .openSettings,
+                symbolName: "gearshape",
+                keywords: "settings preferences config",
+                selectorName: "openGeneralSettings:",
+                opensSettings: true,
+                requiresActiveGroup: false
+            )
+        case .openThemes:
+            Descriptor(
+                title: "Appearance & Themes",
+                subtitle: "Switch between One Dark and Ink Mist",
+                shortcut: nil,
+                symbolName: "paintpalette",
+                keywords: "themes colors appearance one dark ink mist",
+                selectorName: "openAppearanceSettings:",
+                opensSettings: true,
+                requiresActiveGroup: false
+            )
+        case .increaseFontSize:
+            Descriptor(
+                title: "Increase Font Size",
+                subtitle: "Zoom active terminal font larger",
+                shortcut: .increaseFontSize,
+                symbolName: "plus.magnifyingglass",
+                keywords: "font zoom bigger larger increase",
+                selectorName: "increaseFontSize:",
+                opensSettings: false,
+                requiresActiveGroup: false
+            )
+        case .decreaseFontSize:
+            Descriptor(
+                title: "Decrease Font Size",
+                subtitle: "Zoom active terminal font smaller",
+                shortcut: .decreaseFontSize,
+                symbolName: "minus.magnifyingglass",
+                keywords: "font zoom smaller decrease",
+                selectorName: "decreaseFontSize:",
+                opensSettings: false,
+                requiresActiveGroup: false
+            )
+        case .resetFontSize:
+            Descriptor(
+                title: "Reset Font Size",
+                subtitle: "Restore configured terminal font size",
+                shortcut: .resetFontSize,
+                symbolName: "textformat.size",
+                keywords: "font zoom reset default size",
+                selectorName: "resetFontSize:",
+                opensSettings: false,
+                requiresActiveGroup: false
+            )
+        case .toggleFullScreen:
+            Descriptor(
+                title: "Toggle Full Screen",
+                subtitle: "Enter or exit native macOS full screen",
+                shortcut: .toggleFullScreen,
+                symbolName: "arrow.up.left.and.arrow.down.right",
+                keywords: "fullscreen window maximize",
+                selectorName: "toggleWindowFullScreen:",
+                opensSettings: false,
+                requiresActiveGroup: false
+            )
+        case .newGroup:
+            Descriptor(
+                title: "New Group",
+                subtitle: "Put the active tab into a group of its own",
+                shortcut: nil,
+                symbolName: "folder.badge.plus",
+                keywords: "group tabs organize create",
+                selectorName: "createGroupForActiveTab:",
+                opensSettings: false,
+                requiresActiveGroup: false
+            )
+        case .removeFromGroup:
+            Descriptor(
+                title: "Remove from Group",
+                subtitle: "Take the active tab out of its group",
+                shortcut: nil,
+                symbolName: "folder.badge.minus",
+                keywords: "group ungroup tabs organize leave",
+                selectorName: "removeActiveTabFromGroup:",
+                opensSettings: false,
+                requiresActiveGroup: true
+            )
+        case .closeActiveTab:
+            Descriptor(
+                title: "Close Active Tab",
+                subtitle: "Terminate and close the active tab",
+                shortcut: .closeTab,
+                symbolName: "xmark.circle",
+                keywords: "close tab kill exit",
+                selectorName: "closeActiveTab:",
+                opensSettings: false,
+                requiresActiveGroup: false
+            )
+        }
+    }
+
     /// Whether it leads to another window, which keeps the keyboard.
-    var opensSettings: Bool {
-        self == .openSettings || self == .openThemes
-    }
+    var opensSettings: Bool { descriptor.opensSettings }
 
-    public var title: String {
-        switch self {
-        case .nextWaitingTab: "Jump to Next Waiting Tab"
-        case .toggleSubagentTree: "Toggle Subagent Tree"
-        case .toggleSidebar: "Toggle Left Sidebar"
-        case .toggleInbox: "Toggle Inbox Filter"
-        case .toggleDetailsPanel: "Toggle Details Panel"
-        case .clearScreen: "Clear Screen"
-        case .reloadConfig: "Reload Configuration"
-        case .openSettings: "Open Settings"
-        case .openThemes: "Appearance & Themes"
-        case .increaseFontSize: "Increase Font Size"
-        case .decreaseFontSize: "Decrease Font Size"
-        case .resetFontSize: "Reset Font Size"
-        case .toggleFullScreen: "Toggle Full Screen"
-        case .newGroup: "New Group"
-        case .removeFromGroup: "Remove from Group"
-        case .closeActiveTab: "Close Active Tab"
-        }
-    }
+    public var title: String { descriptor.title }
+    public var subtitle: String { descriptor.subtitle }
+    public var shortcut: Shortcut? { descriptor.shortcut }
+    public var symbolName: String { descriptor.symbolName }
+    public var keywords: String { descriptor.keywords }
+    public var selector: Selector { descriptor.selector }
 
-    public var subtitle: String {
-        switch self {
-        case .nextWaitingTab: "Focus next tab that needs your attention"
-        case .toggleSubagentTree: "Expand or collapse subagents under the active tab"
-        case .toggleSidebar: "Hide or show the conversation rail"
-        case .toggleInbox: "Filter sidebar to waiting, completed & running agents"
-        case .toggleDetailsPanel: "Show or hide right-side Info & Prompts inspector"
-        case .clearScreen: "Ghostty clear_screen on active terminal"
-        case .reloadConfig: "Hot-reload Ghostty config, Mewty settings & themes"
-        case .openSettings: "Configure shell, agents, view & appearance"
-        case .openThemes: "Browse and switch Mewty color themes"
-        case .increaseFontSize: "Zoom active terminal font larger"
-        case .decreaseFontSize: "Zoom active terminal font smaller"
-        case .resetFontSize: "Restore configured terminal font size"
-        case .toggleFullScreen: "Enter or exit macOS native full screen"
-        case .newGroup: "Put the active tab into a group of its own"
-        case .removeFromGroup: "Take the active tab out of its group"
-        case .closeActiveTab: "Terminate and close the active tab"
-        }
-    }
-
-    public var shortcut: Shortcut? {
-        switch self {
-        case .nextWaitingTab: .nextWaitingTab
-        case .toggleSubagentTree: .toggleSubagentTree
-        case .toggleSidebar: .toggleSidebar
-        case .toggleInbox: .toggleInbox
-        case .toggleDetailsPanel: .toggleDetailsPanel
-        case .clearScreen: .clearScreen
-        case .reloadConfig: .reloadConfiguration
-        case .openSettings: .openSettings
-        case .openThemes, .newGroup, .removeFromGroup: nil
-        case .increaseFontSize: .increaseFontSize
-        case .decreaseFontSize: .decreaseFontSize
-        case .resetFontSize: .resetFontSize
-        case .toggleFullScreen: .toggleFullScreen
-        case .closeActiveTab: .closeTab
-        }
-    }
-
-    public var symbolName: String {
-        switch self {
-        case .nextWaitingTab: "bell.badge"
-        case .toggleSubagentTree: "list.bullet.indent"
-        case .toggleSidebar: "sidebar.left"
-        case .toggleInbox: "tray"
-        case .toggleDetailsPanel: "sidebar.right"
-        case .clearScreen: "sparkles"
-        case .reloadConfig: "arrow.clockwise"
-        case .openSettings: "gearshape"
-        case .openThemes: "paintpalette"
-        case .increaseFontSize: "plus.magnifyingglass"
-        case .decreaseFontSize: "minus.magnifyingglass"
-        case .resetFontSize: "textformat.size"
-        case .toggleFullScreen: "arrow.up.left.and.arrow.down.right"
-        case .newGroup: "folder.badge.plus"
-        case .removeFromGroup: "folder.badge.minus"
-        case .closeActiveTab: "xmark.circle"
-        }
-    }
-
-    public var keywords: String {
-        switch self {
-        case .nextWaitingTab: "waiting attention input permission notification next"
-        case .toggleSubagentTree: "subagent tree expand collapse fold children"
-        case .toggleSidebar: "sidebar rail hide show fullscreen zen"
-        case .toggleInbox: "inbox notifications unread filter"
-        case .toggleDetailsPanel: "details inspector info prompts right panel"
-        case .clearScreen: "clear screen scrollback reset ghostty"
-        case .reloadConfig: "reload config ghostty settings theme refresh"
-        case .openSettings: "settings preferences config"
-        case .openThemes: "themes colors appearance palette mewty"
-        case .increaseFontSize: "font zoom bigger larger increase"
-        case .decreaseFontSize: "font zoom smaller decrease"
-        case .resetFontSize: "font zoom reset default size"
-        case .toggleFullScreen: "fullscreen window maximize"
-        case .newGroup: "group tabs organize create"
-        case .removeFromGroup: "group ungroup tabs organize leave"
-        case .closeActiveTab: "close tab kill exit"
-        }
+    public func isAvailable(hasActiveGroup: Bool) -> Bool {
+        !descriptor.requiresActiveGroup || hasActiveGroup
     }
 }
 
@@ -145,9 +248,9 @@ public struct QuickSwitcherItem: Identifiable, Equatable, Sendable {
         case command = 3
     }
 
-    /// The status dot shown beside a tab or subagent; launchers and commands have none.
+    /// The unified ~6 pt status dot shown beside a tab or subagent; launchers and commands have none.
     public enum Indicator: Equatable, Sendable {
-        case tab(AgentStatus)
+        case tab(StatusDotTone)
         case subagent(SubagentState)
     }
 
@@ -160,6 +263,8 @@ public struct QuickSwitcherItem: Identifiable, Equatable, Sendable {
     /// Whether this row itself asks for the user. A tab whose subagent needs attention is
     /// represented by that subagent's own row.
     public let needsAttention: Bool
+    /// Attention priority for `!` Needs Attention ordering (nil when not needing attention).
+    public let attentionPriority: TabAttentionState.Priority?
     public let symbolName: String?
     public let shortcutHint: String?
     public let keywords: String
@@ -173,6 +278,7 @@ public struct QuickSwitcherItem: Identifiable, Equatable, Sendable {
         agentKind: AgentKind? = nil,
         indicator: Indicator? = nil,
         needsAttention: Bool = false,
+        attentionPriority: TabAttentionState.Priority? = nil,
         symbolName: String? = nil,
         shortcutHint: String? = nil,
         keywords: String = "",
@@ -185,6 +291,7 @@ public struct QuickSwitcherItem: Identifiable, Equatable, Sendable {
         self.agentKind = agentKind
         self.indicator = indicator
         self.needsAttention = needsAttention
+        self.attentionPriority = attentionPriority
         self.symbolName = symbolName
         self.shortcutHint = shortcutHint
         self.keywords = keywords
@@ -216,10 +323,23 @@ public enum QuickSwitcherSearchEngine {
                 slotHint = nil
             }
 
-            let statusTag: String = switch snapshot.status {
-            case .waitingInput: "waiting attention input"
+            let tabTone = StatusDotPresentation.forTab(snapshot)
+            let statusTag: String = switch tabTone {
+            case .attention: "waiting attention needs attention input"
             case .running: "running working active"
-            case .idle: "idle ready"
+            case .completed: snapshot.hasUnreadNotification ? "completed unread attention needs attention" : "completed done ready"
+            case .neutral: snapshot.hasUnreadNotification ? "idle unread attention needs attention" : "idle ready"
+            }
+            let tabNeedsAttentionItself = TabAttention.isNeededByTabItself(
+                status: snapshot.status,
+                hasUnreadNotification: snapshot.hasUnreadNotification
+            )
+            let tabAttentionPriority: TabAttentionState.Priority? = if snapshot.status == .waitingInput {
+                .mainWaiting
+            } else if snapshot.hasUnreadNotification {
+                .unread
+            } else {
+                nil
             }
             var subParts: [String] = []
             if snapshot.agentKind != .shell {
@@ -236,11 +356,9 @@ public enum QuickSwitcherSearchEngine {
                 subtitle: subParts.joined(separator: " · "),
                 category: .tab,
                 agentKind: snapshot.agentKind,
-                indicator: .tab(snapshot.status),
-                needsAttention: TabAttention.isNeededByTabItself(
-                    status: snapshot.status,
-                    hasUnreadNotification: snapshot.hasUnreadNotification
-                ),
+                indicator: .tab(tabTone),
+                needsAttention: tabNeedsAttentionItself,
+                attentionPriority: tabAttentionPriority,
                 shortcutHint: slotHint,
                 keywords: "\(snapshot.projectName) \(snapshot.agentTitle ?? "") \(snapshot.agentKind.displayName) \(snapshot.agentKind.displayTitle) \(snapshot.workingDirectory) \(snapshot.gitBranch ?? "") \(statusTag) \(snapshot.latestNotification ?? "")",
                 action: .selectTab(snapshot.id)
@@ -250,9 +368,9 @@ public enum QuickSwitcherSearchEngine {
                 let sub = treeItem.node
                 let subStatusTag = switch sub.state {
                 case .running: "running working active"
-                case .waitingInput: "waiting attention input"
-                case .done: "done idle finished"
-                case .failed: "error failed attention"
+                case .waitingInput: "waiting attention needs attention input"
+                case .done: "done completed finished"
+                case .failed: "error failed attention needs attention"
                 }
                 let subDetail = [snapshot.displayTitle, sub.displayDetail]
                     .compactMap { $0 }
@@ -267,6 +385,7 @@ public enum QuickSwitcherSearchEngine {
                     agentKind: snapshot.agentKind,
                     indicator: .subagent(sub.state),
                     needsAttention: sub.needsAttention,
+                    attentionPriority: sub.needsAttention ? .subagentIntervention : nil,
                     shortcutHint: nil,
                     keywords: "subagent \(sub.name) \(sub.task ?? "") \(sub.activity ?? "") \(snapshot.displayTitle) \(snapshot.projectName) \(snapshot.agentKind.displayName) \(snapshot.agentKind.displayTitle) \(subStatusTag)",
                     action: .selectSubagent(tabID: snapshot.id, subagentID: sub.id)
@@ -282,7 +401,7 @@ public enum QuickSwitcherSearchEngine {
             items.append(QuickSwitcherItem(
                 id: "launch:\(agent.rawValue)",
                 title: "New \(title) Tab",
-                subtitle: "Launch \(agent.displayName) coding agent in active directory",
+                subtitle: "Launch a new \(agent.displayName) coding agent tab",
                 category: .launch,
                 symbolName: "sparkles",
                 shortcutHint: isDefault ? Shortcut.newDefaultAgentTab.description : nil,
@@ -315,7 +434,7 @@ public enum QuickSwitcherSearchEngine {
             ))
         }
 
-        for cmd in PaletteCommand.allCases where cmd != .removeFromGroup || activeGroup != nil {
+        for cmd in PaletteCommand.allCases where cmd.isAvailable(hasActiveGroup: activeGroup != nil) {
             items.append(QuickSwitcherItem(
                 id: "cmd:\(cmd.rawValue)",
                 title: cmd.title,
@@ -349,10 +468,12 @@ public enum QuickSwitcherSearchEngine {
             effectiveQuery = String(effectiveQuery.dropFirst()).trimmingCharacters(in: .whitespaces)
         } else {
             let lower = effectiveQuery.lowercased()
-            let prefix = "status:waiting"
-            if lower == prefix || lower.hasPrefix(prefix + " ") {
-                attentionOnly = true
-                effectiveQuery = String(effectiveQuery.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+            for prefix in ["status:attention", "status:waiting"] {
+                if lower == prefix || lower.hasPrefix(prefix + " ") {
+                    attentionOnly = true
+                    effectiveQuery = String(effectiveQuery.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                    break
+                }
             }
         }
 
@@ -397,16 +518,21 @@ public enum QuickSwitcherSearchEngine {
     }
 
     private static func defaultOrder(_ items: [QuickSwitcherItem]) -> [QuickSwitcherItem] {
-        var waiting: [QuickSwitcherItem] = []
+        var attention: [(item: QuickSwitcherItem, priority: TabAttentionState.Priority, originalIndex: Int)] = []
         var rest: [QuickSwitcherItem] = []
-        for item in items {
+        for (idx, item) in items.enumerated() {
             if (item.category == .tab || item.category == .subagent), item.needsAttention {
-                waiting.append(item)
+                let priority = item.attentionPriority ?? .unread
+                attention.append((item, priority, idx))
             } else {
                 rest.append(item)
             }
         }
-        return waiting + rest
+        attention.sort { lhs, rhs in
+            if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
+            return lhs.originalIndex < rhs.originalIndex
+        }
+        return attention.map(\.item) + rest
     }
 
     private static func scoreItem(_ item: QuickSwitcherItem, tokens: [String]) -> Int? {

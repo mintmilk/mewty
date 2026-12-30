@@ -242,95 +242,30 @@ public struct SubagentTreeItem: Equatable, Sendable {
 }
 
 public extension Array where Element == SubagentNode {
-    /// Produces a stable depth-first flattened tree preserving chronological creation order
-    /// within each parent level, safely deduplicating duplicate IDs and recovering multi-node
-    /// parent cycles so no node is ever crashed on or silently dropped.
-    func flattenedTreeItems(maxDepth: Int = 3) -> [SubagentTreeItem] {
+    /// Produces a stable single-level chronological list of subagents under the main agent
+    /// (all supported adapters emit flat subagents with `parentID == nil`), deduplicating by `id`
+    /// while remaining resilient to any legacy or cyclic `parentID` fields.
+    func flattenedTreeItems(maxDepth _: Int = 3) -> [SubagentTreeItem] {
         guard !isEmpty else { return [] }
-        let safeMaxDepth = Swift.max(0, maxDepth)
 
         var uniqueByID: [String: SubagentNode] = [:]
         uniqueByID.reserveCapacity(count)
         for node in self {
             uniqueByID[node.id] = node
         }
-        let validIDs = Set(uniqueByID.keys)
-        let uniqueNodes = Array(uniqueByID.values)
 
-        var childrenByParent: [String?: [SubagentNode]] = [:]
-        for node in uniqueNodes {
-            let effectiveParent: String?
-            if let pid = node.parentID, pid != node.id, validIDs.contains(pid) {
-                effectiveParent = pid
-            } else {
-                effectiveParent = nil
-            }
-            childrenByParent[effectiveParent, default: []].append(node)
-        }
-
-        let sortOrder: (SubagentNode, SubagentNode) -> Bool = { lhs, rhs in
+        let sorted = uniqueByID.values.sorted { lhs, rhs in
             if lhs.startedAt != rhs.startedAt { return lhs.startedAt < rhs.startedAt }
             return lhs.id < rhs.id
         }
 
-        var result: [SubagentTreeItem] = []
-        result.reserveCapacity(uniqueNodes.count)
-        var visited = Set<String>()
-        var lastTopLevelResultIndex: Int?
-
-        func walk(parentID: String?, depth: Int) {
-            let siblings = (childrenByParent[parentID] ?? [])
-                .filter { !visited.contains($0.id) }
-                .sorted(by: sortOrder)
-            for (index, child) in siblings.enumerated() {
-                guard visited.insert(child.id).inserted else { continue }
-                let clampedDepth = Swift.min(depth, safeMaxDepth)
-                let isLast = (index == siblings.count - 1)
-                if depth == 0 {
-                    lastTopLevelResultIndex = result.count
-                }
-                result.append(SubagentTreeItem(node: child, depth: clampedDepth, isLastSibling: isLast))
-                walk(parentID: child.id, depth: depth + 1)
-            }
+        return sorted.enumerated().map { index, node in
+            SubagentTreeItem(
+                node: node,
+                depth: 0,
+                isLastSibling: index == sorted.count - 1
+            )
         }
-
-        walk(parentID: nil, depth: 0)
-
-        if visited.count < uniqueNodes.count {
-            let remaining = uniqueNodes
-                .filter { !visited.contains($0.id) }
-                .sorted(by: sortOrder)
-
-            var cycleRootIndices: [Int] = []
-            for node in remaining {
-                guard visited.insert(node.id).inserted else { continue }
-                let itemIndex = result.count
-                cycleRootIndices.append(itemIndex)
-                result.append(SubagentTreeItem(node: node, depth: 0, isLastSibling: false))
-                walk(parentID: node.id, depth: 1)
-            }
-
-            if !cycleRootIndices.isEmpty {
-                if let prevLastTop = lastTopLevelResultIndex {
-                    let prev = result[prevLastTop]
-                    result[prevLastTop] = SubagentTreeItem(
-                        node: prev.node,
-                        depth: prev.depth,
-                        isLastSibling: false
-                    )
-                }
-                if let finalCycleRoot = cycleRootIndices.last {
-                    let last = result[finalCycleRoot]
-                    result[finalCycleRoot] = SubagentTreeItem(
-                        node: last.node,
-                        depth: last.depth,
-                        isLastSibling: true
-                    )
-                }
-            }
-        }
-
-        return result
     }
 }
 
@@ -427,9 +362,196 @@ public struct TabGroup: Identifiable, Equatable, Sendable {
     }
 }
 
-/// Single definition of "this tab needs the user", shared by the Dock badge, the Inbox indicator,
-/// `⌘⇧U`, and the command palette's `!` filter so they never disagree about which tabs count.
+/// Unified ~6 pt status dot semantics shared across TabRowView, SubagentRowView,
+/// StageHeaderView, TabGroupHeaderView, Details Info, QuickSwitcherPanel, and accessibility.
+public enum StatusDotTone: Equatable, Sendable {
+    /// Yellow, gentle breathing — actively working.
+    case running
+    /// Red, static — waiting for user input or failed/errored.
+    case attention
+    /// Green, static — ONLY confirmed completed turn (never plain `.idle` alone).
+    case completed
+    /// Neutral dot, static — shell, fresh idle agent without completed turn, or cancelled.
+    case neutral
+
+    public var isBreathing: Bool {
+        self == .running
+    }
+
+    public var accessibilityLabel: String {
+        switch self {
+        case .running: "running"
+        case .attention: "needs attention"
+        case .completed: "completed"
+        case .neutral: "idle"
+        }
+    }
+}
+
+/// Pure display-state resolver for the single ~6 pt status dot across all views.
+public enum StatusDotPresentation {
+    public static func forTab(
+        status: AgentStatus,
+        agentKind: AgentKind,
+        hasCompletedTurn: Bool
+    ) -> StatusDotTone {
+        switch status {
+        case .waitingInput:
+            return .attention
+        case .running:
+            return .running
+        case .idle:
+            if agentKind != .shell && hasCompletedTurn {
+                return .completed
+            }
+            return .neutral
+        }
+    }
+
+    public static func forTab(_ snapshot: TabSnapshot) -> StatusDotTone {
+        forTab(
+            status: snapshot.status,
+            agentKind: snapshot.agentKind,
+            hasCompletedTurn: snapshot.hasCompletedTurn
+        )
+    }
+
+    public static func forInboxTab(_ snapshot: TabSnapshot) -> StatusDotTone {
+        guard let attention = snapshot.attention else {
+            return forTab(snapshot)
+        }
+        if attention.isIntervention {
+            return .attention
+        }
+        if snapshot.agentKind != .shell && snapshot.hasCompletedTurn {
+            return .completed
+        }
+        return .neutral
+    }
+
+    public static func forSubagent(_ state: SubagentState) -> StatusDotTone {
+        switch state {
+        case .running: .running
+        case .waitingInput, .failed: .attention
+        case .done: .completed
+        }
+    }
+}
+
+/// Structured attention state for one tab: exact reason, priority, jump target (`subagentID`),
+/// and Inbox presentation text. Single source of truth shared by Inbox, Dock badge, `⌘⇧U`,
+/// notification navigation, and Command Palette `!`.
+public struct TabAttentionState: Equatable, Sendable {
+    public enum Reason: Equatable, Sendable {
+        case mainWaiting(message: String?)
+        case subagentWaiting(subagentID: String, name: String, detail: String?)
+        case subagentFailure(subagentID: String, name: String, detail: String?)
+        case unreadCompletion(message: String?)
+    }
+
+    /// Lower raw value = higher priority:
+    /// Main waiting > Subagent waiting/unseen failure > Unread completion/notification.
+    public enum Priority: Int, Comparable, Equatable, Sendable {
+        case mainWaiting = 0
+        case subagentIntervention = 1
+        case unread = 2
+
+        public static func < (lhs: Self, rhs: Self) -> Bool {
+            lhs.rawValue < rhs.rawValue
+        }
+    }
+
+    public let reason: Reason
+    public let priority: Priority
+    public let targetSubagentID: String?
+
+    public init(reason: Reason, priority: Priority, targetSubagentID: String?) {
+        self.reason = reason
+        self.priority = priority
+        self.targetSubagentID = targetSubagentID
+    }
+
+    /// True when active user intervention or error review is required (red dot).
+    public var isIntervention: Bool {
+        priority != .unread
+    }
+
+    /// Specific human-readable Inbox subtitle describing why this tab needs attention.
+    /// Never echoes parent "Task completed" when a subagent awaits approval or failed!
+    public var inboxDetail: String {
+        switch reason {
+        case let .mainWaiting(message):
+            if let message, !message.isEmpty { return message }
+            return "Waiting for input"
+        case let .subagentWaiting(_, name, detail):
+            if let detail, !detail.isEmpty {
+                return "\(name): \(detail)"
+            }
+            return "\(name) waiting for input"
+        case let .subagentFailure(_, name, detail):
+            if let detail, !detail.isEmpty {
+                return "\(name): \(detail)"
+            }
+            return "\(name) failed"
+        case let .unreadCompletion(message):
+            if let message, !message.isEmpty { return message }
+            return "Completed"
+        }
+    }
+}
+
+/// Single definition of "this tab needs the user", shared by the Dock badge, Inbox,
+/// `⌘⇧U`, notification navigation, and the command palette's `!` filter.
 public enum TabAttention {
+    /// Evaluates the single highest-priority attention reason and jump target for a tab.
+    public static func evaluate(
+        status: AgentStatus,
+        latestNotification: String?,
+        hasUnreadNotification: Bool,
+        subagents: [SubagentNode]
+    ) -> TabAttentionState? {
+        let trimmedNotification = latestNotification?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanMessage = (trimmedNotification?.isEmpty == false) ? trimmedNotification : nil
+
+        if status == .waitingInput {
+            return TabAttentionState(
+                reason: .mainWaiting(message: cleanMessage),
+                priority: .mainWaiting,
+                targetSubagentID: nil
+            )
+        }
+        if let waitingSub = subagents.first(where: { $0.state == .waitingInput }) {
+            return TabAttentionState(
+                reason: .subagentWaiting(
+                    subagentID: waitingSub.id,
+                    name: waitingSub.name,
+                    detail: waitingSub.displayDetail
+                ),
+                priority: .subagentIntervention,
+                targetSubagentID: waitingSub.id
+            )
+        }
+        if let failedSub = subagents.first(where: { $0.hasUnseenError }) {
+            return TabAttentionState(
+                reason: .subagentFailure(
+                    subagentID: failedSub.id,
+                    name: failedSub.name,
+                    detail: failedSub.displayDetail
+                ),
+                priority: .subagentIntervention,
+                targetSubagentID: failedSub.id
+            )
+        }
+        if hasUnreadNotification {
+            return TabAttentionState(
+                reason: .unreadCompletion(message: cleanMessage),
+                priority: .unread,
+                targetSubagentID: nil
+            )
+        }
+        return nil
+    }
+
     /// The tab itself is blocked on input or has an unread notification, ignoring its subagents.
     public static func isNeededByTabItself(status: AgentStatus, hasUnreadNotification: Bool) -> Bool {
         status == .waitingInput || hasUnreadNotification
@@ -440,8 +562,12 @@ public enum TabAttention {
         hasUnreadNotification: Bool,
         subagents: [SubagentNode]
     ) -> Bool {
-        isNeededByTabItself(status: status, hasUnreadNotification: hasUnreadNotification)
-            || subagents.contains(where: \.needsAttention)
+        evaluate(
+            status: status,
+            latestNotification: nil,
+            hasUnreadNotification: hasUnreadNotification,
+            subagents: subagents
+        ) != nil
     }
 }
 
@@ -471,23 +597,28 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
     public let group: TabGroup?
     public let isActive: Bool
 
-    /// Whether this tab or any of its subagents is blocked waiting for user input or has an unseen failure.
-    public var isWaitingForIntervention: Bool {
-        status == .waitingInput || subagents.contains(where: \.needsAttention)
-    }
-
-    public var needsAttention: Bool {
-        TabAttention.isNeeded(
+    /// Unified attention state (reason, priority, target subagent ID, and Inbox detail).
+    public var attention: TabAttentionState? {
+        TabAttention.evaluate(
             status: status,
+            latestNotification: latestNotification,
             hasUnreadNotification: hasUnreadNotification,
             subagents: subagents
         )
     }
 
-    /// Subagents listed under this tab. The Inbox narrows the tree to those still working or
-    /// asking for attention, so whatever put the tab there is always visible beneath it.
+    /// Whether this tab or any of its subagents is blocked waiting for user input or has an unseen failure.
+    public var isWaitingForIntervention: Bool {
+        attention?.isIntervention ?? false
+    }
+
+    public var needsAttention: Bool {
+        attention != nil
+    }
+
+    /// Subagents listed under this tab. In Inbox mode, shows only subagents requiring intervention.
     public func listedSubagents(inInbox: Bool) -> [SubagentNode] {
-        inInbox ? subagents.filter { $0.isActive || $0.needsAttention } : subagents
+        inInbox ? subagents.filter(\.needsAttention) : subagents
     }
 
     /// Whether this tab or any of its subagents is actively running.
@@ -495,7 +626,7 @@ public struct TabSnapshot: Identifiable, Equatable, Sendable {
         status == .running || subagents.contains(where: \.isActive)
     }
 
-    /// Whether this tab holds an agent that has done some work and now rests, as do all its subagents.
+    /// Whether this tab holds an agent that has confirmed a completed turn and now rests.
     public var isCompletedAgent: Bool {
         agentKind != .shell && hasCompletedTurn && !isRunningOrActive && !isWaitingForIntervention
     }

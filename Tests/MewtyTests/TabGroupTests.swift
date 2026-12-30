@@ -271,14 +271,13 @@ struct TabGroupTests {
         #expect(store.group(forTabID: explicitDirTab.id) == nil)
         #expect(store.sessions.last?.id == explicitDirTab.id)
 
-        // 3. Batch launchProfiles / launchRecipe NEVER joins active tab's group -> appended to end.
+        // 3. Batch launchProfiles NEVER joins active tab's group -> appended to end.
         store.selectTab(id: gTab1.id)
-        store.launchProfiles([.shell(), .agent(.claude, workingDirectory: "/work/batch")])
-        let recipe = MewtyRecipe(
-            name: "Pair",
-            tabs: [RecipeTabItem(workingDirectory: "/work/recipe", agentKind: .shell)]
-        )
-        store.launchRecipe(recipe)
+        store.launchProfiles([
+            .shell(),
+            .agent(.claude, workingDirectory: "/work/batch"),
+            .shell(workingDirectory: "/work/batch-2"),
+        ])
 
         let suffixIDs = Array(store.sessions.suffix(3).map(\.id))
         for id in suffixIDs {
@@ -410,7 +409,7 @@ struct TabGroupTests {
 
         let controller = MainWindowController(tabStore: store, settings: settings)
         defer { controller.close() }
-        controller.applyTheme(ThemeManager.fallbackPaper, syncGhostty: false)
+        controller.applyTheme(ThemeManager.inkMist, syncGhostty: false)
         let window = try #require(controller.window)
         window.layoutIfNeeded()
         window.contentView?.layoutSubtreeIfNeeded()
@@ -437,8 +436,8 @@ struct TabGroupTests {
         // Hover uses tabHoverBackground & matching corner radius.
         let center = NSPoint(x: header.bounds.midX, y: header.bounds.midY)
         header.mouseEntered(with: try makeGroupTestEnterExitEvent(type: .mouseEntered, in: header, localPoint: center))
-        #expect(header.pillBackgroundView.layer?.backgroundColor == ThemeManager.fallbackPaper.tabHoverBackground.cgColor)
-        #expect(header.pillBackgroundView.layer?.cornerRadius == ThemeManager.fallbackPaper.tabCornerRadius)
+        #expect(header.pillBackgroundView.layer?.backgroundColor == ThemeManager.inkMist.tabHoverBackground.cgColor)
+        #expect(header.pillBackgroundView.layer?.cornerRadius == ThemeManager.inkMist.tabCornerRadius)
         header.mouseExited(with: try makeGroupTestEnterExitEvent(type: .mouseExited, in: header, localPoint: NSPoint(x: -10, y: -10)))
 
         // Middle-click on group header does nothing.
@@ -456,10 +455,9 @@ struct TabGroupTests {
         #expect(store.groups.first(where: { $0.id == group.id })?.isCollapsed == true)
         #expect(controller.railView.visibleTabIDs == [t3.id])
 
-        // Active tab inside collapsed group highlights header with tabActiveBackground & tabActiveBorder!
-        #expect(header.pillBackgroundView.layer?.backgroundColor == ThemeManager.fallbackPaper.tabActiveBackground.cgColor)
-        #expect(header.pillBackgroundView.layer?.borderWidth == 1)
-        #expect(header.pillBackgroundView.layer?.borderColor == ThemeManager.fallbackPaper.tabActiveBorder?.cgColor)
+        // Active tab inside collapsed group highlights header with tabActiveBackground!
+        #expect(header.pillBackgroundView.layer?.backgroundColor == ThemeManager.inkMist.tabActiveBackground.cgColor)
+        #expect(header.pillBackgroundView.layer?.borderWidth == 0)
 
         // Collapsed count sits 5pt after group name; t3 keeps shortcut badge "3" (NOT "1"!).
         #expect(header.countTextField.isHidden == false)
@@ -495,7 +493,7 @@ struct TabGroupTests {
 
         let controller = MainWindowController(tabStore: store, settings: settings)
         defer { controller.close() }
-        let theme = ThemeManager.fallbackNord
+        let theme = ThemeManager.fallbackOneDark
         controller.applyTheme(theme, syncGhostty: false)
         let window = try #require(controller.window)
         window.layoutIfNeeded()
@@ -514,7 +512,7 @@ struct TabGroupTests {
         window.contentView?.layoutSubtreeIfNeeded()
         #expect(dot.isHidden == false)
         #expect(dot.isBreathing == false)
-        #expect(dot.layer?.backgroundColor == theme.statusColor(for: .idle).cgColor)
+        #expect(dot.layer?.backgroundColor == theme.dotColor(for: .completed).cgColor)
         #expect(dot.bounds.width == 6)
         #expect(abs(dot.frame.midX - (header.bounds.maxX - 13)) <= 0.5)
         #expect(abs(dot.frame.midX - rowC.indexTextField.frame.midX) <= 0.5)
@@ -525,7 +523,7 @@ struct TabGroupTests {
         window.contentView?.layoutSubtreeIfNeeded()
         #expect(dot.isHidden == false)
         #expect(dot.isBreathing == true)
-        #expect(dot.layer?.backgroundColor == theme.statusColor(for: .running).cgColor)
+        #expect(dot.layer?.backgroundColor == theme.dotColor(for: StatusDotTone.running).cgColor)
 
         // 4. Waiting / intervention (or subagent needing attention) beats running -> red non-breathing dot.
         a.subagents = [SubagentNode(id: "s2", name: "Blocked", state: .waitingInput)]
@@ -533,10 +531,10 @@ struct TabGroupTests {
         window.contentView?.layoutSubtreeIfNeeded()
         #expect(dot.isHidden == false)
         #expect(dot.isBreathing == false)
-        #expect(dot.layer?.backgroundColor == theme.statusColor(for: .waitingInput).cgColor)
+        #expect(dot.layer?.backgroundColor == theme.dotColor(for: .attention).cgColor)
     }
 
-    @Test("Inbox mode hides group headers and flattens tabs including members of collapsed groups")
+    @Test("Inbox mode hides group headers and flattens attention tabs including members of collapsed groups while excluding running tabs")
     func inboxModeHidesGroups() throws {
         let (settings, tempDir) = try makeIsolatedGroupSettings()
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -544,6 +542,10 @@ struct TabGroupTests {
         let store = TabStore(settings: settings) { StubSession(profile: $0) }
         let groupedWaiting = store.createTab(profile: .agent(.claude, workingDirectory: "/work/mewty")) as! StubSession
         groupedWaiting.status = .waitingInput
+        let ungroupedUnread = store.createTab(profile: .agent(.agy, workingDirectory: "/work/docs")) as! StubSession
+        ungroupedUnread.status = .idle
+        ungroupedUnread.hasCompletedTurn = true
+        ungroupedUnread.hasUnreadNotification = true
         let ungroupedRunning = store.createTab(profile: .agent(.pi, workingDirectory: "/work/api")) as! StubSession
         ungroupedRunning.status = .running
 
@@ -557,13 +559,13 @@ struct TabGroupTests {
         window.contentView?.layoutSubtreeIfNeeded()
 
         #expect(controller.railView.visibleGroupIDs == [group.id])
-        #expect(controller.railView.visibleTabIDs == [ungroupedRunning.id])
+        #expect(controller.railView.visibleTabIDs == [ungroupedUnread.id, ungroupedRunning.id])
 
         controller.railView.setInboxMode(true)
         window.contentView?.layoutSubtreeIfNeeded()
 
         #expect(controller.railView.visibleGroupIDs.isEmpty)
-        #expect(controller.railView.visibleTabIDs == [groupedWaiting.id, ungroupedRunning.id])
+        #expect(controller.railView.visibleTabIDs == [groupedWaiting.id, ungroupedUnread.id])
         let inboxRow = try #require(controller.railView.rowViewsByID[groupedWaiting.id])
         #expect(inboxRow.titleTextField.stringValue == "mewty · claude")
     }
@@ -645,6 +647,8 @@ struct TabGroupTests {
         #expect(shellRow.titleTextField.stringValue == "mewty")
 
         // 6. Exception: Inbox mode always shows full title even when group name matches projectName.
+        agentTab.status = .waitingInput
+        agentTab.onChange?(agentTab)
         store.renameGroup(id: group.id, name: "mewty")
         controller.railView.setInboxMode(true)
         window.contentView?.layoutSubtreeIfNeeded()
@@ -791,27 +795,30 @@ struct TabGroupTests {
         window.contentView?.layoutSubtreeIfNeeded()
         #expect(store.group(forTabID: t2.id) == nil)
 
-        // 3. Group header context menu has ONLY 3 items: Rename…, custom 5-swatch view (no submenu), Ungroup.
+        // 3. Group header context menu has ONLY 3 items: Rename…, native macOS 14 NSMenu.palette Color item, Ungroup.
         let header = try #require(controller.railView.groupHeaderViewsByID[groupAlpha.id])
         let headerMenu = header.makeContextMenu()
         #expect(headerMenu.items.count == 3)
         #expect(headerMenu.items[0].title == "Rename…")
-        #expect(headerMenu.items[1].submenu == nil)
+        #expect(headerMenu.items[1].title == "Color")
         #expect(headerMenu.items[2].title == "Ungroup")
 
-        let colorRow = try #require(headerMenu.items[1].view as? TabGroupColorMenuView)
-        #expect(colorRow.swatchButtons.count == 5)
-        #expect(colorRow.swatchButtons.map(\.groupColor) == [.blue, .violet, .teal, .pink, .gray])
-        for swatch in colorRow.swatchButtons {
-            let label = swatch.accessibilityLabel() ?? ""
-            #expect(!label.isEmpty)
-            #expect(swatch.isSelectedColor == (swatch.groupColor == .blue))
-        }
+        let paletteMenu = try #require(headerMenu.items[1].submenu)
+        #expect(paletteMenu.presentationStyle == .palette)
+        #expect(paletteMenu.selectionMode == .selectOne)
+        #expect(paletteMenu.items.count == 5)
+        #expect(paletteMenu.items.map(\.title) == ["Blue", "Violet", "Teal", "Pink", "Gray"])
+        #expect(paletteMenu.selectedItems.map(\.title) == ["Blue"])
 
-        // Clicking gray swatch updates group color immediately.
-        let graySwatch = try #require(colorRow.button(for: .gray))
-        graySwatch.performClick(nil)
+        // Selecting Gray via native palette menu updates group color immediately.
+        paletteMenu.performActionForItem(at: 4)
         window.contentView?.layoutSubtreeIfNeeded()
+        #expect(store.groups.first?.color == .gray)
+
+        // Opening menu again and cancelling (no item triggered) keeps existing color untouched.
+        let secondMenu = header.makeContextMenu()
+        let secondPalette = try #require(secondMenu.items[1].submenu)
+        #expect(secondPalette.selectedItems.map(\.title) == ["Gray"])
         #expect(store.groups.first?.color == .gray)
 
         // Clicking Rename… starts inline rename; clicking Ungroup dissolves group.
@@ -895,11 +902,11 @@ struct TabGroupTests {
         #expect(stack.customSpacing(after: header2) == 14)
     }
 
-    @Test("Theme switch updates group title colors immediately and all 4 cool colors achieve >= 4.5 contrast on all 6 built-in themes")
+    @Test("Theme switch updates group title colors immediately and all 4 cool colors achieve >= 4.5 contrast on both built-in themes")
     func themeSwitchAndBuiltInContrastRatios() throws {
-        // 1. Verify WCAG contrast >= 4.5 for all 4 cool colors across all 6 built-in themes' sidebar backgrounds.
-        let builtInThemes = ThemeManager.embeddedFallbacks
-        #expect(builtInThemes.count == 6)
+        // 1. Verify WCAG contrast >= 4.5 for all 4 cool colors across both built-in themes' sidebar backgrounds.
+        let builtInThemes = ThemeManager.builtInThemes
+        #expect(builtInThemes.count == 2)
 
         for theme in builtInThemes {
             for coolColor in TabGroupColor.autoAssignable {
@@ -928,11 +935,11 @@ struct TabGroupTests {
         for groupColor in TabGroupColor.allCases {
             store.setGroupColor(id: group.id, color: groupColor)
 
-            controller.applyTheme(ThemeManager.fallbackNord, syncGhostty: false)
-            #expect(header.titleTextField.textColor == groupColor.color(for: ThemeManager.fallbackNord).nsColor)
+            controller.applyTheme(ThemeManager.fallbackOneDark, syncGhostty: false)
+            #expect(header.titleTextField.textColor == groupColor.color(for: ThemeManager.fallbackOneDark).nsColor)
 
-            controller.applyTheme(ThemeManager.fallbackPaper, syncGhostty: false)
-            #expect(header.titleTextField.textColor == groupColor.color(for: ThemeManager.fallbackPaper).nsColor)
+            controller.applyTheme(ThemeManager.inkMist, syncGhostty: false)
+            #expect(header.titleTextField.textColor == groupColor.color(for: ThemeManager.inkMist).nsColor)
         }
     }
 

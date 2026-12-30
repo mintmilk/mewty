@@ -1220,20 +1220,18 @@ struct TabInteractionsTests {
 
         let closeBCenter = NSPoint(x: closeB.bounds.midX, y: closeB.bounds.midY)
 
-        // Theme switching (dark <-> light) while hovering close button updates pill hover tint cleanly.
-        if let lightTheme = ThemeManager.shared.lightThemes.first,
-           let darkTheme = ThemeManager.shared.darkThemes.first
-        {
-            closeB.mouseEntered(with: try makeEnterExitEvent(type: .mouseEntered, in: closeB, localPoint: closeBCenter))
-            rowB.applyTheme(darkTheme)
-            let darkHoverBg = closeB.layer?.backgroundColor
-            rowB.applyTheme(lightTheme)
-            let lightHoverBg = closeB.layer?.backgroundColor
-            #expect(darkHoverBg != nil)
-            #expect(lightHoverBg != nil)
-            #expect(darkHoverBg != lightHoverBg)
-            rowB.applyTheme(darkTheme)
-        }
+        // Theme switching (One Dark <-> Ink Mist) while hovering close button updates row colors cleanly.
+        closeB.mouseEntered(with: try makeEnterExitEvent(type: .mouseEntered, in: closeB, localPoint: closeBCenter))
+        rowB.applyTheme(ThemeManager.fallbackOneDark)
+        let oneDarkRowHover = rowB.pillBackgroundView.layer?.backgroundColor
+        let oneDarkCloseHover = closeB.layer?.backgroundColor
+        rowB.applyTheme(ThemeManager.inkMist)
+        let inkMistRowHover = rowB.pillBackgroundView.layer?.backgroundColor
+        let inkMistCloseHover = closeB.layer?.backgroundColor
+        #expect(oneDarkCloseHover != nil)
+        #expect(inkMistCloseHover != nil)
+        #expect(oneDarkRowHover != inkMistRowHover)
+        rowB.applyTheme(ThemeManager.fallbackOneDark)
 
         // Start rename on Tab A, then click × on Tab B -> commits Tab A and closes Tab B!
         rowA.beginInlineRename()
@@ -1619,24 +1617,25 @@ struct TabInteractionsTests {
         #expect(scrolledInRow.closeButtonView.isHidden == false)
         #expect((scrolledInRow.closeButtonView as? HoverTrackingView)?.isHovered == true)
 
-        // 7. Light theme with dark-accent active pill (white active foreground) uses light hover overlay instead of dark!
-        if let baseLight = ThemeManager.shared.lightThemes.first {
-            let invertedActiveLight = MewtyTheme(
-                metadata: baseLight.metadata,
-                terminal: baseLight.terminal,
-                chrome: baseLight.chrome,
-                semantic: baseLight.semantic,
+        // 7. Theme with bright active pill vs dark active pill adapts close-button hover overlay contrast!
+        do {
+            let base = ThemeManager.inkMist
+            let brightActiveTheme = MewtyTheme(
+                metadata: .init(id: "bright-test", name: "Bright Test", isDark: false),
+                terminal: base.terminal,
+                chrome: base.chrome,
+                semantic: base.semantic,
                 tabs: MewtyTheme.TabStyleColors(
-                    foreground: baseLight.tabs.foreground,
-                    activeBackground: MewtyColor(r8: 25, g8: 90, b8: 210),
-                    activeForeground: .white,
+                    foreground: base.tabs.foreground,
+                    activeBackground: .white,
+                    activeForeground: .black,
                     activeBorder: nil,
-                    hoverBackground: baseLight.tabs.hoverBackground,
-                    cornerRadius: baseLight.tabs.cornerRadius,
-                    indicator: baseLight.tabs.indicator,
-                    indicatorColor: baseLight.tabs.indicatorColor,
-                    indicatorSize: baseLight.tabs.indicatorSize,
-                    activeWeight: baseLight.tabs.activeWeight
+                    hoverBackground: base.tabs.hoverBackground,
+                    cornerRadius: base.tabs.cornerRadius,
+                    indicator: base.tabs.indicator,
+                    indicatorColor: base.tabs.indicatorColor,
+                    indicatorSize: base.tabs.indicatorSize,
+                    activeWeight: base.tabs.activeWeight
                 )
             )
             let activeRow = try #require(controller.railView.rowViewsByID[extraTabs.last!.id])
@@ -1644,13 +1643,13 @@ struct TabInteractionsTests {
             activeRow.mouseEntered(with: try makeEnterExitEvent(type: .mouseEntered, in: activeRow, localPoint: NSPoint(x: activeRow.bounds.midX, y: activeRow.bounds.midY)))
             activeClose.mouseEntered(with: try makeEnterExitEvent(type: .mouseEntered, in: activeClose, localPoint: NSPoint(x: 9, y: 9)))
 
-            activeRow.applyTheme(baseLight)
-            let standardLightHover = activeClose.layer?.backgroundColor
-            activeRow.applyTheme(invertedActiveLight)
-            let invertedLightHover = activeClose.layer?.backgroundColor
-            #expect(standardLightHover != nil)
-            #expect(invertedLightHover != nil)
-            #expect(standardLightHover != invertedLightHover)
+            activeRow.applyTheme(base)
+            let darkActiveHover = activeClose.layer?.backgroundColor
+            activeRow.applyTheme(brightActiveTheme)
+            let brightActiveHover = activeClose.layer?.backgroundColor
+            #expect(darkActiveHover != nil)
+            #expect(brightActiveHover != nil)
+            #expect(darkActiveHover != brightActiveHover)
             #expect(close5.isHidden == true)
         }
     }
@@ -1732,13 +1731,15 @@ struct TabInteractionsTests {
         #expect(agyRow.subtitleTextField.isHidden == true)
     }
 
-    @Test("Inbox mode displays completed agents in priority order, keeps them after clicking, excludes plain idle shells, and colors badges semantically")
-    func inboxDisplaysCompletedAgentsAndSemanticBadges() throws {
+    @Test("Inbox lists only intervention and unread tabs by priority, shows Reviewer request in red without red Task completed, and deduplicates Dock counts")
+    func inboxDisplaysAttentionPriorityAndSubagentRequest() throws {
         let (settings, tempDir) = try makeIsolatedSettings()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let store = TabStore(settings: settings) { StubSession(profile: $0) }
         let idleShell = store.createTab(profile: .shell(workingDirectory: "/tmp/shell-only")) as! StubSession
+
+        // Running tab & read completed tab stay in normal list, NEVER in Inbox.
         let runningPi = store.createTab(profile: .agent(.pi, workingDirectory: "/tmp/worker-repo")) as! StubSession
         runningPi.status = .running
         runningPi.agentTitle = "Build worker"
@@ -1749,20 +1750,44 @@ struct TabInteractionsTests {
         completedReadAgy.hasUnreadNotification = false
         completedReadAgy.agentTitle = "Finished refactor"
 
+        // Unread completed tab (lowest Inbox priority: `.unread`).
         let completedUnreadClaude = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/claude-done")) as! StubSession
         completedUnreadClaude.status = .idle
         completedUnreadClaude.hasCompletedTurn = true
         completedUnreadClaude.hasUnreadNotification = true
+        completedUnreadClaude.latestNotification = "Task completed"
         completedUnreadClaude.agentTitle = "Tests passing"
 
+        // Parent completed + subagent Reviewer waiting (`.subagentIntervention` priority).
+        let parentDoneSubagentWaiting = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/review-repo")) as! StubSession
+        parentDoneSubagentWaiting.status = .idle
+        parentDoneSubagentWaiting.hasCompletedTurn = true
+        parentDoneSubagentWaiting.latestNotification = "Task completed"
+        parentDoneSubagentWaiting.subagents = [
+            SubagentNode(id: "rev-1", name: "Reviewer", task: "Approve git push?", state: .waitingInput),
+        ]
+
+        // Finished subagent failure (unseen) -> `.subagentIntervention` priority, cleared once read.
+        let failedSubagentTab = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/fail-repo")) as! StubSession
+        failedSubagentTab.status = .idle
+        failedSubagentTab.hasCompletedTurn = true
+        failedSubagentTab.subagents = [
+            SubagentNode(id: "build-1", name: "Builder", task: "Link error", state: .failed(seen: false)),
+        ]
+
+        // Untouched fresh idle agent -> never in Inbox.
         let untouchedClaude = store.createTab(profile: .agent(.claude, workingDirectory: "/tmp/claude-new")) as! StubSession
         untouchedClaude.status = .idle
 
+        // Main waiting tab (highest priority: `.mainWaiting`) AND also has a waiting subagent ->
+        // Dock badge still counts this tab ONCE (deduplicated per tab).
         let waitingPi = store.createTab(profile: .agent(.pi, workingDirectory: "/tmp/pi-wait")) as! StubSession
         waitingPi.status = .waitingInput
         waitingPi.latestNotification = "Approve shell tool?"
+        waitingPi.subagents = [
+            SubagentNode(id: "sub-w", name: "Helper", task: "Need key", state: .waitingInput),
+        ]
 
-        // Select idleShell so unread state on background tabs stays intact.
         store.selectTab(id: idleShell.id)
 
         let controller = MainWindowController(tabStore: store, settings: settings)
@@ -1773,67 +1798,78 @@ struct TabInteractionsTests {
 
         let theme = ThemeManager.shared.activeTheme
 
-        // 1. While waitingPi is waitingInput -> inbox badge is shown in red (`danger`).
+        // 1. Dock count deduplicates per tab: 4 attention tabs (waitingPi, parentDoneSubagentWaiting,
+        //    failedSubagentTab, completedUnreadClaude), NOT 5.
+        #expect(store.attentionCount == 4)
         #expect(controller.railView.inboxButton.showsBadgeDot == true)
         #expect(controller.railView.inboxButton.badgeColor?.hexRGB == theme.danger.hexRGB)
 
-        // 2. Inbox mode surfaces waiting -> unread completed -> read completed -> running, excluding the plain
-        //    idle shell and the agent that has not been given anything to do yet.
+        // 2. Normal list expresses parent & child independently: parentDoneSubagentWaiting has GREEN dot
+        //    while its Reviewer subagent row has RED dot.
+        let normalParentRow = try #require(controller.railView.rowViewsByID[parentDoneSubagentWaiting.id])
+        #expect(normalParentRow.statusDotView.layer?.backgroundColor == theme.dotColor(for: .completed).cgColor)
+        let normalSubRow = try #require(controller.railView.subagentRowView(tabID: parentDoneSubagentWaiting.id, subagentID: "rev-1"))
+        #expect(normalSubRow.statusDotView.layer?.backgroundColor == theme.dotColor(for: .attention).cgColor)
+
+        // 3. Inbox lists ONLY intervention + unread tabs in priority order:
+        //    mainWaiting -> subagentIntervention (stable order) -> unread.
+        //    Running (`runningPi`), read completed (`completedReadAgy`), untouched agent, and plain shell are excluded.
         controller.railView.setInboxMode(true)
         window.contentView?.layoutSubtreeIfNeeded()
 
         #expect(controller.railView.visibleTabIDs == [
             waitingPi.id,
+            parentDoneSubagentWaiting.id,
+            failedSubagentTab.id,
             completedUnreadClaude.id,
-            completedReadAgy.id,
-            runningPi.id,
         ])
 
-        let agyInboxRow = try #require(controller.railView.rowViewsByID[completedReadAgy.id])
-        #expect(agyInboxRow.titleTextField.stringValue == "agy-done · agy")
-        #expect(agyInboxRow.subtitleTextField.stringValue == "Done · Finished refactor")
+        // 4. Parent completed + Reviewer waiting shows RED dot and Reviewer's specific request in Inbox,
+        //    NEVER red "Task completed"!
+        let reviewerInboxRow = try #require(controller.railView.rowViewsByID[parentDoneSubagentWaiting.id])
+        #expect(reviewerInboxRow.statusDotView.layer?.backgroundColor == theme.dotColor(for: .attention).cgColor)
+        #expect(reviewerInboxRow.subtitleTextField.stringValue == "Reviewer: Approve git push?")
+        #expect(!reviewerInboxRow.subtitleTextField.stringValue.contains("Task completed"))
 
-        let piInboxRow = try #require(controller.railView.rowViewsByID[runningPi.id])
-        #expect(piInboxRow.titleTextField.stringValue == "worker-repo · pi")
-        #expect(piInboxRow.subtitleTextField.stringValue == "Running · Build worker")
-
-        // 3. Clicking unread completed Claude tab clears its unread flag, yet it REMAINS visible in Inbox!
+        // 5. Reading unread completed Claude tab clears it from Inbox.
         store.selectTab(id: completedUnreadClaude.id)
         window.contentView?.layoutSubtreeIfNeeded()
         #expect(completedUnreadClaude.hasUnreadNotification == false)
-        #expect(controller.railView.visibleTabIDs.contains(completedUnreadClaude.id) == true)
+        #expect(!controller.railView.visibleTabIDs.contains(completedUnreadClaude.id))
 
-        // 4. Resolve waitingPi to completed (unread) -> badge dot switches from red to green (`success`)!
+        // 6. Reading finished unseen failed subagent clears it from Inbox!
+        store.selectTab(id: failedSubagentTab.id)
+        window.contentView?.layoutSubtreeIfNeeded()
+        #expect(!controller.railView.visibleTabIDs.contains(failedSubagentTab.id))
+
+        // 7. Selecting a tab that is STILL waiting input keeps it listed in Inbox.
+        store.selectTab(id: parentDoneSubagentWaiting.id)
+        window.contentView?.layoutSubtreeIfNeeded()
+        #expect(controller.railView.visibleTabIDs.contains(parentDoneSubagentWaiting.id))
+
+        // 8. Resolving waiting states and leaving only an unread completion switches Inbox badge to green.
         waitingPi.status = .idle
         waitingPi.latestNotification = nil
+        waitingPi.subagents = []
         waitingPi.hasUnreadNotification = true
         waitingPi.hasCompletedTurn = true
         waitingPi.onChange?(waitingPi)
+
+        parentDoneSubagentWaiting.subagents = [
+            SubagentNode(id: "rev-1", name: "Reviewer", task: "Approved", state: .done),
+        ]
+        parentDoneSubagentWaiting.onChange?(parentDoneSubagentWaiting)
         window.contentView?.layoutSubtreeIfNeeded()
+
         #expect(controller.railView.inboxButton.showsBadgeDot == true)
         #expect(controller.railView.inboxButton.badgeColor?.hexRGB == theme.success.hexRGB)
+        #expect(controller.railView.visibleTabIDs == [waitingPi.id])
 
-        // 5. When ONLY read completed agents exist (0 waiting, 0 running, 0 unread), Inbox STILL shows them!
-        waitingPi.hasUnreadNotification = false
-        runningPi.status = .idle
-        runningPi.hasCompletedTurn = true
-        runningPi.onChange?(runningPi)
-        controller.railView.setInboxMode(true)
-        window.contentView?.layoutSubtreeIfNeeded()
-        #expect(controller.railView.inboxButton.showsBadgeDot == false)
-        #expect(Set(controller.railView.visibleTabIDs) == Set([
-            runningPi.id,
-            completedReadAgy.id,
-            completedUnreadClaude.id,
-            waitingPi.id,
-        ]))
-
-        // 6. Closing all agent tabs leaving only plain idleShell empties Inbox cleanly.
-        for tab in [runningPi, completedReadAgy, completedUnreadClaude, waitingPi] {
-            store.closeTab(id: tab.id)
-        }
+        // 9. Clearing the last unread item leaves Inbox completely empty ("All caught up").
+        store.selectTab(id: waitingPi.id)
         window.contentView?.layoutSubtreeIfNeeded()
         #expect(controller.railView.visibleTabIDs.isEmpty == true)
+        #expect(controller.railView.inboxButton.showsBadgeDot == false)
     }
 
     @Test("The last tab has shortcut 9, and those before it 1 to 8")

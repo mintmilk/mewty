@@ -18,7 +18,6 @@ final class SubagentRowView: HoverTrackingView {
         let isLastSibling: Bool
         let isSelected: Bool
         let isParentTreeExpanded: Bool
-        let statusIndicatorStyle: TabStatusIndicatorStyle
     }
 
     let parentTabID: UUID
@@ -35,7 +34,7 @@ final class SubagentRowView: HoverTrackingView {
     let pillBackgroundView = NSView()
     private let verticalGuide = NSView()
     private let horizontalTick = NSView()
-    private let dotView = StatusDotView(diameter: 5)
+    private let dotView = StatusDotView(diameter: 6)
     private let labelField = NSTextField(labelWithString: "")
 
     private var guideLeadingConstraint: NSLayoutConstraint?
@@ -180,8 +179,7 @@ final class SubagentRowView: HoverTrackingView {
             depth: item.depth,
             isLastSibling: item.isLastSibling,
             isSelected: isSelected,
-            isParentTreeExpanded: isParentTreeExpanded,
-            statusIndicatorStyle: displayPreferences.statusIndicatorStyle
+            isParentTreeExpanded: isParentTreeExpanded
         )
         guard signature != lastRenderSignature else { return }
         lastRenderSignature = signature
@@ -231,8 +229,7 @@ final class SubagentRowView: HoverTrackingView {
 
         dotView.configure(
             subagentState: node.state,
-            theme: theme,
-            indicatorStyle: displayPreferences.statusIndicatorStyle
+            theme: theme
         )
 
         labelField.attributedStringValue = Self.attributedLabel(

@@ -97,10 +97,11 @@ struct CommandPaletteAndShortcutsTests {
 
     // MARK: - 3. QuickSwitcherSearchEngine (⌘⇧P Command Palette & Quick Switcher)
 
-    @Test("QuickSwitcherSearchEngine ranks waiting items first, supports ! waiting and > command modes, and fuzzy-matches tabs/subagents/launchers")
+    @Test("QuickSwitcherSearchEngine ranks attention items by priority, supports ! Needs Attention with legacy waiting aliases, and drops misleading active-directory launch copy")
     func searchEngineModesAndFuzzyRanking() {
         let tab1 = UUID()
         let tab2 = UUID()
+        let tab3 = UUID()
         let snapshots = [
             TabSnapshot(
                 id: tab1,
@@ -130,21 +131,55 @@ struct CommandPaletteAndShortcutsTests {
                 isSubagentTreeExpanded: true,
                 isActive: false
             ),
+            TabSnapshot(
+                id: tab3,
+                displayTitle: "Docs · agy",
+                projectName: "docs",
+                workingDirectory: "/Users/dev/docs",
+                agentKind: .agy,
+                status: .idle,
+                hasUnreadNotification: true,
+                hasCompletedTurn: true,
+                subagents: [],
+                isSubagentTreeExpanded: true,
+                isActive: false
+            ),
         ]
 
         let catalog = QuickSwitcherSearchEngine.buildCatalog(snapshots: snapshots, defaultAgent: .claude)
 
-        // 1. Default (empty query) floats waiting & errored items (`Backend API`, `Explore`, `Builder`) to the top.
+        // 1. Default (empty query) floats attention items to the top in priority order:
+        //    main waiting (`Backend API`) -> subagent intervention (`Explore`, `Builder`) -> unread (`Docs · agy`).
         let defaultResults = QuickSwitcherSearchEngine.filter(items: catalog, query: "")
         #expect(defaultResults.count >= 10)
-        #expect(defaultResults[0].needsAttention == true)
-        #expect(defaultResults[1].needsAttention == true)
-        #expect(defaultResults[2].needsAttention == true)
+        #expect(defaultResults.prefix(4).allSatisfy { $0.needsAttention })
+        #expect(defaultResults[0].action == .selectTab(tab2))
 
-        // 2. `!` prefix filters strictly to waiting/errored tabs & subagents.
-        let waitingOnly = QuickSwitcherSearchEngine.filter(items: catalog, query: "!")
-        #expect(waitingOnly.count == 3)
-        #expect(waitingOnly.map(\.indicator) == [.subagent(.waitingInput), .subagent(.failed(seen: false)), .tab(.waitingInput)])
+        // 2. `!` prefix filters strictly to Needs Attention items in priority order (including unread completions,
+        //    which keep green `.completed` indicator rather than being mislabeled as Waiting).
+        let attentionOnly = QuickSwitcherSearchEngine.filter(items: catalog, query: "!")
+        #expect(attentionOnly.count == 4)
+        #expect(attentionOnly.map(\.indicator) == [
+            .tab(.attention),
+            .subagent(.waitingInput),
+            .subagent(.failed(seen: false)),
+            .tab(.completed),
+        ])
+
+        // Legacy search aliases ("waiting" / "status:waiting") still surface Needs Attention command & items!
+        let legacyWaitingCmd = QuickSwitcherSearchEngine.filter(items: catalog, query: "> waiting")
+        #expect(legacyWaitingCmd.contains { $0.action == .runCommand(.nextWaitingTab) && $0.title == "Next Tab Needing Attention" })
+        let legacyStatusQuery = QuickSwitcherSearchEngine.filter(items: catalog, query: "status:waiting")
+        #expect(legacyStatusQuery.contains { $0.action == .selectTab(tab2) })
+
+        // Launch items must NEVER unconditionally promise "active directory" or "current directory".
+        let launchItems = catalog.filter { $0.category == .launch }
+        #expect(!launchItems.isEmpty)
+        for item in launchItems {
+            let sub = (item.subtitle ?? "").lowercased()
+            #expect(!sub.contains("active directory"))
+            #expect(!sub.contains("current directory"))
+        }
 
         // 3. `>` prefix filters strictly to commands & launchers (Command Palette mode).
         let commandsOnly = QuickSwitcherSearchEngine.filter(items: catalog, query: "> clear")
@@ -170,6 +205,80 @@ struct CommandPaletteAndShortcutsTests {
         #expect(launchPi.first?.action == .launchTab(.agent(.pi)))
     }
 
+    @Test("QuickSwitcherPanel preserves selected item ID and scroll anchor on background refreshCatalog, resetting scroll only on query edits")
+    @MainActor
+    func palettePreservesSelectionAndScrollOnBackgroundRefresh() throws {
+        let host = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        host.isReleasedWhenClosed = false
+        defer { host.close() }
+
+        var snapshots: [TabSnapshot] = (1 ... 24).map { idx in
+            TabSnapshot(
+                id: UUID(),
+                displayTitle: "project-\(idx)",
+                projectName: "project-\(idx)",
+                workingDirectory: "/tmp/project-\(idx)",
+                agentKind: .shell,
+                status: .idle,
+                subagents: [],
+                isSubagentTreeExpanded: true,
+                isActive: idx == 1
+            )
+        }
+        let targetTab = snapshots[16]
+
+        let panel = QuickSwitcherPanel(theme: ThemeManager.fallbackOneDark)
+        var selectedActions: [QuickSwitcherAction] = []
+        panel.onSelectAction = { selectedActions.append($0) }
+
+        panel.present(snapshots: snapshots, defaultAgent: .claude, theme: ThemeManager.fallbackOneDark, in: host)
+        defer { panel.dismiss(restoreParentFocus: false) }
+
+        // Move selection down to page 2 (row 16 -> `project-17`).
+        for _ in 0 ..< 16 {
+            panel.moveSelection(by: 1)
+        }
+        let expectedID = "tab:\(targetTab.id.uuidString)"
+        #expect(panel.selectedItemID == expectedID)
+        let scrollBefore = panel.scrollOriginY
+        #expect(scrollBefore > 0)
+
+        // Background metadata change arrives on tab 1 -> refreshCatalog must NOT reset scroll to top or lose selection!
+        snapshots[0] = TabSnapshot(
+            id: snapshots[0].id,
+            displayTitle: "project-1",
+            projectName: "project-1",
+            workingDirectory: "/tmp/project-1",
+            agentKind: .claude,
+            status: .running,
+            subagents: [],
+            isSubagentTreeExpanded: true,
+            isActive: true
+        )
+        panel.refreshCatalog(snapshots: snapshots, defaultAgent: .claude)
+
+        #expect(panel.selectedItemID == expectedID)
+        #expect(abs(panel.scrollOriginY - scrollBefore) < 2)
+
+        // Confirming selection executes the exact visible item on page 2.
+        panel.confirmSelection()
+        #expect(selectedActions == [.selectTab(targetTab.id)])
+
+        // Re-open, scroll down, then edit query -> explicit user query change resets scroll to top.
+        panel.present(snapshots: snapshots, defaultAgent: .claude, theme: ThemeManager.fallbackOneDark, in: host)
+        for _ in 0 ..< 16 {
+            panel.moveSelection(by: 1)
+        }
+        #expect(panel.scrollOriginY > 0)
+        panel.applyQuery("project-1")
+        #expect(panel.scrollOriginY == 0)
+    }
+
     // MARK: - 4. End-to-End QuickSwitcherPanel, Occlusion & Deinit Hygiene
 
     @Test("MainWindowController executes Command Palette actions (launch agent, expand subagent, toggle sidebar) and pauses rendering when occluded")
@@ -188,6 +297,11 @@ struct CommandPaletteAndShortcutsTests {
         #expect(controller.quickSwitcher?.isVisible == true)
         controller.toggleCommandPalette(nil)
         #expect(controller.quickSwitcher?.isVisible == false)
+
+        // Every unified PaletteCommand descriptor selector resolves cleanly on MainWindowController.
+        for cmd in PaletteCommand.allCases {
+            #expect(controller.responds(to: cmd.selector), "Missing selector \(cmd.selector) for \(cmd)")
+        }
 
         // 2. Selecting a subagent via palette activates parent tab and expands its collapsed tree!
         controller.executeQuickSwitcherAction(.selectSubagent(tabID: first.id, subagentID: "sub-1"))
@@ -263,7 +377,7 @@ struct CommandPaletteAndShortcutsTests {
 
         let listed = SettingsShortcutsRegistry.groups(settings: MewtySettingsValues()).flatMap(\.entries).map(\.shortcut)
         #expect(listed == [
-            "⌘⇧P", "⌘N", "⌘T", "⌘⇧T", "⌘W / ⌘⇧W", "⌘1 – ⌘8", "⌘9", "⌘⇧[ / ⌘⇧]", "⌃⇥ / ⌃⇧⇥", "⌘⇧U",
+            "⌘⇧P", "⌘T / ⌘N", "⌘⇧T", "⌘W / ⌘⇧W", "⌘1 – ⌘8", "⌘9", "⌘⇧[ / ⌘⇧]", "⌃⇥ / ⌃⇧⇥", "⌘⇧U",
             "⌘K", "⌘= / ⌘- / ⌘0", "⌘↑ / ⌘↓", "⌘⇧,", "⌘⌃F",
             "⌘\\", "⌘⇧E", "⌘⇧I", "⌘⇧R", "⌘,",
         ])
@@ -290,7 +404,7 @@ struct CommandPaletteAndShortcutsTests {
             palette.present(
                 snapshots: [],
                 defaultAgent: .claude,
-                theme: ThemeManager.fallbackNord,
+                theme: ThemeManager.fallbackOneDark,
                 in: offscreenParent
             )
             defer { palette.dismiss(restoreParentFocus: false) }

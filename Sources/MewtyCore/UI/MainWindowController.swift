@@ -19,13 +19,14 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
 
     /// Invoked in `windowWillClose` so the application delegate can clear stale window references.
     public var onWindowDidClose: (() -> Void)?
+    /// Routes Settings requests (`⌘,`, Command Palette) to `AppDelegate`'s sole Settings window.
+    public var onOpenSettings: ((SettingsSection?) -> Void)?
 
     private let runtime: GhosttyRuntime
     public let railView: TabRailView
     public let stageView: TerminalStageView
     public let detailsPanelView: DetailsPanelView
     private let columnsView: WindowColumnsView
-    private var settingsWindowController: SettingsWindowController?
     private var quickSwitcherPanel: QuickSwitcherPanel?
 
     private var keyMonitor: LocalKeyMonitor?
@@ -33,11 +34,23 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     let closeConfirmation = CloseConfirmation()
 
     private var lastAppliedTheme: MewtyTheme
+    private var lastAppliedAccessibility: AccessibilityDisplayOptions
     private var lastAppliedSettings: MewtySettingsValues
-    private var detailsNeedsThemeSync = false
 
     private var isSidebarCollapsed: Bool
     private var isDetailsPanelVisible: Bool
+    private var currentColumnsLayout: WindowColumnsLayout?
+    private var suppressBecomeKeyMarkRead = false
+
+    /// Current terminal-first column layout (exposed for layout & resize verification).
+    public var resolvedColumnsLayout: WindowColumnsLayout {
+        currentColumnsLayout ?? computeColumnsLayout()
+    }
+
+    /// User's manual sidebar preference (preserved untouched across automatic narrow-window collapses).
+    public var prefersSidebarVisible: Bool { !isSidebarCollapsed }
+    /// User's manual details panel preference (preserved untouched across automatic narrow-window collapses).
+    public var prefersDetailsPanelVisible: Bool { isDetailsPanelVisible }
 
     public init(
         tabStore: TabStore = TabStore(),
@@ -56,6 +69,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         let initialSettings = settings.values
         let initialDisplayPrefs = ChromeDisplayPreferences(from: initialSettings)
         self.lastAppliedTheme = initialTheme
+        self.lastAppliedAccessibility = themeManager.accessibilityDisplayOptions
         self.lastAppliedSettings = initialSettings
 
         self.railView = TabRailView(theme: initialTheme, displayPreferences: initialDisplayPrefs)
@@ -157,10 +171,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         switch modifiers {
         case Shortcut.cycleTabsForward.keys.modifiers:
             window?.commitActiveTextEditor()
-            tabStore.selectNextTab()
+            selectNextTab(nil)
         case Shortcut.cycleTabsBackward.keys.modifiers:
             window?.commitActiveTextEditor()
-            tabStore.selectPreviousTab()
+            selectPreviousTab(nil)
         default:
             return false
         }
@@ -183,10 +197,14 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
 
     @objc private func handleThemeDidChange(_ notification: Notification) {
         let nextTheme = themeManager.activeTheme
-        guard notification.mewtyActiveThemeDidChange || nextTheme != lastAppliedTheme else {
+        let nextAccessibility = themeManager.accessibilityDisplayOptions
+        guard notification.mewtyActiveThemeDidChange
+            || nextTheme != lastAppliedTheme
+            || nextAccessibility != lastAppliedAccessibility
+        else {
             return
         }
-        applyTheme(nextTheme, syncGhostty: true)
+        applyTheme(nextTheme, syncGhostty: nextTheme != lastAppliedTheme)
     }
 
     @objc private func handleSettingsDidChange(_: Notification) {
@@ -213,11 +231,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         quickSwitcherPanel?.applyDisplayPreferences(displayPreferences)
 
         if values.allowProgramsToSetTitle != previous.allowProgramsToSetTitle {
-            renderState(scope: .tabMetadata)
+            renderState(scope: .tabMetadata(tabID: nil))
         } else if displayPreferences != ChromeDisplayPreferences(from: previous) {
             refreshDetailsPanel(activeSnapshot: tabStore.activeSnapshot, forceProcessRefresh: false)
         }
-        if updateColumns() {
+        if updatePanels() {
             layOutTerminal()
         }
     }
@@ -244,19 +262,26 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             self?.stageView.focusActiveTerminal()
         }
         detailsPanelView.onNewTabInDirectory = { [weak self] directory in
-            self?.tabStore.createTab(profile: .shell(workingDirectory: directory))
+            self?.createAndRevealTab(profile: .shell(workingDirectory: directory))
         }
         detailsPanelView.onJumpToPrompt = { [weak self] tabID, promptID in
             self?.tabStore.jumpToPrompt(tabID: tabID, promptID: promptID)
         }
         detailsPanelView.onSelectSubagent = { [weak self] tabID, subagentID in
-            self?.tabStore.jumpToSubagent(tabID: tabID, subagentID: subagentID)
+            self?.navigateToTarget(tabID: tabID, subagentID: subagentID, exitInboxIfFiltered: true, focusTerminal: true)
         }
         detailsPanelView.onSelectTabChanged = { [weak self] _ in
-            guard let self, self.isDetailsPanelVisible else { return }
+            guard let self, self.resolvedColumnsLayout.showsDetails else { return }
             self.refreshDetailsPanel(
                 activeSnapshot: self.tabStore.activeSnapshot,
                 forceProcessRefresh: true
+            )
+        }
+        detailsPanelView.onTechnicalDetailsExpansionChanged = { [weak self] expanded in
+            guard let self, self.resolvedColumnsLayout.showsDetails else { return }
+            self.refreshDetailsPanel(
+                activeSnapshot: self.tabStore.activeSnapshot,
+                forceProcessRefresh: expanded
             )
         }
 
@@ -278,14 +303,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         switch action {
         case let .selectTab(id):
             let wasActive = (tabStore.activeTabID == id)
-            tabStore.selectTab(id: id)
-            if wasActive {
-                stageView.focusActiveTerminal()
-            }
+            navigateToTarget(tabID: id, subagentID: nil, exitInboxIfFiltered: false, focusTerminal: wasActive)
         case let .selectSubagent(tabID, subagentID):
-            _ = tabStore.jumpToSubagent(tabID: tabID, subagentID: subagentID)
+            navigateToTarget(tabID: tabID, subagentID: subagentID, exitInboxIfFiltered: false, focusTerminal: true)
         case let .createTab(profile):
-            tabStore.createTab(profile: profile)
+            createAndRevealTab(profile: profile)
         case let .closeTab(id):
             requestCloseTab(id: id)
         case let .toggleSubagentTree(id):
@@ -315,24 +337,60 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         }
     }
 
-    // MARK: - Side Panels
+    // MARK: - Side Panels (Terminal-First Layout)
 
-    /// Shows or hides the side panels as `isSidebarCollapsed` and `isDetailsPanelVisible` say.
-    private func updatePanels() {
-        railView.isHidden = isSidebarCollapsed
-        detailsPanelView.setPanelVisible(isDetailsPanelVisible)
-        stageView.setSidebarStates(leftCollapsed: isSidebarCollapsed, detailsVisible: isDetailsPanelVisible)
-        updateColumns()
+    private func computeColumnsLayout() -> WindowColumnsLayout {
+        let availableWidth: CGFloat = {
+            let boundsWidth = columnsView.bounds.width
+            if boundsWidth > 0 { return boundsWidth }
+            if let rectWidth = window?.contentLayoutRect.width, rectWidth > 0 { return rectWidth }
+            return 1120
+        }()
+        let fontSize = CGFloat(runtime.effectiveFontSize(for: settings.values).value)
+        let minTerminalWidth = WindowColumnsLayout.minimumTerminalWidth(forFontPointSize: fontSize)
+        return WindowColumnsLayout.resolve(
+            availableWidth: availableWidth,
+            wantSidebar: !isSidebarCollapsed,
+            preferredSidebarWidth: CGFloat(settings.values.sidebarWidth),
+            wantDetails: isDetailsPanelVisible,
+            preferredDetailsWidth: CGFloat(settings.values.detailsPanelWidth),
+            hasSidebarDivider: lastAppliedTheme.sidebarDividerColor != nil,
+            hasDetailsDivider: lastAppliedTheme.detailsDividerColor != nil,
+            minTerminalWidth: minTerminalWidth
+        )
     }
 
-    /// Returns whether a panel became wider or narrower.
+    /// Shows or hides the side panels using terminal-first column allocation without mutating the
+    /// user's manual `isSidebarCollapsed` or `isDetailsPanelVisible` preferences.
     @discardableResult
-    private func updateColumns() -> Bool {
-        columnsView.show(
-            sidebar: isSidebarCollapsed ? nil : CGFloat(settings.values.sidebarWidth),
-            details: isDetailsPanelVisible ? CGFloat(settings.values.detailsPanelWidth) : nil,
-            theme: lastAppliedTheme
+    private func updatePanels() -> Bool {
+        let layout = computeColumnsLayout()
+        let wasDetailsVisible = currentColumnsLayout?.showsDetails ?? false
+        currentColumnsLayout = layout
+
+        railView.isHidden = !layout.showsSidebar
+        detailsPanelView.setPanelVisible(layout.showsDetails)
+        stageView.setSidebarStates(
+            leftCollapsed: !layout.showsSidebar,
+            detailsVisible: layout.showsDetails
         )
+        let widthChanged = columnsView.show(
+            sidebar: layout.sidebarWidth,
+            details: layout.detailsWidth,
+            theme: lastAppliedTheme,
+            accessibility: lastAppliedAccessibility
+        )
+
+        if !layout.showsDetails {
+            processTree.cancel()
+        } else if !wasDetailsVisible {
+            detailsPanelView.syncPendingUpdatesIfVisible()
+            refreshDetailsPanel(
+                activeSnapshot: tabStore.activeSnapshot,
+                forceProcessRefresh: detailsPanelView.isTechnicalDetailsExpanded
+            )
+        }
+        return widthChanged
     }
 
     private func layOutTerminal() {
@@ -343,29 +401,27 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     // MARK: - Live Theme Application
 
     public func applyTheme(_ theme: MewtyTheme, syncGhostty: Bool = true) {
+        let accessibility = themeManager.accessibilityDisplayOptions
         lastAppliedTheme = theme
+        lastAppliedAccessibility = accessibility
         if syncGhostty {
             runtime.applyTheme(theme)
         }
 
+        let usesGlass = theme.usesFrostedGlass(accessibility: accessibility)
         CATransaction.withoutActions {
             if let window {
                 window.appearance = theme.appearance
-                window.isOpaque = true
-                window.backgroundColor = theme.windowBackground.nsColor
+                window.isOpaque = !usesGlass
+                window.backgroundColor = usesGlass ? .clear : theme.windowBackground.nsColor
             }
         }
-        updateColumns()
+        updatePanels()
 
-        railView.applyTheme(theme)
+        railView.applyTheme(theme, accessibility: accessibility)
         stageView.applyTheme(theme)
-        if isDetailsPanelVisible {
-            detailsPanelView.applyTheme(theme)
-            detailsNeedsThemeSync = false
-        } else {
-            detailsNeedsThemeSync = true
-        }
-        quickSwitcherPanel?.applyTheme(theme)
+        detailsPanelView.applyTheme(theme, accessibility: accessibility)
+        quickSwitcherPanel?.applyTheme(theme, accessibility: accessibility)
 
         layOutTerminal()
     }
@@ -375,17 +431,20 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     private func renderState(scope: TabStoreChangeScope) {
         let snapshots = tabStore.snapshots
         let activeSnapshot = snapshots.first(where: \.isActive)
+        let affectsActiveTab = (scope.affectedTabID == nil) || (scope.affectedTabID == tabStore.activeTabID)
 
         railView.update(snapshots: snapshots)
-        stageView.updateHeader(snapshot: activeSnapshot)
 
         if scope == .structural || scope == .activeSelection {
             stageView.sync(sessions: tabStore.terminalSessions, activeID: tabStore.activeTabID)
         }
 
-        let targetWindowTitle = activeSnapshot?.displayTitle ?? "Mewty"
-        if window?.title != targetWindowTitle {
-            window?.title = targetWindowTitle
+        if affectsActiveTab {
+            stageView.updateHeader(snapshot: activeSnapshot)
+            let targetWindowTitle = activeSnapshot?.displayTitle ?? "Mewty"
+            if window?.title != targetWindowTitle {
+                window?.title = targetWindowTitle
+            }
         }
 
         if let quickSwitcherPanel, quickSwitcherPanel.isVisible {
@@ -395,7 +454,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             )
         }
 
-        if isDetailsPanelVisible {
+        if resolvedColumnsLayout.showsDetails && affectsActiveTab {
             refreshDetailsPanel(
                 activeSnapshot: activeSnapshot,
                 forceProcessRefresh: scope == .structural || scope == .activeSelection
@@ -413,9 +472,81 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         )
     }
 
+    /// Shared locate-first navigation used by notifications, `⌘⇧U`, Command Palette, tab shortcuts,
+    /// and rail interactions:
+    /// 1. Expands any collapsed group & subagent tree and selects the target WITHOUT clearing read state yet.
+    /// 2. If Inbox mode currently hides the target (and `exitInboxIfFiltered` is true), exits Inbox mode.
+    /// 3. Scrolls the target tab or subagent row into the visible rail viewport FIRST.
+    /// 4. Acknowledges read notifications afterward (clearing unread completions & unseen finished
+    ///    failures while leaving still-waiting items in attention/Inbox).
+    @discardableResult
+    public func navigateToTarget(
+        tabID: UUID,
+        subagentID: String? = nil,
+        exitInboxIfFiltered: Bool = true,
+        focusTerminal: Bool = true
+    ) -> Bool {
+        guard tabStore.sessions.contains(where: { $0.id == tabID }) else { return false }
+
+        let resolvedSubagentID = (subagentID?.isEmpty == false) ? subagentID : nil
+        if let resolvedSubagentID {
+            _ = tabStore.jumpToSubagent(
+                tabID: tabID,
+                subagentID: resolvedSubagentID,
+                expandTreeIfNeeded: true,
+                markRead: false
+            )
+        } else {
+            tabStore.selectTab(id: tabID, markRead: false)
+        }
+
+        if exitInboxIfFiltered,
+           railView.isInboxMode,
+           !railView.containsVisibleEntry(tabID: tabID, subagentID: resolvedSubagentID)
+        {
+            railView.setInboxMode(false)
+        }
+
+        railView.revealEntry(tabID: tabID, subagentID: resolvedSubagentID)
+
+        tabStore.acknowledgeTabRead(tabID: tabID)
+        syncDockBadge()
+        if focusTerminal {
+            stageView.focusActiveTerminal()
+        }
+        return true
+    }
+
+    /// Creates a tab, exits Inbox filter if the new tab would be hidden, scrolls it into view, and focuses it.
+    @discardableResult
+    private func createAndRevealTab(profile: TabLaunchProfile) -> any TabSessionProviding {
+        let created = tabStore.createTab(profile: profile)
+        if railView.isInboxMode, !railView.containsVisibleEntry(tabID: created.id) {
+            railView.setInboxMode(false)
+        }
+        railView.revealEntry(tabID: created.id)
+        stageView.focusActiveTerminal()
+        return created
+    }
+
+    /// Launches a batch of explicit profiles (e.g. external directory opens) and reveals the active tab.
+    public func launchProfilesAndReveal(_ profiles: [TabLaunchProfile]) {
+        guard !profiles.isEmpty else { return }
+        tabStore.launchProfiles(profiles)
+        if let activeID = tabStore.activeTabID {
+            if railView.isInboxMode, !railView.containsVisibleEntry(tabID: activeID) {
+                railView.setInboxMode(false)
+            }
+            railView.revealEntry(tabID: activeID)
+        }
+        stageView.focusActiveTerminal()
+    }
+
     /// Surfaces the window and navigates directly to a tab (and optional subagent) from a
-    /// clicked macOS notification banner, expanding collapsed subagent trees automatically.
+    /// clicked macOS notification banner, locating & expanding before acknowledging read state.
     public func navigateToNotificationTarget(tabID: UUID, subagentID: String? = nil) {
+        suppressBecomeKeyMarkRead = true
+        defer { suppressBecomeKeyMarkRead = false }
         if let window {
             if window.isMiniaturized {
                 window.deminiaturize(nil)
@@ -425,18 +556,18 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             }
             window.makeKeyAndOrderFront(nil)
         }
-        if let subagentID, !subagentID.isEmpty {
-            _ = tabStore.jumpToSubagent(tabID: tabID, subagentID: subagentID, expandTreeIfNeeded: true)
-        } else {
-            tabStore.selectTab(id: tabID)
-        }
+        _ = navigateToTarget(
+            tabID: tabID,
+            subagentID: subagentID,
+            exitInboxIfFiltered: true,
+            focusTerminal: true
+        )
         notificationCenter.clearNotifications(forTabID: tabID)
         syncDockBadge()
-        stageView.focusActiveTerminal()
     }
 
     private func refreshDetailsPanel(activeSnapshot: TabSnapshot?, forceProcessRefresh: Bool) {
-        guard isDetailsPanelVisible else { return }
+        guard resolvedColumnsLayout.showsDetails else { return }
 
         guard let activeSnapshot, detailsPanelView.selectedTab == .info else {
             processTree.cancel()
@@ -445,7 +576,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         }
 
         let processes: [ProcessDescriptor]
-        if let session = tabStore.activeTerminalSession, session.id == activeSnapshot.id {
+        if detailsPanelView.isTechnicalDetailsExpanded,
+           let session = tabStore.activeTerminalSession,
+           session.id == activeSnapshot.id
+        {
             processes = processTree.processes(
                 of: .init(
                     tabID: session.id,
@@ -454,9 +588,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
                 ),
                 reload: forceProcessRefresh
             )
-        } else {
+        } else if detailsPanelView.isTechnicalDetailsExpanded {
             processTree.cancel()
             processes = tabStore.activeSession?.currentProcessTree() ?? []
+        } else {
+            processTree.cancel()
+            processes = []
         }
         detailsPanelView.update(snapshot: activeSnapshot, processTree: processes)
     }
@@ -490,6 +627,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         notificationCenter.deliver(payload)
     }
 
+    public func sessionDidClearMainNotification(_ session: TerminalSession) {
+        notificationCenter.clearMainTabNotification(forTabID: session.id)
+    }
+
     public func sessionDidClearNotifications(_ session: TerminalSession) {
         notificationCenter.clearNotifications(forTabID: session.id)
     }
@@ -505,46 +646,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     // MARK: - Window Actions (Menu & Keyboard Targets)
 
     public func openSettings(section: SettingsSection? = nil) {
-        if settingsWindowController == nil {
-            let controller = SettingsWindowController(
-                settings: settings,
-                themeManager: themeManager,
-                notificationCenter: notificationCenter,
-                currentTabSnapshotsProvider: { [weak self] in
-                    self?.tabStore.snapshots ?? []
-                },
-                activeWorkingDirectoryProvider: { [weak self] in
-                    self?.tabStore.activeSession?.resolvedWorkingDirectory
-                        ?? FileManager.default.homeDirectoryForCurrentUser.path
-                },
-                activeProjectNameProvider: { [weak self] in
-                    self?.tabStore.activeSession?.projectName
-                },
-                onLaunchRecipe: { [weak self] recipe in
-                    self?.tabStore.launchRecipe(recipe)
-                },
-                onLaunchAgentPair: { [weak self] defaultAgent, cwd in
-                    self?.tabStore.launchRecipe(MewtyRecipe.agentShellStarter(agent: defaultAgent, workingDirectory: cwd))
-                },
-                onReloadGhosttyConfig: { [weak self] in
-                    self?.reloadConfiguration(nil)
-                }
-            )
-            controller.onWindowDidClose = { [weak self, weak controller] in
-                guard let self, self.settingsWindowController === controller else { return }
-                self.settingsWindowController = nil
-            }
-            settingsWindowController = controller
-        }
-        settingsWindowController?.present(section: section, relativeTo: window)
-    }
-
-    @objc public func openGeneralSettings(_: Any?) {
-        openSettings(section: nil)
-    }
-
-    @objc public func openAppearanceSettings(_: Any?) {
-        openSettings(section: .appearance)
+        onOpenSettings?(section)
     }
 
     /// Toggles the Ghostty-aligned Command Palette & Quick Switcher (`⌘⇧P`).
@@ -557,7 +659,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             in: window,
             snapshots: tabStore.snapshots,
             activeTheme: themeManager.activeTheme,
-            defaultAgent: settings.values.resolvedDefaultAgent
+            defaultAgent: settings.values.resolvedDefaultAgent,
+            accessibility: themeManager.accessibilityDisplayOptions
         )
     }
 
@@ -578,16 +681,13 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     public func executeQuickSwitcherAction(_ action: QuickSwitcherAction) {
         switch action {
         case let .selectTab(tabID):
-            tabStore.selectTab(id: tabID)
-            stageView.focusActiveTerminal()
+            navigateToTarget(tabID: tabID, subagentID: nil, exitInboxIfFiltered: true, focusTerminal: true)
 
         case let .selectSubagent(tabID, subagentID):
-            _ = tabStore.jumpToSubagent(tabID: tabID, subagentID: subagentID, expandTreeIfNeeded: true)
-            stageView.focusActiveTerminal()
+            navigateToTarget(tabID: tabID, subagentID: subagentID, exitInboxIfFiltered: true, focusTerminal: true)
 
         case let .launchTab(profile):
-            tabStore.createTab(profile: profile)
-            stageView.focusActiveTerminal()
+            createAndRevealTab(profile: profile)
 
         case let .runCommand(command):
             perform(command)
@@ -602,24 +702,23 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     }
 
     private func perform(_ command: PaletteCommand) {
-        switch command {
-        case .nextWaitingTab: selectNextWaitingTab(nil)
-        case .toggleSubagentTree: toggleSubagentTree(nil)
-        case .toggleSidebar: toggleSidebar(nil)
-        case .toggleInbox: toggleInbox(nil)
-        case .toggleDetailsPanel: toggleDetailsPanel(nil)
-        case .clearScreen: clearScreen(nil)
-        case .reloadConfig: reloadConfiguration(nil)
-        case .openSettings: openSettings(section: nil)
-        case .openThemes: openSettings(section: .appearance)
-        case .increaseFontSize: increaseFontSize(nil)
-        case .decreaseFontSize: decreaseFontSize(nil)
-        case .resetFontSize: resetFontSize(nil)
-        case .toggleFullScreen: toggleWindowFullScreen(nil)
-        case .newGroup: performOnActiveTab { .createGroup(tabID: $0) }
-        case .removeFromGroup: performOnActiveTab { .removeTabFromGroup($0) }
-        case .closeActiveTab: closeActiveTab(nil)
-        }
+        _ = perform(command.selector, with: nil)
+    }
+
+    @objc public func openGeneralSettings(_: Any?) {
+        openSettings(section: nil)
+    }
+
+    @objc public func openAppearanceSettings(_: Any?) {
+        openSettings(section: .appearance)
+    }
+
+    @objc public func createGroupForActiveTab(_: Any?) {
+        performOnActiveTab { .createGroup(tabID: $0) }
+    }
+
+    @objc public func removeActiveTabFromGroup(_: Any?) {
+        performOnActiveTab { .removeTabFromGroup($0) }
     }
 
     private func performOnActiveTab(_ action: (UUID) -> TabRailAction) {
@@ -658,13 +757,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         _ = tabStore.activeTerminalSession?.terminalView.performBindingAction("reset_font_size")
     }
 
-    /// Ghostty-aligned `⌘⇧,` Reload Configuration (hot-reloads Ghostty config, Mewty settings & themes in one pass).
+    /// Ghostty-aligned `⌘⇧,` Reload Configuration (hot-reloads Ghostty config and Mewty settings in one pass).
     @objc public func reloadConfiguration(_: Any?) {
         settings.reloadFromDisk()
-        themeManager.reloadThemes()
         runtime.reloadUserConfiguration(settings: settings.values, theme: themeManager.activeTheme)
         layOutTerminal()
-        renderState(scope: .tabMetadata)
+        renderState(scope: .tabMetadata(tabID: nil))
     }
 
     @objc public func closeCurrentWindow(_: Any?) {
@@ -676,12 +774,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     }
 
     @objc public func newTab(_: Any?) {
-        tabStore.createTab(profile: .shell())
+        createAndRevealTab(profile: .shell())
     }
 
     @objc public func newDefaultAgentTab(_: Any?) {
         let agent = settings.values.resolvedDefaultAgent
-        tabStore.createTab(profile: .agent(agent))
+        createAndRevealTab(profile: .agent(agent))
     }
 
     @objc public func newAgentTabFromMenuItem(_ sender: NSMenuItem) {
@@ -689,7 +787,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
               let kind = AgentKind(rawValue: raw),
               kind != .shell
         else { return }
-        tabStore.createTab(profile: .agent(kind))
+        createAndRevealTab(profile: .agent(kind))
     }
 
     @objc public func closeActiveTab(_: Any?) {
@@ -736,11 +834,13 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     }
 
     @objc public func selectNextTab(_: Any?) {
-        tabStore.selectNextTab()
+        guard let targetID = tabStore.nextTabID() else { return }
+        navigateToTarget(tabID: targetID, subagentID: nil, exitInboxIfFiltered: true, focusTerminal: false)
     }
 
     @objc public func selectPreviousTab(_: Any?) {
-        tabStore.selectPreviousTab()
+        guard let targetID = tabStore.previousTabID() else { return }
+        navigateToTarget(tabID: targetID, subagentID: nil, exitInboxIfFiltered: true, focusTerminal: false)
     }
 
     @objc public func selectTabByMenuItem(_ sender: NSMenuItem) {
@@ -748,11 +848,18 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     }
 
     public func selectTabShortcut(slot: Int) {
-        tabStore.selectTabShortcut(slot: slot)
+        guard let targetID = tabStore.tabID(forShortcutSlot: slot) else { return }
+        navigateToTarget(tabID: targetID, subagentID: nil, exitInboxIfFiltered: true, focusTerminal: false)
     }
 
     @objc public func selectNextWaitingTab(_: Any?) {
-        tabStore.selectNextWaitingTab()
+        guard let target = tabStore.nextAttentionTarget() else { return }
+        navigateToTarget(
+            tabID: target.tabID,
+            subagentID: target.subagentID,
+            exitInboxIfFiltered: true,
+            focusTerminal: true
+        )
     }
 
     @objc public func toggleInbox(_: Any?) {
@@ -802,24 +909,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
 
     private func setDetailsPanelVisible(_ visible: Bool) {
         isDetailsPanelVisible = visible
-        if !visible {
-            processTree.cancel()
-        } else if detailsNeedsThemeSync {
-            detailsPanelView.applyTheme(themeManager.activeTheme)
-            detailsNeedsThemeSync = false
-        }
-
         updatePanels()
 
-        if visible {
-            refreshDetailsPanel(
-                activeSnapshot: tabStore.activeSnapshot,
-                forceProcessRefresh: true
-            )
-        }
-
         window?.contentView?.layoutSubtreeIfNeeded()
-        if visible {
+        if resolvedColumnsLayout.showsDetails {
             detailsPanelView.syncHoverStateFromCursor()
         }
         tabStore.activeTerminalSession?.terminalView.fitToSize()
@@ -827,10 +920,18 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
 
     // MARK: - NSWindowDelegate
 
+    public func windowDidResize(_: Notification) {
+        if updatePanels() {
+            layOutTerminal()
+        }
+    }
+
     public func windowDidBecomeKey(_: Notification) {
         syncWindowChromeMetrics()
         stageView.setWindowOccluded(false)
-        tabStore.activeSession?.markNotificationsRead()
+        if !suppressBecomeKeyMarkRead {
+            tabStore.activeSession?.markNotificationsRead()
+        }
         syncDockBadge()
     }
 
@@ -858,6 +959,16 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
 
     public func windowDidDeminiaturize(_: Notification) {
         stageView.setWindowOccluded(false)
+        if updatePanels() {
+            layOutTerminal()
+        }
+        detailsPanelView.syncPendingUpdatesIfVisible()
+        if resolvedColumnsLayout.showsDetails {
+            refreshDetailsPanel(
+                activeSnapshot: tabStore.activeSnapshot,
+                forceProcessRefresh: detailsPanelView.isTechnicalDetailsExpanded
+            )
+        }
     }
 
     public func windowShouldClose(_: NSWindow) -> Bool {
@@ -871,11 +982,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
         window?.delegate = nil
         keyMonitor = nil
         processTree.cancel()
-        detailsPanelView.cancelPendingWork()
         quickSwitcherPanel?.dismiss(restoreParentFocus: false)
         quickSwitcherPanel = nil
-        settingsWindowController?.close()
-        settingsWindowController = nil
         tabStore.onScopedChange = nil
         tabStore.onLastTabClosed = nil
         // Terminate tabs BEFORE detaching `sessionPresenter` so delivered macOS notification

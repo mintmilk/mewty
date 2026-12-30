@@ -68,13 +68,25 @@ struct TabRailContent {
         }
     }
 
-    /// The tabs that belong in the Inbox, the most pressing first.
-    private static func inboxOrder(of tabs: [TabSnapshot]) -> [TabSnapshot] {
-        let reasons: [(TabSnapshot) -> Bool] = [
-            \.isWaitingForIntervention, \.hasUnreadNotification, \.isCompletedAgent, \.isRunningOrActive,
-        ]
-        let ranked = tabs.map { tab in (tab: tab, rank: reasons.firstIndex { $0(tab) }) }
-        return reasons.indices.flatMap { rank in ranked.filter { $0.rank == rank }.map(\.tab) }
+    /// Inbox lists ONLY tabs that need intervention or have unread notifications,
+    /// ordered strictly by `TabAttentionState.Priority` (main waiting > subagent intervention > unread)
+    /// while preserving original tab order within each priority tier.
+    /// Running tabs and already-read completed tabs stay in the normal list.
+    static func inboxOrder(of tabs: [TabSnapshot]) -> [TabSnapshot] {
+        let ranked: [(tab: TabSnapshot, priority: TabAttentionState.Priority, originalIndex: Int)] = tabs
+            .enumerated()
+            .compactMap { idx, tab in
+                guard let attention = tab.attention else { return nil }
+                return (tab, attention.priority, idx)
+            }
+        return ranked
+            .sorted { lhs, rhs in
+                if lhs.priority != rhs.priority {
+                    return lhs.priority < rhs.priority
+                }
+                return lhs.originalIndex < rhs.originalIndex
+            }
+            .map(\.tab)
     }
 
     /// The space between an entry and the next one.

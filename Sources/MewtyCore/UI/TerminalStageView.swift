@@ -39,7 +39,7 @@ public final class StageHeaderView: WindowDragHeaderView {
         let workingDirectory: String
         let agentKind: AgentKind
         let status: AgentStatus
-        let statusIndicatorStyle: TabStatusIndicatorStyle
+        let hasCompletedTurn: Bool
     }
 
     public var onShowLeftSidebar: (() -> Void)?
@@ -227,16 +227,7 @@ public final class StageHeaderView: WindowDragHeaderView {
     }
 
     public func applyDisplayPreferences(_ preferences: ChromeDisplayPreferences) {
-        guard displayPreferences != preferences else { return }
-        let previous = displayPreferences
         displayPreferences = preferences
-
-        if previous.statusIndicatorStyle != preferences.statusIndicatorStyle,
-           let snapshot = currentSnapshot
-        {
-            lastHeaderSignature = nil
-            applyStatusStyle(for: snapshot)
-        }
     }
 
     public func update(snapshot: TabSnapshot?) {
@@ -256,7 +247,7 @@ public final class StageHeaderView: WindowDragHeaderView {
             workingDirectory: snapshot.workingDirectory,
             agentKind: snapshot.agentKind,
             status: snapshot.status,
-            statusIndicatorStyle: displayPreferences.statusIndicatorStyle
+            hasCompletedTurn: snapshot.hasCompletedTurn
         )
         guard signature != lastHeaderSignature else { return }
         lastHeaderSignature = signature
@@ -301,12 +292,8 @@ public final class StageHeaderView: WindowDragHeaderView {
 
     private func applyStatusStyle(for snapshot: TabSnapshot) {
         statusDot.configure(
-            status: snapshot.status,
-            theme: theme,
-            indicatorStyle: displayPreferences.statusIndicatorStyle,
-            hasUnreadNotification: false,
-            isActiveTab: true,
-            agentKind: snapshot.agentKind
+            tone: StatusDotPresentation.forTab(snapshot),
+            theme: theme
         )
     }
 

@@ -2,12 +2,19 @@ import AppKit
 import Foundation
 
 /// Granular scope describing what changed inside `TabStore`, enabling UI controllers
-/// to skip unnecessary terminal stage re-syncs on metadata-only or subagent updates.
+/// to skip unnecessary terminal stage or details re-syncs when only a background tab updated.
 public enum TabStoreChangeScope: Equatable, Sendable {
     case structural
     case activeSelection
-    case tabMetadata
-    case subagents
+    case tabMetadata(tabID: UUID? = nil)
+    case subagents(tabID: UUID? = nil)
+
+    public var affectedTabID: UUID? {
+        switch self {
+        case .structural, .activeSelection: nil
+        case let .tabMetadata(tabID), let .subagents(tabID): tabID
+        }
+    }
 }
 
 /// Lock-protected power assertion guard so `idleSystemSleepDisabled` is always released
@@ -89,6 +96,7 @@ public final class TabStore {
     private let settings: MewtySettings
     private let runtimeOverride: GhosttyRuntime?
     private let sleepAssertion = SleepAssertionGuard()
+    private var lastAutoDiscoverTranscriptPrompts: Bool
     private nonisolated(unsafe) var settingsObserver: (any NSObjectProtocol)?
 
     public var isPreventingSleep: Bool {
@@ -105,6 +113,7 @@ public final class TabStore {
         self.runtimeOverride = runtime
         self.sessionPresenter = sessionPresenter
         self.customSessionFactory = sessionFactory
+        self.lastAutoDiscoverTranscriptPrompts = settings.values.autoDiscoverTranscriptPrompts
 
         self.settingsObserver = NotificationCenter.default.addObserver(
             forName: .mewtySettingsDidChange,
@@ -208,12 +217,18 @@ public final class TabStore {
         return fallback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : fallback
     }
 
-    public static func sessionNeedsAttention(_ session: any TabSessionProviding) -> Bool {
-        TabAttention.isNeeded(
+    /// Unified attention evaluation for a session (`TabAttention` single source of truth).
+    public static func sessionAttention(_ session: any TabSessionProviding) -> TabAttentionState? {
+        TabAttention.evaluate(
             status: session.status,
+            latestNotification: session.latestNotification,
             hasUnreadNotification: session.hasUnreadNotification,
             subagents: session.subagents
         )
+    }
+
+    public static func sessionNeedsAttention(_ session: any TabSessionProviding) -> Bool {
+        sessionAttention(session) != nil
     }
 
     /// Number of tabs currently needing user attention (waiting for input, unread alert, or waiting/errored subagent).
@@ -316,10 +331,16 @@ public final class TabStore {
             )
         }
 
-        session.onChange = { [weak self] _ in
+        session.onChange = { [weak self] changedSession in
             guard let self else { return }
+            if let sel = self.selectedSubagent,
+               sel.tabID == changedSession.id,
+               !changedSession.subagents.contains(where: { $0.id == sel.subagentID })
+            {
+                self.selectedSubagent = nil
+            }
             self.syncSleepPrevention()
-            self.emitChange(.tabMetadata)
+            self.emitChange(.tabMetadata(tabID: changedSession.id))
         }
         session.onExited = { [weak self] exitedSession in
             self?.removeSession(id: exitedSession.id, terminate: false)
@@ -358,11 +379,6 @@ public final class TabStore {
         emitChange(.structural)
     }
 
-    /// Launches every tab defined inside a saved Workspace Recipe as a single coalesced batch.
-    public func launchRecipe(_ recipe: MewtyRecipe) {
-        launchProfiles(recipe.tabs.map { $0.makeLaunchProfile() })
-    }
-
     /// Returns whether closing a single tab should prompt the user based on Mewty's close rules.
     public func shouldConfirmClosing(session: any TabSessionProviding, ignoreIdleAgents: Bool) -> Bool {
         guard !session.hasExited else { return false }
@@ -396,13 +412,37 @@ public final class TabStore {
     }
 
     private func handleSettingsDidChange() {
+        let nextTrackTranscripts = settings.values.autoDiscoverTranscriptPrompts
+        let trackSettingChanged = (nextTrackTranscripts != lastAutoDiscoverTranscriptPrompts)
+        var didChangeState = false
+
+        if trackSettingChanged {
+            lastAutoDiscoverTranscriptPrompts = nextTrackTranscripts
+            for session in terminalSessions {
+                if session.syncTranscriptDiscoverySetting(notify: false) {
+                    didChangeState = true
+                }
+            }
+            if !nextTrackTranscripts && selectedSubagent != nil {
+                selectedSubagent = nil
+                didChangeState = true
+            }
+        }
+
+        // Commit updated state first, then synchronize power assertions, Dock badge, and views.
         syncSleepPrevention()
-        for session in terminalSessions {
-            session.syncTranscriptDiscoverySetting()
+        if didChangeState {
+            emitChange(.tabMetadata(tabID: nil))
         }
     }
 
     public func selectTab(id: UUID) {
+        selectTab(id: id, markRead: true)
+    }
+
+    /// Activates `id`, expanding any collapsed group first. Pass `markRead: false` when the caller
+    /// wants to locate/reveal the tab in the UI before acknowledging unread state.
+    public func selectTab(id: UUID, markRead: Bool) {
         guard let target = sessions.first(where: { $0.id == id }) else { return }
         let wasActive = (activeTabID == id)
         let hadSelectedSubagent = (selectedSubagent != nil)
@@ -410,10 +450,14 @@ public final class TabStore {
         activeTabID = id
         selectedSubagent = nil
         syncSelectionFlags()
-        let hadUnread = target.hasUnreadNotification
-        let neededAttention = Self.sessionNeedsAttention(target)
-        target.markNotificationsRead(notify: false)
-        let attentionChanged = neededAttention != Self.sessionNeedsAttention(target)
+        var attentionChanged = false
+        var hadUnread = false
+        if markRead {
+            hadUnread = target.hasUnreadNotification
+            let neededAttention = Self.sessionNeedsAttention(target)
+            target.markNotificationsRead(notify: false)
+            attentionChanged = neededAttention != Self.sessionNeedsAttention(target)
+        }
         if groupExpanded {
             emitChange(.structural)
         } else if !wasActive || hadUnread || attentionChanged || hadSelectedSubagent {
@@ -432,11 +476,16 @@ public final class TabStore {
         return target.jumpToPrompt(id: promptID)
     }
 
-    /// L1 subagent click navigation: expands collapsed subagent tree if needed, activates `tabID`,
-    /// records `selectedSubagentID` for visual feedback, emits a single change notification,
-    /// and jumps scrollback to the subagent.
+    /// L1 subagent click navigation: expands collapsed group & subagent tree if needed, activates
+    /// `tabID`, records `selectedSubagentID` for visual feedback, optionally defers read ack so
+    /// the UI can scroll the target into view BEFORE marking read, and jumps scrollback to the subagent.
     @discardableResult
-    public func jumpToSubagent(tabID: UUID, subagentID: String, expandTreeIfNeeded: Bool = false) -> Bool {
+    public func jumpToSubagent(
+        tabID: UUID,
+        subagentID: String,
+        expandTreeIfNeeded: Bool = false,
+        markRead: Bool = true
+    ) -> Bool {
         guard let target = sessions.first(where: { $0.id == tabID }) else { return false }
         var expanded = expandGroupContaining(tabID: tabID)
         if expandTreeIfNeeded && !target.isSubagentTreeExpanded {
@@ -446,9 +495,58 @@ public final class TabStore {
         activeTabID = tabID
         selectedSubagent = (tabID, subagentID)
         syncSelectionFlags()
-        target.markNotificationsRead(notify: false)
+        if markRead {
+            target.markNotificationsRead(notify: false)
+        }
         emitChange(expanded ? .structural : .activeSelection)
         return target.jumpToSubagent(id: subagentID)
+    }
+
+    /// Acknowledges read notifications on `tabID` (clearing unread completions and unseen finished
+    /// subagent failures while leaving still-waiting items in attention/Inbox).
+    public func acknowledgeTabRead(tabID: UUID) {
+        guard let target = sessions.first(where: { $0.id == tabID }) else { return }
+        let beforeUnread = target.hasUnreadNotification
+        let beforeAttention = Self.sessionAttention(target)
+        target.markNotificationsRead(notify: false)
+        let afterAttention = Self.sessionAttention(target)
+        if beforeUnread != target.hasUnreadNotification || beforeAttention != afterAttention {
+            emitChange(.tabMetadata(tabID: tabID))
+        }
+    }
+
+    /// Target returned by `nextAttentionTarget()` so callers can locate, expand, and scroll to
+    /// the exact tab & optional subagent before acknowledging read state.
+    public struct AttentionTarget: Equatable, Sendable {
+        public let tabID: UUID
+        public let subagentID: String?
+    }
+
+    /// Resolves the target tab ID for `⌘1`–`⌘9` (`1...8` exact 1-based slot; `9` = last tab).
+    public func tabID(forShortcutSlot slot: Int) -> UUID? {
+        if slot == 9 {
+            return sessions.last?.id
+        }
+        guard slot >= 1, slot <= sessions.count else { return nil }
+        return sessions[slot - 1].id
+    }
+
+    /// Resolves the next tab ID when cycling forward.
+    public func nextTabID() -> UUID? {
+        guard sessions.count > 1,
+              let activeTabID,
+              let currentIndex = sessions.firstIndex(where: { $0.id == activeTabID })
+        else { return nil }
+        return sessions[(currentIndex + 1) % sessions.count].id
+    }
+
+    /// Resolves the previous tab ID when cycling backward.
+    public func previousTabID() -> UUID? {
+        guard sessions.count > 1,
+              let activeTabID,
+              let currentIndex = sessions.firstIndex(where: { $0.id == activeTabID })
+        else { return nil }
+        return sessions[(currentIndex - 1 + sessions.count) % sessions.count].id
     }
 
     /// 1-based index selection (`1...sessions.count`).
@@ -466,35 +564,25 @@ public final class TabStore {
     /// Ghostty-aligned `⌘1`–`⌘9` tab shortcut handler:
     /// `1...8` selects the exact 1-based tab slot; `9` jumps to the last tab (`last_tab`).
     public func selectTabShortcut(slot: Int) {
-        if slot == 9 {
-            selectLastTab()
-        } else {
-            selectTab(atOneBasedIndex: slot)
-        }
+        guard let targetID = tabID(forShortcutSlot: slot) else { return }
+        selectTab(id: targetID)
     }
 
     public func selectNextTab() {
-        guard sessions.count > 1,
-              let activeTabID,
-              let currentIndex = sessions.firstIndex(where: { $0.id == activeTabID })
-        else { return }
-        let nextIndex = (currentIndex + 1) % sessions.count
-        selectTab(id: sessions[nextIndex].id)
+        guard let targetID = nextTabID() else { return }
+        selectTab(id: targetID)
     }
 
     public func selectPreviousTab() {
-        guard sessions.count > 1,
-              let activeTabID,
-              let currentIndex = sessions.firstIndex(where: { $0.id == activeTabID })
-        else { return }
-        let prevIndex = (currentIndex - 1 + sessions.count) % sessions.count
-        selectTab(id: sessions[prevIndex].id)
+        guard let targetID = previousTabID() else { return }
+        selectTab(id: targetID)
     }
 
-    /// Jumps to the next tab that needs the user (`⌘⇧U`): every tab counted by the Dock badge is reachable.
-    @discardableResult
-    public func selectNextWaitingTab() -> Bool {
-        guard !sessions.isEmpty else { return false }
+    /// Computes the next attention target (`⌘⇧U`) ordered by `TabAttentionState.Priority`
+    /// (main waiting > subagent intervention > unread) while cycling forward from the active tab
+    /// within the same priority tier and preferring another tab before falling back to the active one.
+    public func nextAttentionTarget() -> AttentionTarget? {
+        guard !sessions.isEmpty else { return nil }
         let startIndex: Int
         if let activeTabID, let current = sessions.firstIndex(where: { $0.id == activeTabID }) {
             startIndex = (current + 1) % sessions.count
@@ -502,23 +590,39 @@ public final class TabStore {
             startIndex = 0
         }
 
-        // Prefer switching to another tab before falling back to the already-active one.
-        var fallbackActiveMatch: UUID?
+        var otherCandidates: [(priority: TabAttentionState.Priority, order: Int, target: AttentionTarget)] = []
+        var activeCandidate: (priority: TabAttentionState.Priority, target: AttentionTarget)?
+
         for offset in 0 ..< sessions.count {
             let candidate = sessions[(startIndex + offset) % sessions.count]
-            guard Self.sessionNeedsAttention(candidate) else { continue }
+            guard let attention = Self.sessionAttention(candidate) else { continue }
+            let target = AttentionTarget(tabID: candidate.id, subagentID: attention.targetSubagentID)
             if candidate.id == activeTabID {
-                fallbackActiveMatch = candidate.id
-                continue
+                activeCandidate = (attention.priority, target)
+            } else {
+                otherCandidates.append((attention.priority, offset, target))
             }
-            selectTab(id: candidate.id)
-            return true
         }
-        if let fallbackActiveMatch {
-            selectTab(id: fallbackActiveMatch)
-            return true
+
+        if let bestOther = otherCandidates.min(by: { lhs, rhs in
+            if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
+            return lhs.order < rhs.order
+        }) {
+            return bestOther.target
         }
-        return false
+        return activeCandidate?.target
+    }
+
+    /// Jumps to the next tab (and specific subagent if a subagent caused the alert) needing attention (`⌘⇧U`).
+    @discardableResult
+    public func selectNextWaitingTab() -> Bool {
+        guard let target = nextAttentionTarget() else { return false }
+        if let subagentID = target.subagentID {
+            _ = jumpToSubagent(tabID: target.tabID, subagentID: subagentID, expandTreeIfNeeded: true)
+        } else {
+            selectTab(id: target.tabID)
+        }
+        return true
     }
 
     public func closeActiveTab() {
@@ -637,7 +741,7 @@ public final class TabStore {
               groups[index].name != resolved
         else { return }
         groups[index].name = resolved
-        emitChange(.tabMetadata)
+        emitChange(.tabMetadata(tabID: nil))
     }
 
     /// Changes the color of a group.
@@ -646,13 +750,13 @@ public final class TabStore {
               groups[index].color != color
         else { return }
         groups[index].color = color
-        emitChange(.tabMetadata)
+        emitChange(.tabMetadata(tabID: nil))
     }
 
     public func toggleSubagentTree(for id: UUID) {
         guard let session = sessions.first(where: { $0.id == id }) else { return }
         session.setSubagentTreeExpanded(!session.isSubagentTreeExpanded, notify: false)
-        emitChange(.subagents)
+        emitChange(.subagents(tabID: id))
     }
 
     /// Expands or collapses the active tab's subagent tree (`⌘⇧E`).
@@ -760,7 +864,7 @@ public final class TabStore {
         return candidates.first { counts[$0, default: 0] == minCount } ?? .blue
     }
 
-    /// Enforces group invariants in one linear pass:
+    /// Enforces group invariants in strictly O(N) linear passes:
     /// 1. Same-group tabs remain strictly contiguous in `sessions` preserving relative order.
     /// 2. Empty groups with zero members are automatically pruned.
     /// 3. `groups` order mirrors top-to-bottom first-appearance order in `sessions`.
@@ -771,17 +875,27 @@ public final class TabStore {
         }
 
         let groupsByID = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
+        var membersByGroup: [UUID: [any TabSessionProviding]] = [:]
+        membersByGroup.reserveCapacity(groups.count)
+        for session in sessions {
+            if let gid = groupIDByTab[session.id], groupsByID[gid] != nil {
+                membersByGroup[gid, default: []].append(session)
+            }
+        }
+
         var orderedSessions: [any TabSessionProviding] = []
         orderedSessions.reserveCapacity(sessions.count)
         var placedGroupIDs = Set<UUID>()
+        placedGroupIDs.reserveCapacity(groups.count)
         var orderedGroups: [TabGroup] = []
+        orderedGroups.reserveCapacity(groups.count)
 
         for session in sessions {
             if let gid = groupIDByTab[session.id], let group = groupsByID[gid] {
                 guard placedGroupIDs.insert(gid).inserted else { continue }
                 orderedGroups.append(group)
-                for member in sessions where groupIDByTab[member.id] == gid {
-                    orderedSessions.append(member)
+                if let members = membersByGroup[gid] {
+                    orderedSessions.append(contentsOf: members)
                 }
             } else {
                 groupIDByTab.removeValue(forKey: session.id)

@@ -266,22 +266,18 @@ struct TabStoreTests {
         #expect(store.isPreventingSleep == false)
     }
 
-    @Test("The tabs of a recipe open in one change")
-    func recipeOpensAtOnce() {
+    @Test("Batch launchProfiles opens all tabs in one coalesced structural change")
+    func launchProfilesOpensAtOnce() {
         let store = TabStore { StubSession(profile: $0) }
         var structuralCount = 0
         store.onScopedChange = { scope in
             if scope == .structural { structuralCount += 1 }
         }
-        let multiRecipe = MewtyRecipe(
-            name: "Multi",
-            tabs: [
-                RecipeTabItem(workingDirectory: "/tmp", agentKind: .claude),
-                RecipeTabItem(workingDirectory: "/tmp", agentKind: .shell),
-                RecipeTabItem(workingDirectory: "/tmp", agentKind: .pi),
-            ]
-        )
-        store.launchRecipe(multiRecipe)
+        store.launchProfiles([
+            .agent(.claude, workingDirectory: "/tmp"),
+            .shell(workingDirectory: "/tmp"),
+            .agent(.pi, workingDirectory: "/tmp"),
+        ])
         #expect(structuralCount == 1)
         #expect(store.sessions.count == 3)
     }

@@ -80,30 +80,11 @@ enum TabRowFormatter {
     }
 
     static func inboxSubtitle(for snapshot: TabSnapshot) -> String {
-        let agentSubtitle = resolvedAgentSubtitle(for: snapshot, isInboxMode: true)
-        if let msg = snapshot.latestNotification, !msg.isEmpty {
-            return msg
+        if let attention = snapshot.attention {
+            return attention.inboxDetail
         }
-        if snapshot.status == .waitingInput {
-            return agentSubtitle.map { "Waiting for input · \($0)" } ?? "Waiting for input"
-        }
-        if snapshot.subagents.contains(where: \.isWaitingInput) {
-            return agentSubtitle.map { "Subagent waiting · \($0)" } ?? "Subagent waiting for input"
-        }
-        if snapshot.subagents.contains(where: \.hasUnseenError) {
-            return agentSubtitle.map { "Subagent error · \($0)" } ?? "Subagent reported an error"
-        }
-        if snapshot.status == .running {
-            if let agentSubtitle {
-                return "Running · \(agentSubtitle)"
-            }
-            return snapshot.agentKind == .shell ? "Running" : "Running · \(snapshot.agentKind.displayName)"
-        }
-        if snapshot.subagents.contains(where: \.isActive) {
-            return agentSubtitle.map { "Subagent running · \($0)" } ?? "Subagent running"
-        }
-        if snapshot.agentKind != .shell {
-            return agentSubtitle.map { "Done · \($0)" } ?? "Done"
+        if let agentSubtitle = resolvedAgentSubtitle(for: snapshot, isInboxMode: true) {
+            return agentSubtitle
         }
         return PathUtils.abbreviateHome(snapshot.workingDirectory)
     }
@@ -187,20 +168,21 @@ enum TabRowFormatter {
         )
     }
 
-    static func statusLabel(for status: AgentStatus) -> String {
-        switch status {
-        case .idle: "idle"
-        case .running: "running"
-        case .waitingInput: "waiting for input"
-        }
+    static func statusLabel(for snapshot: TabSnapshot, isInboxMode: Bool = false) -> String {
+        let tone = isInboxMode
+            ? StatusDotPresentation.forInboxTab(snapshot)
+            : StatusDotPresentation.forTab(snapshot)
+        return tone.accessibilityLabel
     }
 
-    static func accessibilityDescription(for snapshot: TabSnapshot) -> String {
+    static func accessibilityDescription(for snapshot: TabSnapshot, isInboxMode: Bool = false) -> String {
         var parts = [primaryLineText(for: snapshot)]
-        if let agentSubtitle = resolvedAgentSubtitle(for: snapshot) {
+        if isInboxMode, let attention = snapshot.attention {
+            parts.append(attention.inboxDetail)
+        } else if let agentSubtitle = resolvedAgentSubtitle(for: snapshot) {
             parts.append(agentSubtitle)
         }
-        parts.append(statusLabel(for: snapshot.status))
+        parts.append(statusLabel(for: snapshot, isInboxMode: isInboxMode))
         if snapshot.isActive {
             parts.append("selected")
         }
@@ -208,7 +190,7 @@ enum TabRowFormatter {
     }
 
     static func tooltipText(for snapshot: TabSnapshot) -> String {
-        let statusText = statusLabel(for: snapshot.status)
+        let statusText = statusLabel(for: snapshot)
         if snapshot.agentKind == .shell {
             return snapshot.displayTitle == snapshot.projectName
                 ? snapshot.workingDirectory
@@ -474,29 +456,29 @@ private final class TabCloseButton: TabRowAccessoryButton {
 ///   + optional subagent disclosure + trailing 1–9 shortcut badge swapping in-place to hover `×`.
 /// - Middle-click and hover `×` close the tab; right-click opens a focused context menu.
 @MainActor
-final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
+final class TabRowView: HoverTrackingView {
+    private enum SubtitleTone: Equatable {
+        case normal
+        case attention
+        case completed
+    }
+
+    /// Lightweight diff of actual rendered values rather than copying dozens of raw snapshot fields.
     private struct RenderSignature: Equatable {
         let themeID: String
-        let displayTitle: String
-        let customTitle: String?
-        let agentTitle: String?
-        let projectName: String
-        let workingDirectory: String
-        let agentKind: AgentKind
-        let status: AgentStatus
+        let attributedTitle: NSAttributedString
         let subtitle: String?
-        let isCompletedAgent: Bool
-        let hasUnreadNotification: Bool
-        let group: TabGroup?
+        let subtitleTone: SubtitleTone
+        let dotTone: StatusDotTone
         let isActive: Bool
+        let isInboxMode: Bool
+        let shortcutBadge: String
         let effectiveSubagentExpanded: Bool
         let displayableSubagentCount: Int
         let activeSubagentCount: Int
         let hasWaitingSubagent: Bool
-        let shortcutBadge: String
-        let isInboxMode: Bool
-        let statusIndicatorStyle: TabStatusIndicatorStyle
-        let showTabShortcutNumbers: Bool
+        let tooltip: String
+        let accessibilityLabel: String
     }
 
     let tabID: UUID
@@ -507,11 +489,12 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
     private var displayPreferences: ChromeDisplayPreferences
 
     let pillBackgroundView = NSView()
-    private let indicatorBar = NSView()
     private let dotView = StatusDotView(diameter: 6)
     private let titleField = NSTextField(labelWithString: "")
-    let renameContainerView = NSView()
-    private let renameField = NSTextField()
+    private let renameController = InlineRenameController(
+        font: UITypography.compactRowTitle,
+        accessibilityPrefix: "tabRow"
+    )
     private let subtitleField = NSTextField(labelWithString: "")
     private let indexField = NSTextField(labelWithString: "")
     private let subagentToggle: SubagentDisclosureButton
@@ -520,8 +503,6 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
     private var heightConstraint: NSLayoutConstraint?
     private var titleCenterYConstraint: NSLayoutConstraint?
     private var titleTopConstraint: NSLayoutConstraint?
-    private var indicatorWidthConstraint: NSLayoutConstraint?
-    private var indicatorHeightConstraint: NSLayoutConstraint?
     private var titleTrailingToCloseSlotConstraint: NSLayoutConstraint?
     private var titleTrailingToToggleConstraint: NSLayoutConstraint?
 
@@ -533,15 +514,15 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
     private var isActive = false
     private var hasDisplayableSubagents = false
     private var effectiveSubagentExpanded = false
-    private(set) var isEditingTitle = false
     private var initialRenameText = ""
     private var deferredHeightTwoLines: Bool?
 
     var presentContextMenu: (NSMenu, NSEvent, NSView) -> Void = { NSMenu.popUpContextMenu($0, with: $1, for: $2) }
-    var indicatorBarView: NSView { indicatorBar }
     var statusDotView: StatusDotView { dotView }
     var titleTextField: NSTextField { titleField }
-    var renameTextField: NSTextField { renameField }
+    var renameContainerView: NSView { renameController.containerView }
+    var renameTextField: NSTextField { renameController.textField }
+    var isEditingTitle: Bool { renameController.isEditing }
     var subtitleTextField: NSTextField { subtitleField }
     var indexTextField: NSTextField { indexField }
     var subagentDisclosureView: NSView { subagentToggle }
@@ -590,12 +571,6 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
         pillBackgroundView.translatesAutoresizingMaskIntoConstraints = false
         pillBackgroundView.setAccessibilityIdentifier("tabRow.pillBackground")
 
-        indicatorBar.wantsLayer = true
-        indicatorBar.layer?.cornerRadius = max(1, theme.tabIndicatorSize / 2)
-        indicatorBar.isHidden = true
-        indicatorBar.translatesAutoresizingMaskIntoConstraints = false
-        indicatorBar.setAccessibilityIdentifier("tabRow.indicatorBar")
-
         dotView.setAccessibilityIdentifier("tabRow.dotView")
 
         titleField.lineBreakMode = .byTruncatingTail
@@ -606,25 +581,45 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
         titleField.translatesAutoresizingMaskIntoConstraints = false
         titleField.setAccessibilityIdentifier("tabRow.titleField")
 
-        renameContainerView.wantsLayer = true
-        renameContainerView.layer?.cornerRadius = UIRadius.xs
-        renameContainerView.layer?.borderWidth = 1
-        renameContainerView.isHidden = true
-        renameContainerView.translatesAutoresizingMaskIntoConstraints = false
-        renameContainerView.setAccessibilityIdentifier("tabRow.renameContainer")
+        renameController.onWillBegin = { [weak self] in
+            guard let self else { return }
+            self.setPressedState(false)
+            self.closeButton.setPressedState(false)
+            self.subagentToggle.setPressedState(false)
+            self.titleField.isHidden = true
+            self.subtitleField.isHidden = true
+            self.subagentToggle.isHidden = true
+            self.closeButton.isHidden = true
+            self.indexField.isHidden = true
+            self.performAppearanceUpdate()
+        }
+        renameController.onDidEnd = { [weak self] commit, rawText, restoreTerminalFocus in
+            guard let self else { return }
+            self.titleField.isHidden = false
+            if let pendingTwoLines = self.deferredHeightTwoLines {
+                self.deferredHeightTwoLines = nil
+                self.applyRowHeightLayout(twoLines: pendingTwoLines)
+            } else {
+                self.subtitleField.isHidden = !self.showsTwoLines
+            }
+            self.subagentToggle.isHidden = !self.hasDisplayableSubagents
 
-        renameField.font = UITypography.compactRowTitle
-        renameField.isBordered = false
-        renameField.drawsBackground = false
-        renameField.focusRingType = .none
-        renameField.usesSingleLineMode = true
-        renameField.lineBreakMode = .byClipping
-        renameField.cell?.isScrollable = true
-        renameField.delegate = self
-        renameField.isHidden = true
-        renameField.translatesAutoresizingMaskIntoConstraints = false
-        renameField.setAccessibilityIdentifier("tabRow.renameField")
-        renameContainerView.addSubview(renameField)
+            if commit {
+                let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    self.onRailAction(.renameTab(id: self.tabID, title: nil))
+                } else if trimmed == self.initialRenameText && self.currentSnapshot?.customTitle == nil {
+                    // Keep dynamic auto-titling untouched when user confirmed unchanged auto title.
+                } else if trimmed != self.currentSnapshot?.customTitle {
+                    self.onRailAction(.renameTab(id: self.tabID, title: trimmed))
+                }
+            }
+
+            self.performAppearanceUpdate()
+            if restoreTerminalFocus {
+                self.onRailAction(.finishInlineRename)
+            }
+        }
 
         subtitleField.font = UITypography.compactRowSubtitle
         subtitleField.lineBreakMode = .byTruncatingTail
@@ -658,7 +653,6 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
         }
 
         addSubview(pillBackgroundView)
-        addSubview(indicatorBar)
         addSubview(dotView)
         addSubview(titleField)
         addSubview(renameContainerView)
@@ -671,8 +665,6 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
         let titleCenterY = titleField.centerYAnchor.constraint(equalTo: centerYAnchor)
         let titleTop = titleField.topAnchor.constraint(equalTo: topAnchor, constant: 6)
         titleTop.isActive = false
-        let barWidth = indicatorBar.widthAnchor.constraint(equalToConstant: max(2, theme.tabIndicatorSize))
-        let barHeight = indicatorBar.heightAnchor.constraint(equalToConstant: 14)
         let trailingToCloseSlot = titleField.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -4)
         let trailingToToggle = titleField.trailingAnchor.constraint(lessThanOrEqualTo: subagentToggle.leadingAnchor, constant: -4)
         trailingToToggle.isActive = false
@@ -680,8 +672,6 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
         heightConstraint = rowHeight
         titleCenterYConstraint = titleCenterY
         titleTopConstraint = titleTop
-        indicatorWidthConstraint = barWidth
-        indicatorHeightConstraint = barHeight
         titleTrailingToCloseSlotConstraint = trailingToCloseSlot
         titleTrailingToToggleConstraint = trailingToToggle
 
@@ -692,11 +682,6 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
             pillBackgroundView.topAnchor.constraint(equalTo: topAnchor),
             pillBackgroundView.trailingAnchor.constraint(equalTo: trailingAnchor),
             pillBackgroundView.bottomAnchor.constraint(equalTo: bottomAnchor),
-
-            indicatorBar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
-            indicatorBar.centerYAnchor.constraint(equalTo: centerYAnchor),
-            barHeight,
-            barWidth,
 
             dotView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
             dotView.centerYAnchor.constraint(equalTo: titleField.centerYAnchor),
@@ -709,10 +694,6 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
             renameContainerView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             renameContainerView.centerYAnchor.constraint(equalTo: titleField.centerYAnchor),
             renameContainerView.heightAnchor.constraint(equalToConstant: 20),
-
-            renameField.leadingAnchor.constraint(equalTo: renameContainerView.leadingAnchor, constant: 5),
-            renameField.trailingAnchor.constraint(equalTo: renameContainerView.trailingAnchor, constant: -5),
-            renameField.centerYAnchor.constraint(equalTo: renameContainerView.centerYAnchor),
 
             subtitleField.leadingAnchor.constraint(equalTo: titleField.leadingAnchor),
             subtitleField.topAnchor.constraint(equalTo: titleField.bottomAnchor, constant: 2),
@@ -736,8 +717,6 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
 
         CATransaction.withoutActions {
             pillBackgroundView.layer?.cornerRadius = theme.tabCornerRadius
-            indicatorWidthConstraint?.constant = max(2, theme.tabIndicatorSize)
-            indicatorBar.layer?.cornerRadius = max(1, theme.tabIndicatorSize / 2)
         }
         subagentToggle.applyTheme(theme)
         closeButton.applyTheme(theme)
@@ -770,6 +749,7 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
         displayPreferences: ChromeDisplayPreferences
     ) -> Bool {
         self.availableGroups = availableGroups
+        self.currentSnapshot = snapshot
         let displayableSubagents = snapshot.listedSubagents(inInbox: isInboxMode)
         let subagentCount = displayableSubagentCount ?? displayableSubagents.count
         let activeSubagentCount = displayableSubagents.reduce(into: 0) { count, node in
@@ -793,28 +773,46 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
             ? TabRowFormatter.inboxSubtitle(for: snapshot)
             : TabRowFormatter.resolvedAgentSubtitle(for: snapshot)
 
+        let dotTone = isInboxMode
+            ? StatusDotPresentation.forInboxTab(snapshot)
+            : StatusDotPresentation.forTab(snapshot)
+
+        let subtitleTone: SubtitleTone = if isInboxMode {
+            if snapshot.isWaitingForIntervention {
+                .attention
+            } else if snapshot.hasUnreadNotification && snapshot.hasCompletedTurn {
+                .completed
+            } else {
+                .normal
+            }
+        } else {
+            .normal
+        }
+
+        let attributedTitle = TabRowFormatter.attributedLabel(
+            for: snapshot,
+            isActive: snapshot.isActive,
+            isInboxMode: isInboxMode,
+            theme: theme
+        )
+        let tooltip = TabRowFormatter.tooltipText(for: snapshot)
+        let accessibilityLabel = TabRowFormatter.accessibilityDescription(for: snapshot, isInboxMode: isInboxMode)
+
         let signature = RenderSignature(
             themeID: theme.id,
-            displayTitle: snapshot.displayTitle,
-            customTitle: snapshot.customTitle,
-            agentTitle: snapshot.agentTitle,
-            projectName: snapshot.projectName,
-            workingDirectory: snapshot.workingDirectory,
-            agentKind: snapshot.agentKind,
-            status: snapshot.status,
+            attributedTitle: attributedTitle,
             subtitle: subtitle,
-            isCompletedAgent: snapshot.isCompletedAgent,
-            hasUnreadNotification: snapshot.hasUnreadNotification,
-            group: snapshot.group,
+            subtitleTone: subtitleTone,
+            dotTone: dotTone,
             isActive: snapshot.isActive,
+            isInboxMode: isInboxMode,
+            shortcutBadge: badge,
             effectiveSubagentExpanded: resolvedExpanded,
             displayableSubagentCount: subagentCount,
             activeSubagentCount: activeSubagentCount,
             hasWaitingSubagent: hasWaitingSubagent,
-            shortcutBadge: badge,
-            isInboxMode: isInboxMode,
-            statusIndicatorStyle: displayPreferences.statusIndicatorStyle,
-            showTabShortcutNumbers: displayPreferences.showTabShortcutNumbers
+            tooltip: tooltip,
+            accessibilityLabel: accessibilityLabel
         )
         guard signature != lastRenderSignature else { return false }
         lastRenderSignature = signature
@@ -855,7 +853,7 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
         }
 
         toolTip = TabRowFormatter.tooltipText(for: snapshot)
-        setAccessibilityLabel(TabRowFormatter.accessibilityDescription(for: snapshot))
+        setAccessibilityLabel(TabRowFormatter.accessibilityDescription(for: snapshot, isInboxMode: isInboxMode))
         performAppearanceUpdate()
         return heightChanged
     }
@@ -864,7 +862,6 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
     private func applyRowHeightLayout(twoLines: Bool) -> Bool {
         let changed = (showsTwoLines != twoLines)
         showsTwoLines = twoLines
-        indicatorHeightConstraint?.constant = twoLines ? 24 : 14
         heightConstraint?.constant = twoLines ? 44 : 28
         titleCenterYConstraint?.isActive = !twoLines
         titleTopConstraint?.isActive = twoLines
@@ -877,8 +874,6 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
     }
 
     override func updateAppearance() {
-        let indicatorStyle = displayPreferences.statusIndicatorStyle
-
         let showClose = shouldShowCloseButton
         if showClose {
             closeButton.setActiveRow(isActive)
@@ -914,62 +909,24 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
             indexField.textColor = theme.tertiary.withAlpha(0.75).nsColor
         }
 
-        renameField.textColor = theme.foreground.nsColor
-        renameContainerView.layer?.backgroundColor = (theme.isDark
-            ? MewtyColor.black.withAlpha(0.32)
-            : MewtyColor.white.withAlpha(0.92)).cgColor
-        renameContainerView.layer?.borderColor = theme.accent.withAlpha(0.85).cgColor
+        renameController.applyTheme(theme)
 
-        guard let snapshot = currentSnapshot else {
-            indicatorBar.isHidden = !(isActive && (theme.tabIndicator == .bar || indicatorStyle == .accentBar))
-            indicatorBar.layer?.backgroundColor = theme.tabIndicatorColor.cgColor
-            return
-        }
+        guard let snapshot = currentSnapshot else { return }
 
-        dotView.configure(
-            status: snapshot.status,
-            theme: theme,
-            indicatorStyle: indicatorStyle,
-            hasUnreadNotification: snapshot.hasUnreadNotification,
-            isActiveTab: isActive,
-            agentKind: snapshot.agentKind
-        )
-
-        let hasUnreadIdle = !isActive && snapshot.status == .idle && snapshot.hasUnreadNotification
-        let dotColor: NSColor = theme.statusColor(for: snapshot.status, agentKind: snapshot.agentKind)
-
-        let barColor: CGColor
-        let showBar: Bool
-        switch indicatorStyle {
-        case .accentBar:
-            if snapshot.status == .waitingInput || snapshot.status == .running || hasUnreadIdle {
-                showBar = true
-                barColor = dotColor.cgColor
-            } else if isActive {
-                showBar = true
-                barColor = theme.tabIndicatorColor.cgColor
-            } else {
-                showBar = false
-                barColor = theme.tabIndicatorColor.cgColor
-            }
-        case .glowDot, .minimalDot:
-            showBar = isActive && theme.tabIndicator == .bar
-            barColor = theme.tabIndicatorColor.cgColor
-        }
-        indicatorBar.isHidden = !showBar
-        indicatorBar.layer?.backgroundColor = barColor
+        let dotTone = isInboxMode
+            ? StatusDotPresentation.forInboxTab(snapshot)
+            : StatusDotPresentation.forTab(snapshot)
+        dotView.configure(tone: dotTone, theme: theme)
 
         if isInboxMode {
             if snapshot.isWaitingForIntervention {
                 subtitleField.textColor = theme.danger.withAlpha(0.94).nsColor
-            } else if snapshot.isRunningOrActive {
-                subtitleField.textColor = theme.warning.withAlpha(0.92).nsColor
-            } else if snapshot.isCompletedAgent {
-                subtitleField.textColor = theme.success.withAlpha(theme.isDark ? 0.88 : 0.90).nsColor
+            } else if snapshot.hasUnreadNotification && snapshot.hasCompletedTurn {
+                subtitleField.textColor = theme.success.withAlpha(0.90).nsColor
             } else if isActive {
                 subtitleField.textColor = theme.tabActiveForeground.withAlpha(0.68).nsColor
             } else {
-                subtitleField.textColor = theme.secondary.withAlpha(0.80).nsColor
+                subtitleField.textColor = theme.secondary.withAlpha(0.84).nsColor
             }
         } else if isActive {
             subtitleField.textColor = theme.tabActiveForeground.withAlpha(0.68).nsColor
@@ -989,27 +946,8 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
 
     func beginInlineRename() {
         guard !isEditingTitle, let snapshot = currentSnapshot else { return }
-        isEditingTitle = true
-        setPressedState(false)
-        closeButton.setPressedState(false)
-        subagentToggle.setPressedState(false)
         initialRenameText = TabRowFormatter.primaryLineText(for: snapshot)
-        renameField.stringValue = initialRenameText
-
-        titleField.isHidden = true
-        subtitleField.isHidden = true
-        subagentToggle.isHidden = true
-        closeButton.isHidden = true
-        indexField.isHidden = true
-        renameContainerView.isHidden = false
-        renameField.isHidden = false
-        performAppearanceUpdate()
-        layoutSubtreeIfNeeded()
-
-        if let window {
-            window.makeFirstResponder(renameField)
-            renameField.currentEditor()?.selectAll(nil)
-        }
+        renameController.begin(initialText: initialRenameText, in: self)
     }
 
     func finishInlineRename(
@@ -1017,57 +955,16 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
         restoreTerminalFocus: Bool = false,
         resignFirstResponder: Bool = true
     ) {
-        guard isEditingTitle else { return }
-        isEditingTitle = false
-
-        let rawText = renameField.stringValue
-        renameContainerView.isHidden = true
-        renameField.isHidden = true
-        titleField.isHidden = false
-        if let pendingTwoLines = deferredHeightTwoLines {
-            deferredHeightTwoLines = nil
-            applyRowHeightLayout(twoLines: pendingTwoLines)
-        } else {
-            subtitleField.isHidden = !showsTwoLines
-        }
-        subagentToggle.isHidden = !hasDisplayableSubagents
-
-        if resignFirstResponder,
-           let window,
-           window.firstResponder === renameField.currentEditor() || window.firstResponder === renameField
-        {
-            window.makeFirstResponder(nil)
-        }
-
-        if commit {
-            let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty {
-                onRailAction(.renameTab(id: tabID, title: nil))
-            } else if trimmed == initialRenameText && currentSnapshot?.customTitle == nil {
-                // Keep dynamic auto-titling untouched when user confirmed unchanged auto title.
-            } else if trimmed != currentSnapshot?.customTitle {
-                onRailAction(.renameTab(id: tabID, title: trimmed))
-            }
-        }
-
-        performAppearanceUpdate()
-        if restoreTerminalFocus {
-            onRailAction(.finishInlineRename)
-        }
-    }
-
-    func control(_: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        InlineRenameCommandHandler.handle(
-            textView: textView,
-            commandSelector: commandSelector,
-            onCommit: { finishInlineRename(commit: true, restoreTerminalFocus: true) },
-            onCancel: { finishInlineRename(commit: false, restoreTerminalFocus: true) }
+        renameController.finish(
+            commit: commit,
+            restoreTerminalFocus: restoreTerminalFocus,
+            resignFirstResponder: resignFirstResponder,
+            in: self
         )
     }
 
-    func controlTextDidEndEditing(_: Notification) {
-        guard isEditingTitle else { return }
-        finishInlineRename(commit: true, restoreTerminalFocus: false, resignFirstResponder: false)
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        renameController.control(control, textView: textView, doCommandBy: commandSelector)
     }
 
     override func viewWillMove(toSuperview newSuperview: NSView?) {
@@ -1110,7 +1007,7 @@ final class TabRowView: HoverTrackingView, NSTextFieldDelegate {
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let hit = super.hitTest(point) else { return nil }
-        if isEditingTitle, hit.isDescendant(of: renameField) {
+        if isEditingTitle, hit.isDescendant(of: renameTextField) {
             if let currentEvent = NSApp?.currentEvent,
                currentEvent.type == .otherMouseDown,
                currentEvent.buttonNumber == 2

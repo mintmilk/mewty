@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import QuartzCore
 
-// MARK: - Group Color Dot Rendering & Custom Menu Swatch Row
+// MARK: - Group Color Dot Rendering
 
 @MainActor
 enum TabGroupColorDotRenderer {
@@ -20,188 +20,6 @@ enum TabGroupColorDotRenderer {
     }
 }
 
-@MainActor
-final class TabGroupColorSwatchButton: NSButton {
-    static let buttonSize: CGFloat = 22
-    private static let dotDiameter: CGFloat = 10
-    private static let ringDiameter: CGFloat = 16
-
-    let groupColor: TabGroupColor
-    var isSelectedColor: Bool {
-        didSet {
-            guard isSelectedColor != oldValue else { return }
-            syncAccessibilityState()
-            needsDisplay = true
-        }
-    }
-
-    var theme: MewtyTheme {
-        didSet {
-            guard theme != oldValue else { return }
-            needsDisplay = true
-        }
-    }
-
-    private var isHovered = false
-    private var trackingArea: NSTrackingArea?
-
-    init(groupColor: TabGroupColor, isSelected: Bool, theme: MewtyTheme) {
-        self.groupColor = groupColor
-        self.isSelectedColor = isSelected
-        self.theme = theme
-        super.init(frame: NSRect(x: 0, y: 0, width: Self.buttonSize, height: Self.buttonSize))
-        isBordered = false
-        title = ""
-        setButtonType(.momentaryChange)
-        translatesAutoresizingMaskIntoConstraints = false
-        toolTip = groupColor.displayName
-        setAccessibilityRole(.button)
-        setAccessibilityLabel(groupColor.displayName)
-        setAccessibilityIdentifier("tabGroupColorSwatch.\(groupColor.rawValue)")
-        syncAccessibilityState()
-
-        NSLayoutConstraint.activate([
-            widthAnchor.constraint(equalToConstant: Self.buttonSize),
-            heightAnchor.constraint(equalToConstant: Self.buttonSize),
-        ])
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    private func syncAccessibilityState() {
-        setAccessibilityValue(isSelectedColor ? "selected" : nil)
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let trackingArea {
-            removeTrackingArea(trackingArea)
-        }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingArea = area
-    }
-
-    override func mouseEntered(with _: NSEvent) {
-        isHovered = true
-        needsDisplay = true
-    }
-
-    override func mouseExited(with _: NSEvent) {
-        isHovered = false
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        let resolved = groupColor.color(for: theme).nsColor
-
-        let dotRect = NSRect(
-            x: (bounds.width - Self.dotDiameter) / 2,
-            y: (bounds.height - Self.dotDiameter) / 2,
-            width: Self.dotDiameter,
-            height: Self.dotDiameter
-        )
-        resolved.setFill()
-        NSBezierPath(ovalIn: dotRect).fill()
-
-        if isSelectedColor {
-            let ringRect = NSRect(
-                x: (bounds.width - Self.ringDiameter) / 2,
-                y: (bounds.height - Self.ringDiameter) / 2,
-                width: Self.ringDiameter,
-                height: Self.ringDiameter
-            )
-            let ringPath = NSBezierPath(ovalIn: ringRect)
-            ringPath.lineWidth = 1.5
-            resolved.setStroke()
-            ringPath.stroke()
-        } else if isHovered {
-            let ringRect = NSRect(
-                x: (bounds.width - Self.ringDiameter) / 2,
-                y: (bounds.height - Self.ringDiameter) / 2,
-                width: Self.ringDiameter,
-                height: Self.ringDiameter
-            )
-            let ringPath = NSBezierPath(ovalIn: ringRect)
-            ringPath.lineWidth = 1.0
-            theme.tertiary.withAlpha(0.55).nsColor.setStroke()
-            ringPath.stroke()
-        }
-    }
-}
-
-/// Inline horizontal row of five cool-toned color dots embedded directly in a `TabGroupHeaderView`
-/// right-click `NSMenuItem` (`item.view`).
-@MainActor
-final class TabGroupColorMenuView: NSView {
-    let selectedColor: TabGroupColor
-    let swatchButtons: [TabGroupColorSwatchButton]
-
-    private weak var parentMenu: NSMenu?
-    private let onSelectColor: (TabGroupColor) -> Void
-
-    init(
-        selectedColor: TabGroupColor,
-        theme: MewtyTheme,
-        parentMenu: NSMenu?,
-        onSelectColor: @escaping (TabGroupColor) -> Void
-    ) {
-        self.selectedColor = selectedColor
-        self.parentMenu = parentMenu
-        self.onSelectColor = onSelectColor
-        self.swatchButtons = TabGroupColor.allCases.map { color in
-            TabGroupColorSwatchButton(
-                groupColor: color,
-                isSelected: color == selectedColor,
-                theme: theme
-            )
-        }
-        super.init(frame: NSRect(x: 0, y: 0, width: 156, height: 28))
-        setAccessibilityIdentifier("tabGroupHeader.colorMenuRow")
-
-        let stack = NSStackView(views: swatchButtons)
-        stack.orientation = .horizontal
-        stack.alignment = .centerY
-        stack.spacing = 4
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-
-        for button in swatchButtons {
-            button.target = self
-            button.action = #selector(handleSwatchButton(_:))
-        }
-
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
-        ])
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    func button(for color: TabGroupColor) -> TabGroupColorSwatchButton? {
-        swatchButtons.first { $0.groupColor == color }
-    }
-
-    @objc private func handleSwatchButton(_ sender: TabGroupColorSwatchButton) {
-        let chosen = sender.groupColor
-        (enclosingMenuItem?.menu ?? parentMenu)?.cancelTracking()
-        onSelectColor(chosen)
-    }
-}
-
 // MARK: - Colored Subheading Group Header View
 
 /// Minimalist colored-subheading tab group header (`22pt` height) inside `TabRailView`:
@@ -210,7 +28,7 @@ final class TabGroupColorMenuView: NSView {
 /// - Collapsed: member count `5pt` after title + priority `StatusDotView` (`6pt`, centered `13pt` from right edge),
 ///   highlighting with `tabActiveBackground` / `tabActiveBorder` when the active tab lives inside the collapsed group.
 @MainActor
-final class TabGroupHeaderView: HoverTrackingView, NSTextFieldDelegate {
+final class TabGroupHeaderView: HoverTrackingView {
     enum CollapsedStatus: Equatable {
         case waiting
         case running
@@ -225,7 +43,6 @@ final class TabGroupHeaderView: HoverTrackingView, NSTextFieldDelegate {
         let memberCount: Int
         let collapsedStatus: CollapsedStatus?
         let hasActiveMember: Bool
-        let statusIndicatorStyle: TabStatusIndicatorStyle
     }
 
     static let rowHeight: CGFloat = 22
@@ -255,8 +72,10 @@ final class TabGroupHeaderView: HoverTrackingView, NSTextFieldDelegate {
     private let titleField = NSTextField(labelWithString: "")
     private let countField = NSTextField(labelWithString: "")
     private let statusDot = StatusDotView(diameter: 6)
-    let renameContainerView = NSView()
-    private let renameField = NSTextField()
+    private let renameController = InlineRenameController(
+        font: UITypography.badge,
+        accessibilityPrefix: "tabGroupHeader"
+    )
 
     private var titleTrailingExpandedConstraint: NSLayoutConstraint?
     private var countLeadingConstraint: NSLayoutConstraint?
@@ -268,13 +87,14 @@ final class TabGroupHeaderView: HoverTrackingView, NSTextFieldDelegate {
     private var currentCollapsedStatus: CollapsedStatus?
     private var hasActiveMember = false
     private var lastRenderSignature: RenderSignature?
-    private(set) var isEditingTitle = false
 
     var presentContextMenu: (NSMenu, NSEvent, NSView) -> Void = { NSMenu.popUpContextMenu($0, with: $1, for: $2) }
     var titleTextField: NSTextField { titleField }
     var countTextField: NSTextField { countField }
     var collapsedStatusDotView: StatusDotView { statusDot }
-    var renameTextField: NSTextField { renameField }
+    var renameContainerView: NSView { renameController.containerView }
+    var renameTextField: NSTextField { renameController.textField }
+    var isEditingTitle: Bool { renameController.isEditing }
 
     init(
         groupID: UUID,
@@ -324,25 +144,26 @@ final class TabGroupHeaderView: HoverTrackingView, NSTextFieldDelegate {
         statusDot.isHidden = true
         statusDot.setAccessibilityIdentifier("tabGroupHeader.statusDot")
 
-        renameContainerView.wantsLayer = true
-        renameContainerView.layer?.cornerRadius = UIRadius.xs
-        renameContainerView.layer?.borderWidth = 1
-        renameContainerView.isHidden = true
-        renameContainerView.translatesAutoresizingMaskIntoConstraints = false
-        renameContainerView.setAccessibilityIdentifier("tabGroupHeader.renameContainer")
-
-        renameField.font = UITypography.badge
-        renameField.isBordered = false
-        renameField.drawsBackground = false
-        renameField.focusRingType = .none
-        renameField.usesSingleLineMode = true
-        renameField.lineBreakMode = .byClipping
-        renameField.cell?.isScrollable = true
-        renameField.delegate = self
-        renameField.isHidden = true
-        renameField.translatesAutoresizingMaskIntoConstraints = false
-        renameField.setAccessibilityIdentifier("tabGroupHeader.renameField")
-        renameContainerView.addSubview(renameField)
+        renameController.onWillBegin = { [weak self] in
+            guard let self else { return }
+            self.setPressedState(false)
+            self.syncCollapsedSubviewVisibilityAndConstraints()
+            self.performAppearanceUpdate()
+        }
+        renameController.onDidEnd = { [weak self] commit, rawText, restoreTerminalFocus in
+            guard let self else { return }
+            self.syncCollapsedSubviewVisibilityAndConstraints()
+            if commit,
+               let sanitized = StringSanitizers.sanitizedSingleLineName(rawText),
+               sanitized != self.currentGroup?.name
+            {
+                self.onRailAction(.renameGroup(id: self.groupID, name: sanitized))
+            }
+            self.performAppearanceUpdate()
+            if restoreTerminalFocus {
+                self.onRailAction(.finishInlineRename)
+            }
+        }
 
         addSubview(pillBackgroundView)
         addSubview(titleField)
@@ -384,10 +205,6 @@ final class TabGroupHeaderView: HoverTrackingView, NSTextFieldDelegate {
             renameContainerView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             renameContainerView.centerYAnchor.constraint(equalTo: centerYAnchor),
             renameContainerView.heightAnchor.constraint(equalToConstant: 18),
-
-            renameField.leadingAnchor.constraint(equalTo: renameContainerView.leadingAnchor, constant: 5),
-            renameField.trailingAnchor.constraint(equalTo: renameContainerView.trailingAnchor, constant: -5),
-            renameField.centerYAnchor.constraint(equalTo: renameContainerView.centerYAnchor),
         ])
     }
 
@@ -417,8 +234,7 @@ final class TabGroupHeaderView: HoverTrackingView, NSTextFieldDelegate {
             isCollapsed: group.isCollapsed,
             memberCount: memberCount,
             collapsedStatus: resolvedDotStatus,
-            hasActiveMember: hasActiveMember,
-            statusIndicatorStyle: displayPreferences.statusIndicatorStyle
+            hasActiveMember: hasActiveMember
         )
         guard signature != lastRenderSignature else { return }
         lastRenderSignature = signature
@@ -487,35 +303,16 @@ final class TabGroupHeaderView: HoverTrackingView, NSTextFieldDelegate {
         titleField.textColor = resolvedGroupColor.nsColor
         countField.textColor = theme.tertiary.nsColor
 
-        renameField.textColor = theme.foreground.nsColor
-        renameContainerView.layer?.backgroundColor = (theme.isDark
-            ? MewtyColor.black.withAlpha(0.32)
-            : MewtyColor.white.withAlpha(0.92)).cgColor
-        renameContainerView.layer?.borderColor = theme.accent.withAlpha(0.85).cgColor
+        renameController.applyTheme(theme)
 
-        let indicatorStyle = displayPreferences.statusIndicatorStyle
         if isCollapsed, let status = currentCollapsedStatus {
             switch status {
             case .waiting:
-                statusDot.configure(
-                    status: .waitingInput,
-                    theme: theme,
-                    indicatorStyle: indicatorStyle
-                )
+                statusDot.configure(tone: .attention, theme: theme)
             case .running:
-                statusDot.configure(
-                    status: .running,
-                    theme: theme,
-                    indicatorStyle: indicatorStyle
-                )
+                statusDot.configure(tone: .running, theme: theme)
             case .unreadCompleted:
-                statusDot.configure(
-                    status: .idle,
-                    theme: theme,
-                    indicatorStyle: indicatorStyle,
-                    hasUnreadNotification: true,
-                    isActiveTab: false
-                )
+                statusDot.configure(tone: .completed, theme: theme)
             }
         } else {
             statusDot.configure(color: .clear, breathing: false)
@@ -526,20 +323,7 @@ final class TabGroupHeaderView: HoverTrackingView, NSTextFieldDelegate {
 
     func beginInlineRename() {
         guard !isEditingTitle, let group = currentGroup else { return }
-        isEditingTitle = true
-        setPressedState(false)
-        renameField.stringValue = group.name
-
-        syncCollapsedSubviewVisibilityAndConstraints()
-        renameContainerView.isHidden = false
-        renameField.isHidden = false
-        performAppearanceUpdate()
-        layoutSubtreeIfNeeded()
-
-        if let window {
-            window.makeFirstResponder(renameField)
-            renameField.currentEditor()?.selectAll(nil)
-        }
+        renameController.begin(initialText: group.name, in: self)
     }
 
     func finishInlineRename(
@@ -547,46 +331,16 @@ final class TabGroupHeaderView: HoverTrackingView, NSTextFieldDelegate {
         restoreTerminalFocus: Bool = false,
         resignFirstResponder: Bool = true
     ) {
-        guard isEditingTitle else { return }
-        isEditingTitle = false
-
-        let rawText = renameField.stringValue
-        renameContainerView.isHidden = true
-        renameField.isHidden = true
-        syncCollapsedSubviewVisibilityAndConstraints()
-
-        if resignFirstResponder,
-           let window,
-           window.firstResponder === renameField.currentEditor() || window.firstResponder === renameField
-        {
-            window.makeFirstResponder(nil)
-        }
-
-        if commit,
-           let sanitized = StringSanitizers.sanitizedSingleLineName(rawText),
-           sanitized != currentGroup?.name
-        {
-            onRailAction(.renameGroup(id: groupID, name: sanitized))
-        }
-
-        performAppearanceUpdate()
-        if restoreTerminalFocus {
-            onRailAction(.finishInlineRename)
-        }
-    }
-
-    func control(_: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        InlineRenameCommandHandler.handle(
-            textView: textView,
-            commandSelector: commandSelector,
-            onCommit: { finishInlineRename(commit: true, restoreTerminalFocus: true) },
-            onCancel: { finishInlineRename(commit: false, restoreTerminalFocus: true) }
+        renameController.finish(
+            commit: commit,
+            restoreTerminalFocus: restoreTerminalFocus,
+            resignFirstResponder: resignFirstResponder,
+            in: self
         )
     }
 
-    func controlTextDidEndEditing(_: Notification) {
-        guard isEditingTitle else { return }
-        finishInlineRename(commit: true, restoreTerminalFocus: false, resignFirstResponder: false)
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        renameController.control(control, textView: textView, doCommandBy: commandSelector)
     }
 
     override func viewWillMove(toSuperview newSuperview: NSView?) {
@@ -604,7 +358,7 @@ final class TabGroupHeaderView: HoverTrackingView, NSTextFieldDelegate {
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let hit = super.hitTest(point) else { return nil }
-        if isEditingTitle, hit.isDescendant(of: renameField) {
+        if isEditingTitle, hit.isDescendant(of: renameTextField) {
             return hit
         }
         return self
@@ -634,15 +388,26 @@ final class TabGroupHeaderView: HoverTrackingView, NSTextFieldDelegate {
         renameItem.target = self
         menu.addItem(renameItem)
 
-        let colorItem = NSMenuItem(title: "Color", action: nil, keyEquivalent: "")
-        colorItem.view = TabGroupColorMenuView(
-            selectedColor: group.color,
-            theme: theme,
-            parentMenu: menu
-        ) { [weak self] chosenColor in
-            guard let self else { return }
-            self.onRailAction(.setGroupColor(id: self.groupID, color: chosenColor))
+        let allColors = TabGroupColor.allCases
+        let paletteMenu = NSMenu.palette(
+            colors: allColors.map { $0.color(for: theme).nsColor },
+            titles: allColors.map(\.displayName)
+        ) { [weak self] palette in
+            guard let self,
+                  let selected = palette.selectedItems.first,
+                  let index = palette.items.firstIndex(of: selected),
+                  allColors.indices.contains(index)
+            else { return }
+            self.onRailAction(.setGroupColor(id: self.groupID, color: allColors[index]))
         }
+        paletteMenu.selectionMode = .selectOne
+        if let selectedIndex = allColors.firstIndex(of: group.color),
+           paletteMenu.items.indices.contains(selectedIndex)
+        {
+            paletteMenu.selectedItems = [paletteMenu.items[selectedIndex]]
+        }
+        let colorItem = NSMenuItem(title: "Color", action: nil, keyEquivalent: "")
+        colorItem.submenu = paletteMenu
         menu.addItem(colorItem)
 
         let ungroupItem = NSMenuItem(
