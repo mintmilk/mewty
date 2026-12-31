@@ -136,7 +136,7 @@ public final class StageHeaderView: WindowDragHeaderView {
         sshIconView.translatesAutoresizingMaskIntoConstraints = false
         sshIconView.setAccessibilityIdentifier("stageHeader.sshIcon")
 
-        titleLabel.font = UITypography.panelHeader
+        titleLabel.font = UITypography.caption(weight: .medium)
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.maximumNumberOfLines = 1
         titleLabel.allowsDefaultTighteningForTruncation = true
@@ -206,6 +206,8 @@ public final class StageHeaderView: WindowDragHeaderView {
 
             titleCenterX,
             titleCenterY,
+            // An even height keeps the title centered on whole points at 1×.
+            titleStack.heightAnchor.constraint(equalToConstant: 14),
             titleLeadingMin,
             titleStack.trailingAnchor.constraint(lessThanOrEqualTo: toggleDetailsButton.leadingAnchor, constant: -10),
 

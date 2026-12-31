@@ -336,6 +336,9 @@ struct AgentStatusSimulationTests {
 
         let stageTitle = controller.stageView.headerView.titleStack
         let titleRect = stageTitle.convert(stageTitle.bounds, to: contentView)
+        #expect(titleRect.height == 14)
+        let label = try #require(stageTitle.arrangedSubviews.first { $0.accessibilityIdentifier() == "stageHeader.titleLabel" } as? NSTextField)
+        #expect(label.intrinsicContentSize.height <= titleRect.height)
         #expect(abs(titleRect.midY - closeRect.midY) < 0.5)
         #expect(controller.stageView.headerView.currentTitleText == "Align traffic lights")
 
