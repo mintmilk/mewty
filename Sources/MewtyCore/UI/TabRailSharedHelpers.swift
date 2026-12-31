@@ -11,8 +11,10 @@ public enum TabRailAction: Equatable, Sendable {
     case toggleSubagentTree(UUID)
     case renameTab(id: UUID, title: String?)
     case copyWorkingDirectory(UUID)
-    /// Moves a tab among the tabs of its group, or among the groups and tabs outside of any group.
-    case moveTab(id: UUID, to: Int)
+    /// Moves a tab to a top-level (ungrouped) slot or into a specific member slot of a group.
+    case moveTab(id: UUID, to: TabDropTarget)
+    /// Moves a group among the top-level groups and ungrouped tabs.
+    case moveGroup(id: UUID, to: Int)
     case createGroup(tabID: UUID)
     case moveTabToGroup(tabID: UUID, groupID: UUID)
     case removeTabFromGroup(UUID)
@@ -22,6 +24,69 @@ public enum TabRailAction: Equatable, Sendable {
     case ungroup(UUID)
     case hideSidebar
     case finishInlineRename
+}
+
+enum RailReorderEvent {
+    case moved(NSPoint)
+    case released(NSPoint)
+    case cancelled
+}
+
+/// Shared vertical drag-to-reorder gesture state for sidebar rows (`TabRowView`, `TabGroupHeaderView`):
+/// distinguishes a normal click (`< 4pt` vertical travel) from a reorder drag, guards against
+/// interrupted presses, autoscrolls the enclosing scroll view, and cancels cleanly on press end.
+@MainActor
+final class RailReorderDrag {
+    static let threshold: CGFloat = 4
+
+    private var dragStart: NSPoint?
+    private var isReordering = false
+
+    func begin(at pointInWindow: NSPoint, isTrackingPress: Bool) {
+        isReordering = false
+        dragStart = isTrackingPress ? pointInWindow : nil
+    }
+
+    /// Returns `true` when the drag event has been handled by reordering (caller skips `super.mouseDragged`).
+    func handleDragged(
+        with event: NSEvent,
+        in view: HoverTrackingView,
+        onReorder: (RailReorderEvent) -> Void
+    ) -> Bool {
+        guard let dragStart else { return true }
+        if !isReordering {
+            guard abs(event.locationInWindow.y - dragStart.y) >= Self.threshold else {
+                return false
+            }
+            // A press that was interrupted, such as by another window, does not become a drag.
+            guard view.isTrackingPress else { return true }
+            isReordering = true
+        }
+        view.autoscroll(with: event)
+        onReorder(.moved(event.locationInWindow))
+        return true
+    }
+
+    /// Returns `true` when releasing finished a reorder drag (caller skips `super.mouseUp`).
+    func handleMouseUp(
+        with event: NSEvent,
+        in view: HoverTrackingView,
+        onReorder: (RailReorderEvent) -> Void
+    ) -> Bool {
+        dragStart = nil
+        guard isReordering else { return false }
+        isReordering = false
+        view.setPressedState(false)
+        onReorder(.released(event.locationInWindow))
+        return true
+    }
+
+    func handleDidEndPressTracking(onReorder: (RailReorderEvent) -> Void) {
+        dragStart = nil
+        guard isReordering else { return }
+        isReordering = false
+        onReorder(.cancelled)
+    }
 }
 
 /// Shared IME-safe Return / Escape command handler for inline rename text fields.

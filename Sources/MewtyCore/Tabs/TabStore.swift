@@ -17,6 +17,15 @@ public enum TabStoreChangeScope: Equatable, Sendable {
     }
 }
 
+/// Exact destination for dragging a tab in the sidebar, supporting intra-group reorder,
+/// moving into or across groups at a specific member slot, and detaching to top-level.
+public enum TabDropTarget: Equatable, Sendable {
+    /// Ungrouped top-level slot indexed among top-level blocks remaining after removing the dragged tab.
+    case topLevel(index: Int)
+    /// Inside an existing group at a member slot indexed among that group's remaining members.
+    case inGroup(groupID: UUID, index: Int)
+}
+
 /// Holds a power assertion while an agent is processing and always releases it in `deinit`.
 /// Used exclusively on the main actor, so no lock is required.
 @MainActor
@@ -586,25 +595,110 @@ public final class TabStore {
         session.setCustomTitle(resolved)
     }
 
+    private enum ReorderUnit: Hashable {
+        case tab(UUID)
+        case group(UUID)
+    }
+
     /// Moves a tab to a position among its siblings: the tabs of its group, or, outside of a group,
     /// the other such tabs and whole groups. It never enters or leaves a group this way.
     public func moveTab(id: UUID, to index: Int) {
         guard sessions.contains(where: { $0.id == id }) else { return }
-        let groupID = groupIDByTab[id]
-        func sibling(of tabID: UUID) -> UUID {
-            groupID == nil ? groupIDByTab[tabID] ?? tabID : tabID
+        reorderUnit(.tab(id), withinGroup: groupIDByTab[id], to: index)
+    }
+
+    /// Moves a tab to an exact top-level (ungrouped) slot or into a specific member slot of a group.
+    /// Automatically expands a collapsed target group only if `id` is the active tab, and prunes
+    /// any group left empty.
+    public func moveTab(id: UUID, to target: TabDropTarget) {
+        guard let sourceIndex = sessions.firstIndex(where: { $0.id == id }) else { return }
+        let previousOrder = sessions.map(\.id)
+        let previousGroupID = groupIDByTab[id]
+
+        let dragged = sessions[sourceIndex]
+        var remaining = sessions
+        remaining.remove(at: sourceIndex)
+        var nextGroupIDByTab = groupIDByTab
+
+        switch target {
+        case let .topLevel(index):
+            nextGroupIDByTab.removeValue(forKey: id)
+            var blocks: [[any TabSessionProviding]] = []
+            var blockIndexByGroup: [UUID: Int] = [:]
+            for session in remaining {
+                if let gid = nextGroupIDByTab[session.id] {
+                    if let existing = blockIndexByGroup[gid] {
+                        blocks[existing].append(session)
+                    } else {
+                        blockIndexByGroup[gid] = blocks.count
+                        blocks.append([session])
+                    }
+                } else {
+                    blocks.append([session])
+                }
+            }
+            let clamped = min(max(index, 0), blocks.count)
+            blocks.insert([dragged], at: clamped)
+            let nextSessions = blocks.flatMap { $0 }
+
+            guard nextSessions.map(\.id) != previousOrder || previousGroupID != nil else { return }
+            sessions = nextSessions
+            groupIDByTab = nextGroupIDByTab
+
+        case let .inGroup(groupID, index):
+            guard groups.contains(where: { $0.id == groupID }) else { return }
+            nextGroupIDByTab[id] = groupID
+
+            let remainingMemberIndices = remaining.indices.filter { nextGroupIDByTab[remaining[$0].id] == groupID }
+            if remainingMemberIndices.isEmpty {
+                // `dragged` is the sole member of `groupID` — staying in the same group is a no-op.
+                return
+            }
+            let clamped = min(max(index, 0), remainingMemberIndices.count)
+            let insertionIndex = clamped == remainingMemberIndices.count
+                ? remainingMemberIndices[remainingMemberIndices.count - 1] + 1
+                : remainingMemberIndices[clamped]
+            remaining.insert(dragged, at: insertionIndex)
+
+            guard remaining.map(\.id) != previousOrder || previousGroupID != groupID else { return }
+            sessions = remaining
+            groupIDByTab = nextGroupIDByTab
+            if id == activeTabID {
+                _ = expandGroupContaining(tabID: id)
+            }
+        }
+
+        reconcileGroupOrderingAndPrune()
+        emitChange(.structural)
+    }
+
+    /// Moves a whole group to a position among top-level siblings (other groups and ungrouped tabs),
+    /// preserving the group's member order, collapsed state, and active tab.
+    public func moveGroup(id: UUID, to index: Int) {
+        guard groups.contains(where: { $0.id == id }) else { return }
+        reorderUnit(.group(id), withinGroup: nil, to: index)
+    }
+
+    private func reorderUnit(_ target: ReorderUnit, withinGroup groupID: UUID?, to index: Int) {
+        func unit(of tabID: UUID) -> ReorderUnit {
+            if groupID == nil, let gid = groupIDByTab[tabID] {
+                return .group(gid)
+            }
+            return .tab(tabID)
         }
 
         let affected = sessions.indices.filter { groupID == nil || groupIDByTab[sessions[$0].id] == groupID }
-        let members = Dictionary(grouping: affected.map { sessions[$0] }) { sibling(of: $0.id) }
-        var known = Set<UUID>()
-        let siblings = affected.map { sibling(of: sessions[$0].id) }.filter { known.insert($0).inserted }
-        var reordered = siblings.filter { $0 != id }
-        reordered.insert(id, at: min(max(index, 0), reordered.count))
+        let members = Dictionary(grouping: affected.map { sessions[$0] }) { unit(of: $0.id) }
+        var known = Set<ReorderUnit>()
+        let siblings = affected.map { unit(of: sessions[$0].id) }.filter { known.insert($0).inserted }
+        guard siblings.contains(target) else { return }
+
+        var reordered = siblings.filter { $0 != target }
+        reordered.insert(target, at: min(max(index, 0), reordered.count))
         guard reordered != siblings else { return }
 
-        for (index, session) in zip(affected, reordered.flatMap { members[$0] ?? [] }) {
-            sessions[index] = session
+        for (slot, session) in zip(affected, reordered.flatMap { members[$0] ?? [] }) {
+            sessions[slot] = session
         }
         reconcileGroupOrderingAndPrune()
         emitChange(.structural)

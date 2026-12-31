@@ -8,6 +8,18 @@ struct TabRailContent {
         case subagent(tabID: UUID, subagentID: String)
     }
 
+    enum ReorderItem: Hashable {
+        case tab(UUID)
+        case group(UUID)
+
+        var entryID: EntryID {
+            switch self {
+            case let .tab(id): .tab(id)
+            case let .group(id): .groupHeader(id)
+            }
+        }
+    }
+
     enum Entry {
         case groupHeader(TabGroup, members: [TabSnapshot])
         /// - `position`: Counts all tabs from 1, listed or not.
@@ -97,19 +109,27 @@ struct TabRailContent {
             .map(\.tab)
     }
 
-    /// The rows of everything a tab can trade places with, itself included, from top to bottom:
-    /// the tabs of its group, or, outside of a group, the other such tabs and whole groups.
-    func siblings(ofTab tabID: UUID) -> [(id: UUID, rows: [EntryID])] {
-        guard !isInbox, let dragged = entries.first(where: { $0.id == .tab(tabID) }) else { return [] }
-        var siblings: [(id: UUID, rows: [EntryID])] = []
+    /// The rows of everything an item can trade places with, itself included, from top to bottom:
+    /// - For a tab inside a group: the tabs of that group.
+    /// - For a group or an ungrouped tab: all top-level whole groups and ungrouped tabs.
+    func siblings(of item: ReorderItem) -> [(item: ReorderItem, rows: [EntryID])] {
+        guard !isInbox, let dragged = entries.first(where: { $0.id == item.entryID }) else { return [] }
+        let scopeGroupID: UUID? = switch item {
+        case .group: nil
+        case .tab: dragged.groupID
+        }
+        var siblings: [(item: ReorderItem, rows: [EntryID])] = []
         for entry in entries {
-            guard dragged.groupID == nil || entry.groupID == dragged.groupID,
-                  let id = dragged.groupID == nil ? entry.groupID ?? entry.tabID : entry.tabID
-            else { continue }
-            if siblings.last?.id == id {
+            let unit: ReorderItem? = if let scopeGroupID {
+                entry.groupID == scopeGroupID ? entry.tabID.map(ReorderItem.tab) : nil
+            } else {
+                entry.groupID.map(ReorderItem.group) ?? entry.tabID.map(ReorderItem.tab)
+            }
+            guard let unit else { continue }
+            if siblings.last?.item == unit {
                 siblings[siblings.count - 1].rows.append(entry.id)
             } else {
-                siblings.append((id, [entry.id]))
+                siblings.append((unit, [entry.id]))
             }
         }
         return siblings

@@ -43,9 +43,11 @@ public final class TabRailView: NSView {
     let scrollView = NSScrollView()
     private let documentContainer = FlippedView()
     let stackView = LayoutNotifyingStackView()
-    /// Shows where a dragged tab goes if it is let go.
+    /// Shows where a dragged tab or group goes if it is let go.
     let dropIndicator = NSView()
-    private var drag: (tabID: UUID, pointInWindow: NSPoint)?
+    private var drag: (item: TabRailContent.ReorderItem, pointInWindow: NSPoint)?
+    private var dimmedDragRowIDs: Set<TabRailContent.EntryID> = []
+    private var highlightedDropGroupID: UUID?
 
     private var dragHeaderHeightConstraint: NSLayoutConstraint?
     private var hoverToolbarCenterYConstraint: NSLayoutConstraint?
@@ -465,7 +467,7 @@ public final class TabRailView: NSView {
             needsRowHoverSyncAfterLayout = true
             stackView.needsLayout = true
             if let drag {
-                dragTab(drag.tabID, .moved(drag.pointInWindow))
+                dragItem(drag.item, .moved(drag.pointInWindow))
             }
         }
         return true
@@ -505,7 +507,7 @@ public final class TabRailView: NSView {
             stackView.needsLayout = true
         }
         if let drag {
-            dragTab(drag.tabID, .moved(drag.pointInWindow))
+            dragItem(drag.item, .moved(drag.pointInWindow))
         }
     }
 
@@ -518,7 +520,8 @@ public final class TabRailView: NSView {
             TabGroupHeaderView(
                 groupID: groupID,
                 theme: theme,
-                onRailAction: onRailAction
+                onRailAction: onRailAction,
+                onReorder: { [weak self] in self?.dragItem(.group(groupID), $0) }
             )
         case let .tab(tabID):
             TabRowView(
@@ -526,7 +529,7 @@ public final class TabRailView: NSView {
                 theme: theme,
                 displayPreferences: displayPreferences,
                 onRailAction: onRailAction,
-                onReorder: { [weak self] in self?.dragTab(tabID, $0) }
+                onReorder: { [weak self] in self?.dragItem(.tab(tabID), $0) }
             )
         case let .subagent(tabID, subagentID):
             SubagentRowView(
@@ -540,61 +543,322 @@ public final class TabRailView: NSView {
 
     // MARK: - Reordering by Drag
 
+    private enum VisualTopLevelBlock {
+        case ungroupedTab(id: UUID, frame: NSRect)
+        case group(
+            group: TabGroup,
+            headerFrame: NSRect,
+            frame: NSRect,
+            members: [(tabID: UUID, frame: NSRect)]
+        )
+
+        var frame: NSRect {
+            switch self {
+            case let .ungroupedTab(_, frame): frame
+            case let .group(_, _, frame, _): frame
+            }
+        }
+    }
+
+    private struct TabDropResolution {
+        enum Visual {
+            case line(y: CGFloat, indented: Bool, color: MewtyColor, highlightedGroupID: UUID?)
+            case capsule(groupID: UUID)
+        }
+
+        let target: TabDropTarget
+        let visual: Visual
+    }
+
     @discardableResult
     func cancelDrag() -> Bool {
         guard let drag else { return false }
-        (rows[.tab(drag.tabID)] as? TabRowView)?.setPressedState(false)
+        (rows[drag.item.entryID] as? HoverTrackingView)?.setPressedState(false)
         endDrag()
         return true
     }
 
-    private func dragTab(_ tabID: UUID, _ event: TabRowView.ReorderEvent) {
+    private func dragItem(_ item: TabRailContent.ReorderItem, _ event: RailReorderEvent) {
         switch event {
         case let .moved(point):
-            guard !isInboxMode, let row = rows[.tab(tabID)] else { return endDrag() }
-            drag = (tabID, point)
-            row.alphaValue = 0.5
-            let target = dropTarget(forTab: tabID, at: point)
-            dropIndicator.isHidden = target == nil
-            if let target {
-                dropIndicator.frame = NSRect(x: stackView.frame.minX, y: target.lineY - 1, width: stackView.frame.width, height: 2)
+            guard !isInboxMode, rows[item.entryID] != nil else { return endDrag() }
+            let content = TabRailContent(tabs: latestSnapshots, isInbox: isInboxMode)
+            let siblings = content.siblings(of: item)
+            guard let current = siblings.firstIndex(where: { $0.item == item }) else { return endDrag() }
+            drag = (item, point)
+            updateDimmedDragRows(to: Set(siblings[current].rows))
+
+            switch item {
+            case let .tab(tabID):
+                if let resolution = tabDropTarget(forTab: tabID, in: content, at: point) {
+                    applyTabDropVisual(resolution.visual)
+                } else {
+                    dropIndicator.isHidden = true
+                    updateDropGroupHighlight(nil)
+                }
+            case let .group(groupID):
+                updateDropGroupHighlight(nil)
+                let target = groupDropTarget(forGroup: groupID, in: content, siblings: siblings, current: current, at: point)
+                dropIndicator.isHidden = target == nil
+                if let target {
+                    CATransaction.withoutActions {
+                        dropIndicator.layer?.backgroundColor = theme.accent.cgColor
+                    }
+                    dropIndicator.frame = NSRect(x: stackView.frame.minX, y: target.lineY - 1, width: stackView.frame.width, height: 2)
+                }
             }
         case let .released(point):
-            guard drag?.tabID == tabID else { return }
+            guard drag?.item == item else { return }
             endDrag()
-            if let target = dropTarget(forTab: tabID, at: point) {
-                onAction?(.moveTab(id: tabID, to: target.index))
+            let content = TabRailContent(tabs: latestSnapshots, isInbox: isInboxMode)
+            switch item {
+            case let .tab(tabID):
+                if let resolution = tabDropTarget(forTab: tabID, in: content, at: point) {
+                    onAction?(.moveTab(id: tabID, to: resolution.target))
+                }
+            case let .group(groupID):
+                let siblings = content.siblings(of: item)
+                if let current = siblings.firstIndex(where: { $0.item == item }),
+                   let target = groupDropTarget(forGroup: groupID, in: content, siblings: siblings, current: current, at: point)
+                {
+                    onAction?(.moveGroup(id: groupID, to: target.index))
+                }
             }
         case .cancelled:
             endDrag()
         }
     }
 
-    private func endDrag() {
-        if let drag {
-            rows[.tab(drag.tabID)]?.alphaValue = 1
+    private func applyTabDropVisual(_ visual: TabDropResolution.Visual) {
+        switch visual {
+        case let .line(y, indented, color, highlightedGroupID):
+            let indent: CGFloat = indented ? 10 : 0
+            CATransaction.withoutActions {
+                dropIndicator.layer?.backgroundColor = color.cgColor
+            }
+            dropIndicator.isHidden = false
+            dropIndicator.frame = NSRect(
+                x: stackView.frame.minX + indent,
+                y: y - 1,
+                width: max(0, stackView.frame.width - indent),
+                height: 2
+            )
+            updateDropGroupHighlight(highlightedGroupID.map { ($0, .subtle) })
+        case let .capsule(groupID):
+            dropIndicator.isHidden = true
+            updateDropGroupHighlight((groupID, .capsule))
         }
+    }
+
+    private func updateDropGroupHighlight(_ next: (groupID: UUID, style: TabGroupHeaderView.DropHighlight)?) {
+        if let previous = highlightedDropGroupID, previous != next?.groupID {
+            (rows[.groupHeader(previous)] as? TabGroupHeaderView)?.setDropHighlight(.inactive)
+        }
+        if let next {
+            (rows[.groupHeader(next.groupID)] as? TabGroupHeaderView)?.setDropHighlight(next.style)
+            highlightedDropGroupID = next.groupID
+        } else {
+            highlightedDropGroupID = nil
+        }
+    }
+
+    private func updateDimmedDragRows(to nextIDs: Set<TabRailContent.EntryID>) {
+        for id in dimmedDragRowIDs where !nextIDs.contains(id) {
+            rows[id]?.alphaValue = 1
+        }
+        for id in nextIDs {
+            rows[id]?.alphaValue = 0.5
+        }
+        dimmedDragRowIDs = nextIDs
+    }
+
+    private func endDrag() {
+        for id in dimmedDragRowIDs {
+            rows[id]?.alphaValue = 1
+        }
+        dimmedDragRowIDs.removeAll()
+        updateDropGroupHighlight(nil)
         drag = nil
         dropIndicator.isHidden = true
     }
 
-    /// Where a dragged tab goes if it is let go: past every sibling whose middle the pointer has crossed.
-    /// `nil` if it stays where it is.
-    private func dropTarget(forTab tabID: UUID, at pointInWindow: NSPoint) -> (index: Int, lineY: CGFloat)? {
+    private func visualTopLevelBlocks(in content: TabRailContent) -> [VisualTopLevelBlock] {
+        var blocks: [VisualTopLevelBlock] = []
+        for entry in content.entries {
+            guard let frame = frameInDocument(entry.id) else { continue }
+            switch entry {
+            case let .groupHeader(group, _):
+                blocks.append(.group(group: group, headerFrame: frame, frame: frame, members: []))
+            case let .tab(tab, _, _, _):
+                if let group = tab.group,
+                   case let .group(lastGroup, headerFrame, groupFrame, members) = blocks.last,
+                   lastGroup.id == group.id
+                {
+                    blocks[blocks.count - 1] = .group(
+                        group: lastGroup,
+                        headerFrame: headerFrame,
+                        frame: groupFrame.union(frame),
+                        members: members + [(tab.id, frame)]
+                    )
+                } else {
+                    blocks.append(.ungroupedTab(id: tab.id, frame: frame))
+                }
+            case let .subagent(_, _, tab):
+                if let group = tab.group,
+                   case let .group(lastGroup, headerFrame, groupFrame, members) = blocks.last,
+                   lastGroup.id == group.id
+                {
+                    var updatedMembers = members
+                    if let lastMemberIdx = updatedMembers.indices.last, updatedMembers[lastMemberIdx].tabID == tab.id {
+                        updatedMembers[lastMemberIdx].frame = updatedMembers[lastMemberIdx].frame.union(frame)
+                    }
+                    blocks[blocks.count - 1] = .group(
+                        group: lastGroup,
+                        headerFrame: headerFrame,
+                        frame: groupFrame.union(frame),
+                        members: updatedMembers
+                    )
+                } else if case let .ungroupedTab(lastTabID, tabFrame) = blocks.last, lastTabID == tab.id {
+                    blocks[blocks.count - 1] = .ungroupedTab(id: lastTabID, frame: tabFrame.union(frame))
+                }
+            }
+        }
+        return blocks
+    }
+
+    /// Resolves where a dragged tab lands:
+    /// - Inside an expanded group (`header.minY + 5 ... group.maxY + 4`): indented group-colored line + subtle header wash.
+    /// - On a collapsed group header's middle zone: capsule highlight on the header (no line), appending into that group.
+    /// - Anywhere outside groups (including the 14pt section gaps): full-width accent line at the top-level ungrouped slot.
+    private func tabDropTarget(
+        forTab tabID: UUID,
+        in content: TabRailContent,
+        at pointInWindow: NSPoint
+    ) -> TabDropResolution? {
         documentContainer.layoutSubtreeIfNeeded()
         let pointerY = documentContainer.convert(pointInWindow, from: nil).y
-        let content = TabRailContent(tabs: latestSnapshots, isInbox: isInboxMode)
-        let siblings = content.siblings(ofTab: tabID)
-        guard let current = siblings.firstIndex(where: { $0.id == tabID }) else { return nil }
+        let blocks = visualTopLevelBlocks(in: content)
+        guard !blocks.isEmpty else { return nil }
 
-        let others = siblings.filter { $0.id != tabID }.map { sibling in
+        let sourceGroupID = latestSnapshots.first { $0.id == tabID }?.group?.id
+        let sourceTopLevelIndex: Int? = if sourceGroupID == nil {
+            blocks.firstIndex {
+                if case let .ungroupedTab(id, _) = $0 { return id == tabID }
+                return false
+            }
+        } else {
+            nil
+        }
+
+        let maxLineY = max(1, documentContainer.bounds.height - 1)
+        func clampedY(_ y: CGFloat) -> CGFloat {
+            min(max(y, 1), maxLineY)
+        }
+
+        for block in blocks {
+            guard case let .group(group, headerFrame, groupFrame, members) = block else { continue }
+            if group.isCollapsed {
+                let edgeMargin = min(5, headerFrame.height * 0.22)
+                if pointerY >= headerFrame.minY + edgeMargin && pointerY <= headerFrame.maxY - edgeMargin {
+                    return TabDropResolution(
+                        target: .inGroup(groupID: group.id, index: Int.max),
+                        visual: .capsule(groupID: group.id)
+                    )
+                }
+                continue
+            }
+
+            let interiorTop = headerFrame.minY + 5
+            let interiorBottom = groupFrame.maxY + 4
+            guard pointerY >= interiorTop && pointerY <= interiorBottom else { continue }
+
+            let remainingMembers = members.filter { $0.tabID != tabID }
+            if remainingMembers.isEmpty {
+                return nil
+            }
+
+            let index = remainingMembers.filter { $0.frame.midY < pointerY }.count
+            if sourceGroupID == group.id,
+               let currentIndex = members.firstIndex(where: { $0.tabID == tabID }),
+               index == currentIndex
+            {
+                return nil
+            }
+
+            let rawLineY: CGFloat = if index == 0 {
+                remainingMembers[0].frame.minY
+            } else if index == remainingMembers.count {
+                remainingMembers[remainingMembers.count - 1].frame.maxY + 1
+            } else {
+                (remainingMembers[index - 1].frame.maxY + remainingMembers[index].frame.minY) / 2
+            }
+
+            return TabDropResolution(
+                target: .inGroup(groupID: group.id, index: index),
+                visual: .line(
+                    y: clampedY(rawLineY),
+                    indented: true,
+                    color: group.color.color(for: theme),
+                    highlightedGroupID: group.id
+                )
+            )
+        }
+
+        let remainingBlocks = blocks.filter { block in
+            switch block {
+            case let .ungroupedTab(id, _):
+                return id != tabID
+            case let .group(group, _, _, members):
+                if group.id == sourceGroupID {
+                    return members.contains { $0.tabID != tabID }
+                }
+                return true
+            }
+        }
+        let targetIndex = remainingBlocks.filter { $0.frame.midY < pointerY }.count
+        if sourceGroupID == nil, targetIndex == sourceTopLevelIndex {
+            return nil
+        }
+
+        let visualSlot = blocks.filter { $0.frame.midY < pointerY }.count
+        let rawLineY: CGFloat = if visualSlot == 0 {
+            1
+        } else if visualSlot == blocks.count {
+            maxLineY
+        } else {
+            (blocks[visualSlot - 1].frame.maxY + blocks[visualSlot].frame.minY) / 2
+        }
+
+        return TabDropResolution(
+            target: .topLevel(index: targetIndex),
+            visual: .line(
+                y: clampedY(rawLineY),
+                indented: false,
+                color: theme.accent,
+                highlightedGroupID: nil
+            )
+        )
+    }
+
+    /// Where a dragged group goes if it is let go: past every top-level sibling whose middle the pointer has crossed.
+    /// `nil` if it stays where it is.
+    private func groupDropTarget(
+        forGroup groupID: UUID,
+        in content: TabRailContent,
+        siblings: [(item: TabRailContent.ReorderItem, rows: [TabRailContent.EntryID])],
+        current: Int,
+        at pointInWindow: NSPoint
+    ) -> (index: Int, lineY: CGFloat)? {
+        documentContainer.layoutSubtreeIfNeeded()
+        let pointerY = documentContainer.convert(pointInWindow, from: nil).y
+        let item = TabRailContent.ReorderItem.group(groupID)
+
+        let others = siblings.filter { $0.item != item }.map { sibling in
             sibling.rows.compactMap(frameInDocument).reduce(NSRect.null) { $0.union($1) }
         }
         let index = others.filter { $0.midY < pointerY }.count
         guard index != current else { return nil }
 
-        // The line goes in the middle of the gap, but stays close to the group that a tab cannot leave.
-        let isInGroup = latestSnapshots.first { $0.id == tabID }?.group != nil
         let frames = content.entries.compactMap { frameInDocument($0.id) }
         let edge: CGFloat
         let gap: CGFloat
@@ -605,7 +869,7 @@ public final class TabRailView: NSView {
             edge = others[index].minY
             gap = (frames.map(\.maxY).filter { $0 <= edge }.max() ?? edge) - edge
         }
-        let lineY = edge + (isInGroup ? min(max(gap, -2), 2) : gap) / 2
+        let lineY = edge + gap / 2
         return (index, min(max(lineY, 1), documentContainer.bounds.height - 1))
     }
 

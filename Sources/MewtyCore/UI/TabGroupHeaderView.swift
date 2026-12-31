@@ -39,6 +39,12 @@ final class TabGroupHeaderView: HoverTrackingView {
         let hasActiveMember: Bool
     }
 
+    enum DropHighlight: Equatable {
+        case inactive
+        case subtle
+        case capsule
+    }
+
     static let rowHeight: CGFloat = 22
 
     /// Resolves the highest-priority collapsed status dot for a group's member tabs:
@@ -61,6 +67,8 @@ final class TabGroupHeaderView: HoverTrackingView {
 
     let groupID: UUID
     private let onRailAction: (TabRailAction) -> Void
+    private let onReorder: (RailReorderEvent) -> Void
+    private let reorderDrag = RailReorderDrag()
 
     private var theme: MewtyTheme
 
@@ -82,9 +90,11 @@ final class TabGroupHeaderView: HoverTrackingView {
     private var memberCount = 0
     private var currentCollapsedStatus: StatusDotTone?
     private var hasActiveMember = false
+    private var dropHighlight: DropHighlight = .inactive
     private var lastRenderSignature: RenderSignature?
 
     var presentContextMenu: (NSMenu, NSEvent, NSView) -> Void = { NSMenu.popUpContextMenu($0, with: $1, for: $2) }
+    var currentDropHighlight: DropHighlight { dropHighlight }
     var titleTextField: NSTextField { titleField }
     var countTextField: NSTextField { countField }
     var collapsedStatusDotView: StatusDotView { statusDot }
@@ -95,11 +105,13 @@ final class TabGroupHeaderView: HoverTrackingView {
     init(
         groupID: UUID,
         theme: MewtyTheme,
-        onRailAction: @escaping (TabRailAction) -> Void
+        onRailAction: @escaping (TabRailAction) -> Void,
+        onReorder: @escaping (RailReorderEvent) -> Void = { _ in }
     ) {
         self.groupID = groupID
         self.theme = theme
         self.onRailAction = onRailAction
+        self.onReorder = onReorder
         super.init(frame: .zero)
         setupViews()
     }
@@ -262,36 +274,53 @@ final class TabGroupHeaderView: HoverTrackingView {
         countTrailingToDotConstraint?.isActive = isCollapsed && showDot
     }
 
+    func setDropHighlight(_ highlight: DropHighlight) {
+        guard dropHighlight != highlight else { return }
+        dropHighlight = highlight
+        performAppearanceUpdate()
+    }
+
     override func updateAppearance() {
         let isCollapsed = currentGroup?.isCollapsed == true
+        let resolvedGroupColor = (currentGroup?.color ?? .blue).color(for: theme)
 
-        if isCollapsed && hasActiveMember {
-            let activeBg = isPressed
-                ? theme.tabActiveBackground.withAlpha(max(0.08, theme.tabActiveBackground.alpha * 0.72))
-                : theme.tabActiveBackground
-            pillBackgroundView.layer?.backgroundColor = activeBg.cgColor
-            if let border = theme.tabActiveBorder {
-                pillBackgroundView.layer?.borderWidth = 1
-                pillBackgroundView.layer?.borderColor = border.cgColor
+        switch dropHighlight {
+        case .capsule:
+            pillBackgroundView.layer?.backgroundColor = resolvedGroupColor.withAlpha(0.18).cgColor
+            pillBackgroundView.layer?.borderWidth = 1
+            pillBackgroundView.layer?.borderColor = resolvedGroupColor.withAlpha(0.78).cgColor
+        case .subtle:
+            pillBackgroundView.layer?.backgroundColor = resolvedGroupColor.withAlpha(0.10).cgColor
+            pillBackgroundView.layer?.borderWidth = 0
+            pillBackgroundView.layer?.borderColor = nil
+        case .inactive:
+            if isCollapsed && hasActiveMember {
+                let activeBg = isPressed
+                    ? theme.tabActiveBackground.withAlpha(max(0.08, theme.tabActiveBackground.alpha * 0.72))
+                    : theme.tabActiveBackground
+                pillBackgroundView.layer?.backgroundColor = activeBg.cgColor
+                if let border = theme.tabActiveBorder {
+                    pillBackgroundView.layer?.borderWidth = 1
+                    pillBackgroundView.layer?.borderColor = border.cgColor
+                } else {
+                    pillBackgroundView.layer?.borderWidth = 0
+                    pillBackgroundView.layer?.borderColor = nil
+                }
             } else {
+                if isPressed {
+                    pillBackgroundView.layer?.backgroundColor = theme.tabActiveBackground
+                        .withAlpha(max(0.08, theme.tabActiveBackground.alpha * 0.72))
+                        .cgColor
+                } else if isHovered {
+                    pillBackgroundView.layer?.backgroundColor = theme.tabHoverBackground.cgColor
+                } else {
+                    pillBackgroundView.layer?.backgroundColor = NSColor.clear.cgColor
+                }
                 pillBackgroundView.layer?.borderWidth = 0
                 pillBackgroundView.layer?.borderColor = nil
             }
-        } else {
-            if isPressed {
-                pillBackgroundView.layer?.backgroundColor = theme.tabActiveBackground
-                    .withAlpha(max(0.08, theme.tabActiveBackground.alpha * 0.72))
-                    .cgColor
-            } else if isHovered {
-                pillBackgroundView.layer?.backgroundColor = theme.tabHoverBackground.cgColor
-            } else {
-                pillBackgroundView.layer?.backgroundColor = NSColor.clear.cgColor
-            }
-            pillBackgroundView.layer?.borderWidth = 0
-            pillBackgroundView.layer?.borderColor = nil
         }
 
-        let resolvedGroupColor = (currentGroup?.color ?? .blue).color(for: theme)
         titleField.textColor = resolvedGroupColor.nsColor
         countField.textColor = theme.tertiary.nsColor
 
@@ -329,8 +358,11 @@ final class TabGroupHeaderView: HoverTrackingView {
     }
 
     override func viewWillMove(toSuperview newSuperview: NSView?) {
-        if newSuperview == nil, isEditingTitle {
-            finishInlineRename(commit: false, restoreTerminalFocus: false)
+        if newSuperview == nil {
+            if isEditingTitle {
+                finishInlineRename(commit: false, restoreTerminalFocus: false)
+            }
+            setDropHighlight(.inactive)
         }
         super.viewWillMove(toSuperview: newSuperview)
     }
@@ -359,6 +391,23 @@ final class TabGroupHeaderView: HoverTrackingView {
             return
         }
         super.mouseDown(with: event)
+        reorderDrag.begin(at: event.locationInWindow, isTrackingPress: isTrackingPress)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if !reorderDrag.handleDragged(with: event, in: self, onReorder: onReorder) {
+            super.mouseDragged(with: event)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if !reorderDrag.handleMouseUp(with: event, in: self, onReorder: onReorder) {
+            super.mouseUp(with: event)
+        }
+    }
+
+    override func didEndPressTracking() {
+        reorderDrag.handleDidEndPressTracking(onReorder: onReorder)
     }
 
     func makeContextMenu() -> NSMenu {

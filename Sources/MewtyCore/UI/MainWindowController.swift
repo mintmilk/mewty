@@ -319,8 +319,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
             copyWorkingDirectory(forTabID: id)
         case let .createGroup(tabID):
             tabStore.createGroup(forTabID: tabID)
-        case let .moveTab(id, index):
-            tabStore.moveTab(id: id, to: index)
+        case let .moveTab(id, target):
+            tabStore.moveTab(id: id, to: target)
+        case let .moveGroup(id, index):
+            tabStore.moveGroup(id: id, to: index)
         case let .moveTabToGroup(tabID, groupID):
             tabStore.moveTabToGroup(tabID: tabID, groupID: groupID)
         case let .removeTabFromGroup(id):
