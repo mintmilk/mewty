@@ -85,4 +85,18 @@ struct ClaudeLogAdapterTests {
         let cleanStopHook = #"{"type":"system","subtype":"stop_hook_summary","timestamp":"2026-12-30T00:00:04Z","preventedContinuation":false,"hookErrors":[]}"#
         #expect(parser.parseMainTranscriptLine(cleanStopHook).isEmpty)
     }
+
+    @Test("Claude manual /compact finishes on compact_boundary and never turns isCompactSummary into a running user prompt")
+    func compactBoundaryAndCompactSummary() {
+        let parser = ClaudeLogAdapter().makeSessionParser(mainTranscriptPath: "/tmp/proj/s1.jsonl")
+
+        let manualBoundary = #"{"type":"system","subtype":"compact_boundary","isSidechain":false,"compactMetadata":{"trigger":"manual"},"timestamp":"2026-12-30T00:01:00Z"}"#
+        #expect(parser.parseMainTranscriptLine(manualBoundary) == [.sessionStatus(.idle)])
+
+        let autoBoundary = #"{"type":"system","subtype":"compact_boundary","isSidechain":false,"compactMetadata":{"trigger":"auto"},"timestamp":"2026-12-30T00:01:01Z"}"#
+        #expect(parser.parseMainTranscriptLine(autoBoundary).isEmpty)
+
+        let compactSummary = #"{"type":"user","isCompactSummary":true,"isVisibleInTranscriptOnly":true,"isSidechain":false,"message":{"role":"user","content":"This session is being continued from a previous conversation..."},"timestamp":"2026-12-30T00:01:02Z"}"#
+        #expect(parser.parseMainTranscriptLine(compactSummary).isEmpty)
+    }
 }

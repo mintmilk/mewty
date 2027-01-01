@@ -285,6 +285,8 @@ public struct ClaudeLogAdapter: SubagentDirectoryAdapter {
         guard record["type"] as? String == "user",
               AdapterJSON.bool(record["isSidechain"]) != true,
               AdapterJSON.bool(record["isMeta"]) != true,
+              AdapterJSON.bool(record["isCompactSummary"]) != true,
+              AdapterJSON.bool(record["isVisibleInTranscriptOnly"]) != true,
               let message = record["message"] as? [String: Any],
               message["role"] as? String == "user",
               let text = PromptRecord.text(in: message["content"], ignoring: isPromptNoise),
@@ -452,6 +454,7 @@ private final class ClaudeSessionParser: AgentSessionParser, @unchecked Sendable
             && !line.contains("\"progress\"")
             && !line.contains("\"api_error\"")
             && !line.contains("\"stop_hook_summary\"")
+            && !line.contains("\"compact_boundary\"")
             && !line.contains("\"custom-title\"")
             && !line.contains("\"ai-title\"")
             && !line.contains("\"summary\"")
@@ -669,6 +672,12 @@ private final class ClaudeSessionParser: AgentSessionParser, @unchecked Sendable
                 let prevented = AdapterJSON.bool(obj["preventedContinuation"]) == true
                 if hasErrors && !prevented {
                     events.append(.sessionStatus(.running))
+                }
+            case "compact_boundary":
+                if let meta = obj["compactMetadata"] as? [String: Any],
+                   AdapterJSON.string(meta["trigger"])?.lowercased() == "manual"
+                {
+                    events.append(.sessionStatus(.idle))
                 }
             default:
                 break

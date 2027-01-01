@@ -724,4 +724,62 @@ struct AgyLogAdapterTests {
         }
         #expect(session.subagents.first(where: { $0.id == "sub-live" })?.state == .done)
     }
+
+    @Test("Manual /compact finishes on CHECKPOINT(DONE) while mid-turn auto-compact CHECKPOINT keeps the turn running")
+    func manualCompactFinishesOnCheckpointWhileAutoCompactStaysRunning() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        let session = TerminalSession(
+            profile: TabLaunchProfile(agentKind: .agy, command: "/bin/cat"),
+            settings: settings
+        )
+        defer { session.terminate() }
+        let store = TabStore(settings: settings) { _ in session }
+        _ = store.createTab(profile: TabLaunchProfile(agentKind: .agy, command: "/bin/cat"))
+
+        let localParser = AgyLogAdapter().makeSessionParser(
+            mainTranscriptPath: "/Users/dev/.gemini/antigravity-cli/brain/conv-compact/.system_generated/logs/transcript.jsonl"
+        )
+        func feed(_ records: [String: Any]...) {
+            let events = records.flatMap { localParser.parseMainTranscriptLine(line($0)) }
+            session.logFollower.receive(AgentLogBatch(events, origin: .liveLog))
+        }
+
+        // 1. Standalone manual `/compact`: USER_INPUT -> running, CHECKPOINT(DONE) -> idle/completed.
+        feed(["type": "USER_INPUT", "status": "DONE", "content": "<USER_REQUEST>\n/compact\n</USER_REQUEST>"])
+        #expect(session.status == .running)
+
+        feed(["type": "CHECKPOINT", "status": "DONE", "source": "SYSTEM", "content": "# Resuming from a compaction"])
+        #expect(session.status == .idle)
+        #expect(session.hasCompletedTurn == true)
+        #expect(StatusDotPresentation.forTab(store.snapshots[0]) == .completed)
+
+        // 2. Normal prompt triggering mid-turn auto-compact CHECKPOINT must stay `.running` until PLANNER_RESPONSE(DONE).
+        feed(["type": "USER_INPUT", "status": "DONE", "content": "<USER_REQUEST>Explain the architecture</USER_REQUEST>"])
+        #expect(session.status == .running)
+
+        feed(["type": "CHECKPOINT", "status": "DONE", "source": "SYSTEM", "content": "# Resuming from a compaction"])
+        #expect(session.status == .running)
+        #expect(StatusDotPresentation.forTab(store.snapshots[0]) == .running)
+
+        feed(["type": "PLANNER_RESPONSE", "status": "DONE", "content": "Here is the overview."])
+        #expect(session.status == .idle)
+        #expect(session.hasCompletedTurn == true)
+
+        // 3. Manual `/compact` while a background task is active returns cleanly to waitingBackground (static yellow).
+        feed(
+            ["type": "USER_INPUT", "status": "DONE", "content": "<USER_REQUEST>Start script</USER_REQUEST>"],
+            ["type": "GENERIC", "status": "RUNNING", "content": "Created At: 2027-01-01T00:00:00Z\nTool is running as a background task with task id: conv-compact/task-1\nTask Description: ./train.sh"],
+            ["type": "PLANNER_RESPONSE", "status": "DONE", "content": "Waiting."]
+        )
+        #expect(StatusDotPresentation.forTab(store.snapshots[0]) == .waitingBackground)
+
+        feed(["type": "USER_INPUT", "status": "DONE", "content": "<USER_REQUEST>/compact</USER_REQUEST>"])
+        #expect(session.status == .running)
+        feed(["type": "CHECKPOINT", "status": "DONE", "source": "SYSTEM", "content": "# Resuming from a compaction"])
+        #expect(session.status == .idle)
+        #expect(session.hasCompletedTurn == false)
+        #expect(StatusDotPresentation.forTab(store.snapshots[0]) == .waitingBackground)
+    }
 }

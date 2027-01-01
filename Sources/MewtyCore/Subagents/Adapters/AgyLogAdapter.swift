@@ -706,6 +706,10 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
     private var knownSubagentIDs: Set<String> = []
     private var pendingSchedules: [BackgroundTaskKind] = []
     private var trackedBackgroundTasks: [String: BackgroundTaskKind] = [:]
+    /// `true` after a manual `/compact` `USER_INPUT` until its `CHECKPOINT` completes or another
+    /// turn begins, distinguishing standalone `/compact` (no subsequent `PLANNER_RESPONSE`) from
+    /// mid-turn auto-compaction checkpoints.
+    private var pendingManualCompact = false
     private var sequence: Int = 0
 
     init(mainTranscriptPath: String) {
@@ -718,6 +722,7 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
             || line.contains("USER_INPUT")
             || line.contains("SYSTEM_MESSAGE")
             || line.contains("ERROR_MESSAGE")
+            || line.contains("CHECKPOINT")
             || line.contains("functionCall")
         let mayContainPrompt = line.contains("\"role\"") || line.contains("USER_REQUEST")
         guard mayContainSubagent || mayContainPrompt else { return [] }
@@ -726,13 +731,15 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
         let timestamp = AdapterJSON.parseTimestamp(obj["created_at"] ?? obj["timestamp"]) ?? Date()
         var events: [LogStreamEvent] = []
 
-        if let prompt = AgyLogAdapter.prompt(in: obj) {
+        let extractedPrompt = AgyLogAdapter.prompt(in: obj)
+        if let prompt = extractedPrompt {
             events.append(.userPrompt(prompt))
         }
 
         if let type = AdapterJSON.string(obj["type"]) {
             switch type {
             case "PLANNER_RESPONSE":
+                pendingManualCompact = false
                 events.append(contentsOf: endUnansweredInvocations(timestamp: timestamp))
                 pendingSchedules.removeAll()
                 let parsed = AgyLogAdapter.inspectPlannerResponse(obj)
@@ -803,6 +810,22 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
                     events.append(.sessionStatus(parsed.asksUser ? .waitingInput : .running))
                 }
 
+            case "CHECKPOINT":
+                guard pendingManualCompact else { break }
+                switch AdapterJSON.string(obj["status"])?.uppercased() {
+                case "DONE":
+                    pendingManualCompact = false
+                    events.append(.sessionStatus(.idle))
+                case "CANCELED", "CANCELLED", "ABORTED":
+                    pendingManualCompact = false
+                    events.append(.sessionTurnCancelled)
+                case "ERROR", "FAILED":
+                    pendingManualCompact = false
+                    events.append(.sessionRequestFailed)
+                default:
+                    break
+                }
+
             case "ERROR_MESSAGE":
                 // Written on each failed API attempt (e.g. `API error (attempt 1..4)`). Agy may
                 // retry automatically, or stop after the last attempt.
@@ -822,8 +845,14 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
                 if type == "GENERIC", upperStatus == "CANCELED" || upperStatus == "CANCELLED" {
                     // User cancelled the active tool / `ask_question` step (`Step was canceled`),
                     // ending the turn without a subsequent `PLANNER_RESPONSE`.
+                    pendingManualCompact = false
                     events.append(.sessionTurnCancelled)
                 } else if AgyLogAdapter.opensTurn(obj) {
+                    if type == "USER_INPUT" {
+                        pendingManualCompact = Self.isCompactCommand(extractedPrompt?.text)
+                    } else {
+                        pendingManualCompact = false
+                    }
                     events.append(.sessionStatus(.running))
                 }
 
@@ -967,6 +996,13 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
     }
 
     // MARK: - Private Helpers
+
+    private static func isCompactCommand(_ text: String?) -> Bool {
+        guard let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty
+        else { return false }
+        return trimmed == "/compact" || trimmed.hasPrefix("/compact ")
+    }
 
     private func handleBackgroundTaskToolCall(
         name: String,
