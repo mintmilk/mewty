@@ -50,60 +50,23 @@ public struct AgyLogAdapter: AgentLogAdapter {
         AgySessionParser(mainTranscriptPath: mainTranscriptPath)
     }
 
+    public func makeSubagentLineParser(
+        subagentID: String,
+        transcriptPath: String
+    ) -> @Sendable (String) -> [LogStreamEvent] {
+        let parser = AgySessionParser(mainTranscriptPath: transcriptPath)
+        return { line in
+            parser.parseSubagentLine(line, subagentID: subagentID)
+        }
+    }
+
     public func parseSubagentTranscriptLine(
         _ line: String,
         subagentID: String,
         transcriptPath: String
     ) -> [LogStreamEvent] {
-        guard let obj = AdapterJSON.parseObject(line) else { return [] }
-        let timestamp = AdapterJSON.parseTimestamp(obj["created_at"] ?? obj["timestamp"]) ?? Date()
-
-        // Every run opens with a message to the subagent, also one that resumes it.
-        if Self.opensTurn(obj) {
-            return [.subagentUpsert(.started(
-                id: subagentID,
-                transcriptPath: transcriptPath,
-                timestamp: timestamp
-            ))]
-        }
-
-        guard AdapterJSON.string(obj["type"]) == "PLANNER_RESPONSE" else { return [] }
-        let parsed = Self.inspectPlannerResponse(obj)
-
-        if parsed.toolCalls.isEmpty {
-            switch parsed.status?.uppercased() {
-            case "DONE":
-                return [.subagentUpsert(.finished(
-                    id: subagentID,
-                    transcriptPath: transcriptPath,
-                    timestamp: timestamp
-                ))]
-            case "CANCELED", "CANCELLED", "ABORTED":
-                return [.subagentUpsert(.finished(
-                    id: subagentID,
-                    isError: false,
-                    transcriptPath: transcriptPath,
-                    timestamp: timestamp
-                ))]
-            default:
-                return []
-            }
-        }
-
-        if parsed.asksUser {
-            return [.subagentUpsert(.waitingInput(
-                id: subagentID,
-                activity: "Waiting for input",
-                transcriptPath: transcriptPath,
-                timestamp: timestamp
-            ))]
-        }
-        return [.subagentUpsert(.activity(
-            id: subagentID,
-            activity: parsed.latestToolName,
-            transcriptPath: transcriptPath,
-            timestamp: timestamp
-        ))]
+        AgySessionParser(mainTranscriptPath: transcriptPath)
+            .parseSubagentLine(line, subagentID: subagentID)
     }
 
     public func currentTranscript(context: TranscriptDiscoveryContext) -> CurrentTranscript {
@@ -826,20 +789,12 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
                                 }
                             }
 
-                        case "schedule":
-                            if let spec = Self.parseScheduleSpec(args: call.args) {
-                                pendingSchedules.append(spec)
-                            }
-
-                        case "manage_task":
-                            let action = AdapterJSON.unquoteJSONString(call.args["Action"])?.lowercased()
-                            if action == "kill",
-                               let taskID = AdapterJSON.unquoteJSONString(call.args["TaskId"]),
-                               !taskID.isEmpty
-                            {
-                                trackedBackgroundTasks.removeValue(forKey: taskID)
-                                events.append(.backgroundTaskUpsert(.finished(id: taskID, timestamp: timestamp)))
-                            }
+                        case "schedule", "manage_task":
+                            events.append(contentsOf: handleBackgroundTaskToolCall(
+                                name: call.name,
+                                args: call.args,
+                                timestamp: timestamp
+                            ))
 
                         default:
                             break
@@ -896,7 +851,150 @@ private final class AgySessionParser: AgentSessionParser, @unchecked Sendable {
         return events
     }
 
+    /// Parses one JSONL line from a child subagent's own `transcript.jsonl`, reusing the same
+    /// background-task / timer tracking state machine as main sessions so an interim
+    /// `PLANNER_RESPONSE(DONE)` while awaiting a background script or timer never marks the
+    /// subagent finished.
+    func parseSubagentLine(_ line: String, subagentID: String) -> [LogStreamEvent] {
+        guard line.contains("PLANNER_RESPONSE")
+            || line.contains("GENERIC")
+            || line.contains("USER_INPUT")
+            || line.contains("SYSTEM_MESSAGE"),
+            let obj = AdapterJSON.parseObject(line),
+            let type = AdapterJSON.string(obj["type"])
+        else { return [] }
+
+        let timestamp = AdapterJSON.parseTimestamp(obj["created_at"] ?? obj["timestamp"]) ?? Date()
+
+        switch type {
+        case "USER_INPUT", "SYSTEM_MESSAGE":
+            if let content = obj["content"] as? String {
+                let genericEvents = parseGenericContent(content, recordType: type, timestamp: timestamp)
+                if genericEvents.contains(where: {
+                    if case .subagentMarkAllFinished = $0 { return true }
+                    return false
+                }) {
+                    return [.subagentUpsert(.finished(
+                        id: subagentID,
+                        transcriptPath: mainTranscriptPath,
+                        timestamp: timestamp
+                    ))]
+                }
+            }
+            // Every run opens with a message to the subagent, also one that resumes it.
+            if AgyLogAdapter.opensTurn(obj) {
+                return [.subagentUpsert(.started(
+                    id: subagentID,
+                    transcriptPath: mainTranscriptPath,
+                    timestamp: timestamp
+                ))]
+            }
+            return []
+
+        case "GENERIC":
+            if let content = obj["content"] as? String {
+                let result = Self.toolResultBody(of: content)
+                let bgEvents = parseBackgroundTaskToolResult(result, timestamp: timestamp)
+                if case let .backgroundTaskUpsert(update) = bgEvents.first,
+                   !update.isFinished,
+                   let summary = update.summary
+                {
+                    return [.subagentUpsert(.activity(
+                        id: subagentID,
+                        activity: summary,
+                        transcriptPath: mainTranscriptPath,
+                        timestamp: timestamp
+                    ))]
+                }
+            }
+            let upperStatus = AdapterJSON.string(obj["status"])?.uppercased()
+            if upperStatus == "CANCELED" || upperStatus == "CANCELLED" {
+                return [.subagentUpsert(.finished(
+                    id: subagentID,
+                    isError: false,
+                    transcriptPath: mainTranscriptPath,
+                    timestamp: timestamp
+                ))]
+            }
+            return []
+
+        case "PLANNER_RESPONSE":
+            pendingSchedules.removeAll()
+            let parsed = AgyLogAdapter.inspectPlannerResponse(obj)
+            if parsed.toolCalls.isEmpty {
+                switch parsed.status?.uppercased() {
+                case "DONE":
+                    guard trackedBackgroundTasks.isEmpty else { return [] }
+                    return [.subagentUpsert(.finished(
+                        id: subagentID,
+                        transcriptPath: mainTranscriptPath,
+                        timestamp: timestamp
+                    ))]
+                case "CANCELED", "CANCELLED", "ABORTED":
+                    return [.subagentUpsert(.finished(
+                        id: subagentID,
+                        isError: false,
+                        transcriptPath: mainTranscriptPath,
+                        timestamp: timestamp
+                    ))]
+                default:
+                    return []
+                }
+            }
+
+            for call in parsed.toolCalls {
+                _ = handleBackgroundTaskToolCall(name: call.name, args: call.args, timestamp: timestamp)
+            }
+
+            if parsed.asksUser {
+                return [.subagentUpsert(.waitingInput(
+                    id: subagentID,
+                    activity: "Waiting for input",
+                    transcriptPath: mainTranscriptPath,
+                    timestamp: timestamp
+                ))]
+            }
+            return [.subagentUpsert(.activity(
+                id: subagentID,
+                activity: parsed.latestToolName,
+                transcriptPath: mainTranscriptPath,
+                timestamp: timestamp
+            ))]
+
+        default:
+            return []
+        }
+    }
+
     // MARK: - Private Helpers
+
+    private func handleBackgroundTaskToolCall(
+        name: String,
+        args: [String: Any],
+        timestamp: Date
+    ) -> [LogStreamEvent] {
+        switch name {
+        case "schedule":
+            if let spec = Self.parseScheduleSpec(args: args) {
+                pendingSchedules.append(spec)
+            }
+            return []
+
+        case "manage_task":
+            let action = AdapterJSON.unquoteJSONString(args["Action"])?.lowercased()
+            if action == "kill",
+               let taskID = AdapterJSON.unquoteJSONString(args["TaskId"]),
+               !taskID.isEmpty
+            {
+                trackedBackgroundTasks.removeValue(forKey: taskID)
+                return [.backgroundTaskUpsert(.finished(id: taskID, timestamp: timestamp))]
+            }
+            return []
+
+        default:
+            return []
+        }
+    }
 
     private func nextSequenceID(prefix: String) -> String {
         sequence += 1

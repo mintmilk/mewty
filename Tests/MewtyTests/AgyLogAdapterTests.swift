@@ -519,4 +519,209 @@ struct AgyLogAdapterTests {
         #expect(presenter.notifications.count == 1)
         #expect(presenter.notifications.first?.trigger == .waitingInput(message: AgentSessionStateMachine.stoppedOnErrorNote))
     }
+
+    @Test("Subagent waiting on its own background script or timer stays active instead of finishing early and turning the tab gray")
+    func subagentWaitingOnBackgroundScriptKeepsSubagentAndTabActive() async throws {
+        let adapter = AgyLogAdapter()
+
+        // 1. Unit check: stateful subagent parser tracks background scripts & one-shot timers.
+        let subPath = "/Users/dev/.gemini/antigravity-cli/brain/sub-1/.system_generated/logs/transcript.jsonl"
+        let parseSub = adapter.makeSubagentLineParser(subagentID: "sub-1", transcriptPath: subPath)
+        func subChanges(_ record: [String: Any]) -> [SubagentChange?] {
+            parseSub(line(record)).compactMap { event in
+                if case let .subagentUpsert(update) = event { update.change } else { nil }
+            }
+        }
+
+        #expect(subChanges([
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": "[Message] timestamp=2026-12-30T10:00:00Z sender=parent-1 content=Run long script",
+        ]) == [.started])
+        #expect(subChanges([
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [["name": "run_command", "args": ["CommandLine": "\"./train.sh\""]]],
+        ]) == [.progressed])
+        #expect(subChanges([
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "content": "Created At: 2026-12-30T10:00:01Z\nTool is running as a background task with task id: sub-1/task-1\nTask Description: ./train.sh",
+        ]) == [.progressed])
+        // Interim turn end while awaiting background script MUST NOT mark subagent finished.
+        #expect(subChanges([
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Script started, waiting for completion.",
+        ]).isEmpty)
+        // Still-running timeout notification + another interim wait still keeps subagent alive.
+        #expect(subChanges([
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": "[Message] timestamp=2026-12-30T10:15:00Z sender=sub-1/task-1 content=Background command is still running after 900s: ./train.sh",
+        ]) == [.started])
+        #expect(subChanges([
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Still waiting.",
+        ]).isEmpty)
+        // Background script finishes -> wakes subagent -> final DONE now finishes cleanly.
+        #expect(subChanges([
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": "[Message] timestamp=2026-12-30T10:20:00Z sender=sub-1/task-1 content=Task id \"sub-1/task-1\" finished with result:\nCommand exited with code 0.",
+        ]) == [.started])
+        #expect(subChanges([
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "All tests passed.",
+        ]) == [.finished(isError: false)])
+
+        // One-shot timer inside subagent also blocks early finish until timer fires.
+        #expect(subChanges([
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": "[Message] timestamp=2026-12-30T10:25:00Z sender=parent-1 content=Wait 60s then verify",
+        ]) == [.started])
+        #expect(subChanges([
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [["name": "schedule", "args": ["DurationSeconds": "60", "Prompt": "\"Check now\""]]],
+        ]) == [.progressed])
+        #expect(subChanges([
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "content": "Created At: 2026-12-30T10:25:01Z\nTool is running as a background task with task id: sub-1/task-2\nTask Description: Timer: 1m, Prompt: Check now",
+        ]) == [.progressed])
+        #expect(subChanges([
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Waiting for timer.",
+        ]).isEmpty)
+        #expect(subChanges([
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-30T10:26:01Z sender=sub-1/task-2 content=Check now\n</SYSTEM_MESSAGE>",
+        ]) == [.started])
+        #expect(subChanges([
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Verified.",
+        ]) == [.finished(isError: false)])
+
+        // Server restart notice finishes the subagent immediately without falsely reopening it.
+        #expect(subChanges([
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": "[Message] timestamp=2026-12-30T10:30:00Z sender=parent-1 content=Start again",
+        ]) == [.started])
+        #expect(subChanges([
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "content": "Created At: 2026-12-30T10:30:01Z\nTool is running as a background task with task id: sub-1/task-3\nTask Description: ./long.sh",
+        ]) == [.progressed])
+        #expect(subChanges([
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": "[Message] timestamp=2026-12-30T10:31:00Z sender=system content=[Notice] All your subagents and background tasks have been stopped due to server restart.",
+        ]) == [.finished(isError: false)])
+
+        // 2. End-to-end with kqueue-tailed main + sibling subagent transcripts, TerminalSession, and TabStore.
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let brainDir = tempDir.appendingPathComponent("brain", isDirectory: true)
+        let mainLogDir = brainDir.appendingPathComponent("parent-live/.system_generated/logs", isDirectory: true)
+        let subLogDir = brainDir.appendingPathComponent("sub-live/.system_generated/logs", isDirectory: true)
+        try FileManager.default.createDirectory(at: mainLogDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: subLogDir, withIntermediateDirectories: true)
+
+        let mainLog = mainLogDir.appendingPathComponent("transcript.jsonl")
+        let subLog = subLogDir.appendingPathComponent("transcript.jsonl")
+        try "".write(to: mainLog, atomically: true, encoding: .utf8)
+        try "".write(to: subLog, atomically: true, encoding: .utf8)
+
+        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        let session = TerminalSession(
+            profile: TabLaunchProfile(agentKind: .agy, command: "/bin/cat"),
+            settings: settings
+        )
+        defer { session.terminate() }
+        let store = TabStore(settings: settings) { _ in session }
+        _ = store.createTab(profile: TabLaunchProfile(agentKind: .agy, command: "/bin/cat"))
+
+        session.logFollower.follow(transcriptPath: mainLog.path, agentKind: .agy)
+
+        func append(_ records: [String: Any]..., to fileURL: URL) throws {
+            let fh = try FileHandle(forWritingTo: fileURL)
+            defer { try? fh.close() }
+            try fh.seekToEnd()
+            for record in records {
+                fh.write(Data((line(record) + "\n").utf8))
+            }
+            try fh.synchronize()
+        }
+
+        // Main spawns sub-live and ends its turn to wait for sub-live.
+        try append(
+            ["type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-30T10:00:00Z", "content": "<USER_REQUEST>Delegate script</USER_REQUEST>"],
+            ["type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-30T10:00:01Z", "tool_calls": [
+                ["name": "invoke_subagent", "args": ["Role": "\"Script Runner\"", "TypeName": "\"self\"", "Prompt": "\"Run build.sh\""]],
+            ]],
+            ["type": "GENERIC", "status": "DONE", "created_at": "2026-12-30T10:00:02Z", "content": "Created At: 2026-12-30T10:00:02Z\n" + created("sub-live")],
+            ["type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-30T10:00:03Z", "content": "Waiting for Script Runner."],
+            to: mainLog
+        )
+
+        let waitSubAttached = ContinuousClock.now.advanced(by: .seconds(5))
+        while !session.logFollower.followedSubagentLogPaths.contains(PathUtils.canonicalPath(subLog.path)),
+              ContinuousClock.now < waitSubAttached
+        {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(session.logFollower.followedSubagentLogPaths.contains(PathUtils.canonicalPath(subLog.path)))
+
+        // Subagent runs build.sh in background and ends its turn to wait for completion.
+        try append(
+            ["type": "SYSTEM_MESSAGE", "status": "DONE", "created_at": "2026-12-30T10:00:02Z", "content": "[Message] timestamp=2026-12-30T10:00:02Z sender=parent-live content=Run build.sh"],
+            ["type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-30T10:00:04Z", "tool_calls": [
+                ["name": "run_command", "args": ["CommandLine": "\"./build.sh\""]],
+            ]],
+            ["type": "GENERIC", "status": "RUNNING", "created_at": "2026-12-30T10:00:05Z", "content": "Created At: 2026-12-30T10:00:05Z\nTool is running as a background task with task id: sub-live/task-1\nTask Description: ./build.sh"],
+            ["type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-30T10:00:06Z", "content": "Build running in background, waiting."],
+            to: subLog
+        )
+
+        let waitActivity = ContinuousClock.now.advanced(by: .seconds(5))
+        while session.subagents.first(where: { $0.id == "sub-live" })?.activity != "./build.sh",
+              ContinuousClock.now < waitActivity
+        {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        // Subagent stays running & visible, and main tab dot stays yellow running (NOT gray neutral!).
+        let subNode = try #require(session.subagents.first(where: { $0.id == "sub-live" }))
+        #expect(subNode.state == .running)
+        #expect(subNode.activity == "./build.sh")
+        #expect(store.snapshots[0].listedSubagents(inInbox: false).map(\.id) == ["sub-live"])
+        #expect(session.status == .idle)
+        #expect(session.hasCompletedTurn == false)
+        #expect(StatusDotPresentation.forTab(store.snapshots[0]) == .running)
+        #expect(store.isPreventingSleep == true)
+        #expect(store.shouldConfirmClosing(session: session, ignoreIdleAgents: true) == true)
+
+        // Script finishes -> subagent wakes and finishes its final reply -> subagent transitions to `.done`.
+        try append(
+            ["type": "SYSTEM_MESSAGE", "status": "DONE", "created_at": "2026-12-30T10:05:00Z", "content": "[Message] timestamp=2026-12-30T10:05:00Z sender=sub-live/task-1 content=Task id \"sub-live/task-1\" finished with result:\nCommand exited with code 0."],
+            ["type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-30T10:05:05Z", "content": "Build succeeded."],
+            to: subLog
+        )
+
+        let waitDone = ContinuousClock.now.advanced(by: .seconds(5))
+        while session.subagents.first(where: { $0.id == "sub-live" })?.state != .done,
+              ContinuousClock.now < waitDone
+        {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(session.subagents.first(where: { $0.id == "sub-live" })?.state == .done)
+    }
 }

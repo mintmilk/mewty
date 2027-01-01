@@ -322,11 +322,12 @@ public final class AgentLogFollower {
 
     private func openSubagentLog(at path: String, of node: SubagentNode, adapter: any AgentLogAdapter) {
         let (source, deliver) = openSource()
+        let parseLine = adapter.makeSubagentLineParser(subagentID: node.id, transcriptPath: path)
         // The file may not exist yet; the watcher waits for it to appear.
-        let watcher = LogTailWatcher(path: path, queue: ioQueue) { [id = node.id] lines in
+        let watcher = LogTailWatcher(path: path, queue: ioQueue) { lines in
             var batch = AgentLogBatch(origin: lines.origin)
             for line in lines.lines {
-                batch.add(adapter.parseSubagentTranscriptLine(line, subagentID: id, transcriptPath: path))
+                batch.add(parseLine(line))
             }
             deliver(batch)
         }

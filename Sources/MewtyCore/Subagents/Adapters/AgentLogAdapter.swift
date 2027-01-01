@@ -288,6 +288,14 @@ public protocol AgentLogAdapter: Sendable {
         transcriptPath: String
     ) -> [LogStreamEvent]
 
+    /// Creates a stateful per-file line parser for one child subagent transcript stream.
+    /// Adapters whose subagents can launch background tasks or timers override this so state is
+    /// preserved across lines; others inherit the default stateless wrapper.
+    func makeSubagentLineParser(
+        subagentID: String,
+        transcriptPath: String
+    ) -> @Sendable (String) -> [LogStreamEvent]
+
     /// The transcript that the process `context.agentPID` is on, if the agent records that. This holds
     /// also after the user has moved it to another session.
     func currentTranscript(context: TranscriptDiscoveryContext) -> CurrentTranscript
@@ -315,6 +323,15 @@ public protocol AgentLogAdapter: Sendable {
 }
 
 public extension AgentLogAdapter {
+    func makeSubagentLineParser(
+        subagentID: String,
+        transcriptPath: String
+    ) -> @Sendable (String) -> [LogStreamEvent] {
+        { line in
+            parseSubagentTranscriptLine(line, subagentID: subagentID, transcriptPath: transcriptPath)
+        }
+    }
+
     func currentTranscript(context _: TranscriptDiscoveryContext) -> CurrentTranscript {
         .unknown
     }
