@@ -198,4 +198,81 @@ struct TerminalSessionTests {
         #expect(session.status == .running)
         #expect(session.agentTitle == "Fix batch coalescing")
     }
+
+    @Test("Cmd-clicking local file:// links (including #L line ranges, spaces, and local hosts) resolves cleanly while blocking remote hosts and dangerous schemes")
+    func openExternalURLSupportsLocalFileLinksAndBlocksUnsafeSchemes() throws {
+        let tempDir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let swiftFile = tempDir.appendingPathComponent("My File.swift")
+        try "line1\nline2\n".write(to: swiftFile, atomically: true, encoding: .utf8)
+        let fakeApp = tempDir.appendingPathComponent("Mewty Dev.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeApp, withIntermediateDirectories: true)
+
+        let settings = MewtySettings(configFileURL: tempDir.appendingPathComponent("settings.json"))
+        let presenter = PresenterSpy()
+        let session = TerminalSession(
+            profile: TabLaunchProfile(agentKind: .agy, command: "/bin/cat"),
+            settings: settings,
+            presenter: presenter
+        )
+        defer { session.terminate() }
+
+        // 1. Existing local file:// link with Agy-style #L10-L20 fragment opens and preserves line target.
+        let encodedPath = swiftFile.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)!
+        #expect(session.terminalShouldHandleOpenURL("file://\(encodedPath)#L10-L20", kind: .osc8) == true)
+        #expect(presenter.openedURLs.count == 1)
+        #expect(presenter.openedURLs[0].isFileURL)
+        #expect(presenter.openedURLs[0].path == swiftFile.standardizedFileURL.path)
+        #expect(presenter.openedURLs[0].fragment == "L10")
+
+        // 2. Colon :line:col suffix, localhost, and local hostname all resolve to the clean local file URL.
+        #expect(session.terminalShouldHandleOpenURL("file://\(encodedPath):12:4", kind: .text) == true)
+        #expect(presenter.openedURLs.last?.path == swiftFile.standardizedFileURL.path)
+        #expect(presenter.openedURLs.last?.fragment == "L12C4")
+
+        #expect(session.terminalShouldHandleOpenURL("file://localhost\(encodedPath)", kind: .osc8) == true)
+        #expect(presenter.openedURLs.last?.path == swiftFile.standardizedFileURL.path)
+        #expect(presenter.openedURLs.last?.fragment == nil)
+
+        let resolvedLocalHost = TerminalLinkOpener.resolve(
+            "file://mac.local\(encodedPath)#L7",
+            localHostName: "mac.local",
+            fileExists: { $0 == swiftFile.path }
+        )
+        #expect(resolvedLocalHost?.path == swiftFile.standardizedFileURL.path)
+        #expect(resolvedLocalHost?.fragment == "L7")
+
+        // 3. Editor line-jump URL generation works for VS Code / Cursor / Zed / Antigravity and stays nil for other apps.
+        let vscodeURL = TerminalLinkOpener.editorLineURL(
+            for: swiftFile,
+            location: .init(line: 12, column: 4),
+            defaultAppBundleID: "com.microsoft.VSCode"
+        )
+        #expect(vscodeURL?.absoluteString == "vscode://file\(encodedPath):12:4")
+        #expect(TerminalLinkOpener.editorLineURL(
+            for: swiftFile,
+            location: .init(line: 12, column: nil),
+            defaultAppBundleID: "com.apple.TextEdit"
+        ) == nil)
+
+        // 4. `.app` bundles and `.command` files reveal in Finder instead of executing; plain source files & dirs open normally.
+        #expect(TerminalLinkOpener.shouldRevealInFinder(fakeApp) == true)
+        #expect(TerminalLinkOpener.shouldRevealInFinder(tempDir.appendingPathComponent("run.command")) == true)
+        #expect(TerminalLinkOpener.shouldRevealInFinder(swiftFile) == false)
+        #expect(TerminalLinkOpener.shouldRevealInFinder(tempDir) == false)
+
+        // 5. Remote file:// host, missing local path, and dangerous schemes stay explicitly blocked.
+        let countBeforeBlocked = presenter.openedURLs.count
+        #expect(session.terminalShouldHandleOpenURL("file://remote-prod.example\(encodedPath)", kind: .osc8) == true)
+        #expect(session.terminalShouldHandleOpenURL("file:///definitely/missing/file.swift#L1", kind: .osc8) == true)
+        #expect(session.terminalShouldHandleOpenURL("javascript:alert(1)", kind: .osc8) == true)
+        #expect(session.terminalShouldHandleOpenURL("data:text/html,hello", kind: .osc8) == true)
+        #expect(session.terminalShouldHandleOpenURL("smb://evil.local/share", kind: .osc8) == true)
+        #expect(presenter.openedURLs.count == countBeforeBlocked)
+
+        // 6. Standard web/mailto links continue working unchanged.
+        #expect(session.terminalShouldHandleOpenURL("https://github.com/mintmilk/mewty", kind: .osc8) == true)
+        #expect(presenter.openedURLs.last?.absoluteString == "https://github.com/mintmilk/mewty")
+    }
 }

@@ -141,6 +141,7 @@ final class StubSession: TabSessionProviding {
 final class PresenterSpy: TerminalSessionPresenter {
     var isTerminalWindowFocused = true
     private(set) var notifications: [AgentNotificationPayload] = []
+    private(set) var openedURLs: [URL] = []
     private(set) var clearMainCount = 0
     private(set) var clearCount = 0
     private(set) var clearedSubagentIDs: [String] = []
@@ -149,7 +150,9 @@ final class PresenterSpy: TerminalSessionPresenter {
         request.respond(allow: false)
     }
 
-    func session(_: TerminalSession, openExternalURL _: URL) {}
+    func session(_: TerminalSession, openExternalURL url: URL) {
+        openedURLs.append(url)
+    }
 
     func session(_: TerminalSession, didEmitNotification payload: AgentNotificationPayload) {
         notifications.append(payload)

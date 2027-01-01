@@ -1,5 +1,7 @@
+import AppKit
 import Foundation
 import GhosttyTerminal
+import UniformTypeIdentifiers
 
 // What the program in the terminal says and asks for. Where the surface and its commands begin and end is
 // handled next to the state it concerns, in `TerminalSession`.
@@ -209,13 +211,10 @@ extension TerminalSession: TerminalSurfaceClipboardConfirmationDelegate {
 
 extension TerminalSession: TerminalSurfaceOpenURLHandlingDelegate {
     public func terminalShouldHandleOpenURL(_ url: String, kind _: TerminalOpenURLKind) -> Bool {
-        guard !hasExited,
-              let target = URL(string: url),
-              let scheme = target.scheme?.lowercased()
-        else { return true }
-
-        guard scheme == "http" || scheme == "https" || scheme == "mailto" else {
-            // Block disallowed URL schemes (`file://`, `javascript:`, etc.) explicitly.
+        guard !hasExited else { return true }
+        guard let target = TerminalLinkOpener.resolve(url) else {
+            // Explicitly consume disallowed schemes (`javascript:`, `data:`, etc.),
+            // remote `file://` hosts, and nonexistent local paths so Ghostty does not fall back.
             return true
         }
         guard let presenter else {
@@ -223,6 +222,177 @@ extension TerminalSession: TerminalSurfaceOpenURLHandlingDelegate {
         }
         presenter.session(self, openExternalURL: target)
         return true
+    }
+}
+
+/// Validates, normalizes, and opens terminal-clicked links (`http`, `https`, `mailto`,
+/// and existing local `file://` links such as Agy's `file:///path/to/file.swift#L10-L20`).
+enum TerminalLinkOpener {
+    struct FileLineLocation: Equatable, Sendable {
+        let line: Int
+        let column: Int?
+    }
+
+    private static let allowedWebSchemes: Set<String> = ["http", "https", "mailto"]
+
+    /// Extensions revealed in Finder rather than executed/launched from terminal output.
+    private static let revealOnlyExtensions: Set<String> = [
+        "app", "command", "tool", "pkg", "mpkg", "dmg",
+        "workflow", "action", "scpt", "applescript",
+    ]
+
+    /// Editors supporting `<scheme>://file<path>:<line>[:<col>]` line-jump URLs when they are
+    /// already macOS's default application for the clicked file.
+    private static let editorLineURLSchemes: [String: String] = [
+        "com.microsoft.VSCode": "vscode",
+        "com.microsoft.VSCodeInsiders": "vscode-insiders",
+        "com.todesktop.230313mzl4w4u92": "cursor",
+        "com.exafunction.windsurf": "windsurf",
+        "com.google.antigravity": "antigravity",
+        "dev.zed.Zed": "zed",
+        "dev.zed.Zed-Preview": "zed",
+    ]
+
+    static func resolve(
+        _ rawURL: String,
+        localHostName: String = ProcessInfo.processInfo.hostName,
+        fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    ) -> URL? {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let target = URL(string: trimmed),
+              let scheme = target.scheme?.lowercased()
+        else { return nil }
+
+        if allowedWebSchemes.contains(scheme) {
+            return target
+        }
+
+        guard scheme == "file" else { return nil }
+        return resolveLocalFileURL(target, localHostName: localHostName, fileExists: fileExists)
+    }
+
+    private static func resolveLocalFileURL(
+        _ url: URL,
+        localHostName: String,
+        fileExists: (String) -> Bool
+    ) -> URL? {
+        guard isLocalHost(url.host, localHostName: localHostName) else { return nil }
+
+        let rawPath = url.path
+        guard !rawPath.isEmpty, rawPath.hasPrefix("/") else { return nil }
+
+        var resolvedPath = rawPath
+        var location = parseLineFragment(url.fragment)
+
+        if !fileExists(resolvedPath) {
+            if let stripped = stripPathLineSuffix(resolvedPath), fileExists(stripped.path) {
+                resolvedPath = stripped.path
+                if location == nil {
+                    location = stripped.location
+                }
+            } else {
+                return nil
+            }
+        }
+
+        let cleanURL = URL(fileURLWithPath: resolvedPath).standardizedFileURL
+        guard let location else { return cleanURL }
+
+        var components = URLComponents(url: cleanURL, resolvingAgainstBaseURL: false)
+        components?.fragment = location.column.map { "L\(location.line)C\($0)" } ?? "L\(location.line)"
+        return components?.url ?? cleanURL
+    }
+
+    static func isLocalHost(_ host: String?, localHostName: String) -> Bool {
+        guard let host, !host.isEmpty else { return true }
+        let normalizedHost = stripLocalDomainSuffix(host.lowercased())
+        if normalizedHost == "localhost" { return true }
+        let normalizedLocal = stripLocalDomainSuffix(localHostName.lowercased())
+        return !normalizedLocal.isEmpty && normalizedHost == normalizedLocal
+    }
+
+    private static func stripLocalDomainSuffix(_ host: String) -> String {
+        host.hasSuffix(".local") ? String(host.dropLast(".local".count)) : host
+    }
+
+    /// Parses `#L123`, `#L123-L145`, `#L123C5`, `#L123:5`, `#123`, `#123:5`.
+    static func parseLineFragment(_ fragment: String?) -> FileLineLocation? {
+        guard let fragment, !fragment.isEmpty else { return nil }
+        guard let match = fragment.wholeMatch(of: #/^[Ll]?(\d+)(?:[Cc:](\d+))?(?:-[Ll]?\d+(?:[Cc:]\d+)?)?$/#),
+              let line = Int(match.1), line > 0
+        else { return nil }
+        let col = match.2.flatMap { Int($0) }.flatMap { $0 > 0 ? $0 : nil }
+        return FileLineLocation(line: line, column: col)
+    }
+
+    /// Strips a trailing `:line` or `:line:col` suffix from a filesystem path.
+    static func stripPathLineSuffix(_ path: String) -> (path: String, location: FileLineLocation)? {
+        guard let match = path.wholeMatch(of: #/^(.+?):(\d+)(?::(\d+))?$/#),
+              let line = Int(match.2), line > 0
+        else { return nil }
+        let basePath = String(match.1)
+        guard !basePath.isEmpty else { return nil }
+        let col = match.3.flatMap { Int($0) }.flatMap { $0 > 0 ? $0 : nil }
+        return (basePath, FileLineLocation(line: line, column: col))
+    }
+
+    static func editorLineURL(
+        for fileURL: URL,
+        location: FileLineLocation,
+        defaultAppBundleID: String?
+    ) -> URL? {
+        guard let bundleID = defaultAppBundleID,
+              let scheme = editorLineURLSchemes[bundleID]
+        else { return nil }
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = "file"
+        let suffix = location.column.map { ":\(location.line):\($0)" } ?? ":\(location.line)"
+        components.path = fileURL.path + suffix
+        return components.url
+    }
+
+    static func shouldRevealInFinder(_ fileURL: URL) -> Bool {
+        if revealOnlyExtensions.contains(fileURL.pathExtension.lowercased()) {
+            return true
+        }
+        let values = try? fileURL.resourceValues(forKeys: [.isApplicationKey, .isDirectoryKey, .contentTypeKey])
+        if values?.isApplication == true {
+            return true
+        }
+        if values?.isDirectory != true,
+           let type = values?.contentType,
+           type.conforms(to: .unixExecutable)
+        {
+            return true
+        }
+        return false
+    }
+
+    @MainActor
+    static func open(_ url: URL) {
+        guard url.isFileURL else {
+            NSWorkspace.shared.open(url)
+            return
+        }
+
+        let cleanFileURL = URL(fileURLWithPath: url.path)
+        if shouldRevealInFinder(cleanFileURL) {
+            NSWorkspace.shared.activateFileViewerSelecting([cleanFileURL])
+            return
+        }
+
+        if let location = parseLineFragment(url.fragment),
+           let appURL = NSWorkspace.shared.urlForApplication(toOpen: cleanFileURL),
+           let bundleID = Bundle(url: appURL)?.bundleIdentifier,
+           let editorURL = editorLineURL(for: cleanFileURL, location: location, defaultAppBundleID: bundleID),
+           NSWorkspace.shared.open(editorURL)
+        {
+            return
+        }
+
+        NSWorkspace.shared.open(cleanFileURL)
     }
 }
 

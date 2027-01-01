@@ -661,7 +661,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, T
     }
 
     public func session(_: TerminalSession, openExternalURL url: URL) {
-        NSWorkspace.shared.open(url)
+        TerminalLinkOpener.open(url)
     }
 
     public func session(_: TerminalSession, didEmitNotification payload: AgentNotificationPayload) {
